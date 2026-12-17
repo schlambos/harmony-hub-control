@@ -1160,16 +1160,58 @@ function simFavoriteService(contentKey) {
   return undefined;
 }
 
+function simStationKey(value) {
+  if (typeof value === "string" || typeof value === "number") return String(value);
+  if (value && typeof value === "object") return simStationKey(value.id);
+  return undefined;
+}
+
+function simLineup(serviceId) {
+  const byStation = new Map();
+  if (["RokuApps", "SonosFavorites", "HeosFavorites"].includes(serviceId)) return byStation;
+  const channels = simContent.get(`CS_${serviceId}`)?.channels;
+  if (!Array.isArray(channels)) return byStation;
+  for (const channel of channels) {
+    const station = channel?.station;
+    const id = simStationKey(station);
+    if (id === undefined) continue;
+    const given = station && typeof station === "object" ? station.fullName || station.shortName : "";
+    const name = typeof given === "string" ? given.trim() : "";
+    byStation.set(id, {
+      number: ["string", "number"].includes(typeof channel?.number) ? String(channel.number) : "",
+      name: Buffer.from(name).subarray(0, 64).toString(),
+      station: id,
+    });
+  }
+  return byStation;
+}
+
 function simShownPositions(contentKey, serviceId) {
   const content = simContent.get(`CD_${contentKey}`);
   const dial = content?.services?.[serviceId]?.dialPositions;
   const stations = simContent.get("ContentUser")?.preferences?.[contentKey]?.[serviceId]?.stations;
-  if (!Array.isArray(dial) || !Array.isArray(stations)) return [];
+  if (!Array.isArray(stations)) return [];
   const byStation = new Map();
-  for (const p of dial) {
-    if (p && p.station != null && !byStation.has(String(p.station))) byStation.set(String(p.station), p);
+  for (const p of Array.isArray(dial) ? dial : []) {
+    const id = simStationKey(p?.station);
+    if (id !== undefined && !byStation.has(id)) byStation.set(id, p);
   }
-  return stations.map((s) => byStation.get(String(s?.id))).filter(Boolean);
+  const lineup = simLineup(serviceId);
+  return stations.map((s) => {
+    const id = simStationKey(s);
+    const position = byStation.get(id);
+    const fallback = lineup.get(id);
+    if (!position && !fallback) return null;
+    const given = typeof position?.name === "string" ? position.name : "";
+    const number = ["string", "number"].includes(typeof position?.number) ? String(position.number) : "";
+    return {
+      ...fallback,
+      ...position,
+      number: number || fallback?.number || "",
+      name: given.trim() ? given : fallback?.name ?? "",
+      station: id,
+    };
+  }).filter(Boolean);
 }
 
 function resetSimFavorites() {

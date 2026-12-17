@@ -4533,34 +4533,36 @@ end
     return nil, profile, key
   end
 
-  -- Station names from the lineup of a favorites service (CS_<serviceId>
-  -- channels[].station): station id -> its full name (or short name),
-  -- trimmed and cut to the bytes CommitFavorites accepts. Favorites made
-  -- in the Harmony app carry no name of their own (#310), so without this
-  -- the list came back nameless and the whole list was refused on save.
-  -- A module field, not a local: this chunk is at Lua's 200-locals limit.
-  remoteImages.stationNames = function(serviceId)
-    local names = {}
+  -- Station numbers and names from a provider lineup (CS_<serviceId>
+  -- channels[].station), keyed by normalized station id. Names are trimmed
+  -- and cut to the bytes CommitFavorites accepts. A module field, not a
+  -- local: this chunk is at Lua's 200-locals limit.
+  remoteImages.stationLineup = function(serviceId)
+    local byStation = {}
     local lineup = serviceId and resourceSnapshot("CS_" .. serviceId)
     local channels = lineup and type(lineup.resource) == "table" and
       type(lineup.resource.channels) == "table" and lineup.resource.channels or {}
     for _, channel in ipairs(channels) do
       local station = type(channel) == "table" and channel.station
-      if type(station) == "table" and type(station.id) == "string" then
-        local name = station.fullName or station.shortName
-        if type(name) == "string" then
-          name = string.match(name, "^%s*(.-)%s*$") or ""
-          if name ~= "" then
-            names[station.id] = string.sub(name, 1, FAVORITE_NAME_BYTES)
-          end
-        end
+      local id = remoteImages.favoriteStationKey(station)
+      if id then
+        local name = type(station) == "table" and (station.fullName or station.shortName) or ""
+        if type(name) ~= "string" then name = "" end
+        name = string.match(name, "^%s*(.-)%s*$") or ""
+        local number = channel.number
+        byStation[id] = {
+          number = type(number) == "number" and tostring(number) or
+            (type(number) == "string" and number or ""),
+          name = string.sub(name, 1, FAVORITE_NAME_BYTES),
+          station = id,
+        }
       end
     end
-    return names
+    return byStation
   end
 
-  -- {deviceId}: the device's favorites as the remote shows them: the
-  -- dialPositions the ContentUser service names, in the order of its stations.
+  -- {deviceId}: the device's favorites as the remote shows them: ContentUser
+  -- station order, with CD dial-position overrides and CS lineup fallback.
   local function favoritesStatus(request)
     local deviceId = favoriteDeviceId(request and request.deviceId)
     if not deviceId then
@@ -4588,18 +4590,20 @@ end
     if serviceId then
       local service = type(snapshot.resource.services) == "table" and
         snapshot.resource.services[serviceId]
-      if type(service) ~= "table" or type(service.dialPositions) ~= "table" then
+      if type(service) ~= "table" then
         return result
       end
-      local stationNames = remoteImages.stationNames(serviceId)
+      local appService = remoteImages.favoriteAppService(serviceId)
+      local lineup = remoteImages.stationLineup(serviceId)
+      local dialPositions = type(service.dialPositions) == "table" and service.dialPositions or {}
       -- The remote draws the ContentUser station list; dialPositions entries
       -- it does not name are hidden (Roku's other apps, for example).
       local byStation = {}
-      for _, position in ipairs(service.dialPositions) do
+      for _, position in ipairs(dialPositions) do
         if type(position) == "table" then
-          local station = position.station
-          if station ~= nil and byStation[tostring(station)] == nil then
-            byStation[tostring(station)] = position
+          local station = remoteImages.favoriteStationKey(position.station)
+          if station and byStation[station] == nil then
+            byStation[station] = position
           end
         end
       end
@@ -4607,18 +4611,20 @@ end
       local positions = {}
       for _, item in ipairs(remoteImages.favoriteStations(contentUser, contentKey, serviceId)) do
         local station = remoteImages.favoriteStationKey(item)
-        local position = station and byStation[station]
-        if type(position) == "table" then
+        local position = station and byStation[station] or nil
+        local fallback = station and not appService and lineup[station] or nil
+        if type(position) == "table" or type(fallback) == "table" then
+          position = position or fallback
           local uuid = logoUuid(position.image)
           local given = type(position.name) == "string" and position.name or ""
+          local number = type(position.number) == "string" and position.number or
+            (type(position.number) == "number" and tostring(position.number) or "")
+          if number == "" and type(fallback) == "table" then number = fallback.number end
           local listed = {
-            number = type(position.number) == "string" and position.number or
-              (type(position.number) == "number" and tostring(position.number) or ""),
-            -- A favorite with no name of its own (Harmony-app favorites)
-            -- takes its station's lineup name, cut to 64 bytes (#310).
+            number = number,
             name = given:match("^%s*$") == nil and given or
-              (type(position.station) == "string" and stationNames[position.station]) or "",
-            station = type(position.station) == "string" and position.station or nil
+              (station and lineup[station] and lineup[station].name) or "",
+            station = station,
           }
           if uuid then
             listed.image = position.image
@@ -4767,6 +4773,8 @@ end
       content.services[serviceId] = service
     end
     local oldPositions = type(service.dialPositions) == "table" and service.dialPositions or {}
+    local lineup = not remoteImages.favoriteAppService(serviceId) and
+      remoteImages.stationLineup(serviceId) or {}
 
     local oldByStation, oldImages = {}, {}
     -- Keep, in order, the dialPositions the remote does not show (Roku apps
@@ -4774,8 +4782,9 @@ end
     local oldShown, oldShownPositions, kept = {}, {}, {}
     for _, position in ipairs(oldPositions) do
       if type(position) == "table" then
-        if type(position.station) == "string" and not oldByStation[position.station] then
-          oldByStation[position.station] = position
+        local station = remoteImages.favoriteStationKey(position.station)
+        if station and not oldByStation[station] then
+          oldByStation[station] = position
         end
         if logoUuid(position.image) then
           oldImages[position.image] = true
@@ -4787,13 +4796,14 @@ end
       if id then
         oldShown[id] = true
         if oldShownPositions[id] == nil then
-          oldShownPositions[id] = oldByStation[id]
+          oldShownPositions[id] = oldByStation[id] or lineup[id]
         end
       end
     end
     for _, position in ipairs(oldPositions) do
-      local station = type(position) == "table" and position.station
-      if type(station) ~= "string" or not oldShown[station] then
+      local station = type(position) == "table" and
+        remoteImages.favoriteStationKey(position.station) or nil
+      if not station or not oldShown[station] then
         kept[#kept + 1] = position
       end
     end
@@ -4818,14 +4828,18 @@ end
       end
       local entry = {}
       local station = item.station
+      local lineupEntry
       if station ~= nil and station ~= json.null then
-        local old = type(station) == "string" and oldShownPositions[station]
+        station = remoteImages.favoriteStationKey(station)
+        local old = station and oldShownPositions[station]
         if not old or usedStations[station] then
           return refuse(label .. ": that isn't one of this device's favorites")
         end
+        lineupEntry = not oldByStation[station] and lineup[station] or nil
         for key, value in pairs(old) do
           entry[key] = value
         end
+        entry.station = station
         usedStations[station] = true
       end
       entry.number = number
@@ -4863,7 +4877,7 @@ end
         end
         entry.image = item.image
       end
-      entries[#entries + 1] = {entry = entry, data = data}
+      entries[#entries + 1] = {entry = entry, data = data, lineup = lineupEntry}
     end
     for _, tile in ipairs(tiles) do
       if numbers[tile.number] > 1 then
@@ -4908,34 +4922,38 @@ end
       )
       return ok and true or false
     end
-    -- The saved list is the editor's entries, then the dialPositions the
-    -- remote wasn't showing. App services are different: the remote keeps
+    -- Saved CD entries are the editor's overrides, then the dialPositions
+    -- the remote wasn't showing. App services are different: the remote keeps
     -- every app the device reported in dialPositions (it only edits the
     -- ContentUser stations), so a save leaves those records alone.
     local savedPositions = {}
     if remoteImages.favoriteAppService(serviceId) then
       local replacement = {}
       for _, position in ipairs(positions) do
-        local station = type(position) == "table" and position.station
-        if type(station) == "string" then
-          replacement[station] = position
-        end
+        local station = type(position) == "table" and
+          remoteImages.favoriteStationKey(position.station) or nil
+        if station then replacement[station] = position end
       end
       for _, position in ipairs(oldPositions) do
-        local station = type(position) == "table" and position.station
-        savedPositions[#savedPositions + 1] =
-          (type(station) == "string" and replacement[station]) or position
-        replacement[station] = nil
+        local station = type(position) == "table" and
+          remoteImages.favoriteStationKey(position.station) or nil
+        savedPositions[#savedPositions + 1] = (station and replacement[station]) or position
+        if station then replacement[station] = nil end
       end
       for _, position in ipairs(positions) do
-        local station = type(position) == "table" and position.station
-        if type(station) ~= "string" or not oldByStation[station] then
+        local station = type(position) == "table" and
+          remoteImages.favoriteStationKey(position.station) or nil
+        if not station or not oldByStation[station] then
           savedPositions[#savedPositions + 1] = position
         end
       end
     else
-      for _, position in ipairs(positions) do
-        savedPositions[#savedPositions + 1] = position
+      for _, item in ipairs(entries) do
+        local position, fallback = item.entry, item.lineup
+        if not fallback or position.number ~= fallback.number or position.name ~= fallback.name or
+            position.image ~= nil or position.action ~= nil then
+          savedPositions[#savedPositions + 1] = position
+        end
       end
       for _, position in ipairs(kept) do
         savedPositions[#savedPositions + 1] = position

@@ -961,6 +961,135 @@ check("#516 Roku: ContentUser follows, under the device id",
   hub.files.ContentUser.text)
 
 
+do
+  local function seedProviderLineup(overrides, missingNumber)
+    local stations, channels, service = {}, {}, {}
+    for i = 1, 22 do
+      local id = tostring(1000 + i)
+      stations[i] = {id = i == 1 and 1001 or id}
+      channels[i] = {
+        number = i == 3 and 3 or tostring(i),
+        station = {id = i == 3 and 1003 or id, fullName = "Lineup " .. i},
+      }
+    end
+    if overrides then
+      local last = {name = "Override Last", station = "1022"}
+      if not missingNumber then last.number = "224" end
+      service.dialPositions = {
+        {number = "202", name = "Override Two", station = 1002, image = "cccc-02.png"},
+        last,
+      }
+    end
+    seed({
+      CD_555 = {id = "rec-555", services = {["{svc}"] = service}},
+      ContentUser = {id = "user", preferences = {
+        ["555"] = {["{svc}"] = {stations = stations}},
+      }},
+      ["CS_{svc}"] = {id = "{svc}", channels = channels},
+    })
+  end
+
+  local function providerPositions(overrides, missingNumber)
+    local positions = {}
+    for i = 1, 22 do
+      positions[i] = {number = tostring(i), name = "Lineup " .. i, station = tostring(1000 + i)}
+      if overrides and i == 2 then
+        positions[i].number = "202"
+        positions[i].name = "Override Two"
+        positions[i].image = "cccc-02.png"
+      elseif overrides and i == 22 then
+        positions[i].name = "Override Last"
+        if not missingNumber then positions[i].number = "224" end
+      end
+    end
+    return positions
+  end
+
+  local function positionsMatch(actual, expected)
+    if type(actual) ~= "table" or #actual ~= #expected then return false end
+    for i, position in ipairs(expected) do
+      local listed = actual[i]
+      if listed.number ~= position.number or listed.name ~= position.name or
+          listed.station ~= position.station or listed.image ~= position.image then
+        return false
+      end
+    end
+    return true
+  end
+
+  local function dialStation(positions, id)
+    for _, position in ipairs(positions or {}) do
+      if tostring(position.station) == id then return position end
+    end
+    return nil
+  end
+
+  seedProviderLineup(true, true)
+  r = call("Favorites", {deviceId = "555"})
+  check("provider lineup: all 22 chosen stations use lineup data and dial overrides",
+    r.ok == true and r.count == 22 and positionsMatch(r.positions, providerPositions(true, true)), encodeJson(r))
+  check("provider lineup: an override without a number uses the lineup number",
+    r.count == 22 and r.positions[22].number == "22" and r.positions[22].name == "Override Last", encodeJson(r))
+
+  seedProviderLineup(false)
+  r = call("Favorites", {deviceId = "555"})
+  check("provider lineup: no dialPositions still lists all 22 lineup stations",
+    r.ok == true and r.count == 22 and positionsMatch(r.positions, providerPositions(false)), encodeJson(r))
+
+  seedProviderLineup(true)
+  r = call("Favorites", {deviceId = "555"})
+  local shown = {}
+  for _, position in ipairs(r.positions or {}) do
+    shown[#shown + 1] = {
+      number = position.number, name = position.name, station = position.station,
+      image = position.image, action = position.action,
+    }
+  end
+  r = call("CommitFavorites", {deviceId = "555", positions = shown})
+  local savedDial = fileJson("CD_555").services["{svc}"].dialPositions or {}
+  local userStations = fileJson("ContentUser").preferences["555"]["{svc}"].stations
+  local orderOk = #userStations == 22
+  if orderOk then
+    for i, station in ipairs(userStations) do
+      orderOk = orderOk and tostring(station.id) == tostring(1000 + i)
+    end
+  end
+  check("provider lineup commit: saving the shown list keeps every station in order",
+    r.ok == true and orderOk, encodeJson(r))
+  check("provider lineup commit: unmodified lineup stations get no new overrides",
+    r.ok == true and #savedDial == 2 and dialStation(savedDial, "1002") ~= nil and
+    dialStation(savedDial, "1022") ~= nil and dialStation(savedDial, "1001") == nil and
+    dialStation(savedDial, "1003") == nil, encodeJson(savedDial))
+
+  seedProviderLineup(true)
+  local changed = providerPositions(true)
+  changed[3].number = "203"
+  r = call("CommitFavorites", {deviceId = "555", positions = changed})
+  savedDial = fileJson("CD_555").services["{svc}"].dialPositions or {}
+  local added = dialStation(savedDial, "1003")
+  check("provider lineup commit: changing one lineup number writes exactly one new override",
+    r.ok == true and #savedDial == 3 and added ~= nil and added.number == "203" and
+    added.name == "Lineup 3" and dialStation(savedDial, "1002") ~= nil and
+    dialStation(savedDial, "1022") ~= nil, encodeJson(savedDial))
+
+  seedProviderLineup(true)
+  local removed = providerPositions(true)
+  table.remove(removed, 3)
+  r = call("CommitFavorites", {deviceId = "555", positions = removed})
+  savedDial = fileJson("CD_555").services["{svc}"].dialPositions or {}
+  userStations = fileJson("ContentUser").preferences["555"]["{svc}"].stations
+  orderOk = #userStations == 21
+  if orderOk then
+    for i, station in ipairs(userStations) do
+      local source = i < 3 and i or i + 1
+      orderOk = orderOk and tostring(station.id) == tostring(1000 + source)
+    end
+  end
+  check("provider lineup commit: removing a lineup station removes only that station",
+    r.ok == true and orderOk and #savedDial == 2 and dialStation(savedDial, "1003") == nil,
+    encodeJson({reply = r, dial = savedDial, stations = userStations}))
+end
+
 -- A station that isn't in the shown list can't be smuggled into the save:
 -- it isn't one of the entries the editor loaded.
 seed({
