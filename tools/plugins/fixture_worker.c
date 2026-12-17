@@ -9,6 +9,10 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#ifndef FIXTURE_MINOR
+#define FIXTURE_MINOR 0
+#endif
+
 static int transfer(void *data, size_t len, int writing)
 {
     while (len) {
@@ -42,7 +46,7 @@ int main(void)
 #endif
     for (;;) {
         unsigned char header[4];
-        char request[512], response[128];
+        char request[32768 + 1], response[256], hello[64];
         unsigned id;
         if (!transfer(header, sizeof(header), 0)) return 0;
         size_t len = (size_t)header[0] << 24 | (size_t)header[1] << 16 |
@@ -52,10 +56,26 @@ int main(void)
         if (sscanf(request, "{\"id\":%u,", &id) != 1) return 92;
         const char *result = "{}";
         if (strstr(request, "\"method\":\"hello\"")) {
-            result = "{\"major\":1,\"minor\":0}";
+            snprintf(hello, sizeof(hello), "{\"major\":1,\"minor\":%d}", FIXTURE_MINOR);
+            result = hello;
         } else if (strstr(request, "\"method\":\"health\"")) {
             result = "{\"ready\":true}";
         } else if (strstr(request, "\"method\":\"send\"")) {
+#ifdef FIXTURE_ROW_COMMANDS
+            if (strstr(request, "\"typeId\":\"rowfixture\"")) {
+                const char *found = strstr(request, "\"commandId\":\"");
+                unsigned slot = 0;
+                int consumed = 0;
+                int valid = found && sscanf(found, "\"commandId\":\"cmd%u\"%n", &slot, &consumed) == 1 &&
+                    consumed > 0 && slot >= 1 && slot <= 32 && len > 8192 &&
+                    strstr(request, "\"rowMarker\":\"row-settings-ok\"");
+                if (!valid) {
+                    snprintf(response, sizeof(response), "{\"id\":%u,\"error\":{\"code\":\"invalid\"}}", id);
+                    if (!send_frame(response)) return 0;
+                    continue;
+                }
+            }
+#endif
             if (strstr(request, "\"commandId\":\"crash\"")) raise(SIGABRT);
             if (strstr(request, "\"commandId\":\"hang\"")) for (;;) pause();
             if (strstr(request, "\"commandId\":\"malformed\"")) {

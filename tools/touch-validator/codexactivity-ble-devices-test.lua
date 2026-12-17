@@ -432,4 +432,150 @@ do
   check("stale settings cannot overwrite an edit", save("plugin-5", dimmer).ok == false)
 end
 
+-- Row-backed plugin commands keep identity in the stable slot, not the row
+-- position or label. References in every engine resource follow a rename.
+do
+  resetStore()
+  local spec = {
+    entity = "row1", typeId = "rowfixture", name = "Row Device", revision = "r1",
+    commands = {
+      {name = "Power On", value = "poweron", mode = "once"},
+      {name = "Power Off", value = "poweroff", mode = "once"},
+      {name = "Alpha", value = "cmd1", mode = "once", rowCommand = true},
+      {name = "Beta", value = "cmd2", mode = "once", rowCommand = true}
+    },
+    inputs = {}, power = {mode = "discrete", on = "Power On", off = "Power Off"}
+  }
+  local function save(id, device)
+    return call({id = id, op = "CommitPluginDevices",
+      set = {pluginId = "example.rowcommands", devices = {device}}})
+  end
+  local created = save("row-1", spec)
+  check("row fixture projection succeeds", created.ok == true, created.error)
+  local deviceId = created.devices[1].deviceId
+  local function entry()
+    for _, item in ipairs(getResource("DeviceList").DevicesWithFeatures) do
+      local detected = item.Device.AutoDetectedDevice and item.Device.AutoDetectedDevice.Id
+      if detected == "melodious-plugin-example.rowcommands:" .. deviceId then return item end
+    end
+  end
+  local function command(value)
+    for _, item in ipairs(entry().Commands) do
+      for _, param in ipairs(item.Parameters or {}) do
+        if param.Key == "{c}" and param.Value == value then return item end
+      end
+    end
+  end
+  local ids = {}
+  for _, value in ipairs({"poweron", "poweroff", "cmd1", "cmd2"}) do
+    ids[value] = command(value) and command(value)["Id-"]
+  end
+  check("unused slots are absent", command("cmd3") == nil and #entry().Commands == 4)
+  local function screen()
+    for _, map in ipairs(getResource("MapList").ButtonMaps) do
+      if map.ButtonMapIdentifier == "16417Device" .. deviceId then return map end
+    end
+  end
+  local function screenButton(name)
+    for _, button in ipairs(screen().Buttons or {}) do
+      local action = button.ButtonAction
+      if action and action.CommandName == name then return button end
+    end
+  end
+  local oldScreenButton = screenButton("Alpha")
+  check("row command has a device-screen button", oldScreenButton ~= nil)
+  local oldButtonId = oldScreenButton and oldScreenButton.ButtonId
+
+  local activities = getResource("ActivityList")
+  activities.Activities[1].Roles[#activities.Activities[1].Roles + 1] = {
+    ["DeviceId-"] = tonumber(deviceId), __type = "VolumeActivityRole", CommandName = "Alpha"
+  }
+  hub.files.ActivityList.text = encodeJson(activities)
+  local maps = getResource("MapList")
+  local activityMap = maps.ButtonMaps[1]
+  activityMap.Buttons[#activityMap.Buttons + 1] = {
+    __type = "SoftRemoteButton", ButtonId = 777001, MenuItem = {IndexInMenu = 0},
+    ButtonAction = {__type = "ButtonCommandAction", ["DeviceId-"] = tonumber(deviceId), CommandName = "Alpha"}
+  }
+  activityMap.Sequences = {{SequenceId = 77, Actions = {
+    {__type = "ButtonCommandAction", ["DeviceId-"] = tonumber(deviceId), CommandName = "Alpha"},
+    {__type = "ButtonCommandAction", ["DeviceId-"] = tonumber(deviceId), CommandName = "Beta"}
+  }}}
+  hub.files.MapList.text = encodeJson(maps)
+  local functions = getResource("FunctionList")
+  functions.FunctionMaps[1].FunctionGroups[#functions.FunctionMaps[1].FunctionGroups + 1] = {
+    Functions = {{__type = "ButtonCommandAction", ["DeviceId-"] = tonumber(deviceId), CommandName = "Alpha"}}
+  }
+  hub.files.FunctionList.text = encodeJson(functions)
+
+  local edit = decodeJson(encodeJson(spec))
+  edit.revision, edit.expectedRevision = "r2", "r1"
+  edit.commands[3].name = "Alpha Renamed"
+  edit.commands[#edit.commands + 1] = {name = "Gamma", value = "cmd3", mode = "once", rowCommand = true}
+  local renamed = save("row-2", edit)
+  check("rename and add succeed", renamed.ok == true, renamed.error)
+  check("rename keeps slot and numeric command ID", command("cmd1").Name == "Alpha Renamed" and
+    command("cmd1")["Id-"] == ids.cmd1 and command("cmd1").Parameters[1].Value == "cmd1")
+  check("adding a row adds only its slot", command("cmd3") ~= nil and command("cmd2")["Id-"] == ids.cmd2 and
+    #entry().Commands == 5)
+  activities = getResource("ActivityList")
+  check("activity reference follows the rename",
+    activities.Activities[1].Roles[#activities.Activities[1].Roles].CommandName == "Alpha Renamed")
+  maps = getResource("MapList")
+  check("button reference follows the rename",
+    maps.ButtonMaps[1].Buttons[#maps.ButtonMaps[1].Buttons].ButtonAction.CommandName == "Alpha Renamed")
+  check("sequence references follow the rename independently",
+    maps.ButtonMaps[1].Sequences[1].Actions[1].CommandName == "Alpha Renamed" and
+    maps.ButtonMaps[1].Sequences[1].Actions[2].CommandName == "Beta")
+  functions = getResource("FunctionList")
+  local groups = functions.FunctionMaps[1].FunctionGroups
+  check("function reference follows the rename",
+    groups[#groups].Functions[1].CommandName == "Alpha Renamed")
+  local renamedScreenButton = screenButton("Alpha Renamed")
+  check("device-screen button keeps its ID and follows the rename",
+    renamedScreenButton ~= nil and renamedScreenButton.ButtonId == oldButtonId)
+  local saves = table.concat(hub.saves, ",")
+  check("all changed reference resources are saved", saves:find("ActivityList", 1, true) and
+    saves:find("FunctionList", 1, true) and saves:find("MapList", 1, true))
+
+  local removed = decodeJson(encodeJson(edit))
+  removed.revision, removed.expectedRevision = "r3", "r2"
+  table.remove(removed.commands, 5)
+  local removal = save("row-3", removed)
+  check("removing an unused row removes its command", removal.ok == true and command("cmd3") == nil and
+    #entry().Commands == 4, removal.error)
+  check("removal does not renumber existing slots", command("cmd1")["Id-"] == ids.cmd1 and
+    command("cmd2")["Id-"] == ids.cmd2)
+
+  local refusedEdit = decodeJson(encodeJson(removed))
+  refusedEdit.revision, refusedEdit.expectedRevision = "r4", "r3"
+  table.remove(refusedEdit.commands, 4)
+  local refused = save("row-4", refusedEdit)
+  check("a referenced row cannot be removed or redirected", refused.ok == false and
+    refused.error:find("Beta", 1, true) and command("cmd2") ~= nil, refused.error)
+
+  local reordered = decodeJson(encodeJson(removed))
+  reordered.revision, reordered.expectedRevision = "r4", "r3"
+  reordered.commands[3], reordered.commands[4] = reordered.commands[4], reordered.commands[3]
+  local reorderedResult = save("row-5", reordered)
+  check("reordering rows preserves command identity and references", reorderedResult.ok == true and
+    command("cmd1")["Id-"] == ids.cmd1 and command("cmd2")["Id-"] == ids.cmd2 and
+    entry().Commands[3].Parameters[1].Value == "cmd2" and
+    entry().Commands[4].Parameters[1].Value == "cmd1" and
+    screenButton("Alpha Renamed") ~= nil, reorderedResult.error)
+
+  local bad = decodeJson(encodeJson(reordered))
+  bad.revision, bad.expectedRevision = "r5", "r4"
+  bad.commands[3].name = "Bad!"
+  check("writer rejects a bad row label", save("row-6", bad).ok == false)
+  bad = decodeJson(encodeJson(reordered))
+  bad.revision, bad.expectedRevision = "r5", "r4"
+  bad.commands[3].name = string.rep("a", 49)
+  check("writer rejects a long row label", save("row-7", bad).ok == false)
+  bad = decodeJson(encodeJson(reordered))
+  bad.revision, bad.expectedRevision = "r5", "r4"
+  bad.commands[4].name = "beta"
+  check("writer rejects a duplicate row label", save("row-8", bad).ok == false)
+end
+
 print(string.format("PASS codexactivity-ble-devices-test (%d checks)", passed))
