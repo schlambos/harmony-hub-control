@@ -218,6 +218,7 @@ static void bt_assign_command_id(const struct bt_saved_device *dev, char *out, s
  * any single script step's own timeouts, #550). */
 #define BT_SCRIPT_QUEUE_MAX 32
 #define BT_SCRIPT_WAIT_MS 30000
+#define BT_RECONNECT_WAIT_MS 35000
 #define BT_SCRIPT_POLL_US 5000
 
 struct bt_script_lock {
@@ -387,30 +388,44 @@ static int bt_script_mark_state(struct bt_script_lock *lk, char state, char *err
     return 0;
 }
 
-/* Caller holds the queue lock. Unlinks head tickets whose owner is
- * gone (their ticket flock is free again). Stops at the first live
- * head, which may be the caller's own ticket. */
+/* Caller holds the queue lock. Unlinks any ticket whose owner is gone
+ * (its ticket flock is free again), even behind a live reconnecting
+ * head. */
 static void bt_script_queue_prune_dead(void) {
+    char dir[1024];
     int guard;
+    if (bt_script_queue_dir(dir, sizeof(dir)) != 0) return;
     for (guard = 0; guard < 256; guard++) {
-        struct bt_script_queue_scan scan;
-        char path[1024];
-        int fd;
-        if (bt_script_queue_scan(0, &scan) != 0 || scan.count == 0) return;
-        if (bt_script_ticket_path(scan.min_seq, path, sizeof(path)) != 0) return;
-        fd = open(path, O_RDWR);
-        if (fd < 0) {
-            if (errno == ENOENT) continue;
-            return;
-        }
-        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
-            unlink(path);
-            flock(fd, LOCK_UN);
+        DIR *d = opendir(dir);
+        struct dirent *ent;
+        unsigned long dead[64];
+        int ndead = 0, more = 0, i;
+        if (!d) return;
+        while ((ent = readdir(d)) != NULL) {
+            char *end = NULL, path[1024];
+            unsigned long seq;
+            int fd;
+            if (ent->d_name[0] != 't') continue;
+            seq = strtoul(ent->d_name + 1, &end, 10);
+            if (!end || *end != 0) continue;
+            if (bt_script_ticket_path(seq, path, sizeof(path)) != 0) continue;
+            fd = open(path, O_RDWR);
+            if (fd < 0) continue;
+            if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+                if (ndead < (int)(sizeof(dead) / sizeof(dead[0]))) dead[ndead++] = seq;
+                else more = 1;
+                flock(fd, LOCK_UN);
+            }
             close(fd);
-            continue;
+            if (more) break;
         }
-        close(fd);
-        return;
+        closedir(d);
+        if (ndead == 0) return;
+        for (i = 0; i < ndead; i++) {
+            char path[1024];
+            if (bt_script_ticket_path(dead[i], path, sizeof(path)) == 0) unlink(path);
+        }
+        if (!more) return;
     }
 }
 
@@ -3322,49 +3337,87 @@ static pid_t bt_webhook_fork(int stage) {
 #define bt_webhook_fork(stage) fork()
 #endif
 
-static void bt_webhook_execute(const struct bt_saved_device *dev, const struct bt_saved_command *saved_cmd, const char *key, struct bt_script_lock *script_lock) {
-    char detail[512], reply[4096];
-    int rc, reconnect_fd;
-    detail[0] = 0;
-    reply[0] = 0;
-    /* Classify the link before taking the script lock. A reconnecting
-     * ticket does not block followers whose links are already up. */
+static int bt_webhook_reconnect(const struct bt_saved_device *dev, long long deadline_ms, char *detail, size_t detail_len) {
+    int reconnect_fd, rc;
+    reconnect_fd = open(BT_WEBHOOK_LOCK_FILE ".reconnect", O_RDWR | O_CREAT, 0600);
+    if (reconnect_fd < 0) {
+        snprintf(detail, detail_len, "could not open Bluetooth reconnect lock: %s", strerror(errno));
+        return -1;
+    }
+    for (;;) {
+        if (flock(reconnect_fd, LOCK_EX | LOCK_NB) == 0) break;
+        if (errno != EWOULDBLOCK && errno != EINTR) {
+            snprintf(detail, detail_len, "could not lock Bluetooth reconnect lock: %s", strerror(errno));
+            close(reconnect_fd);
+            return -1;
+        }
+        if (now_unix_ms() >= deadline_ms) {
+            snprintf(detail, detail_len, "Bluetooth reconnect lock busy after ~%d s; another reconnect is still running",
+                BT_RECONNECT_WAIT_MS / 1000);
+            close(reconnect_fd);
+            return -1;
+        }
+        usleep(BT_SCRIPT_POLL_US);
+    }
     if (bt_connection_authenticated(dev->bdaddr, NULL, 0)) {
         rc = 0;
-    } else if (bt_script_mark_state(script_lock, 'R', detail, sizeof(detail)) < 0) {
+    } else if (now_unix_ms() >= deadline_ms) {
+        snprintf(detail, detail_len, "Bluetooth reconnect lock busy after ~%d s; another reconnect is still running",
+            BT_RECONNECT_WAIT_MS / 1000);
         rc = -1;
     } else {
-        reconnect_fd = open(BT_WEBHOOK_LOCK_FILE ".reconnect", O_RDWR | O_CREAT, 0600);
-        if (reconnect_fd < 0) {
-            snprintf(detail, sizeof(detail), "could not open Bluetooth reconnect lock: %s", strerror(errno));
+        rc = ensure_bt_address_connection(dev->name, dev->bdaddr, dev->type, detail, detail_len);
+        if (rc >= 0 && now_unix_ms() >= deadline_ms) {
+            snprintf(detail, detail_len, "Bluetooth reconnect timed out after ~%d s",
+                BT_RECONNECT_WAIT_MS / 1000);
             rc = -1;
-        } else {
-            while (flock(reconnect_fd, LOCK_EX) < 0) {
-                if (errno == EINTR) continue;
-                snprintf(detail, sizeof(detail), "could not lock Bluetooth reconnect lock: %s", strerror(errno));
-                close(reconnect_fd);
-                reconnect_fd = -1;
-                break;
-            }
-            if (reconnect_fd >= 0) {
-                rc = ensure_bt_address_connection(dev->name, dev->bdaddr, dev->type, detail, sizeof(detail));
-                close(reconnect_fd);
-            } else {
-                rc = -1;
-            }
         }
     }
-    if (rc >= 0 && bt_script_mark_state(script_lock, 'S', detail, sizeof(detail)) < 0) rc = -1;
-    if (rc < 0) {
-        fprintf(stderr, "bt-webhook device=%s command=%s result=failed %s\n",
-            dev->id, saved_cmd ? saved_cmd->name : key, detail);
-        bt_script_lock_release(script_lock);
-        return;
-    }
-    if (bt_script_wait_turn(script_lock, detail, sizeof(detail)) < 0) {
-        fprintf(stderr, "bt-webhook device=%s command=%s result=failed %s\n",
-            dev->id, saved_cmd ? saved_cmd->name : key, detail);
-        return;
+    close(reconnect_fd);
+    return rc;
+}
+
+static void bt_webhook_execute(const struct bt_saved_device *dev, const struct bt_saved_command *saved_cmd, const char *key, struct bt_script_lock *script_lock) {
+    char detail[512], reply[4096];
+    int rc;
+    long long reconnect_deadline = 0;
+    detail[0] = 0;
+    reply[0] = 0;
+    /* Classify the link before taking the script lock and recheck at send
+     * time. A reconnecting ticket does not block ready followers and
+     * rejoins at the back once connected. */
+    for (;;) {
+        if (bt_connection_authenticated(dev->bdaddr, NULL, 0)) {
+            rc = 0;
+        } else {
+            if (reconnect_deadline == 0) {
+                reconnect_deadline = now_unix_ms() + (long long)BT_RECONNECT_WAIT_MS;
+            }
+            if (now_unix_ms() >= reconnect_deadline) {
+                snprintf(detail, sizeof(detail), "Bluetooth reconnect timed out after ~%d s",
+                    BT_RECONNECT_WAIT_MS / 1000);
+                rc = -1;
+            } else if (bt_script_mark_state(script_lock, 'R', detail, sizeof(detail)) < 0) {
+                rc = -1;
+            } else {
+                rc = bt_webhook_reconnect(dev, reconnect_deadline, detail, sizeof(detail));
+            }
+        }
+        if (rc >= 0 && bt_script_mark_state(script_lock, 'S', detail, sizeof(detail)) < 0) rc = -1;
+        if (rc < 0) {
+            fprintf(stderr, "bt-webhook device=%s command=%s result=failed %s\n",
+                dev->id, saved_cmd ? saved_cmd->name : key, detail);
+            bt_script_lock_release(script_lock);
+            return;
+        }
+        if (bt_script_wait_turn(script_lock, detail, sizeof(detail)) < 0) {
+            fprintf(stderr, "bt-webhook device=%s command=%s result=failed %s\n",
+                dev->id, saved_cmd ? saved_cmd->name : key, detail);
+            return;
+        }
+        if (bt_connection_authenticated(dev->bdaddr, NULL, 0)) break;
+        close(script_lock->exec_fd);
+        script_lock->exec_fd = -1;
     }
     if (saved_cmd) {
         rc = run_bt_saved_script(dev->type, dev->bdaddr, saved_cmd->script, saved_cmd->delay_ms, reply, sizeof(reply));

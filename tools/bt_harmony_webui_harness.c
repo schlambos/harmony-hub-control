@@ -22,6 +22,13 @@ static int test_ensure_bt_address_connection(const char *label, const char *addr
     (void)profile_in;
     (void)detail;
     (void)detail_len;
+    if (strcmp(address, "AA:BB:CC:DD:EE:22") == 0) {
+        usleep(300000);
+        snprintf(path, sizeof(path), "%s/reconnected-ee22", TEST_DIR);
+        fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) close(fd);
+        return 1;
+    }
     if (strcmp(address, "AA:BB:CC:DD:EE:10") != 0) return 0;
     snprintf(path, sizeof(path), "%s/queue-reconnect.started", TEST_DIR);
     fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);

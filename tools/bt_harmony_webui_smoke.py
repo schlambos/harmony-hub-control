@@ -327,6 +327,183 @@ print('{"id":1,"code":200}')
           (final_addresses, open(error).read()))
     print("PASS Bluetooth reconnect queue: 31 s head, no loss, and FCFS requeue")
 
+    # 1. Link drops during queue wait: rechecked at send time, reconnects
+    # under the separate reconnect lock, lets ready followers pass, and
+    # rejoins at the back.
+    drop_ee22 = os.path.join(work, "drop-ee22")
+    reconnected_ee22 = os.path.join(work, "reconnected-ee22")
+    for path in (started, release, event_log, output, error, drop_ee22, reconnected_ee22):
+        if os.path.exists(path):
+            os.unlink(path)
+    write_exec(fake_hcitool, """#!/bin/sh
+echo "Connections:"
+if [ -f "$QUEUE_RELEASE" ]; then
+  echo "  > ACL AA:BB:CC:DD:EE:10 handle 1 state 1 lm SLAVE AUTH ENCRYPT"
+fi
+echo "  > ACL AA:BB:CC:DD:EE:11 handle 1 state 1 lm SLAVE AUTH ENCRYPT"
+echo "  > ACL AA:BB:CC:DD:EE:21 handle 1 state 1 lm SLAVE AUTH ENCRYPT"
+echo "  > ACL AA:BB:CC:DD:EE:23 handle 1 state 1 lm SLAVE AUTH ENCRYPT"
+if [ ! -f "$DROP_EE22" ] || [ -f "$RECONNECTED_EE22" ]; then
+  echo "  > ACL AA:BB:CC:DD:EE:22 handle 1 state 1 lm SLAVE AUTH ENCRYPT"
+fi
+""")
+    env["DROP_EE22"] = drop_ee22
+    env["RECONNECTED_EE22"] = reconnected_ee22
+    with open(store, "w") as f:
+        json.dump({
+            "version": 1,
+            "devices": [
+                {
+                    "id": "bt_1730000201_1",
+                    "name": "Drop wait head",
+                    "type": "btkeyboard",
+                    "bdaddr": "AA:BB:CC:DD:EE:21",
+                    "harmony": True,
+                    "commands": [{"name": "Hold", "delayMs": 20, "script": "WAIT 2000\nKEY f5"}],
+                },
+                {
+                    "id": "bt_1730000202_1",
+                    "name": "Drop wait target",
+                    "type": "btkeyboard",
+                    "bdaddr": "AA:BB:CC:DD:EE:22",
+                    "harmony": True,
+                    "commands": [],
+                },
+                {
+                    "id": "bt_1730000203_1",
+                    "name": "Drop wait bypass",
+                    "type": "btkeyboard",
+                    "bdaddr": "AA:BB:CC:DD:EE:23",
+                    "harmony": True,
+                    "commands": [],
+                },
+            ],
+        }, f)
+    drop_bodies = [
+        json.dumps({"device": "bt_1730000201_1", "command": saved_value("Hold")}),
+        json.dumps({"device": "bt_1730000202_1", "command": "tvhome"}),
+    ]
+    with open(output, "w") as out, open(error, "w") as err:
+        subprocess.run([exe, "webhook-saved"] + drop_bodies, stdout=out, stderr=err,
+                       env=env, check=True, timeout=10)
+        qdir = lock + ".queue"
+        seen_ready = False
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            names = sorted(n for n in os.listdir(qdir) if n.startswith("t")) if os.path.isdir(qdir) else []
+            if len(names) >= 2:
+                try:
+                    with open(os.path.join(qdir, names[1]), "r") as tf:
+                        if tf.read(1) == "S":
+                            seen_ready = True
+                            break
+                except OSError:
+                    pass
+            time.sleep(0.01)
+        check(seen_ready, "queued follower EE:22 never entered S state while head waited")
+        with open(drop_ee22, "w"):
+            pass
+        subprocess.run([exe, "webhook-saved",
+                        json.dumps({"device": "bt_1730000203_1", "command": "tvhome"})],
+                       stdout=out, stderr=err, env=env, check=True, timeout=10)
+    check(wait_for_webhook_idle(lock, timeout=15),
+          "link-drop recheck workers never went idle: %s" % open(error).read())
+    drop_addresses = event_addresses(read_events(event_log))
+    check(drop_addresses == ["AA:BB:CC:DD:EE:21", "AA:BB:CC:DD:EE:23", "AA:BB:CC:DD:EE:22"],
+          "link-drop follower must reconnect at send time and rejoin behind ready follower: %r; workers: %s" %
+          (drop_addresses, open(error).read()))
+
+    # 2. A dead ticket behind a live reconnecting (R) head must not block
+    # ready followers.
+    for path in (started, release, event_log, output, error):
+        if os.path.exists(path):
+            os.unlink(path)
+    with open(store, "w") as f:
+        json.dump({
+            "version": 1,
+            "devices": [{
+                "id": "bt_173000010%d_1" % i,
+                "name": "Queue device %d" % i,
+                "type": "btkeyboard",
+                "bdaddr": address,
+                "harmony": True,
+                "commands": [],
+            } for i, address in enumerate(addresses)],
+        }, f)
+    ready_before_release = False
+    with open(output, "w") as out, open(error, "w") as err:
+        try:
+            subprocess.run([exe, "webhook-saved",
+                            json.dumps({"device": "bt_1730000100_1", "command": "tvhome"})],
+                           stdout=out, stderr=err, env=env, check=True, timeout=10)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not os.path.exists(started):
+                time.sleep(0.02)
+            check(os.path.exists(started), "dead-ticket test head never started reconnecting")
+            qdir = lock + ".queue"
+            head_names = sorted(n for n in os.listdir(qdir) if n.startswith("t"))
+            check(len(head_names) == 1, "expected only head ticket in queue: %r" % head_names)
+            dead_seq = int(head_names[0][1:]) + 1
+            with open(os.path.join(qdir, "t%010d" % dead_seq), "w") as df:
+                df.write("P999999\n")
+            subprocess.run([exe, "webhook-saved",
+                            json.dumps({"device": "bt_1730000101_1", "command": "tvhome"})],
+                           stdout=out, stderr=err, env=env, check=True, timeout=10)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if "AA:BB:CC:DD:EE:11" in event_addresses(read_events(event_log)):
+                    ready_before_release = True
+                    break
+                time.sleep(0.02)
+        finally:
+            with open(release, "w"):
+                pass
+    check(wait_for_webhook_idle(lock, timeout=10),
+          "dead-ticket test workers never went idle: %s" % open(error).read())
+    check(ready_before_release,
+          "dead ticket behind live R head blocked ready follower EE:11: %r; workers: %s" %
+          (event_addresses(read_events(event_log)), open(error).read()))
+
+    # 3. A down-link follower behind a stuck/slow down-link head fails within
+    # the bounded reconnect deadline instead of hanging forever.
+    for path in (started, release, event_log, output, error):
+        if os.path.exists(path):
+            os.unlink(path)
+    follower_failed = False
+    follower_elapsed = None
+    with open(output, "w") as out, open(error, "w") as err:
+        try:
+            subprocess.run([exe, "webhook-saved",
+                            json.dumps({"device": "bt_1730000100_1", "command": "tvhome"})],
+                           stdout=out, stderr=err, env=env, check=True, timeout=10)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not os.path.exists(started):
+                time.sleep(0.02)
+            check(os.path.exists(started), "bounded-wait test head never started reconnecting")
+            t_follow = time.monotonic()
+            subprocess.run([exe, "webhook-saved",
+                            json.dumps({"device": "bt_1730000103_1", "command": "tvhome"})],
+                           stdout=out, stderr=err, env=env, check=True, timeout=10)
+            deadline = time.monotonic() + 38.0
+            while time.monotonic() < deadline:
+                err_text = open(error).read()
+                qdir = lock + ".queue"
+                tickets = sorted(n for n in os.listdir(qdir) if n.startswith("t")) if os.path.isdir(qdir) else []
+                if "device=bt_1730000103_1" in err_text and "result=failed" in err_text and len(tickets) == 1:
+                    follower_failed = True
+                    follower_elapsed = time.monotonic() - t_follow
+                    break
+                time.sleep(0.1)
+        finally:
+            with open(release, "w"):
+                pass
+    check(wait_for_webhook_idle(lock, timeout=10),
+          "bounded-wait test workers never went idle: %s" % open(error).read())
+    check(follower_failed and follower_elapsed is not None and follower_elapsed < 38.0,
+          "down-link follower behind slow head did not fail within bounded deadline: elapsed=%r errors=%s" %
+          (follower_elapsed, open(error).read()))
+    print("PASS Bluetooth reconnect edge cases: send-time recheck, dead ticket, and %.1fs bounded wait" % follower_elapsed)
+
 
 def main():
     cc = shlex.split(sys.argv[1] if len(sys.argv) > 1 else os.environ.get("CC", "cc"))
