@@ -95,8 +95,13 @@ jobs:
           sh tools/samsung/samsung_worker_test.sh
       - name: "LG webOS plugin worker under the production jail: chroot, unprivileged UID, no /dev, the shipped plugin-service"
         run: |
-          (cd build/tmp && cc -static -Os -w -Ibearssl-0.6/inc -Ibearssl-0.6/src -o /tmp/webos-worker \
+          (cd build/tmp && cc -static -Os -w -I"$GITHUB_WORKSPACE/payload/source" -Ibearssl-0.6/inc -Ibearssl-0.6/src -o /tmp/webos-worker \
             "$GITHUB_WORKSPACE/payload/source/webos_worker.c" \
+            "$GITHUB_WORKSPACE/payload/source/plugins/sdk/worker_util.c" \
+            "$GITHUB_WORKSPACE/payload/source/plugins/sdk/worker_json.c" \
+            "$GITHUB_WORKSPACE/payload/source/plugins/sdk/worker_runtime.c" \
+            "$GITHUB_WORKSPACE/payload/source/plugins/sdk/worker_tls.c" \
+            "$GITHUB_WORKSPACE/payload/source/plugins/sdk/worker_ws.c" \
             $(find bearssl-0.6/src -name '*.c' | LC_ALL=C sort))
           python3 tools/plugins/test_webos_jail.py --worker /tmp/webos-worker qemu-mips payload/bin/plugin-service
           cc -static -Os -w -o /tmp/plugin-fixture tools/plugins/fixture_worker.c

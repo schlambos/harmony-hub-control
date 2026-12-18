@@ -440,12 +440,12 @@ build_one() {
     xbox-worker)
       # The Xbox device plugin: the worker executable packed with its manifest
       # as an MPK1 (docs/PLUGINS.md), plus the stamp that tells an update the
-      # hub's copy is current. tools/plugins/build_xbox_plugin.sh is the one
+      # hub's copy is current. tools/plugins/build_plugin.sh is the one
       # place it lives. Plaintext UDP only; no TLS library is linked.
       resolve_zig
       echo "repin: building xbox-worker..."
       OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
-        sh "$REPO_ROOT/tools/plugins/build_xbox_plugin.sh" "$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION" \
+        sh "$REPO_ROOT/tools/plugins/build_plugin.sh" com.melodious.xbox payload/source/xbox_worker.c \
         "$REPO_ROOT/payload/plugins/com.melodious.xbox.mpk"
       ;;
     wii-worker)
@@ -469,14 +469,15 @@ build_one() {
     webos-worker)
       # The LG webOS TV device plugin: the worker executable packed with its
       # manifest as an MPK1 (docs/PLUGINS.md), plus the stamp that tells an update
-      # the hub's copy is current. tools/plugins/build_webos_plugin.sh is the one
+      # the hub's copy is current. tools/plugins/build_plugin.sh is the one
       # place it lives.
       resolve_zig
       ensure_bearssl
       echo "repin: building webos-worker..."
       OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
-        sh "$REPO_ROOT/tools/plugins/build_webos_plugin.sh" "$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION" \
-        "$REPO_ROOT/payload/plugins/com.melodious.webos.mpk"
+        BEARSSL_DIR="$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION" \
+        sh "$REPO_ROOT/tools/plugins/build_plugin.sh" com.melodious.webos payload/source/webos_worker.c \
+        --bearssl "$REPO_ROOT/payload/plugins/com.melodious.webos.mpk"
       ;;
     codex_ble)
       resolve_zig
@@ -665,6 +666,10 @@ done
 if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
   for _path in $(changed_files "$BASE"); do
     case "$_path" in
+      payload/source/plugins/sdk/*|tools/plugins/build_plugin.sh)
+        add_build webos-worker
+        add_build xbox-worker
+        ;;
       payload/source/plugins/*|payload/source/webui/semjson.[ch]|payload/source/webui/config_paths.h)
         add_build plugin-service
         case "$_path" in
