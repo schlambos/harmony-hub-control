@@ -215,6 +215,9 @@ check_zig "OFFICIAL_ZIG" "$OFFICIAL_ZIG" "$OFFICIAL_ZIG_SHA256" "$OFFICIAL_ZIG_F
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
     -o build/output/codex_usbeth \
     payload/source/codex_usbeth.c
+  "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
+    -o build/output/melodious-usbd \
+    payload/source/usbd/melodious_usbd.c
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -mcpu=mips32 -Os -static -s "$PDR_LDFLAGS" \
     -o build/output/codex_flash_free \
     payload/source/codex_flash_free.c
@@ -227,7 +230,7 @@ check_zig "OFFICIAL_ZIG" "$OFFICIAL_ZIG" "$OFFICIAL_ZIG_SHA256" "$OFFICIAL_ZIG_F
     payload/source/plugins/vault.c payload/source/plugins/broker.c payload/source/webui/semjson.c
 )
 
-for _zig_bin in codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_hubd codex_dhcpd codex_portal codex_usbeth codex_flash_free plugin-service; do
+for _zig_bin in codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_hubd codex_dhcpd codex_portal codex_usbeth melodious-usbd codex_flash_free plugin-service; do
   check_pin "$_zig_bin" "$OUT/$_zig_bin"
 done
 

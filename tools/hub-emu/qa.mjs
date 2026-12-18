@@ -853,7 +853,7 @@ check(
     JSON.stringify((updateStatus.json?.files ?? []).map((file) => file.name)) === JSON.stringify([
       "codex_webui", "codex_bthid_keyboard", "codex_bt_pair_agent", "codex_ble",
       "codex_usbeth", "codex_hal_ltcp", "codex_hbus", "codex_hubd",
-      "codex_portal", "codex_dhcpd",
+      "codex_portal", "codex_dhcpd", "melodious-usbd",
     ]) &&
     (updateStatus.json?.files ?? []).every((file) =>
       typeof file.present === "boolean" && Number.isInteger(file.size)) &&

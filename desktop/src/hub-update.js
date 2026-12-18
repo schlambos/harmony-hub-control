@@ -34,6 +34,7 @@ const HUB_FILES = {
   "payload/bin/codex_ble": ["/data/codex/bin/codex_ble", "755", 0],
   "payload/bin/codex_hubd": ["/data/codex/bin/codex_hubd", "755", 0],
   "payload/bin/codex_usbeth": ["/data/codex/bin/codex_usbeth", "755", 0],
+  "payload/bin/melodious-usbd": ["/data/codex/bin/melodious-usbd", "755", 0],
   "payload/bin/plugin-service": ["/data/codex/bin/plugin-service", "755", 1],
   "payload/activity/codexactivity.lua": ["/pkg/codexactivity/codexactivity.lua", "644", 1],
   "payload/mqtt/codexmqtt.lua": ["/pkg/codexmqtt/codexmqtt.lua", "644", 1],
