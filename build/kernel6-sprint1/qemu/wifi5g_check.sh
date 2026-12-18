@@ -42,6 +42,7 @@ sleep 2
 ifconfig lo 127.0.0.1 up
 
 export USBPORT_PATH=/fixture:/bin:/sbin:/usr/bin
+export PATH=/fixture:/bin:/sbin:/usr/bin
 export USBPORT_LOG=/tmp/usb-port.log
 export USBPORT_NETSYS=/sys/class/net
 export USBPORT_WPA_CONF=/fixture/sta.conf
