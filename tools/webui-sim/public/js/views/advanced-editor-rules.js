@@ -676,6 +676,48 @@ function emptySurfaceMap(template, activityId, alloc) {
   return map;
 }
 
+/** Copy an activity's fullest existing remote map onto any remote surface
+    carried by other activities that this activity lacks. Activities with no
+    remote map to copy from are left untouched. */
+export function autoMapMissingSurfaces(graph, activityId, alloc = createAllocator(graph)) {
+  const id = text(activityId);
+  const ownMaps = mapsOf(graph, id).filter(isActivityMap);
+  const donors = ownMaps.filter((m) => !isKeyboardHidActivityMap(m));
+  if (!donors.length) return { created: [], donor: null };
+  const donor = donors.reduce((best, m) => (each(m.Buttons).length > each(best.Buttons).length ? m : best));
+  const own = new Set(ownMaps.map(surfaceKey));
+  const ids = activityIdSet(graph);
+  const created = [];
+  for (const template of each(graph?.mapList?.ButtonMaps)) {
+    const key = surfaceKey(template);
+    if (!isActivityMap(template) || isKeyboardHidActivityMap(template) || !key || own.has(key) || !remotePrefix(template)) continue;
+    if (!ids.has(normalizedId(template["ActivityId-"])) || text(template["ActivityId-"]) === id) continue;
+    own.add(key);
+    const map = emptySurfaceMap(template, id, alloc);
+    const fallback = SURFACE_KEYS.some((k) => map[k] == null) ? surfaceTemplate(graph, remotePrefix(template)) : null;
+    for (const k of SURFACE_KEYS) if (map[k] == null && fallback?.[k] != null) map[k] = fallback[k];
+    const slots = new Set();
+    for (const raw of each(donor.Buttons)) {
+      if (!isObj(raw)) continue;
+      if (typeOf(raw).includes("SoftRemoteButton")) {
+        const idx = isObj(raw.MenuItem) ? raw.MenuItem.IndexInMenu : null;
+        if (typeof idx === "number" && Number.isInteger(idx) && idx >= 0) {
+          const slot = `${raw.FunctionGroupType === 2 ? "pad" : "soft"}:${idx}`;
+          if (slots.has(slot)) continue;
+          slots.add(slot);
+        }
+      }
+      const button = clone(raw);
+      button.ButtonId = alloc.id();
+      if (/^Activity\.-?\d+$/.test(text(button.MenuItem?.MenuName))) button.MenuItem.MenuName = `Activity.${id}`;
+      map.Buttons.push(button);
+    }
+    map.Sequences = clone(each(donor.Sequences));
+    created.push(map);
+  }
+  return { created, donor: created.length ? donor : null };
+}
+
 /** Fixes for the issues, each with the exact list of what it changes. */
 export function planFixes(graph, issues, activityId) {
   const wanted = new Set(issues.filter((i) => i.fix && i.blocks).map((i) => i.fix));
