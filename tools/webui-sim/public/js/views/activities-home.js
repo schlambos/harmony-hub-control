@@ -269,6 +269,7 @@ export function createActivitiesHomeView(section) {
     const id = anchor.dataset.menuFor;
     const name = hub.activityName(hub.activityById(id));
     const path = encodeURIComponent(id);
+    const running = id === hub.state.currentId;
     openMenu({
       anchor,
       label: `Options for ${name}`,
@@ -283,7 +284,7 @@ export function createActivitiesHomeView(section) {
         { id: "editor", label: "Advanced editor", icon: "build_outlined" },
         { id: "up", label: "Move up", icon: "keyboard_arrow_up", disabled: !neighbour(id, -1) },
         { id: "down", label: "Move down", icon: "keyboard_arrow_down", disabled: !neighbour(id, 1) },
-        { id: "delete", label: "Delete", icon: "delete_outlined", destructive: true },
+        { id: "delete", label: running ? "Delete (stop it first)" : "Delete", icon: "delete_outlined", destructive: true, disabled: running },
       ],
       onSelect: (choice) => {
         if (choice === "edit") location.hash = `#wizard/${path}`;
