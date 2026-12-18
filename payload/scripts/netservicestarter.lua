@@ -2701,7 +2701,7 @@ local function advanceDigestForRetry(contentChanged)
   return true
 end
 
--- Preserve stock's full return.
+-- Like the codexactivity hooks, call stock first and preserve its full return.
 -- Install here: harmonyengine's boot setup check can run before the activity
 -- plugin is discovered. Use notice only; warning/error write crash logs.
 local function installProvisionLogging()
