@@ -911,7 +911,7 @@ static void prepare_channels(struct wii_radio *radio)
             s->sdpd_fd = radio->ops->sdpd_register(radio, &s->sdpd_handle, error, sizeof(error));
             if (s->sdpd_fd < 0) {
                 char message[WII_ERROR_SIZE];
-                snprintf(message, sizeof(message), "Bluetooth pairing service is unavailable: %s",
+                snprintf(message, sizeof(message), "Bluetooth pairing service is unavailable: %.85s",
                          error[0] ? error : "could not publish the Wii Remote SDP record");
                 begin_restore(radio, 0, message);
                 return;

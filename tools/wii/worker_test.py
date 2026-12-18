@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "roku"))
+sys.path.insert(0, str(HERE.parent / "plugins" / "testkit"))
 from worker_hub import HubError, WorkerHub  # noqa: E402
 
 DEVICE = "wii-test1"

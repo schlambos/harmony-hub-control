@@ -13,6 +13,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
+import app.melodious.protocol.model.HubEndpoint
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -105,7 +106,9 @@ class PluginDeviceEditorTest {
             MaterialTheme {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     PluginDeviceEditor(
+                        endpoint = HubEndpoint(name = "Test hub", host = "127.0.0.1"),
                         pluginId = "example.rowcommands",
+                        manifest = JsonObject(emptyMap()),
                         type = type,
                         existing = existing(),
                         busy = false,

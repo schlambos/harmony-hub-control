@@ -132,7 +132,7 @@ static void mutate(int fd, const struct request *req, int rollback)
     send_result(fd, command, 512);
 }
 
-static void pairing(int fd, const struct request *req)
+static void plugin_pairing_request(int fd, const struct request *req)
 {
     if (!request_same_origin_json(req)) {
         send_cross_site_refused(fd);
@@ -203,7 +203,7 @@ void render_plugins(int fd, const struct request *req)
     } else if (path_is(req->path, "/api/plugins/v1/devices")) {
         render_plugin_devices(fd, req);
     } else if (post && !strcmp(req->path, "/api/plugins/v1/pair")) {
-        pairing(fd, req);
+        plugin_pairing_request(fd, req);
     } else if (post && !strcmp(req->path, "/api/plugins/v1/inspect")) {
         upload(fd, req, 1);
     } else if (post && !strcmp(req->path, "/api/plugins/v1/install")) {
