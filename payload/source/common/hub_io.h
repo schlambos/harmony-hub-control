@@ -51,8 +51,8 @@ int hub_lock_release(int fd);
 
 /*
  * PID file lock.  Creates path with O_EXCL and writes our PID.  Returns 0
- * with *fd open, 1 when a live process already owns it, or -errno.  On
- * success the caller owns the path and unlinks it on exit.
+ * on success, 1 when a live process already owns it, or -errno.  On success
+ * the caller owns the path and unlinks it on exit; *fd is set to -1.
  */
 int hub_pidfile_acquire(const char *path, int *fd);
 

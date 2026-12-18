@@ -66,8 +66,9 @@ int hub_ltcp_connect_loopback(const char *addr, int port, int timeout_s,
         while (sent < 1) {
             ssize_t n = send(s, &hello + sent, 1 - sent, 0);
             if (n <= 0) {
+                int saved = n < 0 ? errno : EIO;
                 close(s);
-                return -1;
+                return -saved;
             }
             sent += (size_t)n;
         }
