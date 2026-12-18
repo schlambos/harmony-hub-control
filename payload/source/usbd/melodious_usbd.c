@@ -140,14 +140,18 @@ static void on_signal(int sig)
 static int hal_try_connect(void)
 {
 	static int failed_logged;
-	int nodelay_errno = 0;
+	int nodelay_errno = 0, socket_errno = 0;
 	int s = hub_ltcp_connect_loopback(HAL_ADDR, U_HAL_PORT, -1, -1, 1,
-	                                  &nodelay_errno);
+	                                  &nodelay_errno, &socket_errno);
 
 	if (nodelay_errno)
 		say(LOG_WARNING, "setsockopt TCP_NODELAY: %s",
 		    strerror(nodelay_errno));
 	if (s < 0) {
+		if (socket_errno) {
+			say(LOG_ERR, "socket error: %s", strerror(socket_errno));
+			return -1;
+		}
 		if (!failed_logged)
 			say(LOG_WARNING, "hal failed to connect: %s", strerror(-s));
 		failed_logged = 1;

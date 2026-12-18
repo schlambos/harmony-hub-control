@@ -19,7 +19,7 @@
  */
 int hub_ltcp_connect_loopback(const char *addr, int port, int timeout_s,
                               int sndtimeo_s, int nodelay,
-                              int *nodelay_errno);
+                              int *nodelay_errno, int *socket_errno);
 
 /* Network-order integer from a parameter value. */
 unsigned long hub_ltcp_read_number(const unsigned char *buf, size_t len);

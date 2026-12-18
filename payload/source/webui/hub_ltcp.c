@@ -167,7 +167,7 @@ int hub_ltcp_open(struct hub_ltcp_conn *conn, int wait_seconds) {
        (codex_hubd's lanes do, once per open). */
     conn->bufs = NULL;
     fd = hub_ltcp_connect_loopback("127.0.0.1", HUB_LTCP_PORT,
-                                   wait_seconds, HUB_LTCP_WAIT_SECONDS, 0, NULL);
+                                   wait_seconds, HUB_LTCP_WAIT_SECONDS, 0, NULL, NULL);
     if (fd < 0) return -1;
     conn->fd = fd;
     return 0;

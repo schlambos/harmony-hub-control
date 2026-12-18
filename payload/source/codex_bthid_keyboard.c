@@ -237,7 +237,7 @@ static void bthid_guard_end(int fd, const char *cmd) {
 }
 
 static int connect_hal(void) {
-    int fd = hub_ltcp_connect_loopback("127.0.0.1", HAL_PORT, 10, 10, 0, NULL);
+    int fd = hub_ltcp_connect_loopback("127.0.0.1", HAL_PORT, 10, 10, 0, NULL, NULL);
     return fd < 0 ? -1 : fd;
 }
 
