@@ -25,5 +25,11 @@
 #include "../payload/source/webui/remote_diag.c"
 #include "../payload/source/webui/routes_remote_diag.c"
 #include "../payload/source/webui/routes_network.c"
+#ifdef BT_WEBHOOK_TEST_HOOKS
+#define ensure_bt_address_connection test_ensure_bt_address_connection
+#endif
 #include "../payload/source/webui/routes_bt.c"
+#ifdef BT_WEBHOOK_TEST_HOOKS
+#undef ensure_bt_address_connection
+#endif
 #include "../payload/source/webui/main.c"

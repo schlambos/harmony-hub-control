@@ -188,17 +188,20 @@ static void bt_assign_command_id(const struct bt_saved_device *dev, char *out, s
  * NOT fair: waiters polling LOCK_EX|LOCK_NB race for the lock, and
  * whoever polls first after it frees runs next, so two scripts queued
  * behind a long one can execute out of order (65 swaps in 200 runs of
- * three queued scripts through /api/bt-webhook). A remote's key presses
- * must happen in the order they arrived: "Up" then "Enter" must never
- * become "Enter" then "Up".
+ * three queued scripts through /api/bt-webhook). Ready key sends must
+ * keep their ticket order: "Up" then "Enter" must never become "Enter"
+ * then "Up".
  *
  * Admission is therefore a ticket queue beside the lock file:
  *   <lock>.queue/       one file per outstanding ticket, t<seq>
  *   <lock>.queue.lock   short flock guarding scans and updates
  * A waiter takes the next ticket at arrival and holds an flock on its
- * own ticket file for its whole wait and run; it may take the script
- * lock only while its ticket is the lowest seq present. The webhook
- * route takes the ticket in the request handler, before forking the
+ * own ticket file for its whole wait and run. Tickets start P (pending),
+ * become R while their worker reconnects under a separate lock, then S
+ * (ready to send). P and S tickets preserve arrival order; R tickets are
+ * skipped and rejoin at the back as S, so a reconnect does not hold ready
+ * key sends behind it or let the reconnected press overtake them. The
+ * webhook route takes the ticket in the request handler before forking the
  * worker, so ticket order is arrival order even if the detached
  * grandchild is scheduled late; the grandchild inherits the ticket fd
  * across both forks (flock locks live on the shared open file
@@ -221,6 +224,7 @@ struct bt_script_lock {
     int exec_fd;
     int ticket_fd;
     unsigned long seq;
+    char state;
 };
 
 static int bt_script_queue_dir(char *out, size_t outlen) {
@@ -290,11 +294,26 @@ static int bt_script_queue_ensure_dir(char *err, size_t errlen) {
     return -1;
 }
 
+static char bt_script_ticket_state(unsigned long seq) {
+    char path[1024], state = 'P';
+    int fd;
+    ssize_t got;
+    if (bt_script_ticket_path(seq, path, sizeof(path)) != 0) return 'P';
+    fd = open(path, O_RDWR);
+    if (fd < 0) return 'P';
+    got = pread(fd, &state, 1, 0);
+    close(fd);
+    if (got != 1 || (state != 'P' && state != 'R' && state != 'S')) return 'P';
+    return state;
+}
+
 struct bt_script_queue_scan {
     unsigned long min_seq;
     unsigned long max_seq;
     int count;
     int found;
+    int earlier_blocking;
+    char state;
 };
 
 static int bt_script_queue_scan(unsigned long want_seq, struct bt_script_queue_scan *scan) {
@@ -308,15 +327,63 @@ static int bt_script_queue_scan(unsigned long want_seq, struct bt_script_queue_s
     while ((ent = readdir(d)) != NULL) {
         char *end = NULL;
         unsigned long seq;
+        char state;
         if (ent->d_name[0] != 't') continue;
         seq = strtoul(ent->d_name + 1, &end, 10);
         if (!end || *end != 0) continue;
+        state = bt_script_ticket_state(seq);
         if (scan->count == 0 || seq < scan->min_seq) scan->min_seq = seq;
         if (seq > scan->max_seq) scan->max_seq = seq;
-        if (seq == want_seq) scan->found = 1;
+        if (seq == want_seq) {
+            scan->found = 1;
+            scan->state = state;
+        }
+        if (want_seq && seq < want_seq && state != 'R') scan->earlier_blocking = 1;
         scan->count++;
     }
     closedir(d);
+    return 0;
+}
+
+static int bt_script_mark_state(struct bt_script_lock *lk, char state, char *err, size_t errlen) {
+    int meta_fd, e;
+    ssize_t written;
+    meta_fd = bt_script_queue_lock(err, errlen);
+    if (meta_fd < 0) return -1;
+    if (state == 'S' && lk->state == 'R') {
+        struct bt_script_queue_scan scan;
+        char old_path[1024], new_path[1024];
+        unsigned long new_seq;
+        /* Rejoin at the back so the old ticket cannot overtake presses
+         * that became ready during the reconnect. */
+        e = 0;
+        if (bt_script_queue_scan(0, &scan) != 0) {
+            e = errno ? errno : EIO;
+        } else {
+            new_seq = scan.max_seq + 1;
+            if (bt_script_ticket_path(lk->seq, old_path, sizeof(old_path)) != 0 ||
+                    bt_script_ticket_path(new_seq, new_path, sizeof(new_path)) != 0) {
+                e = ENAMETOOLONG;
+            } else if (rename(old_path, new_path) != 0) {
+                e = errno;
+            } else {
+                lk->seq = new_seq;
+            }
+        }
+        if (e) {
+            bt_script_queue_unlock(meta_fd);
+            if (err && errlen) snprintf(err, errlen, "could not update Bluetooth script lock queue: %s", strerror(e));
+            return -1;
+        }
+    }
+    written = pwrite(lk->ticket_fd, &state, 1, 0);
+    e = written < 0 ? errno : EIO;
+    bt_script_queue_unlock(meta_fd);
+    if (written != 1) {
+        if (err && errlen) snprintf(err, errlen, "could not update Bluetooth script lock queue: %s", strerror(e));
+        return -1;
+    }
+    lk->state = state;
     return 0;
 }
 
@@ -381,6 +448,7 @@ static int bt_script_take_ticket(struct bt_script_lock *lk, char *err, size_t er
     lk->exec_fd = -1;
     lk->ticket_fd = -1;
     lk->seq = 0;
+    lk->state = 'P';
     if (bt_script_queue_ensure_dir(err, errlen) != 0) return -1;
     meta_fd = bt_script_queue_lock(err, errlen);
     if (meta_fd < 0) return -1;
@@ -422,7 +490,7 @@ static int bt_script_take_ticket(struct bt_script_lock *lk, char *err, size_t er
     }
     {
         char note[32];
-        int n = snprintf(note, sizeof(note), "%ld\n", (long)getpid());
+        int n = snprintf(note, sizeof(note), "P%ld\n", (long)getpid());
         if (n > 0) {
             ssize_t wr = write(fd, note, (size_t)n);
             (void)wr;
@@ -433,9 +501,10 @@ static int bt_script_take_ticket(struct bt_script_lock *lk, char *err, size_t er
     return 0;
 }
 
-/* Waits (bounded) until this ticket is head, then takes the script
- * lock. On any failure the ticket is given up before returning -1, so
- * callers need no cleanup. */
+/* Waits (bounded) until no earlier pending or ready ticket blocks this
+ * one, then takes the script lock. Reconnecting tickets are skipped. On
+ * any failure the ticket is given up before returning -1, so callers need
+ * no cleanup. */
 static int bt_script_wait_turn(struct bt_script_lock *lk, char *err, size_t errlen) {
     long long deadline;
     /* The webhook worker inherits the handler's ticket fd across
@@ -444,6 +513,10 @@ static int bt_script_wait_turn(struct bt_script_lock *lk, char *err, size_t errl
     if (lk->ticket_fd >= 0) {
         int ignored = flock(lk->ticket_fd, LOCK_EX | LOCK_NB);
         (void)ignored;
+    }
+    if (lk->state == 'P' && bt_script_mark_state(lk, 'S', err, errlen) < 0) {
+        bt_script_lock_release(lk);
+        return -1;
     }
     lk->exec_fd = open(BT_WEBHOOK_LOCK_FILE, O_RDWR | O_CREAT, 0600);
     if (lk->exec_fd < 0) {
@@ -464,7 +537,7 @@ static int bt_script_wait_turn(struct bt_script_lock *lk, char *err, size_t errl
         have_scan = bt_script_queue_scan(lk->seq, &scan) == 0;
         {
             int scan_errno = errno;
-            at_head = have_scan && scan.found && scan.count > 0 && scan.min_seq == lk->seq;
+            at_head = have_scan && scan.found && scan.state == 'S' && !scan.earlier_blocking;
             bt_script_queue_unlock(meta_fd);
             if (!have_scan) errno = scan_errno;
         }
@@ -3251,23 +3324,52 @@ static pid_t bt_webhook_fork(int stage) {
 
 static void bt_webhook_execute(const struct bt_saved_device *dev, const struct bt_saved_command *saved_cmd, const char *key, struct bt_script_lock *script_lock) {
     char detail[512], reply[4096];
-    int rc;
+    int rc, reconnect_fd;
     detail[0] = 0;
     reply[0] = 0;
-    /* The ticket was taken by the request handler in arrival order;
-     * here we only wait for our turn and take the script lock. */
+    /* Classify the link before taking the script lock. A reconnecting
+     * ticket does not block followers whose links are already up. */
+    if (bt_connection_authenticated(dev->bdaddr, NULL, 0)) {
+        rc = 0;
+    } else if (bt_script_mark_state(script_lock, 'R', detail, sizeof(detail)) < 0) {
+        rc = -1;
+    } else {
+        reconnect_fd = open(BT_WEBHOOK_LOCK_FILE ".reconnect", O_RDWR | O_CREAT, 0600);
+        if (reconnect_fd < 0) {
+            snprintf(detail, sizeof(detail), "could not open Bluetooth reconnect lock: %s", strerror(errno));
+            rc = -1;
+        } else {
+            while (flock(reconnect_fd, LOCK_EX) < 0) {
+                if (errno == EINTR) continue;
+                snprintf(detail, sizeof(detail), "could not lock Bluetooth reconnect lock: %s", strerror(errno));
+                close(reconnect_fd);
+                reconnect_fd = -1;
+                break;
+            }
+            if (reconnect_fd >= 0) {
+                rc = ensure_bt_address_connection(dev->name, dev->bdaddr, dev->type, detail, sizeof(detail));
+                close(reconnect_fd);
+            } else {
+                rc = -1;
+            }
+        }
+    }
+    if (rc >= 0 && bt_script_mark_state(script_lock, 'S', detail, sizeof(detail)) < 0) rc = -1;
+    if (rc < 0) {
+        fprintf(stderr, "bt-webhook device=%s command=%s result=failed %s\n",
+            dev->id, saved_cmd ? saved_cmd->name : key, detail);
+        bt_script_lock_release(script_lock);
+        return;
+    }
     if (bt_script_wait_turn(script_lock, detail, sizeof(detail)) < 0) {
         fprintf(stderr, "bt-webhook device=%s command=%s result=failed %s\n",
             dev->id, saved_cmd ? saved_cmd->name : key, detail);
         return;
     }
-    rc = ensure_bt_address_connection(dev->name, dev->bdaddr, dev->type, detail, sizeof(detail));
-    if (rc >= 0) {
-        if (saved_cmd) {
-            rc = run_bt_saved_script(dev->type, dev->bdaddr, saved_cmd->script, saved_cmd->delay_ms, reply, sizeof(reply));
-        } else {
-            rc = run_bt_saved_script(dev->type, dev->bdaddr, key, 35, reply, sizeof(reply));
-        }
+    if (saved_cmd) {
+        rc = run_bt_saved_script(dev->type, dev->bdaddr, saved_cmd->script, saved_cmd->delay_ms, reply, sizeof(reply));
+    } else {
+        rc = run_bt_saved_script(dev->type, dev->bdaddr, key, 35, reply, sizeof(reply));
     }
     fprintf(stderr, "bt-webhook device=%s command=%s result=%s %s%s\n",
         dev->id, saved_cmd ? saved_cmd->name : key, rc >= 0 ? "sent" : "failed", detail,
@@ -3280,8 +3382,8 @@ static void bt_webhook_execute(const struct bt_saved_device *dev, const struct b
    protocol, see codexactivity). It launches a detached worker first and
    verifies the handoff over a pipe before answering 200 queued, so a failed
    fork is reported as 503 instead of a false success. The worker serializes
-   execution with flock, in arrival order via the script ticket queue, so
-   concurrent scripts never interleave and never swap. */
+   ready scripts with flock in arrival order via the script ticket queue;
+   reconnecting tickets do not block ready followers. */
 void render_bt_webhook_json(int fd, const struct request *req) {
     char device_id[48], key[128], press[96], release[32], err[256];
     struct bt_inventory *inv = NULL;
@@ -3297,6 +3399,7 @@ void render_bt_webhook_json(int fd, const struct request *req) {
     script_lock.exec_fd = -1;
     script_lock.ticket_fd = -1;
     script_lock.seq = 0;
+    script_lock.state = 'P';
     device_id[0] = 0;
     key[0] = 0;
     if (req->body) {
