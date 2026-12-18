@@ -63,6 +63,7 @@ export function isIrDevice(entry) {
 export function deviceBadge(d) {
   if (d.isAndroidTv) return { cls: "badge-network", label: "Network" };
   if (d.isWebOs) return { cls: "badge-network", label: "LG webOS" };
+  if (d.isSonosSpeaker) return { cls: "badge-network", label: "Sonos" };
   if (d.isRoku) return { cls: "badge-network", label: "Roku" };
   if (d.isSwitch2) return { cls: "badge-bluetooth", label: "BLE Wake" };
   if (d.isHa) return { cls: "badge-ha", label: "Home Assistant" };

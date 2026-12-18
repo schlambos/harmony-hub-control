@@ -267,6 +267,7 @@ internal fun transportBadgeLabel(device: HubDevice): String = when {
     device.isRokuTv -> "Roku"
     device.isSamsungTv -> "Samsung TV"
     device.isFireTv -> "Fire TV"
+    device.isSonosSpeaker -> "Sonos"
     device.isSonyTv -> "Sony Bravia"
     device.isEnigma2Receiver -> "Enigma2"
     device.isDenonReceiver -> "Denon"
@@ -556,6 +557,14 @@ private fun CommandsList(
             } else if (device.isWebOsTv) {
                 Text(
                     "LG webOS TV — commands run directly over your LAN (Power On uses Wake-on-LAN when a MAC is configured). Add or re-pair LG webOS TVs from the Web or Desktop app. Experimental: known to have problems on some newer LG TVs.",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                )
+            } else if (device.isSonosSpeaker) {
+                Text(
+                    "Sonos speaker — commands run directly over your LAN, including one command per Sonos Favourite. To start music with an activity, add Play or a Favourite as a start step. Add speakers from the Web or Desktop app. Grouped speakers: transport goes to the group coordinator, volume stays on this speaker.",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

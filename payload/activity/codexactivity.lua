@@ -5777,6 +5777,63 @@ HA_FAMILY.firetv = {
   power = {on = "PowerOn", off = "PowerOff"}
 }
 
+-- Sonos speakers (com.melodious.sonos): a fixed command set driven over
+-- UPnP by the plugin worker, projected like the Roku family (8097 ingress,
+-- revision-free body) but with the Sonos tag, fixed commands, Line-In/TV
+-- inputs and one command per Sonos Favourite. Sonos has no power commands:
+-- Play, Stop and Favourites are ordinary commands. To start music with an
+-- activity, add Play or a Favourite as a start step. On the module table for
+-- the same 200-local reason as the plugin family below.
+HA_FAMILY.sonos = {
+  label = "Sonos", tag = "melodious-sonos-", protocolName = "Melodious Sonos",
+  defaultManufacturer = "Sonos", defaultModel = "Sonos speaker",
+  deviceType = 44, typeName = "Speaker", icon = 44,
+  idPattern = "^sonos[0-9a-f]+$", idHint = "a Sonos id such as sonos1a2b3c4d",
+  webhook = "http://127.0.0.1:8097/cmd",
+  protocolBody = '{"plugin":"com.melodious.sonos","device":"{d}","command":"{c}"}',
+  commandNames = {
+    "Play", "Pause", "Stop", "Next", "Previous",
+    "VolumeUp", "VolumeDown", "Mute", "InputLineIn", "InputTv"
+  },
+  inputs = {
+    {name = "Line-In", command = "InputLineIn"},
+    {name = "TV", command = "InputTv"}
+  },
+  power = {mode = "none"},
+  sonos = true
+}
+
+-- Keep a speaker's existing Favourite commands when a re-commit omits
+-- favourites, and add one command per listed favourite (bounded by the
+-- shared command cap).
+function HA_FAMILY.sonosResolveFavs(spec, old)
+  if spec.favs == nil and old then
+    spec.favs = {}
+    for _, command in ipairs(type(old.Commands) == "table" and old.Commands or {}) do
+      if type(command) == "table" and type(command.Name) == "string" and string.sub(command.Name, 1, 10) == "Favourite " then
+        local val = command.Name
+        for _, p in ipairs(type(command.Parameters) == "table" and command.Parameters or {}) do
+          if type(p) == "table" and p.Key == "{c}" and type(p.Value) == "string" and p.Value ~= "" then
+            val = p.Value
+            break
+          end
+        end
+        spec.favs[#spec.favs + 1] = {name = command.Name, value = val}
+      end
+    end
+  end
+  local have = {}
+  for _, command in ipairs(spec.commands) do
+    have[string.lower(command.name)] = true
+  end
+  for _, fav in ipairs(spec.favs or {}) do
+    if not have[string.lower(fav.name)] and #spec.commands < HA_MAX_COMMANDS then
+      spec.commands[#spec.commands + 1] = {name = fav.name, value = fav.value}
+      have[string.lower(fav.name)] = true
+    end
+  end
+end
+
 -- Enigma2 receivers (com.melodious.enigma2): a fixed command set driven over
 -- OpenWebif HTTP/HTTPS by the plugin worker, projected like the Fire TV
 -- family above (8097 ingress). Power on/off are the discrete powerstate
@@ -6364,6 +6421,40 @@ function HA_FAMILY.denonResolveFavourites(spec, old)
 end
 
 
+-- A speaker's Sonos Favourites: {name = "Favourite BBC Radio 2", id = "1"}
+-- from the worker's list; the command value the engine sends is "fav:1".
+-- Returns nil (keep the device's current Favourite commands) when the
+-- request omits favourites.
+function HA_FAMILY.sonosFavsFrom(raw, label)
+  if raw == nil or raw == json.null then
+    return nil
+  end
+  local list = haList(raw)
+  if not list or #list > 48 then
+    return nil, label .. ": favourites must list at most 48 favourites"
+  end
+  local favs, seen = {}, {}
+  for i, item in ipairs(list) do
+    if type(item) ~= "table" then
+      return nil, label .. ": favourite " .. i .. " must be an object"
+    end
+    local name = haLabel(item.name, 48)
+    if not name or not string.match(name, "^Favourite [%w][%w _%.%+%-]*$") then
+      return nil, label .. ": favourite " .. i .. " needs a name like 'Favourite BBC Radio 2'"
+    end
+    if seen[string.lower(name)] then
+      return nil, label .. ": favourite " .. name .. " is listed twice"
+    end
+    seen[string.lower(name)] = true
+    local fid = haValue(item.id, 90)
+    if not fid or not string.match(fid, "^[%w_-]+$") then
+      return nil, label .. ": favourite " .. name .. " has an invalid favourite id"
+    end
+    favs[i] = {name = name, value = "fav:" .. fid}
+  end
+  return favs
+end
+
 local function haDeviceSpecFrom(raw, index, family)
   family = family or HA_FAMILY
   local label = "device " .. index
@@ -6507,7 +6598,11 @@ local function haDeviceSpecFrom(raw, index, family)
     for i, name in ipairs(family.commandNames) do
       spec.commands[i] = {name = name, value = name}
     end
-    spec.power = {type = 1, on = family.power.on, off = family.power.off}
+    if family.power.mode == "none" then
+      spec.power = {type = 0}
+    else
+      spec.power = {type = 1, on = family.power.on, off = family.power.off}
+    end
     if family.slotInputs then
       local inputs, inputsError = androidTvInputsFrom(raw.inputs, label)
       if inputsError then
@@ -6527,7 +6622,13 @@ local function haDeviceSpecFrom(raw, index, family)
         spec.inputs[i] = {name = input.name, command = input.command}
       end
     end
-    if family.roku then
+    if family.sonos then
+      local favs, favsError = HA_FAMILY.sonosFavsFrom(raw.favourites or raw.favs, label)
+      if favsError then
+        return nil, favsError
+      end
+      spec.favs = favs
+    elseif family.roku then
       local apps, appsError = HA_FAMILY.rokuAppsFrom(raw.apps, label)
       if appsError then
         return nil, appsError
@@ -7254,6 +7355,10 @@ local function commitHaDevices(request, family)
       androidTvResolveInputs(spec, family, old)
     elseif family.webos then
       webosResolveInputsAndApps(spec, family, old)
+    elseif family.sonos then
+      HA_FAMILY.sonosResolveFavs(spec, old)
+    elseif old and family.plugin and not HA_FAMILY.plugins.keepCommandLabels(spec, old) then
+      return {ok = false, localOnly = true, error = "an existing command label belongs to another plugin command"}
     elseif family.roku then
       HA_FAMILY.rokuResolveApps(spec, old)
     elseif family == HA_FAMILY.denonavr then
@@ -8569,6 +8674,8 @@ local function processRequest(raw)
     response = commitHaDevices(request, HA_FAMILY.roku)
   elseif request.op == "CommitFireTvDevices" then
     response = commitHaDevices(request, HA_FAMILY.firetv)
+  elseif request.op == "CommitSonosDevices" then
+    response = commitHaDevices(request, HA_FAMILY.sonos)
   elseif request.op == "CommitEnigma2Devices" then
     response = commitHaDevices(request, HA_FAMILY.enigma2)
   elseif request.op == "CommitDenonDevices" then

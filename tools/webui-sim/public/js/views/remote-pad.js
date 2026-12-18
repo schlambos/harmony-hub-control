@@ -14,6 +14,7 @@ import { MAX_REPEAT_MS, REPEATABLE_KEYS, startRepeat } from "./key-repeat.js";
 import { KEY_LABELS, describeHaDeviceState, describeTheaterLink, isHaCommandRedundant, sendsHome } from "./remote-model.js";
 import { describeSendFailure } from "./send-problem-model.js";
 import { isWebOsDevice, webOsIdOf, webOsSendBlocker } from "./webos-model.js";
+import { isSonosDevice, sonosIdOf, sonosSendBlocker } from "./sonos-model.js";
 import { isRokuDevice, rokuIdOf, rokuSendBlocker } from "./roku-model.js";
 
 const HOLD_MS = 500;
@@ -50,6 +51,18 @@ function addLog(entry) {
 /* Throws when a native LG webOS TV can't take this command (webOsSendBlocker). */
 async function checkWebOsReachable(action) {
   const device = hub.deviceById(action.deviceId);
+  if (isSonosDevice(device)) {
+    let sn = null;
+    try {
+      const st = await api.getSonosStatus();
+      sn = (st.sonos ?? []).find((t) => t.id === sonosIdOf(device)) ?? null;
+    } catch {
+      return;
+    }
+    const why = sonosSendBlocker(sn, action.command);
+    if (why) throw new Error(why);
+    return;
+  }
   if (isRokuDevice(device)) {
     let rk = null;
     try {

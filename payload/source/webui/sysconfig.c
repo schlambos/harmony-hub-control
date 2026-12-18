@@ -1114,6 +1114,7 @@ void render_version_json(int fd) {
         "device-settings",
         "favorites",
         "firetv-devices",
+        "sonos-devices",
         "sony-devices",
         "denon-devices",
         "heos-devices",

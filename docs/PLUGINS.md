@@ -332,6 +332,9 @@ HEOS players (see `docs/DENON.md`). `com.melodious.samsung` (Samsung Tizen TVs,
 and `com.melodious.roku` also ship inside a release but replace nothing (the
 Roku plugin is how Melodious adds a new Roku, which the stock engine could only
 ever route to one already in a hub's setup).
+`com.melodious.sonos` (Sonos speakers, `docs/SONOS.md`) also ships inside a
+release but replaces nothing: stock-config Sonos devices stay on the engine's
+own path, and this plugin is how Melodious adds a new one.
 `com.melodious.wii` (Nintendo Wii power over Bluetooth, `docs/WII_POWER.md`)
 also ships inside a release and replaces nothing; it is the only bundled plugin
 that declares `radio`. `com.melodious.http` (generic private-LAN HTTP devices

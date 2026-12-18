@@ -20,6 +20,7 @@ import { openDenonSheet } from "./denon-sheet.js";
 import { openXboxSheet } from "./xbox-sheet.js";
 import { openSwitch2Sheet } from "./switch2-sheet.js";
 import { openWebOsSheet } from "./webos-sheet.js";
+import { openSonosSheet } from "./sonos-sheet.js";
 import { openRokuSheet } from "./roku-sheet.js";
 import { openPluginDeviceSheet } from "./plugin-device-sheet.js";
 import { RADIO_NOTICE, usesRadio } from "./plugin-pairing-model.js";
@@ -206,6 +207,12 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
             chevron: true,
             attrs: 'data-act="samsung"',
           })}${listRow({
+            title: "Sonos speaker on the network",
+            subtitle: "Direct LAN control: transport, volume, one command per Favourite, Line-In/TV where fitted",
+            leading: iconTile("speaker", { size: 40 }),
+            chevron: true,
+            attrs: 'data-act="sonos"',
+          })}${listRow({
             title: "Nintendo Switch 2 (Bluetooth wake)",
             subtitle: "Wake only via 2-second BLE beacon; Power Off is a no-op",
             leading: iconTile("sports_esports", { size: 40 }),
@@ -294,6 +301,11 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
         if (event.target.closest("[data-act='samsung']")) {
           close();
           openSamsungSheet({ onDone });
+          return;
+        }
+        if (event.target.closest("[data-act='sonos']")) {
+          close();
+          openSonosSheet({ onDone });
           return;
         }
         if (event.target.closest("[data-act='switch2']")) {

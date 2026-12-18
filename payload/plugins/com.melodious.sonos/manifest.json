@@ -1,0 +1,73 @@
+{
+  "id": "com.melodious.sonos",
+  "name": "Sonos",
+  "publisher": "Melodious",
+  "version": "1.0.0",
+  "target": "mips-linux-musleabi",
+  "protocol": {
+   "major": 1,
+   "minMinor": 1,
+   "maxMinor": 1
+  },
+  "capabilities": [
+   "lan",
+   "discovery",
+   "pairing",
+   "vault",
+   "state"
+  ],
+  "types": [
+   {
+    "id": "speaker",
+    "label": "Sonos speaker",
+    "commands": [
+     { "id": "play", "label": "Play", "mode": "once" },
+     { "id": "pause", "label": "Pause", "mode": "once" },
+     { "id": "stop", "label": "Stop", "mode": "once" },
+     { "id": "next", "label": "Next", "mode": "once" },
+     { "id": "previous", "label": "Previous", "mode": "once" },
+     { "id": "volumeup", "label": "Volume Up", "mode": "once" },
+     { "id": "volumedown", "label": "Volume Down", "mode": "once" },
+     { "id": "mute", "label": "Mute", "mode": "once" },
+     { "id": "inputlinein", "label": "Input Line-In", "mode": "once" },
+     { "id": "inputtv", "label": "Input TV", "mode": "once" }
+    ],
+    "inputs": [
+     { "id": "linein", "label": "Line-In", "commandId": "inputlinein" },
+     { "id": "tv", "label": "TV", "commandId": "inputtv" }
+    ],
+    "power": {
+     "mode": "none"
+    },
+    "state": [
+     { "id": "power", "label": "Power", "kind": "readOnly" },
+     { "id": "connected", "label": "Connected", "kind": "boolean" },
+     { "id": "volume", "label": "Volume", "kind": "number", "min": 0, "max": 100 },
+     { "id": "muted", "label": "Muted", "kind": "boolean" },
+     { "id": "input", "label": "Input", "kind": "readOnly" },
+     { "id": "track", "label": "Track", "kind": "readOnly" },
+     { "id": "favcount", "label": "Favourites", "kind": "number", "min": 0, "max": 999 },
+     { "id": "host", "label": "Address", "kind": "readOnly" },
+     { "id": "mac", "label": "MAC address", "kind": "readOnly" },
+     { "id": "name", "label": "Name", "kind": "readOnly" },
+     { "id": "error", "label": "Last error", "kind": "readOnly" }
+    ],
+    "settings": [
+     { "id": "host", "label": "Sonos IPv4 address", "kind": "ip", "required": true, "maxLength": 15 },
+     { "id": "name", "label": "Name", "kind": "text", "maxLength": 64 }
+    ],
+    "actions": [
+     {
+      "id": "refresh_choices",
+      "label": "Refresh favourites"
+     }
+    ],
+    "discovery": {
+     "mode": "ssdp"
+    },
+    "pairing": {
+     "mode": "none"
+    }
+   }
+  ]
+}

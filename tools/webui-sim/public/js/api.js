@@ -596,6 +596,41 @@ export function saveFireTvDevices({ devices, dryRun = false }) {
   return request("/api/firetv/devices", { method: "POST", body: { devices, dryRun } });
 }
 
+/* -- Sonos speakers (com.melodious.sonos plugin, proxied by codex_webui) ------ */
+
+export function getSonosStatus() {
+  return request("/api/sonos/status");
+}
+
+export function discoverSonosSpeakers() {
+  return request("/api/sonos/discover");
+}
+
+export function startSonosPairing(body) {
+  return request("/api/sonos/pair-start", { method: "POST", body });
+}
+
+export function getSonosPairStatus() {
+  return request("/api/sonos/pair-status");
+}
+
+export function cancelSonosPairing() {
+  return request("/api/sonos/pair-cancel", { method: "POST", body: {} });
+}
+
+export function refreshSonosFavourites({ id }) {
+  return request("/api/sonos/refresh", { method: "POST", body: { id } });
+}
+
+export function forgetSonos({ id }) {
+  return request("/api/sonos/forget", { method: "POST", body: { id } });
+}
+
+/** The hub's whole set of Sonos speakers (codexactivity CommitSonosDevices). */
+export function saveSonosDevices({ devices, dryRun = false }) {
+  return request("/api/sonos/devices", { method: "POST", body: { devices, dryRun } });
+}
+
 /* -- Enigma2 receivers (com.melodious.enigma2 plugin, proxied by codex_webui) -- */
 
 export function getEnigma2Status() {

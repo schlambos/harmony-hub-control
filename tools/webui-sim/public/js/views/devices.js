@@ -9,7 +9,7 @@
    command's ⋮ edits or deletes it. The remote sends straight to the device,
    outside any activity. */
 
-import { forgetRoku, forgetSamsungTv, forgetSony, forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getPluginHealth, getRemotes, getRokuStatus, getSamsungStatus, getSonyStatus, getWebOsStatus, postApiForm, postHubForm, refreshRokuApps, refreshSamsungTv, refreshSonyTv, refreshWebOsTv, removeHomeControlDevice, restoreHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveRokuDevices, saveSonyDevices, saveSwitch2Devices, saveWebOsDevices, forgetDenon, getDenonStatus, refreshDenon, saveDenonDevices, saveHeosDevices } from "../api.js";
+import { forgetRoku, forgetSamsungTv, forgetSonos, forgetSony, forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getPluginHealth, getRemotes, getRokuStatus, getSamsungStatus, getSonosStatus, getSonyStatus, getWebOsStatus, postApiForm, postHubForm, refreshRokuApps, refreshSamsungTv, refreshSonosFavourites, refreshSonyTv, refreshWebOsTv, removeHomeControlDevice, restoreHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveRokuDevices, saveSonosDevices, saveSonyDevices, saveSwitch2Devices, saveWebOsDevices, forgetDenon, getDenonStatus, refreshDenon, saveDenonDevices, saveHeosDevices } from "../api.js";
 import { onPairingProblems, pairingProblemsFor } from "../pairing-problems.js";
 import * as hub from "../state.js";
 import {
@@ -50,6 +50,8 @@ import { isRokuDevice, rokuAppsFromRoku, rokuConfigOf, rokuDeviceSet, rokuIdOf, 
 import { openRokuSheet } from "./roku-sheet.js";
 import { isSamsungDevice, samsungIdOf, samsungStatusText } from "./samsung-model.js";
 import { openSamsungSheet } from "./samsung-sheet.js";
+import { isSonosDevice, sonosConfigOf, sonosDeviceSet, sonosFavouritesFromSpeaker, sonosIdOf, sonosStatusText } from "./sonos-model.js";
+import { openSonosSheet } from "./sonos-sheet.js";
 import { isSonyDevice, sonyConfigOf, sonyDeviceSet, sonyIdOf, sonyStatusText } from "./sony-model.js";
 import { openSonySheet } from "./sony-sheet.js";
 import { tvInputsHint } from "./androidtv-inputs-model.js";
@@ -427,7 +429,7 @@ export function createDevicesView(section) {
     // Network TV, Switch 2 wake, hub Bluetooth keyboard and Home Assistant
     // commands are owned by their writers: no per-command Edit or Delete
     // (those go through the IR endpoints).
-    const editable = !isAndroidTvDevice(device) && !isSwitch2Device(device) && !isWebOsDevice(device) && !isRokuDevice(device) && !isDenonDevice(device) && !isSamsungDevice(device) && !isSonyDevice(device) &&
+    const editable = !isAndroidTvDevice(device) && !isSwitch2Device(device) && !isWebOsDevice(device) && !isRokuDevice(device) && !isDenonDevice(device) && !isSamsungDevice(device) && !isSonyDevice(device) && !isSonosDevice(device) &&
       !pluginIdentity(device) && !isHubBtEntry(device.entry) && !isHaDevice(device);
     const list = device.commands
       .map((c, i) => ({ c, i }))
@@ -491,6 +493,7 @@ export function createDevicesView(section) {
     const roku = isRokuDevice(device);
     const denon = isDenonDevice(device);
     const samsung = isSamsungDevice(device);
+    const sonos = isSonosDevice(device);
     const sony = isSonyDevice(device);
     const switch2 = isSwitch2Device(device);
     const ha = isHaDevice(device);
@@ -498,6 +501,7 @@ export function createDevicesView(section) {
     const webosCfg = webos ? webOsConfigOf(device) : null;
     const rokuCfg = roku ? rokuConfigOf(device) : null;
     const denonCfg = denon ? denonConfigOf(device) : null;
+    const sonosCfg = sonos ? sonosConfigOf(device) : null;
     const sonyCfg = sony ? sonyConfigOf(device) : null;
     const pairKind = pairingKindOf(device.entry);
     const androidTvLine = androidtv
@@ -512,6 +516,8 @@ export function createDevicesView(section) {
           ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-sony-status>Sony Bravia · ${escapeHtml(sonyStatusText(null, sonyCfg))}</p><div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="sony-edit">Edit details</button><button type="button" class="btn btn-text" data-act="sony-refresh">Refresh buttons &amp; inputs</button></div></div>`
         : samsung
           ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-samsung-status>Samsung TV · checking the connection…</p><div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="samsung-edit">Pair / Edit</button><button type="button" class="btn btn-text" data-act="samsung-refresh">Refresh state</button></div></div>`
+        : sonos
+          ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-sonos-status>Sonos · ${escapeHtml(sonosStatusText(null, sonosCfg))}</p><div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="sonos-edit">Edit details</button><button type="button" class="btn btn-text" data-act="sonos-refresh">Refresh favourites</button></div></div>`
         : pluginIdentity(device)
           ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-plugin-status>Plugin · checking the last outcome…</p></div>`
         : switch2
@@ -533,6 +539,8 @@ export function createDevicesView(section) {
           ? `<p class="list-note">Commands are sent directly to your Sony Bravia TV over the LAN (discrete power, HDMI and tuner inputs, volume and mute, and every remote button).</p>`
         : samsung
           ? `<p class="list-note">Commands are sent directly to your Samsung TV over the LAN (Power On uses Wake-on-LAN when a MAC is configured).</p>`
+        : sonos
+          ? `<p class="list-note">Commands are sent directly to your Sonos speaker over the LAN. To start music with an activity, add Play or a Favourite as a start step; grouped transport goes to the group coordinator, volume stays on this speaker.</p>`
         : pluginIdentity(device)
           ? `<p class="list-note">Commands come from this plugin. Tap one to send it directly, outside an activity; the latest result appears above.</p>`
         : switch2
@@ -582,10 +590,11 @@ export function createDevicesView(section) {
     else if (roku) showRokuStatus(device);
     else if (denon) showDenonStatus(device);
     else if (samsung) showSamsungStatus(device);
+    else if (sonos) showSonosStatus(device);
     else if (sony) showSonyStatus(device);
     else if (pluginIdentity(device)) showPluginStatus(device);
     else stopAndroidTvStatus();
-    if (pairKind && !androidtv && !webos && !roku && !denon && !samsung && !sony) showPairingStatus(device, pairKind);
+    if (pairKind && !androidtv && !webos && !roku && !denon && !samsung && !sonos && !sony) showPairingStatus(device, pairKind);
     const side = root.querySelector(".remote-side");
     if (side) wireMoreKeys(side, { source: panelSource, send: sendAction, keyEvents: false });
   }
@@ -767,6 +776,58 @@ export function createDevicesView(section) {
       snackbar(`Updated ${d.name} (${apps.length} app${apps.length === 1 ? "" : "s"})`);
     } catch (error) {
       snackbar(error.message || "Could not refresh the app list.", { error: true });
+    }
+  }
+
+  function showSonosStatus(d) {
+    stopAndroidTvStatus();
+    const run = tvStatusRun;
+    const line = root.querySelector("[data-sonos-status]");
+    const cfg = sonosConfigOf(d);
+    const live = () => run === tvStatusRun && line?.isConnected && !section.hidden;
+    const tick = async () => {
+      if (!live()) return;
+      if (!document.hidden) {
+        let text;
+        try {
+          const st = await getSonosStatus();
+          const found = (st.sonos ?? []).find((t) => t.id === sonosIdOf(d));
+          text = sonosStatusText(found, cfg);
+        } catch (error) {
+          text = error.message || "The hub's Sonos plugin didn't answer.";
+        }
+        if (!live()) return;
+        const next = `Sonos · ${text}`;
+        if (line.textContent !== next) line.textContent = next;
+      }
+      tvStatusTimer = setTimeout(tick, TV_STATUS_REFRESH_MS);
+    };
+    tick();
+  }
+
+  async function refreshSonosDevice(d) {
+    const id = sonosIdOf(d);
+    if (!id) return;
+    snackbar(`Refreshing the Favourites list from ${d.name}…`);
+    try {
+      const res = await refreshSonosFavourites({ id });
+      if (!res?.ok) throw new Error(res?.error || "Could not refresh the Favourites list.");
+      const sn = res.sonos;
+      const cfg = sonosConfigOf(d);
+      const favs = sonosFavouritesFromSpeaker(sn);
+      const config = await getConfig();
+      await saveSonosDevices(sonosDeviceSet(config, {
+        add: {
+          entity: id,
+          name: cfg.name,
+          ...(sn?.host ? { host: sn.host } : {}),
+          ...(favs.length ? { favourites: favs } : {}),
+        },
+      }));
+      await hub.refreshConfig();
+      snackbar(`Updated ${d.name} (${favs.length} Favourite${favs.length === 1 ? "" : "s"})`);
+    } catch (error) {
+      snackbar(error.message || "Could not refresh the Favourites list.", { error: true });
     }
   }
 
@@ -1089,6 +1150,8 @@ export function createDevicesView(section) {
           await saveAndroidTvDevices(androidTvDeviceSet(config, { remove: androidTvIdOf(d) }));
         } else if (isWebOsDevice(d)) {
           await saveWebOsDevices(webOsDeviceSet(config, { remove: webOsIdOf(d) }));
+        } else if (isSonosDevice(d)) {
+          await saveSonosDevices(sonosDeviceSet(config, { remove: sonosIdOf(d) }));
         } else if (isSonyDevice(d)) {
           await saveSonyDevices(sonyDeviceSet(config, { remove: sonyIdOf(d) }));
         } else if (isRokuDevice(d)) {
@@ -1122,6 +1185,8 @@ export function createDevicesView(section) {
         ? await forgetTv({ id: androidTvIdOf(d) }).then(() => null, (error) => error)
         : isWebOsDevice(d)
           ? await forgetWebOsTv({ id: webOsIdOf(d) }).then(() => null, (error) => error)
+          : isSonosDevice(d)
+            ? await forgetSonos({ id: sonosIdOf(d) }).then(() => null, (error) => error)
           : isSonyDevice(d)
             ? await forgetSony({ id: sonyIdOf(d) }).then(() => null, (error) => error)
           : isRokuDevice(d)
@@ -1538,6 +1603,8 @@ export function createDevicesView(section) {
                   ? openSonySheet({ device: d })
                 : isSamsungDevice(d)
                   ? openSamsungSheet({ device: d })
+                  : isSonosDevice(d)
+                    ? openSonosSheet({ device: d })
                   : openDeviceSheet({ device: d }),
             "[data-act='device-menu']",
           );
@@ -1631,7 +1698,7 @@ export function createDevicesView(section) {
     }
     const menuBtn = event.target.closest("[data-cmd-menu]");
     if (menuBtn) {
-      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWebOsDevice(device) || isRokuDevice(device) || isDenonDevice(device) || isSamsungDevice(device) || isSonyDevice(device) || pluginIdentity(device) || isHubBtEntry(device.entry) || isHaDevice(device)) return;
+      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWebOsDevice(device) || isRokuDevice(device) || isDenonDevice(device) || isSamsungDevice(device) || isSonyDevice(device) || isSonosDevice(device) || pluginIdentity(device) || isHubBtEntry(device.entry) || isHaDevice(device)) return;
       const c = device.commands[Number(menuBtn.dataset.cmdMenu)];
       if (c) openCommandMenu(menuBtn, c);
       return;
@@ -1649,6 +1716,7 @@ export function createDevicesView(section) {
     else if (act === "webos-edit") track(openWebOsSheet({ device }), "[data-act='webos-edit']");
     else if (act === "roku-edit") track(openRokuSheet({ device }), "[data-act='roku-edit']");
     else if (act === "samsung-edit") track(openSamsungSheet({ device }), "[data-act='samsung-edit']");
+    else if (act === "sonos-edit") track(openSonosSheet({ device }), "[data-act='sonos-edit']");
     else if (act === "sony-edit") track(openSonySheet({ device }), "[data-act='sony-edit']");
     else if (act === "pair-again") {
       const opened = openPairingSheet({
@@ -1661,6 +1729,7 @@ export function createDevicesView(section) {
       if (opened) track(opened, "[data-act='pair-again']");
     }
     else if (act === "webos-refresh") refreshWebOsDevice(device);
+    else if (act === "sonos-refresh") refreshSonosDevice(device);
     else if (act === "roku-refresh") refreshRokuDevice(device);
     else if (act === "denon-refresh") refreshDenonDevice(device);
     else if (act === "samsung-refresh") refreshSamsungDevice(device);

@@ -201,6 +201,10 @@ void render_firetv_devices_json(int fd, const struct request *req) {
     render_device_set_json(fd, req, "CommitFireTvDevices", "Fire TV");
 }
 
+void render_sonos_devices_json(int fd, const struct request *req) {
+    render_device_set_json(fd, req, "CommitSonosDevices", "Sonos speaker");
+}
+
 void render_sony_devices_json(int fd, const struct request *req) {
     render_device_set_json(fd, req, "CommitSonyDevices", "Sony Bravia TV");
 }
@@ -1042,6 +1046,122 @@ void render_firetv_proxy(int fd, const struct request *req, const char *method, 
         }
         firetv_rpc(fd, !strcmp(path, "/rename") ? "settings.apply" : "unpair", params, 5000,
                    !strcmp(path, "/rename"));
+    } else {
+        FILE *f = send_json_start(fd, "200 OK");
+        if (f) {
+            fputs("{\"ok\":false,\"error\":\"unknown request\"}\n", f);
+            fclose(f);
+        }
+    }
+}
+
+/* The Sonos worker is the device plugin com.melodious.sonos, run by
+   plugin-service. The web app's /api/sonos/... routes mirror the Fire TV
+   ones; each is one RPC on the service's root-only control socket. A Sonos
+   speaker has no pairing secret and no code to enter: adding one probes
+   its UPnP description, group topology and Favourites list, and the rest
+   of the conversation is plain SOAP to the speaker. */
+#define SONOS_PLUGIN_ID "com.melodious.sonos"
+#define SONOS_REPLY_MAX 32768
+#define SONOS_PARAMS_MAX 4096
+
+static void sonos_unavailable(int fd) {
+    FILE *f = send_json_start(fd, "503 Service Unavailable");
+    if (f) {
+        fputs("{\"ok\":false,\"error\":\"The hub's Sonos plugin isn't answering. "
+            "Restart the hub; if it keeps happening, reinstall Melodious.\"}\n", f);
+        fclose(f);
+    }
+}
+
+/* Run one RPC and write the legacy reply. A worker result {...} becomes
+   {"ok":true,...}; a worker error becomes {"ok":false,"error":"<message>"}.
+   cmd_only collapses a success to exactly {"ok":true}. */
+static void sonos_rpc(int fd, const char *method, const char *params, unsigned timeout_ms, int cmd_only) {
+    char *request = malloc(SONOS_PARAMS_MAX + 512), *reply = malloc(SONOS_REPLY_MAX + 1);
+    size_t reply_len = 0, rlen = 0;
+    const char *raw = NULL;
+    FILE *f;
+    int n;
+    if (!request || !reply) goto unavailable;
+    n = snprintf(request, SONOS_PARAMS_MAX + 512,
+        "{\"op\":\"rpc\",\"plugin\":\"%s\",\"method\":\"%s\",\"params\":%s,\"timeoutMs\":%u}",
+        SONOS_PLUGIN_ID, method, params, timeout_ms);
+    if (n <= 0 || n >= SONOS_PARAMS_MAX + 512) goto unavailable;
+    if (plugin_ctl_call(PLUGIN_CONTROL_SOCKET, request, (size_t)n, reply, SONOS_REPLY_MAX,
+                        &reply_len, (int)timeout_ms + 1000) != 0) goto unavailable;
+    if (plugin_json_raw_field(reply, reply_len, "result", &raw, &rlen) == 0 && rlen >= 2 && raw[0] == '{') {
+        f = send_json_start(fd, "200 OK");
+        if (!f) goto done;
+        if (cmd_only || rlen == 2) fputs("{\"ok\":true}", f);
+        else {
+            fputs("{\"ok\":true,", f);
+            fwrite(raw + 1, 1, rlen - 1, f);
+        }
+        fputc('\n', f);
+        fclose(f);
+    } else if (plugin_json_raw_field(reply, reply_len, "error", &raw, &rlen) == 0 && rlen >= 2 && raw[0] == '{') {
+        char message[512] = "";
+        if (plugin_json_text(raw, rlen, "message", message, sizeof(message)) != 0 || !message[0]) goto unavailable;
+        f = send_json_start(fd, "200 OK");
+        if (!f) goto done;
+        fputs("{\"ok\":false,\"error\":", f);
+        json_write_string(f, message);
+        fputs("}\n", f);
+        fclose(f);
+    } else {
+        goto unavailable;
+    }
+    goto done;
+unavailable:
+    sonos_unavailable(fd);
+done:
+    free(request);
+    free(reply);
+}
+
+void render_sonos_proxy(int fd, const struct request *req, const char *method, const char *path) {
+    size_t body_len = req->body ? req->body_len : 0;
+    char params[SONOS_PARAMS_MAX + 1], a[80], b[200];
+    size_t pos = 0;
+    (void)method;
+    if (body_len > SONOS_PARAMS_MAX) body_len = SONOS_PARAMS_MAX;
+    if (!strcmp(path, "/status")) {
+        sonos_rpc(fd, "state.get", "{}", 4000, 0);
+    } else if (!strcmp(path, "/discover")) {
+        sonos_rpc(fd, "discover.start", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/status")) {
+        sonos_rpc(fd, "pair.status", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/cancel")) {
+        sonos_rpc(fd, "pair.cancel", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/start")) {
+        /* The request body is the worker's own parameter object: host, name.
+           A body that isn't an object is an empty one. */
+        const char *p = req->body;
+        while (body_len && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) { p++; body_len--; }
+        if (!body_len || *p != '{') { memcpy(params, "{}", 3); }
+        else { memcpy(params, p, body_len); params[body_len] = '\0'; }
+        sonos_rpc(fd, "pair.start", params, 4000, 0);
+    } else if (!strcmp(path, "/refresh") || !strcmp(path, "/forget") || !strcmp(path, "/rename")) {
+        a[0] = b[0] = '\0';
+        if (req->body) {
+            (void)plugin_json_text(req->body, body_len, "id", a, sizeof(a));
+            (void)plugin_json_text(req->body, body_len, "name", b, sizeof(b));
+        }
+        if (plugin_buf_printf(params, sizeof(params), &pos, "{") != 0 ||
+            (!strcmp(path, "/refresh") &&
+             plugin_buf_printf(params, sizeof(params), &pos, "\"action\":\"refresh_choices\",") != 0) ||
+            plugin_buf_printf(params, sizeof(params), &pos, "\"deviceId\":") != 0 ||
+            plugin_json_append_str(params, sizeof(params), &pos, a) != 0 ||
+            (!strcmp(path, "/rename") &&
+             (plugin_buf_printf(params, sizeof(params), &pos, ",\"name\":") != 0 ||
+              plugin_json_append_str(params, sizeof(params), &pos, b) != 0)) ||
+            plugin_buf_printf(params, sizeof(params), &pos, "}") != 0) {
+            sonos_unavailable(fd);
+            return;
+        }
+        sonos_rpc(fd, !strcmp(path, "/refresh") ? "action" : !strcmp(path, "/rename") ? "settings.apply" : "unpair",
+                 params, 4000, !strcmp(path, "/rename"));
     } else {
         FILE *f = send_json_start(fd, "200 OK");
         if (f) {

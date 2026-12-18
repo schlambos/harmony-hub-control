@@ -248,6 +248,30 @@ static void handle_client(int client) {
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/firetv/rename") == 0) {
         if (request_same_origin_json(&req)) render_firetv_proxy(client, &req, "POST", "/rename");
         else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/sonos/devices") == 0) {
+        if (request_same_origin_json(&req)) render_sonos_devices_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/sonos/status") == 0) {
+        render_sonos_proxy(client, &req, "GET", "/status");
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/sonos/discover") == 0) {
+        render_sonos_proxy(client, &req, "GET", "/discover");
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/sonos/pair-start") == 0) {
+        if (request_same_origin_json(&req)) render_sonos_proxy(client, &req, "POST", "/pair/start");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/sonos/pair-status") == 0) {
+        render_sonos_proxy(client, &req, "GET", "/pair/status");
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/sonos/pair-cancel") == 0) {
+        if (request_same_origin_json(&req)) render_sonos_proxy(client, &req, "POST", "/pair/cancel");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/sonos/refresh") == 0) {
+        if (request_same_origin_json(&req)) render_sonos_proxy(client, &req, "POST", "/refresh");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/sonos/forget") == 0) {
+        if (request_same_origin_json(&req)) render_sonos_proxy(client, &req, "POST", "/forget");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/sonos/rename") == 0) {
+        if (request_same_origin_json(&req)) render_sonos_proxy(client, &req, "POST", "/rename");
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/sony/devices") == 0) {
         if (request_same_origin_json(&req)) render_sony_devices_json(client, &req);
         else send_cross_site_refused(client);
