@@ -26,14 +26,16 @@ elif [ ! -f "$HERE/build/codex_webui.mips" ] || [ "$REBUILD" = "--rebuild" ]; th
     sh "$REPO/tools/embed_activity_ui.sh"
     echo "== cross-compiling real binaries (MIPS32 BE, production recipe) =="
     (cd "$REPO" && zig cc -target mips-linux-musleabi -Os -static -s -Wl,-T,build/discard-mips-pdr.ld \
-        -I payload/source -I payload/source/webui -o "$HERE/build/codex_webui.mips" $(cat payload/source/webui/SOURCES))
+        -I payload/source/common -I payload/source -I payload/source/webui \
+        -o "$HERE/build/codex_webui.mips" $(cat payload/source/webui/SOURCES))
     (cd "$REPO" && zig cc -target mips-linux-musleabi -mcpu=mips32 -Os -static -s -Wl,-T,build/discard-mips-pdr.ld \
         -I payload/source/webui \
         -o "$HERE/build/codex_hbus.mips" payload/source/codex_hbus.c payload/source/webui/hub_hbus.c)
     (cd "$REPO" && zig cc -target mips-linux-musleabi -Os -static -s -Wl,-T,build/discard-mips-pdr.ld \
-        -I payload/source/webui \
+        -I payload/source/common -I payload/source -I payload/source/webui \
         -o "$HERE/build/codex_hubd.mips" payload/source/codex_hubd.c payload/source/webui/hub_hbus.c \
-        payload/source/webui/hub_ltcp.c)
+        payload/source/webui/hub_ltcp.c payload/source/common/hub_io.c \
+        payload/source/common/hub_ltcp_wire.c)
 fi
 if [ "$REBUILD" = "--rebuild" ] || [ ! -f "$HERE/build/plugin-service.mips" ]; then
     # The TEST build (-DPLUGIN_TEST_NO_CHROOT): qemu-user cannot execve a MIPS worker

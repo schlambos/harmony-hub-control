@@ -1,21 +1,21 @@
-#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <netinet/in.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/file.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "common/hub_io.h"
+#include "common/hub_ltcp_wire.h"
 
 #define HAL_PORT 16716
 #define LTCP_FRAME_SIZE 64
@@ -35,93 +35,10 @@ static int last_native_code = -1;
 
 static int extract_bt_addr(const char *text, char *out, size_t outlen);
 
-static int send_all(int fd, const unsigned char *buf, size_t len) {
-    size_t sent = 0;
-    while (sent < len) {
-        ssize_t n = send(fd, buf + sent, len - sent, 0);
-        if (n <= 0) return -1;
-        sent += (size_t)n;
-    }
-    return 0;
-}
-
-static unsigned long read_number(const unsigned char *buf, size_t len) {
-    unsigned long out = 0;
-    size_t i;
-    for (i = 0; i < len; i++) out = (out << 8) | buf[i];
-    return out;
-}
-
-static int append_payload(unsigned char **payload, size_t *payload_len,
-                          const unsigned char *chunk, size_t chunk_len) {
-    unsigned char *next = (unsigned char *)realloc(*payload, *payload_len + chunk_len + 1);
-    if (!next) return -1;
-    *payload = next;
-    memcpy(*payload + *payload_len, chunk, chunk_len);
-    *payload_len += chunk_len;
-    (*payload)[*payload_len] = 0;
-    return 0;
-}
-
-static size_t skip_frame_padding(const unsigned char *buf, size_t pos, size_t len) {
-    size_t next_frame = ((pos / LTCP_FRAME_SIZE) + 1) * LTCP_FRAME_SIZE;
-    size_t i;
-    if (next_frame <= pos || next_frame >= len) return pos;
-    for (i = pos; i < next_frame; i++) {
-        if (buf[i] != 0) return pos;
-    }
-    return next_frame;
-}
-
 static int decode_ltcp_payload(const unsigned char *buf, size_t len,
-                               unsigned char **payload, size_t *payload_len) {
-    size_t pos = 0;
-    unsigned int param_count, packets = 0, i;
-    *payload = NULL;
-    *payload_len = 0;
-    if (len < 4 || buf[0] != 0xff) return -1;
-    param_count = buf[3] & 0x3f;
-    pos = 4;
-    for (i = 0; i < param_count; i++) {
-        unsigned int tag, plen;
-        if (pos >= len) return -1;
-        tag = buf[pos++];
-        plen = tag & 0x3f;
-        if (plen == 0) {
-            while (pos < len && buf[pos] != 0) pos++;
-            if (pos >= len) return -1;
-            pos++;
-        } else {
-            if (pos + plen > len) return -1;
-            packets = (unsigned int)read_number(buf + pos, plen);
-            pos += plen;
-        }
-    }
-    if (packets == 0) return 0;
-    packets--;
-    while (packets > 0 && pos + 2 <= len) {
-        unsigned int hdr, chunk_len;
-        pos = skip_frame_padding(buf, pos, len);
-        if (pos + 2 > len) return -1;
-        pos++;
-        hdr = buf[pos++];
-        if (hdr & 0x40) {
-            if (pos >= len) return -1;
-            chunk_len = ((hdr & 0x3f) << 8) | buf[pos++];
-        } else {
-            chunk_len = hdr & 0x3f;
-        }
-        if (pos + chunk_len > len) return -1;
-        if (append_payload(payload, payload_len, buf + pos, chunk_len) != 0) return -1;
-        pos += chunk_len;
-        packets--;
-    }
-    if (packets > 0) {
-        free(*payload);
-        *payload = NULL;
-        *payload_len = 0;
-    }
-    return 0;
+                               unsigned char *out, size_t out_cap,
+                               size_t *out_len, int *have) {
+    return hub_ltcp_decode_into(buf, len, out, out_cap, out_len, have) < 0 ? -1 : 0;
 }
 
 static int json_native_code(const char *json) {
@@ -181,32 +98,28 @@ static int json_native_string(const char *json, const char *key,
 
 static int read_native_response(int fd, char *response, size_t response_len) {
     unsigned char raw[MAX_RESPONSE_SIZE];
-    unsigned char *payload = NULL;
+    unsigned char payload[MAX_RESPONSE_SIZE + 1];
     size_t total = 0, payload_len = 0;
-    int code = -1;
+    int have = 0, code = -1;
     if (response && response_len) response[0] = 0;
     while (total < sizeof(raw)) {
         ssize_t n = recv(fd, raw + total, sizeof(raw) - total, 0);
-        unsigned char *complete = NULL;
-        size_t complete_len = 0;
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             return -1;
         }
         if (n == 0) break;
         total += (size_t)n;
-        if (decode_ltcp_payload(raw, total, &complete, &complete_len) == 0 &&
-            complete) {
-            payload = complete;
-            payload_len = complete_len;
+        if (decode_ltcp_payload(raw, total, payload, sizeof(payload),
+                                &payload_len, &have) == 0 && have) {
             break;
         }
-        free(complete);
     }
-    if (!payload) {
-        decode_ltcp_payload(raw, total, &payload, &payload_len);
+    if (!have) {
+        decode_ltcp_payload(raw, total, payload, sizeof(payload),
+                            &payload_len, &have);
     }
-    if (payload) {
+    if (have) {
         if (response && response_len) {
             size_t copy = payload_len < response_len - 1
                 ? payload_len : response_len - 1;
@@ -215,18 +128,17 @@ static int read_native_response(int fd, char *response, size_t response_len) {
         }
         code = json_native_code((const char *)payload);
     }
-    free(payload);
     return code;
 }
 
 static int run_self_test(void) {
     unsigned char frame[LTCP_FRAME_SIZE];
     const char *reply = "{\"id\":1,\"code\":200}";
-    unsigned char *payload = NULL;
+    unsigned char payload[MAX_RESPONSE_SIZE + 1];
     size_t payload_len = 0;
     size_t reply_len = strlen(reply);
     char addr[32];
-    int failed = 0;
+    int have = 0, failed = 0;
 
     memset(frame, 0, sizeof(frame));
     frame[0] = 0xff;
@@ -237,14 +149,14 @@ static int run_self_test(void) {
     frame[7] = (unsigned char)(0x80 | reply_len);
     memcpy(frame + 8, reply, reply_len);
 
-    if (decode_ltcp_payload(frame, sizeof(frame), &payload, &payload_len) != 0 ||
-        !payload || payload_len != reply_len ||
+    if (decode_ltcp_payload(frame, sizeof(frame), payload, sizeof(payload),
+                            &payload_len, &have) != 0 ||
+        !have || payload_len != reply_len ||
         memcmp(payload, reply, reply_len) != 0 ||
         json_native_code((const char *)payload) != 200) {
         fputs("FAIL LTCP native response decode\n", stderr);
         failed = 1;
     }
-    free(payload);
     if (json_native_code("{\"id\":1,\"code\":505}") != 505 ||
         json_native_code("{\"id\":1}") != -1 ||
         json_native_code("{\"code\":-1}") != -1 ||
@@ -280,26 +192,15 @@ static int run_self_test(void) {
 #define BTHID_STAMP_PATH "/var/run/codex-bthid.last"
 #define BTHID_TEARDOWN_COOLDOWN_MS 1500
 
-static long long bthid_now_ms(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
+static long long bthid_now_ms(void) { return hub_now_ms(); }
 
 static int bthid_guard_begin(const char *cmd) {
-    int fd, stamp;
+    int fd = -1, stamp;
     char text[32];
     ssize_t n;
     long long last = 0, wait_ms;
     if (strncmp(cmd, "bthid.", 6) != 0) return -1;
-    fd = open(BTHID_LOCK_PATH, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    if (fd < 0) return -1;
-    while (flock(fd, LOCK_EX) != 0) {
-        if (errno != EINTR) {
-            close(fd);
-            return -1;
-        }
-    }
+    if (hub_lock_acquire(BTHID_LOCK_PATH, &fd) != 0) return -1;
     stamp = open(BTHID_STAMP_PATH, O_RDONLY | O_CLOEXEC);
     if (stamp >= 0) {
         n = read(stamp, text, sizeof(text) - 1);
@@ -329,72 +230,16 @@ static void bthid_guard_end(int fd, const char *cmd) {
             close(stamp);
         }
     }
-    flock(fd, LOCK_UN);
-    close(fd);
+    hub_lock_release(fd);
 }
 
 static int connect_hal(void) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    struct sockaddr_in addr;
-    struct timeval tv;
-    unsigned char hello = 0x06;
-    if (fd < 0) return -1;
-    tv.tv_sec = 10;
-    tv.tv_usec = 0;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(HAL_PORT);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        close(fd);
-        return -1;
-    }
-    if (send_all(fd, &hello, 1) != 0) {
-        close(fd);
-        return -1;
-    }
-    return fd;
+    int fd = hub_ltcp_connect_loopback("127.0.0.1", HAL_PORT, 10, 10, 0, NULL, NULL);
+    return fd < 0 ? -1 : fd;
 }
 
 static int send_ltcp_command(int fd, const unsigned char *payload, size_t len) {
-    unsigned char primary[6] = {0xff, 0x08, 0x00, 0x01, 0x01, 0x02};
-    unsigned char secondary[3];
-    unsigned char *stream;
-    size_t secondary_len, stream_len = 0, pos = 0;
-    if (len > MAX_JSON_SIZE) return -1;
-    secondary[0] = 0x01;
-    if (len > 63) {
-        secondary[1] = (unsigned char)(0x80 | 0x40 | ((len >> 8) & 0x3f));
-        secondary[2] = (unsigned char)(len & 0xff);
-        secondary_len = 3;
-    } else {
-        secondary[1] = (unsigned char)(0x80 | len);
-        secondary_len = 2;
-    }
-    stream = (unsigned char *)malloc(sizeof(primary) + secondary_len + len);
-    if (!stream) return -1;
-    memcpy(stream + stream_len, primary, sizeof(primary));
-    stream_len += sizeof(primary);
-    memcpy(stream + stream_len, secondary, secondary_len);
-    stream_len += secondary_len;
-    memcpy(stream + stream_len, payload, len);
-    stream_len += len;
-    while (pos < stream_len) {
-        unsigned char frame[LTCP_FRAME_SIZE];
-        size_t chunk = stream_len - pos;
-        if (chunk > sizeof(frame)) chunk = sizeof(frame);
-        memset(frame, 0, sizeof(frame));
-        memcpy(frame, stream + pos, chunk);
-        if (send_all(fd, frame, sizeof(frame)) != 0) {
-            free(stream);
-            return -1;
-        }
-        pos += chunk;
-    }
-    free(stream);
-    return 0;
+    return hub_ltcp_send_framed(fd, payload, len) == 0 ? 0 : -1;
 }
 
 /* One bthid.status to hal.  data_json is the command's "data" member
@@ -554,41 +399,12 @@ static void log_line(const char *fmt, ...) {
     fclose(f);
 }
 
-static int process_alive(long pid) {
-    if (pid <= 1) return 0;
-    if (kill((pid_t)pid, 0) == 0) return 1;
-    return errno == EPERM;
-}
-
 static int acquire_pid_file(void) {
-    int attempt;
-    for (attempt = 0; attempt < 3; attempt++) {
-        int fd = open(PID_FILE, O_WRONLY | O_CREAT | O_EXCL, 0644);
-        if (fd >= 0) {
-            char buf[32];
-            int n = snprintf(buf, sizeof(buf), "%ld\n", (long)getpid());
-            if (write(fd, buf, (size_t)n) != n) {
-                close(fd);
-                unlink(PID_FILE);
-                return -1;
-            }
-            close(fd);
-            owns_pid_file = 1;
-            return 0;
-        }
-        if (errno != EEXIST) return -1;
-        {
-            FILE *f = fopen(PID_FILE, "r");
-            long pid = 0;
-            if (f) {
-                if (fscanf(f, "%ld", &pid) != 1) pid = 0;
-                fclose(f);
-            }
-            if (process_alive(pid)) return 1;
-        }
-        unlink(PID_FILE);
-    }
-    return -1;
+    int fd = -1;
+    int rc = hub_pidfile_acquire(PID_FILE, &fd);
+    if (rc == 0) owns_pid_file = 1;
+    if (rc < 0) return -1;
+    return rc;
 }
 
 static void release_pid_file(void) {
@@ -626,20 +442,37 @@ static void status_json_string(FILE *f, const char *s) {
     fputc('"', f);
 }
 
-static void write_status(const char *state, const char *target, unsigned long sent, unsigned long skipped, const char *error) {
-    FILE *f = fopen(DEFAULT_STATUS ".new", "w");
+struct status_write {
+    const char *state;
+    const char *target;
+    unsigned long sent;
+    unsigned long skipped;
+    const char *error;
+};
+
+static int write_status_file(FILE *f, void *ctx) {
+    struct status_write *w = ctx;
     time_t now = time(NULL);
-    if (!f) return;
     fprintf(f, "{\"ok\":true,\"runtime\":true,\"pid\":%ld,\"updated\":%ld,\"state\":",
         (long)getpid(), (long)now);
-    status_json_string(f, state ? state : "unknown");
+    status_json_string(f, w->state ? w->state : "unknown");
     fputs(",\"target\":", f);
-    status_json_string(f, target ? target : "");
-    fprintf(f, ",\"sent\":%lu,\"skipped\":%lu,\"error\":", sent, skipped);
-    status_json_string(f, error ? error : "");
+    status_json_string(f, w->target ? w->target : "");
+    fprintf(f, ",\"sent\":%lu,\"skipped\":%lu,\"error\":", w->sent, w->skipped);
+    status_json_string(f, w->error ? w->error : "");
     fputs("}\n", f);
-    fclose(f);
-    rename(DEFAULT_STATUS ".new", DEFAULT_STATUS);
+    return 0;
+}
+
+static void write_status(const char *state, const char *target, unsigned long sent, unsigned long skipped, const char *error) {
+    struct status_write w;
+    w.state = state;
+    w.target = target;
+    w.sent = sent;
+    w.skipped = skipped;
+    w.error = error;
+    (void)hub_write_atomic_stream(DEFAULT_STATUS, -1, ".new", 0, 0, 0, 0,
+                                  write_status_file, &w);
 }
 
 static int extract_bt_addr(const char *text, char *out, size_t outlen) {

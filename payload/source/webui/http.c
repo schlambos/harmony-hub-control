@@ -1,7 +1,19 @@
 #include "config_paths.h"
 #include "http.h"
+#include "common/hub_http_parse.h"
 #include "auth.h"
 #include "io.h"
+
+/* Keep the historical webui entry points; the parsing itself lives in
+   payload/source/common/hub_http_parse.c. */
+int hexval(char c) { return hub_hex_nibble(c); }
+void url_decode(char *s) { hub_url_decode_inplace(s); }
+void form_value(const char *body, const char *name, char *out, size_t outlen) {
+    hub_form_value(body, name, out, outlen);
+}
+void query_value(const char *path, const char *name, char *out, size_t outlen) {
+    hub_query_value(path, name, out, outlen);
+}
 
 void html(FILE *f, const char *s) {
     while (*s) {
@@ -15,68 +27,6 @@ void html(FILE *f, const char *s) {
         }
         s++;
     }
-}
-
-int hexval(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-void url_decode(char *s) {
-    char *r = s, *w = s;
-    while (*r) {
-        if (*r == '+') {
-            *w++ = ' ';
-            r++;
-        } else if (*r == '%' && isxdigit((unsigned char)r[1]) && isxdigit((unsigned char)r[2])) {
-            *w++ = (char)(hexval(r[1]) * 16 + hexval(r[2]));
-            r += 3;
-        } else {
-            *w++ = *r++;
-        }
-    }
-    *w = 0;
-}
-
-void form_value(const char *body, const char *name, char *out, size_t outlen) {
-    size_t namelen = strlen(name);
-    const char *p = body;
-    if (!outlen) return;
-    out[0] = 0;
-    if (!body) return;
-    while (p && *p) {
-        const char *eq = strchr(p, '=');
-        const char *amp = strchr(p, '&');
-        size_t keylen, vallen;
-        if (!eq) return;
-        if (amp && amp < eq) {
-            p = amp + 1;
-            continue;
-        }
-        keylen = (size_t)(eq - p);
-        if (keylen == namelen && strncmp(p, name, namelen) == 0) {
-            const char *vstart = eq + 1;
-            const char *vend = amp ? amp : p + strlen(p);
-            vallen = (size_t)(vend - vstart);
-            if (vallen >= outlen) vallen = outlen - 1;
-            memcpy(out, vstart, vallen);
-            out[vallen] = 0;
-            url_decode(out);
-            return;
-        }
-        p = amp ? amp + 1 : NULL;
-    }
-}
-
-void query_value(const char *path, const char *name, char *out, size_t outlen) {
-    const char *q = strchr(path, '?');
-    if (!q) {
-        if (outlen) out[0] = 0;
-        return;
-    }
-    form_value(q + 1, name, out, outlen);
 }
 
 int form_checked(const char *body, const char *name) {

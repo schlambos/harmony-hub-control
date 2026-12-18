@@ -282,12 +282,42 @@ build_one() {
       resolve_zig
       echo "repin: building codex_webui..."
       # shellcheck disable=SC2046
-      "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$_pdr" \
-        -I payload/source -I payload/source/webui \
+      "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s -flto "$_pdr" \
+        -I payload/source/common -I payload/source -I payload/source/webui \
+        -ffunction-sections -fdata-sections -Wl,--gc-sections \
         -o payload/bin/codex_webui \
         $(cat payload/source/webui/SOURCES)
       ;;
-    codex_bt_pair_agent|codex_bthid_keyboard|codex_dhcpd|codex_portal|codex_usbeth)
+    codex_bthid_keyboard)
+      resolve_zig
+      echo "repin: building $_name..."
+      "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s -flto "$_pdr" \
+        -I payload/source/common -I payload/source -I payload/source/webui \
+        -ffunction-sections -fdata-sections -Wl,--gc-sections \
+        -o "payload/bin/$_name" \
+        "payload/source/$_name.c" payload/source/common/hub_io.c \
+        payload/source/common/hub_ltcp_wire.c
+      ;;
+    codex_bt_pair_agent)
+      resolve_zig
+      echo "repin: building $_name..."
+      "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s -flto "$_pdr" \
+        -I payload/source/common -I payload/source -I payload/source/webui \
+        -ffunction-sections -fdata-sections -Wl,--gc-sections \
+        -o "payload/bin/$_name" \
+        "payload/source/$_name.c" payload/source/common/hub_io.c
+      ;;
+    codex_portal)
+      resolve_zig
+      echo "repin: building $_name..."
+      "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s -flto "$_pdr" \
+        -I payload/source/common -I payload/source -I payload/source/webui \
+        -ffunction-sections -fdata-sections -Wl,--gc-sections \
+        -o "payload/bin/$_name" \
+        "payload/source/$_name.c" payload/source/common/hub_io.c \
+        payload/source/common/hub_http_parse.c
+      ;;
+    codex_dhcpd|codex_usbeth)
       resolve_zig
       echo "repin: building $_name..."
       "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$_pdr" \
@@ -297,29 +327,36 @@ build_one() {
     melodious-usbd)
       resolve_zig
       echo "repin: building melodious-usbd..."
-      "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$_pdr" \
+      "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s -flto "$_pdr" \
+        -I payload/source/common -I payload/source \
+        -ffunction-sections -fdata-sections -Wl,--gc-sections \
         -o payload/bin/melodious-usbd \
-        payload/source/usbd/melodious_usbd.c
+        payload/source/usbd/melodious_usbd.c payload/source/common/hub_io.c \
+        payload/source/common/hub_ltcp_wire.c
       ;;
     codex_hal_ltcp)
       resolve_zig
       echo "repin: building codex_hal_ltcp..."
       # The LTCP client is shared with codex_webui: one implementation.
-      "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$_pdr" \
-        -I payload/source/webui \
+      "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s -flto "$_pdr" \
+        -I payload/source/common -I payload/source -I payload/source/webui \
+        -ffunction-sections -fdata-sections -Wl,--gc-sections \
         -o payload/bin/codex_hal_ltcp \
-        payload/source/codex_hal_ltcp.c payload/source/webui/hub_ltcp.c
+        payload/source/codex_hal_ltcp.c payload/source/webui/hub_ltcp.c \
+        payload/source/common/hub_io.c payload/source/common/hub_ltcp_wire.c
       ;;
     codex_hubd)
       resolve_zig
       echo "repin: building codex_hubd..."
       # The broker reuses the same two clients as codex_webui and the helpers:
       # one protocol implementation.
-      "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$_pdr" \
-        -I payload/source/webui \
+      "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s -flto "$_pdr" \
+        -I payload/source/common -I payload/source -I payload/source/webui \
+        -ffunction-sections -fdata-sections -Wl,--gc-sections \
         -o payload/bin/codex_hubd \
         payload/source/codex_hubd.c payload/source/webui/hub_hbus.c \
-        payload/source/webui/hub_ltcp.c
+        payload/source/webui/hub_ltcp.c payload/source/common/hub_io.c \
+        payload/source/common/hub_ltcp_wire.c
       ;;
     codex_hbus)
       resolve_zig
@@ -685,10 +722,18 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
         NEED_ACTIVITY_HEADER=1
         add_build codex_webui
         ;;
-      payload/source/webui/hub_ltcp.c|payload/source/webui/hub_ltcp.h)
+      payload/source/webui/hub_ltcp.c|payload/source/webui/hub_ltcp.h|payload/source/common/hub_io.c|payload/source/common/hub_io.h|payload/source/common/hub_ltcp_wire.c|payload/source/common/hub_ltcp_wire.h)
         add_build codex_webui
         add_build codex_hal_ltcp
         add_build codex_hubd
+        add_build codex_bt_pair_agent
+        add_build codex_bthid_keyboard
+        add_build codex_portal
+        add_build melodious-usbd
+        ;;
+      payload/source/common/hub_http_parse.c|payload/source/common/hub_http_parse.h)
+        add_build codex_webui
+        add_build codex_portal
         ;;
       payload/source/webui/hub_hbus.c|payload/source/webui/hub_hbus.h)
         add_build codex_webui

@@ -1,4 +1,5 @@
 #include "config_paths.h"
+#include "common/hub_io.h"
 #include "io.h"
 
 void chomp(char *s) {
@@ -84,33 +85,9 @@ char *read_file_alloc(const char *path, size_t maxlen, size_t *outlen) {
    (0600 for files holding secrets, B15); -1 keeps the default. */
 int write_file_atomic_ex(const char *path, const char *data, size_t len,
                                 int append_newline, int file_mode) {
-    char tmp[256];
-    FILE *f;
-    int fd, ok = 1;
-    if (snprintf(tmp, sizeof(tmp), "%s.new", path) >= (int)sizeof(tmp)) return -1;
-    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, file_mode >= 0 ? (mode_t)file_mode : 0666);
-    if (fd < 0) return -1;
-    if (file_mode >= 0) fchmod(fd, (mode_t)file_mode);
-    f = fdopen(fd, "wb");
-    if (!f) {
-        close(fd);
-        unlink(tmp);
-        return -1;
-    }
-    if (len && fwrite(data, 1, len, f) != len) ok = 0;
-    if (ok && append_newline && fputc('\n', f) == EOF) ok = 0;
-    if (ok && fflush(f) != 0) ok = 0;
-    if (fclose(f) != 0) ok = 0;
-    if (!ok) {
-        unlink(tmp);
-        return -1;
-    }
-    if (rename(tmp, path) != 0) {
-        unlink(tmp);
-        return -1;
-    }
-    sync();
-    return 0;
+    /* The historical webui shape: fflush/fclose, then rename, then sync(). */
+    return hub_write_atomic_ex(path, data, len, file_mode, ".new",
+                               append_newline, 0, 1);
 }
 
 int write_file_atomic(const char *path, const char *data, size_t len) {
@@ -367,22 +344,10 @@ const char *ci_find(const char *hay, const char *needle) {
 /* A credentials file written aside and renamed: the old file's mode kept
  * (0600 for a new one), synced before the rename, nothing appended. */
 int write_credentials_atomic(const char *path, const char *data, size_t len) {
-    char tmp[256];
     struct stat st;
     mode_t mode = stat(path, &st) == 0 ? (st.st_mode & 0777) : 0600;
-    size_t done = 0;
-    int fd;
-    snprintf(tmp, sizeof(tmp), "%s.new", path);
-    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return -1;
-    fchmod(fd, mode);
-    while (done < len) {
-        ssize_t n = write(fd, data + done, len - done);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { close(fd); unlink(tmp); return -1; }
-        done += (size_t)n;
-    }
-    if (fsync(fd) != 0 || close(fd) != 0 || rename(tmp, path) != 0) { unlink(tmp); return -1; }
-    return 0;
+    /* Credentials have always been written without the appended newline and
+       without sync() after the rename. */
+    return hub_write_atomic_ex(path, data, len, mode, ".new", 0, 1, 0) == 0 ? 0 : -1;
 }
 

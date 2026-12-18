@@ -6,21 +6,27 @@ TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/codex-bthid-smoke.XXXXXX")
 trap 'rm -rf "$TMP_DIR"' EXIT HUP INT TERM
 
 CC_BIN=${CC:-cc}
-"$CC_BIN" -std=gnu99 -Wall -Wextra -o "$TMP_DIR/codex_bthid_keyboard" \
-  "$ROOT/payload/source/codex_bthid_keyboard.c"
+"$CC_BIN" -std=gnu99 -Wall -Wextra -I "$ROOT/payload/source/common" \
+  -I "$ROOT/payload/source" -o "$TMP_DIR/codex_bthid_keyboard" \
+  "$ROOT/payload/source/codex_bthid_keyboard.c" \
+  "$ROOT/payload/source/common/hub_io.c" \
+  "$ROOT/payload/source/common/hub_ltcp_wire.c"
 "$TMP_DIR/codex_bthid_keyboard" --self-test
 
 "$CC_BIN" -std=gnu99 -Wall -Wextra -fsyntax-only \
-  -I "$ROOT/payload/source/webui" \
+  -I "$ROOT/payload/source/common" -I "$ROOT/payload/source" -I "$ROOT/payload/source/webui" \
   "$ROOT/payload/source/codex_hal_ltcp.c" \
   "$ROOT/payload/source/webui/hub_ltcp.c" \
-  "$ROOT/payload/source/webui/hub_hbus.c"
+  "$ROOT/payload/source/webui/hub_hbus.c" \
+  "$ROOT/payload/source/common/hub_io.c" \
+  "$ROOT/payload/source/common/hub_ltcp_wire.c"
 for _src in $(cat "$ROOT/payload/source/webui/SOURCES"); do
   "$CC_BIN" -std=gnu99 -Wall -Wextra -fsyntax-only \
     -I "$ROOT/payload/source" -I "$ROOT/payload/source/webui" \
     "$ROOT/$_src"
 done
 "$CC_BIN" -std=gnu99 -Wall -Wextra -fsyntax-only \
+  -I "$ROOT/payload/source/common" \
   "$ROOT/payload/source/codex_bt_pair_agent.c"
 
 grep -q 'no live Bluetooth HID connection' \
@@ -35,7 +41,7 @@ grep -q 'ensure_bthid_report_ready' \
 grep -q 'refusing bthid.report while native HID state is not connected' \
   "$ROOT/payload/source/webui/hub_ltcp.c"
 grep -q 'O_WRONLY | O_CREAT | O_EXCL' \
-  "$ROOT/payload/source/codex_bthid_keyboard.c"
+  "$ROOT/payload/source/common/hub_io.c"
 grep -q 'profileRegistered' \
   "$ROOT/payload/source/webui/routes_bt.c"
 grep -q 'start_bt_pair_agent' \

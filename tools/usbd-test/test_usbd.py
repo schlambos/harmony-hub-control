@@ -32,13 +32,17 @@ from fakes import ACK, STALL, Outcome, FakeGadgetFS, FakeHal, data, frame  # noq
 import harmony_usb_bridge as bridge  # noqa: E402
 
 SRC = os.path.join(ROOT, "payload", "source", "usbd", "melodious_usbd.c")
+COMMON = os.path.join(ROOT, "payload", "source", "common")
+COMMON_SRC = [os.path.join(COMMON, "hub_io.c"), os.path.join(COMMON, "hub_ltcp_wire.c")]
 BUILD = tempfile.mkdtemp(prefix="usbd-build.")
 BINS = {}
 
 
 def build(name, *defs):
     out = os.path.join(BUILD, name)
-    cmd = ["cc", "-O0", "-g", "-DUSBD_HOST_TEST", "-I", HERE, "-Wall", "-o", out, SRC, "-lpthread"]
+    cmd = ["cc", "-O0", "-g", "-DUSBD_HOST_TEST", "-I", HERE, "-I", COMMON,
+           "-I", os.path.join(ROOT, "payload", "source"),
+           "-Wall", "-o", out, SRC, *COMMON_SRC, "-lpthread"]
     cmd[1:1] = [f"-D{d}" for d in defs]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:

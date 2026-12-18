@@ -12,6 +12,8 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "common/hub_http_parse.h"
+#include "common/hub_io.h"
 #include "webui/wifi_mode.h"
 
 /* Same feature detection as codex_webui (payload/source/webui/sysconfig.c):
@@ -55,59 +57,6 @@ static void send_page(int fd) {
             ? "<p>Transition works with WPA2 and WPA3 routers. With WPA3-only, the hub's built-in WPA2 emergency-recovery Wi-Fi cannot join this network; if it fails, this hotspot is the way back.</p>"
             : "<p>WPA3 needs the newer hub kernel; this hub uses WPA2.</p>");
     if (n > 0) send(fd, page, (size_t)n < sizeof(page) ? (size_t)n : sizeof(page) - 1, 0);
-}
-
-static int hexval(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-static void url_decode(char *s) {
-    char *r = s;
-    char *w = s;
-    while (*r) {
-        if (*r == '+') {
-            *w++ = ' ';
-            r++;
-        } else if (*r == '%' && isxdigit((unsigned char)r[1]) && isxdigit((unsigned char)r[2])) {
-            *w++ = (char)(hexval(r[1]) * 16 + hexval(r[2]));
-            r += 3;
-        } else {
-            *w++ = *r++;
-        }
-    }
-    *w = 0;
-}
-
-static void form_value(const char *body, const char *name, char *out, size_t outlen) {
-    size_t namelen = strlen(name);
-    const char *p = body;
-    out[0] = 0;
-    while (p && *p) {
-        const char *eq = strchr(p, '=');
-        const char *amp = strchr(p, '&');
-        size_t keylen;
-        size_t vallen;
-        if (!eq) return;
-        if (amp && amp < eq) {
-            p = amp + 1;
-            continue;
-        }
-        keylen = (size_t)(eq - p);
-        if (keylen == namelen && strncmp(p, name, namelen) == 0) {
-            const char *vstart = eq + 1;
-            const char *vend = amp ? amp : p + strlen(p);
-            vallen = (size_t)(vend - vstart);
-            if (vallen >= outlen) vallen = outlen - 1;
-            memcpy(out, vstart, vallen);
-            out[vallen] = 0;
-            url_decode(out);
-            return;
-        }
-        p = amp ? amp + 1 : NULL;
-    }
 }
 
 static void write_quoted(FILE *f, const char *s) {
@@ -183,13 +132,15 @@ static void portal_country(char *out, size_t outlen) {
     fclose(f);
 }
 
-static int save_wifi(const char *ssid, const char *password, int hidden, int security) {
-    int fd = open("/etc/wpa_supplicant.conf.new", O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    FILE *f;
-    if (fd < 0) return -1;
-    fchmod(fd, 0600);
-    f = fdopen(fd, "w");
-    if (!f) { close(fd); unlink("/etc/wpa_supplicant.conf.new"); return -1; }
+struct portal_wifi_write {
+    const char *ssid;
+    const char *password;
+    int hidden;
+    int security;
+};
+
+static int write_wifi_config(FILE *f, void *ctx) {
+    struct portal_wifi_write *w = ctx;
     fprintf(f, "ctrl_interface=/var/run/wpa_supplicant\n");
     fprintf(f, "ap_scan=1\n");
     {
@@ -197,41 +148,47 @@ static int save_wifi(const char *ssid, const char *password, int hidden, int sec
         portal_country(country, sizeof(country));
         if (country[0]) fprintf(f, "country=%s\n", country);
     }
-    if (password && password[0] && security == WIFI_SEC_TRANSITION) {
+    if (w->password && w->password[0] && w->security == WIFI_SEC_TRANSITION) {
         fprintf(f, "sae_pwe=2\n");
         fprintf(f, "sae_check_mfp=1\n");
-    } else if (password && password[0] && security == WIFI_SEC_WPA3) {
+    } else if (w->password && w->password[0] && w->security == WIFI_SEC_WPA3) {
         fprintf(f, "sae_pwe=2\n");
     }
     fprintf(f, "\n");
     fprintf(f, "network={\n");
     fprintf(f, "\tssid=");
-    write_quoted(f, ssid);
+    write_quoted(f, w->ssid);
     fprintf(f, "\n");
-    if (hidden) {
+    if (w->hidden) {
         fprintf(f, "\tscan_ssid=1\n");
     }
-    if (password && password[0]) {
-        if (security == WIFI_SEC_TRANSITION) {
+    if (w->password && w->password[0]) {
+        if (w->security == WIFI_SEC_TRANSITION) {
             fprintf(f, "\tproto=RSN\n\tkey_mgmt=WPA-PSK SAE\n\tieee80211w=1\n\tpsk=");
-        } else if (security == WIFI_SEC_WPA3) {
+        } else if (w->security == WIFI_SEC_WPA3) {
             fprintf(f, "\tproto=RSN\n\tkey_mgmt=SAE\n\tieee80211w=2\n\tsae_password=");
         } else {
             fprintf(f, "\tkey_mgmt=WPA-PSK\n\tpsk=");
         }
-        write_quoted(f, password);
+        write_quoted(f, w->password);
         fprintf(f, "\n");
     } else {
         fprintf(f, "\tkey_mgmt=NONE\n");
     }
     fprintf(f, "}\n");
-    if (fclose(f) != 0) { unlink("/etc/wpa_supplicant.conf.new"); return -1; }
-    if (rename("/etc/wpa_supplicant.conf.new", "/etc/wpa_supplicant.conf") != 0) {
-        unlink("/etc/wpa_supplicant.conf.new");
-        return -1;
-    }
-    sync();
     return 0;
+}
+
+static int save_wifi(const char *ssid, const char *password, int hidden, int security) {
+    struct portal_wifi_write w;
+    w.ssid = ssid;
+    w.password = password;
+    w.hidden = hidden;
+    w.security = security;
+    /* The portal's historical shape: 0600 temp, no file fsync, sync() after
+       the rename. */
+    return hub_write_atomic_stream("/etc/wpa_supplicant.conf", 0600, ".new", 0,
+                                   0, 1, 0, write_wifi_config, &w) == 0 ? 0 : -1;
 }
 
 static int content_length(const char *headers) {
@@ -300,10 +257,10 @@ static void handle_client(int client) {
         char hidden[16];
         char secname[32];
         int security = WIFI_SEC_WPA2;
-        form_value(body, "ssid", ssid, sizeof(ssid));
-        form_value(body, "password", password, sizeof(password));
-        form_value(body, "hidden", hidden, sizeof(hidden));
-        form_value(body, "security", secname, sizeof(secname));
+        hub_form_value(body, "ssid", ssid, sizeof(ssid));
+        hub_form_value(body, "password", password, sizeof(password));
+        hub_form_value(body, "hidden", hidden, sizeof(hidden));
+        hub_form_value(body, "security", secname, sizeof(secname));
         if (!ssid[0]) {
             send_text(client, "400 Bad Request", "missing ssid\n");
             return;

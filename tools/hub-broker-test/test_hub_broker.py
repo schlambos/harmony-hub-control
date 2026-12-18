@@ -70,17 +70,21 @@ DEFINES = [
 
 def build():
     cc = os.environ.get("CC", "cc")
-    common = [cc, "-std=gnu99", "-O1", "-w", "-I", WEBUI] + DEFINES
+    common = [cc, "-std=gnu99", "-O1", "-w", "-I", os.path.join(SRC, "common"), "-I", SRC, "-I", WEBUI] + DEFINES
     subprocess.run(
         common + ["-o", BROKER, os.path.join(SRC, "codex_hubd.c"),
                   os.path.join(WEBUI, "hub_hbus.c"),
-                  os.path.join(WEBUI, "hub_ltcp.c"), "-lpthread"],
+                  os.path.join(WEBUI, "hub_ltcp.c"),
+                  os.path.join(SRC, "common", "hub_io.c"),
+                  os.path.join(SRC, "common", "hub_ltcp_wire.c"), "-lpthread"],
         check=True,
     )
     subprocess.run(
         common + ["-o", PROBE, os.path.join(HERE, "broker_probe.c"),
                   os.path.join(WEBUI, "hub_broker.c"),
-                  os.path.join(WEBUI, "hub_ltcp.c")],
+                  os.path.join(WEBUI, "hub_ltcp.c"),
+                  os.path.join(SRC, "common", "hub_io.c"),
+                  os.path.join(SRC, "common", "hub_ltcp_wire.c")],
         check=True,
     )
 

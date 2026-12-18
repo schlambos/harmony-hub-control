@@ -12,12 +12,12 @@ trap 'kill $(cat "$dir/logread.pid" 2>/dev/null) 2>/dev/null || true; rm -rf "$d
 
 SAN="-fsanitize=address,undefined -fno-sanitize-recover=all"
 W="$ROOT/payload/source/webui"
-INC="-I $ROOT/payload/source -I $W"
+INC="-I $ROOT/payload/source/common -I $ROOT/payload/source -I $W"
 
 # shellcheck disable=SC2086
 ${CC:-cc} -std=gnu99 -O1 -g $SAN -Wall -Wextra -Wno-unused-function $INC \
     -o "$dir/test_logic" "$ROOT/tools/remote-diag-test/test_remote_diag.c" \
-    "$W/remote_diag.c" "$W/json.c" "$W/io.c"
+    "$W/remote_diag.c" "$W/json.c" "$W/io.c" "$ROOT/payload/source/common/hub_io.c"
 FIXTURES="$ROOT/tools/remote-diag-test/fixtures" "$dir/test_logic"
 
 mkdir -p "$dir/resources" "$dir/fixtures"
@@ -45,7 +45,8 @@ ${CC:-cc} -std=gnu99 -O1 -g $SAN -Wall -Wextra -Wno-unused-function -Wno-unused-
     -DHUB_DOCTOR_REBOOT_FILE="\"$dir/hub-doctor-reboot\"" \
     -o "$dir/test_capture" "$ROOT/tools/remote-diag-test/test_remote_diag_capture.c" \
     "$W/remote_diag.c" "$W/routes_remote_diag.c" "$W/http.c" "$W/auth.c" "$W/io.c" "$W/json.c" \
-    "$ROOT/tools/fuzz/fuzz_stubs.c"
+    "$ROOT/tools/fuzz/fuzz_stubs.c" "$ROOT/payload/source/common/hub_io.c" \
+    "$ROOT/payload/source/common/hub_http_parse.c"
 FAKE_LOGREAD_DIR="$dir/fixtures" FAKE_LOGREAD_PID="$dir/logread.pid" "$dir/test_capture"
 
 # Whatever the tests started must be gone: no capture and no logread.

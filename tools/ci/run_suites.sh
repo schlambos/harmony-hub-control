@@ -57,7 +57,7 @@ breadcrumb|python3 -m unittest tools/ci/test_breadcrumb.py
 webui-supervision|python3 -m unittest tools/ci/test_webui_supervision.py
 busybox-applets|python3 tools/ci/check_busybox_applets.py
 flash-writers|python3 tools/ci/check_flash_writers.py
-base64-ubsan|cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -I payload/source -I payload/source/webui -o $LOGS/test_base64 tools/webui-security-test/test_base64.c payload/source/webui/auth.c payload/source/webui/http.c payload/source/webui/io.c payload/source/webui/json.c tools/fuzz/fuzz_stubs.c && $LOGS/test_base64
+base64-ubsan|cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -I payload/source -I payload/source/webui -o $LOGS/test_base64 tools/webui-security-test/test_base64.c payload/source/webui/auth.c payload/source/webui/http.c payload/source/webui/io.c payload/source/webui/json.c tools/fuzz/fuzz_stubs.c payload/source/common/hub_io.c payload/source/common/hub_http_parse.c && $LOGS/test_base64
 usbd|python3 tools/usbd-test/test_usbd.py
 usbmgr-stub|luajit tools/usbd-test/test_usbmgr_stub.lua
 python-floor|python3 tools/ci/check_python_floor.py
@@ -119,7 +119,7 @@ hub-client|python3 tools/hub-client-test/test_hub_clients.py
 hub-broker|python3 tools/hub-broker-test/test_hub_broker.py
 sysread|sh tools/sysread-test/run.sh
 remote-diag|sh tools/remote-diag-test/run.sh
-md5|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_md5 tools/md5-test/test_md5.c payload/source/webui/sysread.c payload/source/webui/io.c payload/source/webui/proc.c payload/source/webui/hub_broker.c payload/source/webui/hub_ltcp.c payload/source/webui/hub_hbus.c && $LOGS/test_md5
+md5|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_md5 tools/md5-test/test_md5.c payload/source/webui/sysread.c payload/source/webui/io.c payload/source/webui/proc.c payload/source/webui/hub_broker.c payload/source/webui/hub_ltcp.c payload/source/webui/hub_hbus.c payload/source/common/hub_io.c payload/source/common/hub_ltcp_wire.c && $LOGS/test_md5
 hbus-notification|cc -std=c99 -O2 -I payload/source/webui -o $LOGS/codex_hbus_host payload/source/codex_hbus.c payload/source/webui/hub_hbus.c && python3 tools/hbus_notification_smoke.py $LOGS/codex_hbus_host
 lua-barrier|luajit $LUA/codexactivity-barrier-test.lua
 lua-fresh-hub|luajit $LUA/codexactivity-fresh-hub-test.lua
@@ -162,7 +162,7 @@ lua-payload-globals|luajit $LUA/payload-globals-test.lua
 lua-main-locals|luajit $LUA/lua-main-locals-test.lua
 lua-repeating-log-guard|luajit $LUA/lua-repeating-log-guard-test.lua
 lua-worker-loop|luajit $LUA/codexactivity-worker-loop-test.lua
-plugin-vault|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/plugin_vault_test tools/plugins/vault_test.c payload/source/plugins/vault.c payload/source/plugins/proto.c payload/source/plugins/wire.c payload/source/webui/semjson.c payload/source/webui/io.c && $LOGS/plugin_vault_test
+plugin-vault|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/plugin_vault_test tools/plugins/vault_test.c payload/source/plugins/vault.c payload/source/plugins/proto.c payload/source/plugins/wire.c payload/source/webui/semjson.c payload/source/webui/io.c payload/source/common/hub_io.c && $LOGS/plugin_vault_test
 plugin-broker|cc -std=gnu99 -O1 -w -I payload/source -o $LOGS/plugin_broker_test tools/plugins/broker_test.c && $LOGS/plugin_broker_test
 plugin-test-switch|python3 tools/plugins/test_no_test_switch.py
 plugin-mpk-validate|sh tools/plugins/validate_mpks.sh

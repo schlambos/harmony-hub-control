@@ -738,11 +738,15 @@ def build_probe():
     subprocess.run(
         [
             os.environ.get("CC", "cc"), "-std=gnu99", "-O1", "-w",
+            "-I", os.path.join(REPO, "payload/source/common"),
+            "-I", os.path.join(REPO, "payload/source"),
             "-I", os.path.join(REPO, "payload/source/webui"),
             "-o", out,
             os.path.join(HERE, "hub_probe.c"),
             os.path.join(REPO, "payload/source/webui/hub_ltcp.c"),
             os.path.join(REPO, "payload/source/webui/hub_hbus.c"),
+            os.path.join(REPO, "payload/source/common/hub_io.c"),
+            os.path.join(REPO, "payload/source/common/hub_ltcp_wire.c"),
         ],
         check=True,
     )

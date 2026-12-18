@@ -20,10 +20,8 @@
  * Anything else the spec records (ordering, timing, stalls) is kept.
  */
 #define _GNU_SOURCE
-#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
-#include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #ifdef __linux__
@@ -46,6 +44,8 @@
 #include <time.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include "common/hub_io.h"
+#include "common/hub_ltcp_wire.h"
 
 #ifdef USBD_HOST_TEST
 #include "usbd_host_shim.h"
@@ -138,25 +138,21 @@ static void on_signal(int sig)
 static int hal_try_connect(void)
 {
 	static int failed_logged;
-	struct sockaddr_in sa;
-	int one = 1, s;
+	int nodelay_errno = 0, socket_errno = 0;
+	int s = hub_ltcp_connect_loopback(HAL_ADDR, U_HAL_PORT, -1, -1, 1,
+	                                  &nodelay_errno, &socket_errno);
 
-	memset(&sa, 0, sizeof(sa));
-	sa.sin_family = AF_INET;
-	sa.sin_port = htons(U_HAL_PORT);
-	inet_pton(AF_INET, HAL_ADDR, &sa.sin_addr);
-	s = socket(AF_INET, SOCK_STREAM, 0);
+	if (nodelay_errno)
+		say(LOG_WARNING, "setsockopt TCP_NODELAY: %s",
+		    strerror(nodelay_errno));
 	if (s < 0) {
-		say(LOG_ERR, "socket error: %s", strerror(errno));
-		return -1;
-	}
-	if (setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) < 0)
-		say(LOG_WARNING, "setsockopt TCP_NODELAY: %s", strerror(errno));
-	if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) < 0 || send(s, "\x06", 1, 0) != 1) {
+		if (socket_errno) {
+			say(LOG_ERR, "socket error: %s", strerror(socket_errno));
+			return -1;
+		}
 		if (!failed_logged)
-			say(LOG_WARNING, "hal failed to connect: %s", strerror(errno));
+			say(LOG_WARNING, "hal failed to connect: %s", strerror(-s));
 		failed_logged = 1;
-		close(s);
 		return -1;
 	}
 	failed_logged = 0;
@@ -641,10 +637,7 @@ static long retry_at_ms, io_started_ms;
 
 static long now_ms(void)
 {
-	struct timespec t;
-
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return (long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+	return (long)hub_now_ms();
 }
 
 static void io_restart_failed(void)

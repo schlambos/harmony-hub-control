@@ -2,6 +2,9 @@
  * allocator macros before including the webui sources. Production builds
  * compile payload/source/webui/SOURCES as separate translation units. */
 #include "../payload/source/webui/config_paths.h"
+#include "../payload/source/common/hub_io.c"
+#include "../payload/source/common/hub_ltcp_wire.c"
+#include "../payload/source/common/hub_http_parse.c"
 #include "../payload/source/webui/assets.c"
 #include "../payload/source/webui/hub_ltcp.c"
 #include "../payload/source/webui/hub_hbus.c"
