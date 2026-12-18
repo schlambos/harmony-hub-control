@@ -534,6 +534,7 @@ function makeFakeHub(dir, { memFreeKb = 16384, cacheAvail = null, cacheType = "0
     `  "cat > ${fakeStage}/"*) cat > "${realStage}/\${cmd#cat > ${fakeStage}/}" ;;`,
     `  "cat > ${fakeCacheStage}/"*) cat > "${realCacheStage}/\${cmd#cat > ${fakeCacheStage}/}" ;;`,
     `  *"hub_update.sh apply ${fakeStage}"*) echo "RESULT ok restarted" > "${realStage}/log" ;;`,
+    `  "uname -r") cat "${hubRoot}/proc/sys/kernel/osrelease" 2>/dev/null || echo 2.6.31-g89d565c ;;`,
     `  *"hub_update.sh apply ${fakeCacheStage}"*) echo "RESULT ok restarted" > "${realCacheStage}/log" ;;`,
     `  "cat ${fakeStage}/log "*) cat "${realStage}/log" ;;`,
     `  "cat ${fakeCacheStage}/log "*) cat "${realCacheStage}/log" ;;`,
@@ -1762,6 +1763,26 @@ test("/cache staging is skipped on Linux 6.18 / Layout R and non-JFFS2 /cache", 
       } else {
         assert.match(err.message, /0x1021994, not JFFS2 flash/);
       }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("a Linux 6.18 hub does not get the 2.6.31 USB Ethernet modules; a 2.x hub does", { skip: win }, async () => {
+  for (const [label, osrelease, wantsModules] of [["2.x", null, true], ["6.18", "6.18.65", false]]) {
+    const dir = tmp();
+    try {
+      const payload = await readLocalHubZip(makeHubZip(dir, "9.5.0"));
+      const hub = makeFakeHub(dir, { osrelease });
+      const result = await updateHub({
+        payload, host: "127.0.0.1", keyPath: hub.keyPath, sshPath: hub.sshPath,
+        fetchImpl: () => assert.fail("a chosen zip downloads nothing"),
+        pollMs: 10, versionProbe: async () => ({ version: "9.5.0" }),
+      });
+      assert.equal(result.ok, true);
+      const sent = /\/files\/payload_modules_usb-net_/.test(hub.commands());
+      assert.equal(sent, wantsModules, `${label}: the modules were ${sent ? "sent" : "not sent"}`);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

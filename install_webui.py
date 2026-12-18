@@ -2884,6 +2884,11 @@ class Installer:
                 Candidate("/etc/init.d/rcS.local", "755", "runtime", local=PAYLOAD / "scripts" / "rcS.local"),
             ]
         )
+        # The 2.6.31 USB Ethernet modules are dead on a Linux 6.18 hub (the
+        # dongle set on mtd5 supplies them): a 6.18 hub does not get them.
+        # (The planners that build an inventory without a hub are 2.x models.)
+        if getattr(self, "is_kernel6", False):
+            candidates = [c for c in candidates if not c.dest.startswith(USB_NET_MODULES_DIR)]
         # The desktop wizard also runs this installer with older, verified
         # payloads that predate the breadcrumb script.
         if (PAYLOAD / "scripts" / "codex_breadcrumb.sh").exists():

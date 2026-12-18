@@ -2634,6 +2634,26 @@ class PythonInstallerUsbNetModules(unittest.TestCase):
         self.assertNotIn(("service", "reboot"), self.hub.events)
         self.assertIn("reboot the hub to load it", stdout)
 
+    def test_kernel6_hub_does_not_get_the_modules_and_a_2x_hub_still_does(self):
+        """[PYTHON BEHAVIORAL] the 2.6.31 modules are dead on a Linux 6.18 hub
+        (the dongle set on mtd5 supplies them): a 6.18 hub gets none of them,
+        and its copies are left alone. A 2.x hub is still updated."""
+        code, stdout, stderr = self.harness.run(self.argv())
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertIn(self.ASIX, install_file_dests(self.hub, rollback=False))
+
+        hub = FakeHub()
+        prime_current_hub(hub)
+        hub.fs[self.ASIX] = {"data": b"an older asix.ko\n", "mode": "644"}
+        hub.uname = "uid=0(root) gid=0(root)\nLinux harmony-hub 6.18.65 #1 MIPS\n"
+        harness = InstallerHarness(hub)
+        self.addCleanup(harness.close)
+        code, stdout, stderr = harness.run([a for a in harness.base_argv() if a != "--no-apply-cloud-restart"])
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual([d for d in install_file_dests(hub) if d.startswith(INST.USB_NET_MODULES_DIR)], [])
+        self.assertEqual(hub.fs[self.ASIX]["data"], b"an older asix.ko\n")
+        self.assertNotIn(("proc_modules",), hub.events)
+
 
 class PythonInstallerDropbearOnDemand(unittest.TestCase):
     """[PYTHON BEHAVIORAL] Dropbear is fetched from the release, in memory,
@@ -2775,9 +2795,15 @@ class PythonInstallerFlash(unittest.TestCase):
 
     def test_flash_estimate_models_compression(self):
         """[PYTHON BEHAVIORAL] the jffs2 estimate charges compressed 4 KiB
-        nodes: binaries about half, zeros almost nothing, random bytes raw."""
+        nodes: binaries about half, zeros almost nothing, random bytes raw.
+        codex_webui is no longer "about half": its text assets are stored
+        gzip-9, so jffs2 keeps those pages raw (an ordinary binary is the
+        sample for that bound)."""
         webui = (INST.PAYLOAD / "bin" / "codex_webui").read_bytes()
-        ratio = INST.flash_estimate(webui, "codex_webui") / len(webui)
+        webui_ratio = INST.flash_estimate(webui, "codex_webui") / len(webui)
+        self.assertTrue(0.6 < webui_ratio < 0.7, webui_ratio)
+        binary = (INST.PAYLOAD / "bin" / "codex_ble").read_bytes()
+        ratio = INST.flash_estimate(binary, "codex_ble") / len(binary)
         self.assertTrue(0.35 < ratio < 0.6, ratio)
         self.assertLess(INST.flash_estimate(bytes(65536), "z"), 2048)
         # One page of incompressible bytes is stored raw.
@@ -6493,6 +6519,16 @@ class PowerShellStaticContract(unittest.TestCase):
         changed = self.text.split("function Test-UsbNetModulesChanged(", 1)[1].split("\n}\n", 1)[0]
         self.assertNotIn("Read-LoadedModules", changed)
         self.assertIn("-or $usbNetChanged)", self.main)
+
+    def test_usb_net_modules_are_gated_on_kernel6_like_python(self):
+        """[PS1 STATIC] like Python: a Linux 6.18 hub does not get the 2.6.31
+        USB Ethernet modules (the dongle set on mtd5 supplies them); a 2.x hub
+        still does."""
+        self.assertIn("if (-not $IsKernel6) {", self.inventory)
+        gated = self.inventory.split("if (-not $IsKernel6) {", 1)[1].split("\n    }", 1)[0]
+        for name in ("r8152.ko", "usbnet.ko", "asix.ko", "cdc_ether.ko", "cdc_ncm.ko", "ax88179_178a.ko", "README.md"):
+            self.assertIn(f'Add-Candidate (New-Candidate "/data/codex/modules/usb-net/{name}"', gated)
+        self.assertEqual(self.inventory.count('Add-Candidate (New-Candidate "/data/codex/modules/usb-net/'), 7)
 
     def test_contract_switches_present(self):
         """[PS1 STATIC] -PreflightOnly and -CleanInstall switches exist."""

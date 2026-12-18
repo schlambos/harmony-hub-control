@@ -557,6 +557,17 @@ async function updateHub({
       plugins = unpacked.plugins;
     }
 
+    // The 2.6.31 USB Ethernet modules are dead on a Linux 6.18 hub (the
+    // dongle set on mtd5 supplies them): a 6.18 hub does not get them. A hub
+    // whose kernel can't be read is treated as 2.x, as before.
+    const kernel = (await ssh("uname -r").catch(() => "")).trim();
+    if (Number(/^(\d+)\./.exec(kernel)?.[1] ?? 0) >= 6) {
+      const kept = files.filter((f) => !f.rel.startsWith("payload/modules/usb-net/"));
+      // The free-flash probe rides on the list itself (see unpackHubZip).
+      Object.defineProperty(kept, "flashProbe", { value: files.flashProbe, enumerable: false });
+      files = kept;
+    }
+
     onStep("Connecting to the hub…");
     let statusStage;
     try {

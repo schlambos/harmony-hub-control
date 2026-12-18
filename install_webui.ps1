@@ -2169,13 +2169,17 @@ function Build-Inventory() {
     Add-Candidate (New-Candidate "/data/codex/usb_eth_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/usb_eth_service.sh"))
     Add-Candidate (New-Candidate "/data/codex/usb_port_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/usb_port_service.sh"))
     Add-Candidate (New-Candidate "/data/codex/matter_usb.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/matter_usb.sh"))
-    Add-Candidate (New-Candidate "/data/codex/modules/usb-net/r8152.ko" "644" "runtime" -Local (Join-Path $Payload "modules/usb-net/r8152.ko"))
-    Add-Candidate (New-Candidate "/data/codex/modules/usb-net/usbnet.ko" "644" "runtime" -Local (Join-Path $Payload "modules/usb-net/usbnet.ko"))
-    Add-Candidate (New-Candidate "/data/codex/modules/usb-net/asix.ko" "644" "runtime" -Local (Join-Path $Payload "modules/usb-net/asix.ko"))
-    Add-Candidate (New-Candidate "/data/codex/modules/usb-net/cdc_ether.ko" "644" "runtime" -Local (Join-Path $Payload "modules/usb-net/cdc_ether.ko"))
-    Add-Candidate (New-Candidate "/data/codex/modules/usb-net/cdc_ncm.ko" "644" "runtime" -Local (Join-Path $Payload "modules/usb-net/cdc_ncm.ko"))
-    Add-Candidate (New-Candidate "/data/codex/modules/usb-net/ax88179_178a.ko" "644" "runtime" -Local (Join-Path $Payload "modules/usb-net/ax88179_178a.ko"))
-    Add-Candidate (New-Candidate "/data/codex/modules/usb-net/README.md" "644" "runtime" -Local (Join-Path $Payload "modules/usb-net/README.md"))
+    # The 2.6.31 USB Ethernet modules are dead on a Linux 6.18 hub (the dongle
+    # set on mtd5 supplies them): a 6.18 hub does not get them.
+    if (-not $IsKernel6) {
+        Add-Candidate (New-Candidate "/data/codex/modules/usb-net/r8152.ko" "644" "runtime" -Local (Join-Path $Payload "modules/usb-net/r8152.ko"))
+        Add-Candidate (New-Candidate "/data/codex/modules/usb-net/usbnet.ko" "644" "runtime" -Local (Join-Path $Payload "modules/usb-net/usbnet.ko"))
+        Add-Candidate (New-Candidate "/data/codex/modules/usb-net/asix.ko" "644" "runtime" -Local (Join-Path $Payload "modules/usb-net/asix.ko"))
+        Add-Candidate (New-Candidate "/data/codex/modules/usb-net/cdc_ether.ko" "644" "runtime" -Local (Join-Path $Payload "modules/usb-net/cdc_ether.ko"))
+        Add-Candidate (New-Candidate "/data/codex/modules/usb-net/cdc_ncm.ko" "644" "runtime" -Local (Join-Path $Payload "modules/usb-net/cdc_ncm.ko"))
+        Add-Candidate (New-Candidate "/data/codex/modules/usb-net/ax88179_178a.ko" "644" "runtime" -Local (Join-Path $Payload "modules/usb-net/ax88179_178a.ko"))
+        Add-Candidate (New-Candidate "/data/codex/modules/usb-net/README.md" "644" "runtime" -Local (Join-Path $Payload "modules/usb-net/README.md"))
+    }
     Add-Candidate (New-Candidate "/etc/init.d/rcS.local" "755" "runtime" -Local (Join-Path $Payload "scripts/rcS.local"))
     if (-not $SkipCloudSuppression) {
         Add-Candidate (New-Candidate "/opt/luaworks/tasks/connectserver/netservicestarter.lua" "644" "runtime" -Local (Join-Path $Payload "scripts/netservicestarter.lua"))

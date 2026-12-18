@@ -47,6 +47,7 @@ sim|node --test $SIM_SKIP tools/webui-sim/test/
 desktop|node --test desktop/test/*.test.mjs
 hygiene|node tools/shipped_copy_hygiene.mjs
 shell-smoke|node tools/harmony_shell_smoke.mjs
+webui-assets-gzip|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_assets_gzip tools/webui-assets-gzip-test/test_assets_gzip.c && $LOGS/test_assets_gzip
 payload-inventory|node tools/payload_bin_inventory.mjs --check
 android-jdk|python3 -m unittest discover -s tools/android-jdk-test
 repin-absorb|python3 -m unittest tools/ci/test_repin_absorb.py
