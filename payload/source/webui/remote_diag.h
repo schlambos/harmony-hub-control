@@ -126,6 +126,8 @@ struct rdiag_events {
     int sync_at;
     int sync_end;                  /* the remote ended its sync */
     int end_at;
+    int capability_at;             /* line of the last resource served (CapabilityList) */
+    int link_loss_before_sync;     /* link losses logged before the sync started */
     int fetch_failed;              /* requests the hub could not serve or answered with an error */
     int fail_at;
     char failed_what[64];          /* the first thing that failed */

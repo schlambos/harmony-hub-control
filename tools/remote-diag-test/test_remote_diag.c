@@ -347,6 +347,8 @@ static void test_verdicts_from_logs(void) {
         {"fetch_failed.log", RDIAG_CAP_RUNNING, RDIAG_V_FETCH_FAILED, NULL},
         {"sync_unfinished.log", RDIAG_CAP_DONE, RDIAG_V_SYNC_UNFINISHED, "before it ended the sync"},
         {"sync_unfinished.log", RDIAG_CAP_RUNNING, RDIAG_V_SYNCING, NULL},
+        {"known_good_950_first_sync.log", RDIAG_CAP_DONE, RDIAG_V_COMPLETED, "finished syncing"},
+        {"reporter_completed_sync.log", RDIAG_CAP_DONE, RDIAG_V_COMPLETED, "finished syncing"},
     };
     good_static(&s);
     for (i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) run_scenario(&scenarios[i], &s);
@@ -853,6 +855,63 @@ static void test_digest_verdicts(void) {
     CHECK(strcmp(v.code, RDIAG_V_COMPLETED) == 0, "304 then a finished sync: %s (%s)", v.code, v.detail);
 }
 
+/* A completed resource pull ends the sync even though a screen remote
+   never sends setup.sync?end to the hub; the intentional 506 on a firmware
+   check is not a failed fetch; a link loss before the pull (the remote
+   asleep) or in a hot_inc_stat dump is not a loss during the sync. */
+static void test_completed_pull_verdicts(void) {
+    struct rdiag_static s;
+    struct rdiag_events e;
+    struct rdiag_verdict v;
+    char *log;
+    good_static(&s);
+
+    /* The verified working 950 first sync (a slice of
+       re/two-screen/runs/step1.log): the full pull, a firmware check
+       answered 506, hot_inc_stat dumps, and no setup.sync?end anywhere. */
+    log = slurp("known_good_950_first_sync.log");
+    CHECK(!strstr(log, "setup.sync?end"), "950 fixture must hold no setup.sync?end");
+    rdiag_diagnose_text(log, &s, RDIAG_CAP_DONE, &e, &v);
+    CHECK(strcmp(v.code, RDIAG_V_COMPLETED) == 0, "950 first sync: want completed got %s (%s)", v.code, v.detail);
+    CHECK(e.sync_end, "950 first sync: the completed pull did not end the sync");
+    /* One failure only: the hub's "could not serve InstallerInfo" note,
+       which the remote skipped. The firmware check 506s are not counted. */
+    CHECK(e.fetch_failed == 1 && strcmp(e.failed_what, "InstallerInfo") == 0,
+        "950 first sync: want only the skipped InstallerInfo counted, got %d (%s)", e.fetch_failed, e.failed_what);
+    CHECK(e.link_loss == 0, "950 first sync: link losses counted: %d", e.link_loss);
+    free(log);
+
+    /* Shaped like the reporter's 045858 capture: one pre-sync sleep loss
+       (a callback line and its hot_inc_stat dump), the full 9-resource
+       pull, then the time and Bluetooth settings calls. */
+    log = slurp("reporter_completed_sync.log");
+    CHECK(!strstr(log, "setup.sync?end"), "reporter fixture must hold no setup.sync?end");
+    rdiag_diagnose_text(log, &s, RDIAG_CAP_DONE, &e, &v);
+    CHECK(strcmp(v.code, RDIAG_V_COMPLETED) == 0, "reporter sync: want completed got %s (%s)", v.code, v.detail);
+    CHECK(e.fetch_failed == 0, "reporter sync: failed fetches counted: %d", e.fetch_failed);
+    CHECK(e.link_loss == 0, "reporter sync: the pre-sync sleep loss counted: %d", e.link_loss);
+    free(log);
+
+    /* The intentional 506 on setup.firmware?check alone is no failure. */
+    rdiag_diagnose_text(
+        "codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200\n"
+        "cs.c.engine [33]: processMessage(res): [ transport: ltcp ] [ id: 6 ] [ cmd: setup.firmware?check ] [ errorCode: 506 ] [ errorString: [\"Wi-Fi is not available\"] ]\n",
+        &s, RDIAG_CAP_DONE, &e, &v);
+    CHECK(e.fetch_failed == 0, "firmware check 506 counted as a failed fetch: %d", e.fetch_failed);
+    CHECK(strcmp(v.code, RDIAG_V_FETCH_FAILED) != 0, "firmware check 506 alone: %s", v.code);
+
+    /* A link loss during the pull still counts, once: the callback line,
+       not its hot_inc_stat dump. */
+    rdiag_diagnose_text(
+        "codex offline guard served local resource ActivityList\n"
+        "hal[336]: rf_link_loss_callback: Link Loss Notification Recvd\n"
+        "hal[338]: hot_inc_stat: LINK LOSS : 38 <= TIMEOUT : 3\n",
+        &s, RDIAG_CAP_DONE, &e, &v);
+    CHECK(e.link_loss == 1, "mid-pull link loss counted once, got %d", e.link_loss);
+    CHECK(strcmp(v.code, RDIAG_V_SYNC_UNFINISHED) == 0 && has(v.detail, "1 link loss"),
+        "mid-pull loss verdict: %s (%s)", v.code, v.detail);
+}
+
 static void test_hubinfo_parsers(void) {
     struct rdiag_hubinfo h;
     rdiag_hubinfo_init(&h);
@@ -914,6 +973,7 @@ int main(void) {
     test_precedence();
     test_scanner();
     test_digest_verdicts();
+    test_completed_pull_verdicts();
     test_hubinfo_parsers();
     test_request_parser();
     printf("remote diagnostics logic: %d checks, %d failures\n", checks, failures);

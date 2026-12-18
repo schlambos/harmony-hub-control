@@ -1,0 +1,16 @@
+Dec 18 04:52:24.972 pimentoblue user.debug hal[336]: rf_link_loss_callback: Link Loss Notification Recvd
+Dec 18 04:52:24.975 pimentoblue user.debug hal[338]: hot_inc_stat:  	LINK LOSS         :       38 <=	TIMEOUT           :        3   
+Dec 18 04:52:41.366 pimentoblue user.notice luaworks[304]: cs.netservicestarter [37]: codexactivity: statedigest ltcp mode=3 accountId=present discoveryServer=stock isSetupComplete=true replyCode=200
+Dec 18 04:52:44.640 pimentoblue user.notice luaworks[304]: cs.netservicestarter [37]: codex offline guard served local resource ActivityList
+Dec 18 04:52:45.281 pimentoblue user.notice luaworks[304]: cs.netservicestarter [37]: codex offline guard served local resource DeviceList
+Dec 18 04:52:49.442 pimentoblue user.notice luaworks[304]: cs.netservicestarter [37]: codex offline guard served local resource MapList
+Dec 18 04:52:53.996 pimentoblue user.notice luaworks[304]: cs.netservicestarter [37]: codex offline guard served local resource Context
+Dec 18 04:52:54.522 pimentoblue user.notice luaworks[304]: cs.netservicestarter [37]: codex offline guard served local resource Settings
+Dec 18 04:52:55.064 pimentoblue user.notice luaworks[304]: cs.netservicestarter [37]: codex offline guard served local resource AutomationConfig
+Dec 18 04:52:55.541 pimentoblue user.notice luaworks[304]: cs.netservicestarter [37]: codex offline guard served local resource ProtocolList
+Dec 18 04:52:55.975 pimentoblue user.notice luaworks[304]: cs.netservicestarter [37]: codex offline guard answered empty installer info harmony://Account/hub-local-00000000/InstallerInfo
+Dec 18 04:52:56.243 pimentoblue user.notice luaworks[304]: cs.netservicestarter [37]: codex offline guard served local resource CapabilityList
+Dec 18 04:53:00.184 pimentoblue user.notice luaworks[304]: cs.netservicestarter [37]: codex offline guard answered the time from the hub clock harmony.engine?getTime
+Dec 18 04:53:01.762 pimentoblue user.notice luaworks[304]: cs.c.engine [37]: processMessage(req): [ transport: ltcp ] [ id: 301 ] [ cmd: setup.content?getbtsettings ]
+Dec 18 04:53:01.765 pimentoblue user.notice luaworks[304]: cs.c.engine [37]: processMessage(res): [ transport: ltcp ] [ id: 301 ] [ cmd: setup.content?getbtsettings ] [ errorCode: 200 ] [ errorString: OK ]
+Dec 18 04:56:51.233 pimentoblue user.notice luaworks[304]: cs.netservicestarter [37]: codexactivity: statedigest ltcp digest=absent replyCode=304
