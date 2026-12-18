@@ -42,6 +42,27 @@
 #define CONFIG_READY_FILE TEST_DIR "/config-ready.json"
 #define HUB_HBUS_PREFERENCES_FILE TEST_DIR "/preferences"
 #define CONFIG_READY_UPTIME_FILE TEST_DIR "/uptime"
+/* Any command that would reboot the hub is recorded, never run. Like the
+   real one it returns at once and acts a second later, so a reply held open
+   by it, or a reboot asked for before the reply ended, shows in the test. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static int test_system(const char *cmd) {
+    if (strstr(cmd, "/sbin/reboot")) {
+        if (fork() == 0) {
+            FILE *f;
+            sleep(1);
+            f = fopen(TEST_DIR "/reboot-marker", "a");
+            if (f) { fprintf(f, "%s\n", cmd); fclose(f); }
+            _exit(0);
+        }
+        return 0;
+    }
+    return (system)(cmd);
+}
+#define system test_system
 #define main codex_webui_main
 #include "../webui_test_unity.c"
 #undef main
@@ -747,6 +768,37 @@ static void domain_case(const char *json, const char *want) {
     check("the engine connection names the hub's own domain", strcmp(out, want) == 0, out);
 }
 
+/* POST /system action=reboot: the answer is small and complete before the
+   reboot is asked for, and the reboot waits a few seconds. Nothing reboots. */
+static void test_system_reboot(void) {
+    const char *marker = TEST_DIR "/reboot-marker";
+    char *resp, *m;
+    unlink(marker);
+    resp = raw_request(
+        "POST /system HTTP/1.1\r\nHost: hub.local:8080\r\n"
+        "Content-Type: application/x-www-form-urlencoded\r\n"
+        "Content-Length: 13\r\n\r\naction=reboot");
+    check("reboot answers 200 with the accepted message",
+        resp && strstr(resp, " 200 ") && strstr(resp, "<div class='msg'>Rebooting now.</div>"), resp);
+    check("the reboot answer is a small message, not the full page", resp && strlen(resp) < 1024, resp);
+    check("the reply has ended before the reboot is asked for", !exists(marker), "");
+    free(resp);
+    sleep(2);
+    m = slurp(marker);
+    check("the reboot is asked for once, delayed, in the background",
+        m && strstr(m, "(sleep ") && strstr(m, "; /sbin/reboot)") && strstr(m, " &\n") &&
+        strchr(m, '\n') == m + strlen(m) - 1, m);
+    free(m);
+    unlink(marker);
+    resp = raw_request(
+        "POST /system HTTP/1.1\r\nHost: hub.local:8080\r\n"
+        "Content-Type: application/x-www-form-urlencoded\r\n"
+        "Content-Length: 13\r\n\r\naction=reboo_");
+    free(resp);
+    sleep(2);
+    check("another action never reboots", !exists(marker), "");
+}
+
 static void test_hbus_domain(void) {
     domain_case("{\"discoveryServerUri\":\"https://svcs.myharmony.com/Discovery/Discovery.svc\",\"mode\":3}", "svcs.myharmony.com");
     domain_case("{\"mode\":3,\"discoveryServerUri\": \"http://192.0.2.10/Discovery/Discovery\"}", "192.0.2.10");
@@ -1128,6 +1180,7 @@ int main(void) {
     test_hub_stability();
     test_writer_starting();
     test_hbus_domain();
+    test_system_reboot();
     test_activity_save_partial_and_guards();
 
     if (failures) {
