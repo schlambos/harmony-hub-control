@@ -20,10 +20,8 @@
  * Anything else the spec records (ordering, timing, stalls) is kept.
  */
 #define _GNU_SOURCE
-#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
-#include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #ifdef __linux__

@@ -18,11 +18,9 @@
 #include "common/hub_io.h"
 #include "common/hub_ltcp_wire.h"
 
-#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <netinet/in.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,8 +28,6 @@
 #include <strings.h>
 #include <sys/file.h>
 #include <sys/socket.h>
-#include <sys/time.h>
-#include <time.h>
 #include <unistd.h>
 
 /* The wire primitives live in payload/source/common/hub_ltcp_wire.c; these

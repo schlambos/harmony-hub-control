@@ -59,10 +59,6 @@ static void send_page(int fd) {
     if (n > 0) send(fd, page, (size_t)n < sizeof(page) ? (size_t)n : sizeof(page) - 1, 0);
 }
 
-#define hexval hub_hex_nibble
-#define url_decode hub_url_decode_inplace
-#define form_value hub_form_value
-
 static void write_quoted(FILE *f, const char *s) {
     fputc('"', f);
     while (*s) {
@@ -261,10 +257,10 @@ static void handle_client(int client) {
         char hidden[16];
         char secname[32];
         int security = WIFI_SEC_WPA2;
-        form_value(body, "ssid", ssid, sizeof(ssid));
-        form_value(body, "password", password, sizeof(password));
-        form_value(body, "hidden", hidden, sizeof(hidden));
-        form_value(body, "security", secname, sizeof(secname));
+        hub_form_value(body, "ssid", ssid, sizeof(ssid));
+        hub_form_value(body, "password", password, sizeof(password));
+        hub_form_value(body, "hidden", hidden, sizeof(hidden));
+        hub_form_value(body, "security", secname, sizeof(secname));
         if (!ssid[0]) {
             send_text(client, "400 Bad Request", "missing ssid\n");
             return;
