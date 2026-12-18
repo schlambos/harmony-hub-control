@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
@@ -9,9 +8,11 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import { createFakeHubEnv } from "./helpers/fake-ssh.mjs";
 
 const require = createRequire(import.meta.url);
-const { HUB_FILES, HUB_PLUGIN_PACKAGES, unzipCommand } = require("../src/hub-update.js");
+const { HUB_FILES, HUB_PLUGIN_PACKAGES } = require("../src/hub-update.js");
+const { writeHubTree, zipFolder } = createFakeHubEnv();
 const {
   WIZARD_CHANNELS,
   READONLY_BRIDGE_ACTIONS,
@@ -1248,27 +1249,12 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
         try {
           const top = path.join(zipBuildDir, "melodious-hub-2.2.0");
           const synth = makeSyntheticVerifiedPayload("2.2.0");
-          let manifest = "";
-          for (const f of synth.files) {
-            fs.mkdirSync(path.dirname(path.join(top, f.rel)), { recursive: true });
-            fs.writeFileSync(path.join(top, f.rel), f.body);
-            if (f.rel.startsWith("payload/bin/")) {
-              manifest += `${f.md5}  ${path.posix.basename(f.rel)}\n`;
-            }
-          }
-          fs.writeFileSync(path.join(top, "payload/bin/MANIFEST.txt"), manifest);
-          for (const rel of HUB_PLUGIN_PACKAGES) {
-            fs.mkdirSync(path.dirname(path.join(top, rel)), { recursive: true });
-            fs.writeFileSync(path.join(top, rel), "plugin package\n");
-          }
+          writeHubTree(top, {
+            ...Object.fromEntries(synth.files.map((f) => [f.rel, f.body])),
+            ...Object.fromEntries([...HUB_PLUGIN_PACKAGES].map((rel) => [rel, "plugin package\n"])),
+          });
           const realZip = path.join(zipBuildDir, "melodious-hub-2.2.0.zip");
-          if (process.platform === "win32") {
-            execFileSync(unzipCommand(realZip, zipBuildDir)[0], ["-a", "-c", "-f", realZip, "-C", zipBuildDir, "melodious-hub-2.2.0"]);
-          } else if (process.platform === "linux") {
-            execFileSync("python3", ["-m", "zipfile", "-c", realZip, top]);
-          } else {
-            execFileSync("/usr/bin/ditto", ["-c", "-k", "--keepParent", top, realZip]);
-          }
+          zipFolder(top, realZip);
           const realZipRes = await installFreshHub({
             source: "local",
             hubZipPath: realZip,

@@ -84,16 +84,14 @@ test("plainErrorDetail leads with the plain text and keeps the technical text af
   assert.match(detail, /Technical details: BLOCKED_CAPACITY/);
 });
 
-// The wizard renderer carries its own copy of the catalog (it is bundled
-// as text, not required). Both copies and both installers must keep the
+// The wizard renderer uses this same table. Both installers must keep the
 // same what and next wording, or a user sees different words per surface.
 test("the wizard, Python installer and PowerShell installer carry the same plain wording", () => {
-  const flow = fs.readFileSync(path.join(repoRoot, "desktop/src/wizard/flow.js"), "utf8");
   const python = fs.readFileSync(path.join(repoRoot, "install_webui.py"), "utf8");
   const powershell = fs.readFileSync(path.join(repoRoot, "install_webui.ps1"), "utf8");
   for (const entry of PLAIN_ERRORS) {
-    assert.ok(flow.includes(entry.what), `flow.js is missing: ${entry.key} what`);
-    assert.ok(flow.includes(entry.next), `flow.js is missing: ${entry.key} next`);
+    // usb_staging_failed comes from the wizard bridge, which the installers never run.
+    if (entry.key === "usb_staging_failed") continue;
     assert.ok(python.includes(entry.what), `install_webui.py is missing: ${entry.key} what`);
     assert.ok(python.includes(entry.next), `install_webui.py is missing: ${entry.key} next`);
     assert.ok(powershell.includes(entry.what), `install_webui.ps1 is missing: ${entry.key} what`);
