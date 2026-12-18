@@ -26,7 +26,9 @@ suspend fun harmonySignin(
 ): CatalogSession {
     val body = buildJsonObject {
         put("access_token", JsonPrimitive(tokens.accessToken))
-        put("id_token", JsonPrimitive(tokens.idToken))
+        if (tokens.idToken.isNotEmpty()) {
+            put("id_token", JsonPrimitive(tokens.idToken))
+        }
     }
     val (status, payload) = http.postJson(HARMONY_SIGNIN_URL, body, bearer = tokens.accessToken)
     if (status != 200) {
@@ -51,6 +53,55 @@ suspend fun harmonySignin(
 }
 
 /**
+ * Mirror Logitech's app after the token exchange (en.desktop-app-main.js:
+ * SocialLogin -> lip.userInfo -> license-agreement -> createAccountUsingLIDS):
+ * read harmony_tou_accepted from identity/userinfo; if it is not true, ask,
+ * post the acceptance to identity/changeclaims, then sign in to Harmony with
+ * the access token only (the id_token is dropped, shown as an empty idToken).
+ * A failed userinfo call falls back to the tokens as exchanged, as before.
+ */
+suspend fun ensureTouAccepted(
+    http: CatalogHttp,
+    tokens: CatalogTokens,
+    clientId: String?,
+    confirmTou: TouAcceptConsent?,
+): CatalogTokens {
+    val info = try {
+        http.get(
+            "$USERINFO_URL?client_id=${effectiveClientId(clientId)}",
+            bearer = tokens.accessToken,
+            authenticated = true,
+        )
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        return tokens
+    }
+    val payload = info.payload as? JsonObject
+    if (info.status != 200 || payload == null || !payload.containsKey("harmony_tou_accepted")) {
+        return tokens
+    }
+    val acceptedClaim = (payload["harmony_tou_accepted"] as? JsonPrimitive)?.booleanOrNull == true
+    if (acceptedClaim) return tokens
+    if (confirmTou == null || !confirmTou(HARMONY_TOU_URL)) {
+        throw CatalogError(TOU_REFUSAL_MESSAGE)
+    }
+    val claim = buildJsonObject {
+        put("harmony_data_consent", JsonPrimitive(false))
+        put("harmony_optin_accepted", JsonPrimitive(false))
+        put("harmony_tou_accepted", JsonPrimitive(true))
+        put("client_id", effectiveClientId(clientId))
+    }
+    val claimResult = http.postJson(CHANGECLAIMS_URL, claim, bearer = tokens.accessToken)
+    if (claimResult.status != 200) {
+        throw CatalogError(
+            "Logitech did not accept the Harmony terms; try again later (HTTP ${claimResult.status})"
+        )
+    }
+    return tokens.copy(idToken = "")
+}
+
+/**
  * The signed-in catalog session, ported from the desktop app's catalog
  * service: saved tokens first, one silent refresh, then one browser
  * sign-in. Every call is serialized; status is local and never networks.
@@ -63,6 +114,8 @@ class CatalogService(
     private val sleep: suspend (Long) -> Unit = { delay(it) },
     /** Asked before anything is written to the Logitech account; without it, nothing is. */
     private val confirmAccountWrite: AccountWriteConsent? = null,
+    /** Asked to accept Logitech's Harmony terms when the account has not; without it, that sign-in stops. */
+    private val confirmTouAccept: TouAcceptConsent? = null,
 ) {
     private val mutex = Mutex()
     private var inMemoryTokens: CatalogTokens? = null
@@ -147,7 +200,8 @@ class CatalogService(
             }
         }
         saveStoredTokens(freshTokens)
-        return harmonySignin(http, freshTokens, afterBrowserSignIn = true)
+        val signinTokens = ensureTouAccepted(http, freshTokens, clientId, confirmTouAccept)
+        return harmonySignin(http, signinTokens, afterBrowserSignIn = true)
     }
 
     private fun loadStoredTokens(): CatalogTokens? {

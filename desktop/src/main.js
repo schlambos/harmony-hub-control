@@ -1005,6 +1005,26 @@ app.whenReady().then(() => {
       });
       return response === 0;
     },
+    confirmTouAccept: async ({ touUrl }) => {
+      // Mirror Logitech's app: offer the terms to read, Continue accepts.
+      for (;;) {
+        const { response } = await showMessage({
+          type: "question",
+          buttons: ["Continue", "Read the terms", "Cancel"],
+          defaultId: 0,
+          cancelId: 2,
+          message: "Accept Logitech's Harmony Terms of Use and Privacy Policy?",
+          detail:
+            "Logitech's Harmony terms need accepting before device codes can be downloaded. " +
+            `You can read the terms at ${touUrl} and the Privacy Policy at ` +
+            "https://www.logitech.com/en-us/legal/product-privacy-policy.html. " +
+            "Continue accepts the Terms of Use and Privacy Policy.",
+        });
+        if (response === 0) return true;
+        if (response === 2) return false;
+        shell.openExternal(touUrl);
+      }
+    },
   });
 
   // A relaunch after an update leaves the previous version next to the app.
