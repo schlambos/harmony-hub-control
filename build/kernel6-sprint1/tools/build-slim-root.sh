@@ -19,6 +19,9 @@
 # becomes a symlink to the daemon: rcS starts it with no script in between, and
 # stock usbhid never runs. /opt/luaworks/works/usbmgr.lua is replaced by the
 # stub in slim-root-files/ (the stock one kills usbhid on first require).
+# The stock 2.6.31 module lists (/etc/modules, /etc/modules.wlan) are replaced
+# by no-op files from slim-root-files/ as well: rcS and rcS.local would insmod
+# every name in them from /lib/modules/$(uname -r), which 6.18 does not have.
 #
 # Finally it proves statically that every binary, script, firmware blob and
 # shared library needed by the 6.18 userland (hal, Lua engine, BlueZ,
@@ -85,6 +88,11 @@ if [ -f "$ROOT/usr/bin/usbhid" ]; then
 fi
 # 4. The usbmgr stub (same API; no shell command, no hostname check).
 install -m 0644 "$K6DIR/slim-root-files/opt/luaworks/works/usbmgr.lua" "$ROOT/opt/luaworks/works/usbmgr.lua"
+# 5. The stock 2.6.31 module lists, replaced by the no-op files in slim-root-files/:
+#    rcS and rcS.local insmod from /lib/modules/$(uname -r), which 6.18 does not
+#    have (the verified mtd5 sets are loaded by /init before the overlay).
+install -m 0644 "$K6DIR/slim-root-files/etc/modules" "$ROOT/etc/modules"
+install -m 0644 "$K6DIR/slim-root-files/etc/modules.wlan" "$ROOT/etc/modules.wlan"
 
 REMOVED_COUNT=$(wc -l < "$REMOVED_LOG" | tr -d ' ')
 REMOVED_BYTES=$(awk '{s+=$1} END{print s+0}' "$REMOVED_LOG")
@@ -230,6 +238,15 @@ for bad in ('execute', 'os.execute', 'killall', 'getHostName', 'rmmod', 'insmod'
     if bad in mgr.replace('-- ', ''):
         sys.exit(f"FAIL: usbmgr.lua still mentions {bad!r}: the stock module, not the stub")
 print("  [ok] usbmgr.lua is the stub")
+
+# The stock 2.6.31 module lists must load nothing: rcS's load_modules insmods
+# every name in them from /lib/modules/$(uname -r), which 6.18 does not have.
+for rel in ('/etc/modules', '/etc/modules.wlan'):
+    listed = [line.split()[0] for line in open(os.path.join(root, rel.lstrip('/')), errors='replace')
+              if line.strip() and not line.lstrip().startswith('#')]
+    if listed:
+        sys.exit(f"FAIL: {rel} still lists modules to load: {listed[:5]}")
+print("  [ok] /etc/modules and /etc/modules.wlan list no modules")
 
 # Verify Lua engine (luaworks / opt/logitech) and CSR Bluetooth PSKEY firmware exist
 lua_hits = []
