@@ -13,8 +13,8 @@ end-of-file. The limit is 256 KiB total and 16 KiB for the manifest. The
 executable must be static MIPS32 big-endian Linux o32, soft-float. There are
 no hooks, paths, links, extra entries, signatures, keys or digest pins.
 The web app displays the name, unverified publisher, version, device types
-and package size before confirmation. The hub's configured sign-in and
-browser Origin checks apply.
+and package size before confirmation, and says when a package uses the hub's
+Bluetooth radio. The hub's configured sign-in and browser Origin checks apply.
 
 The manifest is a UTF-8 JSON object:
 
@@ -23,7 +23,7 @@ The manifest is a UTF-8 JSON object:
 | `id`, `name`, `publisher`, `version` | Immutable namespaced ID, display name, self-reported publisher, release version. |
 | `target` | `mips-linux-musleabi` (ABI, not a requirement to use a specific C runtime). |
 | `protocol` | `{ "major": 1, "minMinor": 0, "maxMinor": 2 }` for this revision. Minor 1 is additive: brokered syscalls, `hello` entropy, lease-carrying sends and the extra capabilities below. Minor 2 adds row-backed commands and the larger form/settings limits below; a manifest using them must declare `minMinor: 2`. A 1.0/1.1 worker and manifest are still accepted. An older hub refuses a 1.2-only manifest as `bad_manifest` rather than dropping its commands. |
-| `capabilities` | Array drawn from `lan`, `discovery`, `pairing`, `wol`, `mdns`, `vault`, `state`, `compat`. `lan` documents intent; stock Linux doesn't restrict connections to declared targets. `vault` and `wol` declare use of the hub's brokered credentials and Wake-on-LAN; `compat` marks a first-party plugin that keeps a legacy loopback port. |
+| `capabilities` | Array drawn from `lan`, `discovery`, `pairing`, `wol`, `mdns`, `vault`, `state`, `compat`, `radio`. `lan` documents intent; stock Linux doesn't restrict connections to declared targets. `vault` and `wol` declare use of the hub's brokered credentials and Wake-on-LAN; `compat` marks a first-party plugin that keeps a legacy loopback port. `radio` declares use of the hub's Bluetooth radio and grants only ambient `CAP_NET_RAW` plus the single SDP socket path described below. |
 | `types` | Nonempty array of device type descriptors. |
 
 IDs are 1–48 ASCII bytes: lowercase letters, digits, `_` and `-`, starting
@@ -51,9 +51,12 @@ offers, such as `refresh_choices` or `try_input`; `params` uses the field
 schema below without secrets. `discovery` is `{"mode":"lan"|"mdns"|"ssdp"}`
 and tells the app which search to run. `pairing` is
 `{"mode":"none"|"prompt"|"pin"|"confirm","fields"?}` and tells the app which
-pairing steps to expect. `rowCommands` projects commands from a rows setting,
-as described below. Omit all four for a manually configured device with only
-fixed commands.
+pairing steps to expect. Optional generic `instruction` (up to 256 bytes) and
+`actionLabel` (up to 48 bytes) strings supply pairing copy and the find button
+label for radios and other devices whose search is not network discovery; the
+apps render them as text, never HTML. `rowCommands` projects commands from a rows
+setting, as described below. Omit all four for a manually configured device with
+only fixed commands.
 
 ### Forms
 
@@ -276,6 +279,15 @@ launch attempt a minute. This provides fault and file isolation. Workers can
 still open LAN sockets under the kernel's existing policy. Use a trusted admin
 connection; the hub's HTTP UI does not encrypt settings in transit.
 
+A manifest that declares `radio` is the only exception: the supervisor keeps
+ambient `CAP_NET_RAW` across `setuid` and the following `exec`, with no other
+effective, permitted, inheritable or ambient capability. Its UID, chroot,
+8 MiB address-space limit, 24 descriptors, one-process limit and zero file-size
+limit are unchanged. Before `chroot`, a private mount namespace bind-mounts
+only bluetoothd's `/var/run/sdp` socket, read-only, over a placeholder at the
+same path in that worker's slot. No other host path is exposed, and workers
+without `radio` get no capability or mount.
+
 Under `/data/codex/plugins/`, use versioned slots and a same-filesystem atomic
 activation after the candidate passes negotiation and `health`. Retain one
 known-good previous version and keep the last published generation on
@@ -318,10 +330,13 @@ ships inside a release and replaces nothing.
 `com.melodious.samsung` (Samsung Tizen TVs, `docs/SAMSUNG_TV.md`) and
 `com.melodious.roku` also ship inside a release but replace nothing (the Roku
 plugin is how Melodious adds a new Roku, which the stock engine could only
-ever route to one already in a hub's setup). The installers and the app's hub update
-install them, with these rules. `com.melodious.http` (generic private-LAN HTTP
-devices with discrete power and 30 row-backed custom commands, see
-`docs/HTTP_DEVICES.md`) also ships inside a release and replaces nothing.
+ever route to one already in a hub's setup). `com.melodious.wii` (Nintendo Wii
+power over Bluetooth, `docs/WII_POWER.md`) also ships inside a release and
+replaces nothing; it is the only bundled plugin that declares `radio`.
+`com.melodious.http` (generic private-LAN HTTP devices with discrete power and
+30 row-backed custom commands, see `docs/HTTP_DEVICES.md`) also ships inside a
+release and replaces nothing. The installers and the app's hub update install
+them, with these rules.
 
 - **Delivery.** The package is never kept on flash. The installer or the update
   sends it to the hub's RAM staging folder and runs
@@ -373,12 +388,13 @@ credentials if configured.
 | `POST /rollback`, `POST /remove` | `{"id":"example.dimmer"}`. |
 | `GET /devices?pluginId=example.dimmer` | Registered devices, current settings revisions and redacted values. |
 | `POST /devices` | `pluginId`, `deviceId`, `typeId`, `name`, `values` and, when editing, the current `revision`. Retry a create with the same opaque device ID; never generate one per attempt. |
+| `POST /pair` | `{"id":"example.dimmer","action":"start"|"status"|"submit"|"cancel","params":{...}}`; relays the worker's generic pairing session reply. |
 
 From SSH, `plugin-service --inspect FILE`, `--install FILE`, `--ensure FILE`, `--list`,
 `--rollback ID` and `--remove ID` use the same package store. The app's initial
-control path supports manual device setup and engine `fire`. Discovery,
-pairing, live schema actions and app gesture leases in the contract are
-extension points without a management implementation in this cut.
+control path supports manual device setup, generic pairing sessions and engine
+`fire`. Discovery, live schema actions and app gesture leases in the contract
+remain extension points without a management implementation in this cut.
 
 ### Offline verification
 

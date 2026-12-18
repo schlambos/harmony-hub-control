@@ -46,6 +46,7 @@ struct package {
     size_t size, manifest_len;
     char id[PLUGIN_ID_SIZE];
     unsigned char *bytes;
+    int radio;
 };
 
 static int plain_string(const struct semantic_json_doc *doc, int node, size_t cap)
@@ -173,6 +174,12 @@ static int optional_meta_valid(const struct semantic_json_doc *doc, int type,
             !plugin_json_eq(doc, mode, SEMANTIC_JSON_STRING, "pin") &&
             !plugin_json_eq(doc, mode, SEMANTIC_JSON_STRING, "confirm")) return 0;
         if (fields >= 0 && !field_schema(doc, fields, 1, max_minor, features)) return 0;
+        /* Generic pairing copy for radios and other devices whose search is
+         * not a network discovery. Both values are rendered as text only. */
+        if (!plain_string(doc, plugin_field(doc, pairing, "instruction"), 256) &&
+            plugin_field(doc, pairing, "instruction") >= 0) return 0;
+        if (!plain_string(doc, plugin_field(doc, pairing, "actionLabel"), 48) &&
+            plugin_field(doc, pairing, "actionLabel") >= 0) return 0;
     }
     return 1;
 }
@@ -278,6 +285,7 @@ static int type_valid(const struct semantic_json_doc *doc, int type,
 static int manifest_valid(struct package *p)
 {
     struct semantic_json_doc doc;
+    p->radio = 0;
     if (!plugin_json(&doc, (const char *)p->bytes + 8, p->manifest_len)) return 0;
     int protocol = plugin_field(&doc, 0, "protocol");
     int caps = plugin_field(&doc, 0, "capabilities");
@@ -296,7 +304,9 @@ static int manifest_valid(struct package *p)
         list_ids(&doc, types, 4) && doc.nodes[types].first_child >= 0;
     unsigned cap_count = 0;
     for (int c = first(&doc, caps, SEMANTIC_JSON_ARRAY); ok && c >= 0; c = doc.nodes[c].next_sibling) {
-        ok = ++cap_count <= 8 && (plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "lan") ||
+        int radio = plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "radio");
+        ok = ++cap_count <= 9 && (radio ||
+             plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "lan") ||
              plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "discovery") ||
              plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "pairing") ||
              plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "wol") ||
@@ -304,6 +314,7 @@ static int manifest_valid(struct package *p)
              plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "vault") ||
              plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "state") ||
              plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "compat"));
+        if (ok && radio) p->radio = 1;
     }
     for (int t = first(&doc, types, SEMANTIC_JSON_ARRAY); ok && t >= 0; t = doc.nodes[t].next_sibling)
         ok = type_valid(&doc, t, max_minor, &features);
@@ -431,16 +442,36 @@ static int generation_path(char *out, size_t cap, const struct paths *p, unsigne
     return snprintf(out, cap, "%s/%u", p->owner, version) < (int)cap;
 }
 
+static int stage_radio_socket(const char *jail)
+{
+    char path[PATH_CAP], run[PATH_CAP], var[PATH_CAP];
+    if (snprintf(var, sizeof(var), "%s/var", jail) >= (int)sizeof(var) ||
+        snprintf(run, sizeof(run), "%s/run", var) >= (int)sizeof(run) ||
+        snprintf(path, sizeof(path), "%s/sdp", run) >= (int)sizeof(path) ||
+        !make_directory(var) || !make_directory(run) ||
+        !write_once(path, "", 0, 0444)) return 0;
+    /* The supervisor bind-mounts only bluetoothd's socket over this placeholder
+     * in the worker's private mount namespace. */
+    return chmod(run, 0555) == 0 && chmod(var, 0555) == 0 &&
+        sync_dir(run) && sync_dir(var);
+}
+
 static int remove_slot(const char *jail)
 {
     struct stat st;
     if (lstat(jail, &st) < 0 && errno == ENOENT) return 1;
     if (!plugin_runtime_dir(jail)) return 0;
-    char path[PATH_CAP];
+    char path[PATH_CAP], run[PATH_CAP], var[PATH_CAP];
     if (snprintf(path, sizeof(path), "%s/worker", jail) >= (int)sizeof(path) ||
         (unlink(path) < 0 && errno != ENOENT)) return 0;
     if (snprintf(path, sizeof(path), "%s/manifest.json", jail) >= (int)sizeof(path) ||
         (unlink(path) < 0 && errno != ENOENT)) return 0;
+    if (snprintf(var, sizeof(var), "%s/var", jail) >= (int)sizeof(var) ||
+        snprintf(run, sizeof(run), "%s/run", var) >= (int)sizeof(run) ||
+        snprintf(path, sizeof(path), "%s/sdp", run) >= (int)sizeof(path)) return 0;
+    if ((unlink(path) < 0 && errno != ENOENT) ||
+        (rmdir(run) < 0 && errno != ENOENT) ||
+        (rmdir(var) < 0 && errno != ENOENT)) return 0;
     return rmdir(jail) == 0;
 }
 
@@ -482,12 +513,13 @@ static int stage(const char *jail, const struct package *p)
 {
     char path[PATH_CAP];
     size_t offset = p->manifest_len + 8;
-    return make_directory(jail) &&
+    int ok = make_directory(jail) &&
         snprintf(path, sizeof(path), "%s/worker", jail) < (int)sizeof(path) &&
         write_once(path, p->bytes + offset, p->size - offset, 0555) &&
         snprintf(path, sizeof(path), "%s/manifest.json", jail) < (int)sizeof(path) &&
-        write_once(path, p->bytes + 8, p->manifest_len, 0400) &&
-        chmod(jail, 0555) == 0 && sync_dir(jail);
+        write_once(path, p->bytes + 8, p->manifest_len, 0400);
+    if (ok && p->radio) ok = stage_radio_socket(jail);
+    return ok && chmod(jail, 0555) == 0 && sync_dir(jail);
 }
 
 static void remove_tree_recursive(const char *path)

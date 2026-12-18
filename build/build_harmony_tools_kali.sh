@@ -273,6 +273,9 @@ OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
   sh "$SCRIPT_DIR/../tools/plugins/build_xbox_plugin.sh" "$BUILD/bearssl-$BEARSSL_VERSION" "$OUT/com.melodious.xbox.mpk"
 check_pin xbox-worker "$OUT/com.melodious.xbox.mpk"
 OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
+  sh "$SCRIPT_DIR/../tools/plugins/build_wii_plugin.sh" "$BUILD/bearssl-$BEARSSL_VERSION" "$OUT/com.melodious.wii.mpk"
+check_pin wii-worker "$OUT/com.melodious.wii.mpk"
+OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
   sh "$SCRIPT_DIR/../tools/plugins/build_http_plugin.sh" "$BUILD/bearssl-$BEARSSL_VERSION" "$OUT/com.melodious.http.mpk"
 check_pin http-worker "$OUT/com.melodious.http.mpk"
 

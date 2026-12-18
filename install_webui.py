@@ -354,6 +354,7 @@ BUNDLED_PLUGIN_STAMPS = ["/data/codex/plugins/bundled/com.melodious.webos.stamp"
                          "/data/codex/plugins/bundled/com.melodious.firetv.stamp",
                          "/data/codex/plugins/bundled/com.melodious.denon.stamp",
                          "/data/codex/plugins/bundled/com.melodious.xbox.stamp",
+                         "/data/codex/plugins/bundled/com.melodious.wii.stamp",
                          "/data/codex/plugins/bundled/com.melodious.http.stamp"]
 BUNDLED_PLUGIN_PACKAGES = [PAYLOAD / "plugins" / "com.melodious.webos.mpk",
                            PAYLOAD / "plugins" / "com.melodious.androidtv.mpk",
@@ -362,6 +363,7 @@ BUNDLED_PLUGIN_PACKAGES = [PAYLOAD / "plugins" / "com.melodious.webos.mpk",
                            PAYLOAD / "plugins" / "com.melodious.firetv.mpk",
                            PAYLOAD / "plugins" / "com.melodious.denon.mpk",
                            PAYLOAD / "plugins" / "com.melodious.xbox.mpk",
+                           PAYLOAD / "plugins" / "com.melodious.wii.mpk",
                            PAYLOAD / "plugins" / "com.melodious.http.mpk"]
 # Read-only scan; its VALUE is the parsed stdout, not its exit code. On a freshly
 # erased hub /data/codex/bin is empty, so the `for` glob stays literal and its
@@ -2818,6 +2820,10 @@ class Installer:
                 Candidate(
                     "/data/codex/plugins/bundled/com.melodious.xbox.stamp", "644", "runtime",
                     local=PAYLOAD / "plugins" / "com.melodious.xbox.stamp"
+                ),
+                Candidate(
+                    "/data/codex/plugins/bundled/com.melodious.wii.stamp", "644", "runtime",
+                    local=PAYLOAD / "plugins" / "com.melodious.wii.stamp"
                 ),
                 Candidate(
                     "/data/codex/plugins/bundled/com.melodious.http.stamp", "644", "runtime",

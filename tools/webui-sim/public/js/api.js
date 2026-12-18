@@ -63,7 +63,10 @@ async function request(path, { method = "GET", body, form, rawBody, binaryBody }
   }
 
   if (!response.ok || (json && json.ok === false)) {
-    throw fail(response.status === 507 ? LOW_MEMORY_MESSAGE : (json && (json.error || json.message)) || `HTTP ${response.status}`, json);
+    const reason = json?.error;
+    const message = typeof reason === "string" ? reason :
+      (reason && typeof reason === "object" ? (reason.message || reason.code) : null) || json?.message;
+    throw fail(response.status === 507 ? LOW_MEMORY_MESSAGE : message || `HTTP ${response.status}`, json);
   }
   return json ?? { ok: true };
 }
@@ -230,6 +233,30 @@ export function getPluginDevices(pluginId) {
 
 export function savePluginDevice(body) {
   return request("/api/plugins/v1/devices", { method: "POST", body });
+}
+
+export function startPluginPairing(pluginId, params) {
+  return request("/api/plugins/v1/pair", {
+    method: "POST", body: { id: pluginId, action: "start", params },
+  });
+}
+
+export function getPluginPairing(pluginId, sessionId) {
+  return request("/api/plugins/v1/pair", {
+    method: "POST", body: { id: pluginId, action: "status", params: { sessionId } },
+  });
+}
+
+export function submitPluginPairing(pluginId, sessionId, params = {}) {
+  return request("/api/plugins/v1/pair", {
+    method: "POST", body: { id: pluginId, action: "submit", params: { ...params, sessionId } },
+  });
+}
+
+export function cancelPluginPairing(pluginId, sessionId) {
+  return request("/api/plugins/v1/pair", {
+    method: "POST", body: { id: pluginId, action: "cancel", params: { sessionId } },
+  });
 }
 
 // POST /api/import: the backup is the raw request body (no URL-encoding, so
