@@ -391,13 +391,42 @@ const stale = await req(
 );
 check("save with stale baseRevision -> 409 with current revision", stale.status === 409 && typeof stale.json?.revision === "string", `got ${stale.status}`);
 
+const largeConfig = structuredClone(configAfter.json);
+largeConfig.activityList.Activities[0].Name = "QA Large Save";
+largeConfig.activityList.Activities[0].Notes = "x".repeat(1100 * 1024);
+const largeBody = JSON.stringify({
+  baseRevision: configAfter.json.revision,
+  activityList: largeConfig.activityList,
+  mapList: largeConfig.mapList,
+  functionList: largeConfig.functionList,
+});
+check("the changed save is between 1 and 2 MiB", Buffer.byteLength(largeBody) > 1024 * 1024 && Buffer.byteLength(largeBody) < 2 * 1024 * 1024);
+const largeSave = await req(API, "/api/activity-save", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: largeBody,
+});
+check("changed save between 1 and 2 MiB -> 200 saved", largeSave.status === 200 && largeSave.json?.saved === true && largeSave.json?.activityChanged === true, largeSave.text.slice(0, 200));
+const configLarge = await req(API, "/api/activity-config");
+check(
+  "the over-1 MiB change persisted through the writer and read-back",
+  configLarge.json?.activityList?.Activities?.[0]?.Name === "QA Large Save" &&
+    configLarge.json?.activityList?.Activities?.[0]?.Notes?.length === 1100 * 1024
+);
+
 console.log("\n== box resource limits ==");
 const big = await req(API, "/api/activity-save", {
   method: "POST",
   headers: { "Content-Type": "application/json" },
+  body: `{"pad":"${"x".repeat(2100 * 1024)}"}`,
+});
+check("activity-save body over 2 MiB -> 413", big.status === 413, `got ${big.status}`);
+const ordinaryBig = await req(API, "/api/ha-devices", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
   body: `{"pad":"${"x".repeat(1100 * 1024)}"}`,
 });
-check("body over the box's 1 MiB MAX_REQUEST_BODY -> 413", big.status === 413, `got ${big.status}`);
+check("ordinary routes keep the 1 MiB MAX_REQUEST_BODY -> 413", ordinaryBig.status === 413, `got ${ordinaryBig.status}`);
 
 console.log("\n== control plane (out-of-band) ==");
 const events = await req(CTRL, "/events");

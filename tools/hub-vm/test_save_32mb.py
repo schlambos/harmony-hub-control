@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Stage 1 VM regression test: big activity-config saves at 32 MB.
 
-Tests saving configs >= 806,301 bytes (Discussion #569) and near the 1 MiB
-MAX_REQUEST_BODY limit (1,048,576 bytes) on the Path A 2.6.31 virtual hub
-under both the 32-real (mem=33M) and 32-tight (mem=23M) profiles.
+Tests saving configs >= 806,301 bytes (Discussion #569) and above the old
+1 MiB limit but below the 2 MiB activity-save cap on the Path A 2.6.31
+virtual hub under both the 32-real (mem=33M) and 32-tight (mem=23M) profiles.
 
 Asserts for every save (initial 806 KB+, map-save.js edit, advanced-editor
-edit, and ~1 MiB edge save):
+edit, and ~1.3 MB save):
   - definite JSON HTTP answer (no dropped connection / empty response);
   - on 32-real: 200 OK saved and persisted on read-back;
   - on 32-tight: 200 OK saved OR clean 507/503 refusal leaving hub unchanged;
@@ -38,8 +38,9 @@ KERNEL_2631 = os.path.join(HERE, "out", "vmlinux-hubvm-2631")
 REAL_MEMTOTAL_KB = 30036
 MAX_WATCHDOG_AGE_S = 12
 TARGET_806K = 820000
-TARGET_1M = 1020000
+TARGET_OVER_1M = 1300000
 MAX_REQUEST_BODY = 1048576
+MAX_ACTIVITY_SAVE_BODY = 2097152
 
 PROFILE_MEM = {
     "32-real": "33M",
@@ -715,16 +716,16 @@ def main():
         else:
             cfg3 = None
 
-        # 4. ~1 MiB save (edge of MAX_REQUEST_BODY = 1,048,576)
+        # 4. ~1.3 MB save (above the old 1 MiB cap, below the 2 MiB activity cap)
         seed_cfg = cfg3 or cfg2 or cfg1 or cfg
-        raw_1m, acts_1m, maps_1m, fns_1m = build_grown_payload(
-            seed_cfg, TARGET_1M, MAX_REQUEST_BODY - 4096,
+        raw_over_1m, acts_over_1m, maps_over_1m, fns_over_1m = build_grown_payload(
+            seed_cfg, TARGET_OVER_1M, MAX_ACTIVITY_SAVE_BODY - 4096,
         )
-        print(f"Built ~1 MiB edge config: {len(raw_1m)} bytes ({acts_1m} acts, {maps_1m} maps, {fns_1m} fns)")
+        print(f"Built ~1.3 MB config: {len(raw_over_1m)} bytes ({acts_over_1m} acts, {maps_over_1m} maps, {fns_over_1m} fns)")
         run_step(
-            "save-1m-edge",
-            raw_1m,
-            lambda c, _l, n=acts_1m: len(c["activityList"]["Activities"]) == n,
+            "save-over-1m",
+            raw_over_1m,
+            lambda c, _l, n=acts_over_1m: len(c["activityList"]["Activities"]) == n,
             allow_refusal=not strict_save,
         )
 

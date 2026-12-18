@@ -287,6 +287,7 @@
 #define CODEX_HBUS_BIN CODEX_BIN_DIR "/codex_hbus"
 #endif
 #define MAX_REQUEST_BODY (1024 * 1024)
+#define MAX_ACTIVITY_SAVE_BODY (2 * 1024 * 1024)
 /* The request line and headers must fit in this: the body is read straight
    into its own buffer after them, so no request holds a second full-size
    staging copy of its body. */

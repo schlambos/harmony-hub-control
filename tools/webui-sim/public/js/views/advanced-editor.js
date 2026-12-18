@@ -387,7 +387,7 @@ export function createAdvancedEditorView(section) {
     let line;
     let actions = "";
     if (s.kind === "saving") line = `${spinner()}Saving… this can take 20 seconds. ${s.elapsed ?? 0} s`;
-    else if (s.kind === "saved") line = `${s.message && s.unknown ? esc(s.message) : `Saved at ${esc(s.at)}.`}`;
+    else if (s.kind === "saved") line = `${s.message && (s.unknown || s.unchanged) ? esc(s.message) : `Saved at ${esc(s.at)}.`}`;
     else if (s.kind === "blocked") {
       line = `Can't save yet: ${esc(s.reason)}`;
       if (s.plans?.length) actions = `<button type="button" class="btn btn-filled btn-sm" data-act="fixsave">Fix and save…</button>`;
@@ -433,7 +433,7 @@ export function createAdvancedEditorView(section) {
       json.load({ force: true });
       renderRoster();
       renderWork();
-      snackbar(result.unknown ? result.message : "Saved.");
+      snackbar(result.unknown || result.unchanged ? result.message : "Saved.");
     } else if (result.kind === "busy") {
       clearTimeout(busyTimer);
       let left = result.retryAfter;

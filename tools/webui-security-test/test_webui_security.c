@@ -752,6 +752,92 @@ static void test_hbus_domain(void) {
     unlink(HUB_HBUS_PREFERENCES_FILE);
 }
 
+struct request_read_result {
+    int rc;
+    size_t body_len;
+    int truncated;
+    int low_memory;
+};
+
+static struct request_read_result read_request_body(const char *path, size_t body_len) {
+    struct request_read_result out = { -1, 0, 0, 0 };
+    int sv[2], result_pipe[2], header_len;
+    char *raw = (char *)malloc(body_len + 256);
+    pid_t pid;
+    if (!raw) return out;
+    header_len = snprintf(raw, 256,
+        "POST %s HTTP/1.1\r\nHost: hub.local:8080\r\n"
+        "Content-Type: application/json\r\nContent-Length: %lu\r\n\r\n",
+        path, (unsigned long)body_len);
+    memset(raw + header_len, 'x', body_len);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        free(raw);
+        return out;
+    }
+    if (pipe(result_pipe) != 0) {
+        close(sv[0]); close(sv[1]); free(raw);
+        return out;
+    }
+    pid = fork();
+    if (pid == 0) {
+        struct request req;
+        struct request_read_result child;
+        close(sv[1]);
+        close(result_pipe[0]);
+        child.rc = read_request(sv[0], &req);
+        child.body_len = req.body_len;
+        child.truncated = req.body_truncated;
+        child.low_memory = req.low_memory;
+        (void)write(result_pipe[1], &child, sizeof(child));
+        free_request(&req);
+        close(sv[0]);
+        close(result_pipe[1]);
+        _exit(0);
+    }
+    if (pid < 0) {
+        close(sv[0]); close(sv[1]);
+        close(result_pipe[0]); close(result_pipe[1]); free(raw);
+        return out;
+    }
+    close(sv[0]);
+    close(result_pipe[1]);
+    send_all(sv[1], raw, (size_t)header_len + body_len);
+    shutdown(sv[1], SHUT_WR);
+    close(sv[1]);
+    free(raw);
+    {
+        size_t got = 0;
+        while (got < sizeof(out)) {
+            ssize_t n = read(result_pipe[0], (char *)&out + got, sizeof(out) - got);
+            if (n <= 0) break;
+            got += (size_t)n;
+        }
+    }
+    close(result_pipe[0]);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    return out;
+}
+
+static void check_read_result(const char *name, struct request_read_result r,
+        size_t body_len, int truncated) {
+    char detail[160];
+    snprintf(detail, sizeof(detail), "rc=%d len=%zu truncated=%d low_memory=%d",
+        r.rc, r.body_len, r.truncated, r.low_memory);
+    check(name, r.rc == 0 && r.body_len == body_len &&
+        r.truncated == truncated && !r.low_memory, detail);
+}
+
+static void test_activity_save_body_cap(void) {
+    const size_t activity_cap = 2 * 1024 * 1024;
+    const size_t over_old_cap = MAX_REQUEST_BODY + 131072;
+    check_read_result("activity-save accepts a body over 1 MiB",
+        read_request_body("/api/activity-save", over_old_cap), over_old_cap, 0);
+    check_read_result("ordinary routes keep the 1 MiB cap",
+        read_request_body("/api/ha-devices", over_old_cap), MAX_REQUEST_BODY, 1);
+    check_read_result("activity-save stops at 2 MiB",
+        read_request_body("/api/activity-save", activity_cap + 131072), activity_cap, 1);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     mkdir(TEST_DIR, 0755);
@@ -762,6 +848,7 @@ int main(void) {
     test_b12();
     test_b4();
     test_b6_content_length();
+    test_activity_save_body_cap();
     test_b6_child_cap();
     test_b5();
     test_b3();

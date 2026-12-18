@@ -5,7 +5,7 @@
    freshly read config. Pure apart from the injected `hub` and `api`.
 
    Save always returns a typed result, never nothing:
-     saved     { kind, revision, unknown?, message }
+     saved     { kind, revision, unknown?, unchanged?, message }
      blocked   { kind, reason, issues, plans }       nothing was sent
      conflict  { kind, changes }                     this activity changed on the hub
      busy      { kind, retryAfter, message }         the hub said try again; edits kept
@@ -17,7 +17,7 @@ import { cloneJsonResource as clone, commandAction, createAllocator, deleteActiv
 import { favoritesRole } from "./favorites-model.js";
 import { ACTION_FIELDS, activityName, applyFixes, carrySequence, checkGraph, deviceLabel, isActivityFunctionMap, planFixes, remotePrefix, text, typeOf, uniqueName } from "./advanced-editor-rules.js";
 
-export const BODY_LIMIT = 900 * 1024;
+export const BODY_LIMIT = 2 * 1024 * 1024;
 const NEW_ID = "new";
 
 /** Key-sorted JSON, so two copies of the same data compare equal whatever
@@ -353,6 +353,9 @@ export function createModel({ hub, api }) {
       } : null;
     };
     if (blocked()) return blocked();
+    if (!m.dirty() && !syncRemote && !fixes.length) {
+      return { kind: "saved", revision: fresh.revision, unchanged: true, message: "No changes to save." };
+    }
     const payloadOf = (graph, revision) => ({
       baseRevision: revision,
       activityList: graph.activityList,
@@ -363,7 +366,7 @@ export function createModel({ hub, api }) {
     let payload = payloadOf(built.graph, fresh.revision);
     const bytes = new TextEncoder().encode(JSON.stringify(payload)).length;
     if (bytes > BODY_LIMIT) {
-      return { kind: "blocked", reason: `This save is ${Math.round(bytes / 1024)} KB, over the ${BODY_LIMIT / 1024} KB the hub accepts. Remove unused maps first.`, issues: [], plans: [] };
+      return { kind: "blocked", reason: `This save is ${Math.round(bytes / 1024)} KB, over the ${BODY_LIMIT / 1024} KB (${BODY_LIMIT / 1024 / 1024} MiB) the hub accepts. The save was not sent; the hub answers larger saves with HTTP 413.`, issues: [], plans: [] };
     }
     let retried = false;
     for (;;) {

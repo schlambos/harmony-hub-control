@@ -89,15 +89,18 @@ function stubHub({ answer = null, seed = config() } = {}) {
 const err = (status, message, extra = {}) => Object.assign(new Error(message), { status, ...extra });
 
 describe("open changes nothing (review B3)", () => {
-  it("the draft is the hub's data, clean, and a save with no edit sends the hub's lists unchanged", async () => {
-    const h = stubHub();
+  it("the draft is clean and an unchanged save over 1,316 KB sends no POST", async () => {
+    const seed = config();
+    seed.activityList.Activities[1].Notes = "x".repeat(1316 * 1024);
+    const h = stubHub({ seed });
     assert.equal(h.model.open(301), true);
     assert.equal(h.model.dirty(), false);
     assert.equal(canonical(h.model.draft), canonical(slicesOf(h.server, 301)));
     const r = await h.model.save();
     assert.equal(r.kind, "saved");
-    const sent = h.saves[0];
-    for (const key of ["activityList", "mapList", "functionList"]) assert.equal(canonical(sent[key]), canonical(config()[key]), key);
+    assert.equal(r.unchanged, true);
+    assert.equal(r.message, "No changes to save.");
+    assert.equal(h.saves.length, 0);
   });
 
   it("other activities pass through byte for byte when this one is edited", async () => {
@@ -117,9 +120,9 @@ describe("#560: every Save ends with a typed result, never silently", () => {
     ["blocked (rules)", {}, (m) => m.apply((d) => { d.activity.Name = ""; })],
     ["blocked (JSON)", {}, (m) => { m.jsonError = "Line 1, column 2: bad"; }],
     ["conflict", {}, (m, h) => h.other((c) => { c.activityList.Activities[0].Name = "Theirs"; })],
-    ["busy", { answer: () => { throw err(503, "hub busy, try again", { retryAfter: 5 }); } }, () => {}],
+    ["busy", { answer: () => { throw err(503, "hub busy, try again", { retryAfter: 5 }); } }, (m) => m.apply((d) => { d.activity.Name = "TV"; })],
     ["unknown", { answer: () => { throw err(504, "the hub is still applying this save"); } }, (m) => m.apply((d) => { d.activity.Name = "TV"; })],
-    ["error", { answer: () => { throw err(400, "body must contain activityList"); } }, () => {}],
+    ["error", { answer: () => { throw err(400, "body must contain activityList"); } }, (m) => m.apply((d) => { d.activity.Name = "TV"; })],
   ];
   for (const [name, opts, setup] of cases) {
     it(name, async () => {
@@ -349,13 +352,23 @@ describe("busy and slow (review M3)", () => {
     assert.deepEqual([r.kind, r.outcome], ["unknown", "changed"]);
   });
 
-  it("a body over 900 KB is refused before it is sent", async () => {
+  it("a changed save between 1 and 2 MiB is sent", async () => {
     const h = stubHub();
     h.model.open(301);
-    h.model.apply((d) => { d.activity.Notes = "x".repeat(950 * 1024); });
+    h.model.apply((d) => { d.activity.Notes = "x".repeat(1100 * 1024); });
+    const r = await h.model.save();
+    assert.equal(r.kind, "saved", r.reason);
+    assert.equal(h.saves.length, 1);
+  });
+
+  it("a body over 2 MiB is refused before it is sent with the real limit", async () => {
+    const h = stubHub();
+    h.model.open(301);
+    h.model.apply((d) => { d.activity.Notes = "x".repeat(2 * 1024 * 1024); });
     const r = await h.model.save();
     assert.equal(r.kind, "blocked");
-    assert.match(r.reason, /KB/);
+    assert.match(r.reason, /^This save is \d+ KB, over the 2048 KB \(2 MiB\) the hub accepts\. The save was not sent; the hub answers larger saves with HTTP 413\.$/);
+    assert.doesNotMatch(r.reason, /Remove unused maps/);
     assert.equal(h.saves.length, 0);
   });
 });
