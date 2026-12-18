@@ -189,9 +189,9 @@ class FavoritesTest {
 
     @Test
     fun `fits a picture into the logo square without cropping, and says what a tile does`() {
-        assertEquals(listOf(0, 33, 108, 43), Favorites.fitRect(200, 80).toList())
-        assertEquals(listOf(33, 0, 43, 108), Favorites.fitRect(80, 200).toList())
-        assertEquals(listOf(0, 0, 108, 108), Favorites.fitRect(0, 0).toList())
+        assertEquals(listOf(0, 16, 54, 22), Favorites.fitRect(200, 80).toList())
+        assertEquals(listOf(16, 0, 22, 54), Favorites.fitRect(80, 200).toList())
+        assertEquals(listOf(0, 0, 54, 54), Favorites.fitRect(0, 0).toList())
         assertEquals("Runs LG TV · Netflix", Favorites.tileSummary(FavoriteAction("7", "Netflix"), "LG TV"))
         assertEquals("Runs a device that's gone · Netflix", Favorites.tileSummary(FavoriteAction("7", "Netflix"), null))
         assertEquals("Action tile · nothing picked yet", Favorites.tileSummary(FavoriteAction("", ""), null))

@@ -44,7 +44,7 @@ number to that device.
 2. **Add a favorite**, or choose one to edit its name, channel number and
    logo. The arrows reorder the list; the bin deletes a favorite.
 3. **Upload logo…** takes any image your browser can open. It is scaled to
-   fit a 108x108 square, nothing is cropped, and transparent parts stay
+   fit a 54x54 square, nothing is cropped, and transparent parts stay
    transparent. **Remove logo** leaves the favorite without one.
 4. **Save to hub**. Each screen remote shows the list after its next sync.
 

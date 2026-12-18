@@ -60,7 +60,7 @@ object Favorites {
     )
 
     /** Side of the square an uploaded logo is drawn into, in pixels (the web's LOGO_SIZE). */
-    const val LOGO_SIZE = 108
+    const val LOGO_SIZE = 54
 
     private var nextKey = 1
     private fun key(prefix: String) = synchronized(this) { "$prefix${nextKey++}" }

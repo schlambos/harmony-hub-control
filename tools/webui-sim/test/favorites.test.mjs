@@ -4,6 +4,7 @@ import { describe, it, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { LOGO_SIZE } from "../public/js/views/favorites-model.js";
 
 const SERVER = fileURLToPath(new URL("../server.mjs", import.meta.url));
 const PORT = 19200 + Math.floor(Math.random() * 90);
@@ -82,7 +83,7 @@ describe("simulator favorites", () => {
     const res = await post("/api/favorites", {
       deviceId: TV,
       etag: before.etag,
-      logos: [png(108, 108, 7)],
+      logos: [png(54, 54, 7)],
       positions: [
         { number: "50", name: " News One ", station: news.station, logo: 0 },
         { number: "2", name: "Kids Channel", station: kids.station },
@@ -108,6 +109,19 @@ describe("simulator favorites", () => {
     assert.deepEqual(images.map((i) => [i.name, i.stored, i.deviceId]), [[r.positions[0].logo, true, TV]]);
   });
 
+  it("stores an uploaded logo at 54x54, the size the remote asks for", async () => {
+    const before = await list();
+    const [kids] = before.positions;
+    // The page draws the picture into a LOGO_SIZE square and the hub keeps what it is sent.
+    const res = await post("/api/favorites", { deviceId: TV, etag: before.etag, logos: [png(LOGO_SIZE, LOGO_SIZE, 9)], positions: [
+      { number: kids.number, name: kids.name, station: kids.station, logo: 0 },
+    ] });
+    assert.equal(res.status, 200);
+    const r = await res.json();
+    const stored = Buffer.from(await (await fetch(`${BASE}/api/remote-images/image?name=${r.positions[0].logo}`)).arrayBuffer());
+    assert.deepEqual([stored.readUInt32BE(16), stored.readUInt32BE(20)], [54, 54]);
+  });
+
   it("saves an action tile with its action, keeps it when unsaid, and removes it on null (#310)", async () => {
     const before = await list();
     assert.equal(before.actionTiles, true, "the hub says it runs action tiles");
@@ -115,7 +129,7 @@ describe("simulator favorites", () => {
     const config = await getJson("/api/activity-config");
     const tv = config.deviceList.DevicesWithFeatures.find((e) => String(e.Device["Id-"]) === TV);
     const command = (tv.Commands ?? tv.Device.Commands)[0].Name;
-    let res = await post("/api/favorites", { deviceId: TV, etag: before.etag, logos: [png(108, 108, 3)], positions: [
+    let res = await post("/api/favorites", { deviceId: TV, etag: before.etag, logos: [png(54, 54, 3)], positions: [
       { number: kids.number, name: kids.name, station: kids.station, action: null },
       { number: "900", name: "Garage", logo: 0, action: { deviceId: TV, command } },
     ] });
