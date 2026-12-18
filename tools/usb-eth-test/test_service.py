@@ -1299,6 +1299,14 @@ class CableTests(SandboxCleanup):
         self.assertTrue(self.wait(lambda: self.defaults("eth2") == ["30"]), self.defaults("eth2"))
         self.assertEqual(self.defaults("ath0"), ["0"])
 
+    def test_a_cable_not_carrying_local_traffic_keeps_behind_wifis_default_route_with_blocker_on(self):
+        self.sb.patch_fake(ipv4="10.9.0.5", wifi_ip="192.168.0.50", extra_routes=[
+            {"net": "0.0.0.0", "mask": "0.0.0.0", "gw": "10.9.0.1", "dev": "eth2", "metric": "0"},
+            {"net": "0.0.0.0", "mask": "0.0.0.0", "gw": "192.168.0.1", "dev": "ath0", "metric": "0"}])
+        self.start()
+        self.assertTrue(self.wait(lambda: self.defaults("eth2") == ["30"]), self.defaults("eth2"))
+        self.assertEqual(self.defaults("ath0"), ["0"])
+
     def test_a_cable_whose_router_doesnt_answer_keeps_behind_wifis_default_route(self):
         (self.sb.dir / "cloud_blocker.conf").write_text("0\n")
         self.sb.patch_fake(ping_dead_dev="eth2", wifi_ip="192.168.0.50", extra_routes=[
@@ -1500,6 +1508,17 @@ class CableTests(SandboxCleanup):
 
     def test_with_the_blocker_off_wifis_default_route_gives_way_and_comes_back(self):
         (self.sb.dir / "cloud_blocker.conf").write_text("0\n")
+        self.sb.patch_fake(extra_routes=[
+            {"net": "0.0.0.0", "mask": "0.0.0.0", "gw": "192.168.0.1", "dev": "ath0", "metric": "0"},
+            {"net": "0.0.0.0", "mask": "0.0.0.0", "gw": "192.168.0.1", "dev": "eth2", "metric": "0"}])
+        self.start()
+        self.sb.wait_state("operational")
+        wifi_default = lambda: [r["metric"] for r in self.sb.read_fake()["extra_routes"] if r["net"] == "0.0.0.0" and r["dev"] == "ath0"]
+        self.assertTrue(self.wait(lambda: wifi_default() == ["20"]), wifi_default())
+        self.sb.patch_fake(carrier=0)
+        self.assertTrue(self.wait(lambda: wifi_default() == ["0"]), wifi_default())
+
+    def test_with_the_blocker_on_wifis_default_route_gives_way_and_comes_back(self):
         self.sb.patch_fake(extra_routes=[
             {"net": "0.0.0.0", "mask": "0.0.0.0", "gw": "192.168.0.1", "dev": "ath0", "metric": "0"},
             {"net": "0.0.0.0", "mask": "0.0.0.0", "gw": "192.168.0.1", "dev": "eth2", "metric": "0"}])

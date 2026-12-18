@@ -23,6 +23,9 @@
 #   sh tools/engine-boot-test/run.sh --discovery-wedge          # silent discovery server + settle (#402/#377)
 #   sh tools/engine-boot-test/run.sh --webui-baseline DIR       # measure another build
 #
+# --routes starts the shipped web UI and the real egress guard, then makes
+# source-bound HTTP requests from a separate client network namespace. It runs
+# only those route checks, not the timing-sensitive web UI suite below.
 # --webui starts the shipped MIPS codex_webui in the same sandbox, pointed at
 # the real engine's 8088, and drives it over HTTP (webui_checks.py): activity
 # state and start, a tap, a hold and release, the state-digest poll (20 times),
@@ -52,11 +55,13 @@ set -eu
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$HERE/../.." && pwd)
-IMAGE=melodious-engine-boot:2
+IMAGE=melodious-engine-boot:3
 
 NETSERVICESTARTER="$REPO_ROOT/payload/scripts/netservicestarter.lua"
+GUARD="$REPO_ROOT/payload/scripts/offline_egress_guard.sh"
 KEEP=""
 WEBUI=0
+ROUTE_CHECKS=0
 FW203=0
 WEDGE=0
 REMOTE_IMAGE=0
@@ -68,8 +73,10 @@ HBUS_BIN="$REPO_ROOT/payload/bin/codex_hbus"
 while [ "$#" -gt 0 ]; do
   case $1 in
     --netservicestarter) NETSERVICESTARTER=$2; shift 2 ;;
+    --guard) GUARD=$2; shift 2 ;;
     --keep) KEEP=$2; shift 2 ;;
     --webui) WEBUI=1; shift ;;
+    --routes) ROUTE_CHECKS=1; WEBUI=1; shift ;;
     --remote-image) REMOTE_IMAGE=1; shift ;;
     --mode2) MODE2=1; shift ;;
     --fw203) FW203=1; shift ;;
@@ -78,9 +85,13 @@ while [ "$#" -gt 0 ]; do
     --webui-baseline)
       WEBUI=1; BASELINE=1
       WEBUI_BIN="$2/codex_webui"; HBUS_BIN="$2/codex_hbus"; shift 2 ;;
-    *) echo "usage: $0 [--netservicestarter FILE] [--keep DIR] [--mode2] [--webui | --webui-baseline DIR | --fw203 | --discovery-wedge | --cloud hang|refuse]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--netservicestarter FILE] [--guard FILE] [--keep DIR] [--mode2] [--routes] [--webui | --webui-baseline DIR | --fw203 | --discovery-wedge | --cloud hang|refuse]" >&2; exit 2 ;;
   esac
 done
+if [ "$ROUTE_CHECKS" -eq 1 ] && [ -n "$CLOUD" ]; then
+  echo "--routes and --cloud are separate harness modes" >&2
+  exit 2
+fi
 
 ROOTFS=""
 for candidate in "${STOCK_ROOTFS_DIR:-}" "$REPO_ROOT/re/rootfs-pristine" "$REPO_ROOT/../re/rootfs-pristine"; do
@@ -124,6 +135,10 @@ mkdir -p "$WORK/src" "$WORK/seed" "$WORK/out"
 chmod 1777 "$WORK/out"
 
 cp "$NETSERVICESTARTER" "$WORK/src/netservicestarter.lua"
+if [ "$ROUTE_CHECKS" -eq 1 ]; then
+  cp "$GUARD" "$WORK/src/offline_egress_guard.sh"
+  cp "$HERE/route_checks.py" "$WORK/src/route_checks.py"
+fi
 if [ "$REMOTE_IMAGE" -eq 1 ]; then
   # Probe-only instrumentation, never shipped: count entries into the
   # keep-alive (which the buggy `coroutine` guard also reaches) and actual
@@ -291,6 +306,7 @@ docker run --rm --network none \
   --security-opt systempaths=unconfined \
   -e READY_TIMEOUT="${READY_TIMEOUT:-90}" -e SETTLE_SECONDS="${SETTLE_SECONDS:-6}" \
   -e WEBUI="$WEBUI" -e BASELINE="$BASELINE" -e FW203="$FW203" -e WEDGE="$WEDGE" \
+  -e ROUTE_CHECKS="$ROUTE_CHECKS" \
   -e WEDGE_PROBE_SECONDS="${WEDGE_PROBE_SECONDS:-480}" -e CLOUD="$CLOUD" \
   -e REMOTE_IMAGE="$REMOTE_IMAGE" -e MODE2="$MODE2" \
   -e CLOUD_SECONDS="${CLOUD_SECONDS:-600}" -e CLOUD_TICK="${CLOUD_TICK:-20}" \
@@ -320,7 +336,10 @@ if [ "$rc" -eq 0 ]; then
   fi
   if [ "$WEBUI" -eq 1 ]; then
     cat "$WORK/out/webui-report.txt"
-    if [ "$BASELINE" -eq 1 ]; then
+    if [ "$ROUTE_CHECKS" -eq 1 ]; then
+      cat "$WORK/out/route-report.txt"
+      echo "ok: the web UI answered the source-bound route checks"
+    elif [ "$BASELINE" -eq 1 ]; then
       echo "ok: measured the baseline build; counts only, no in-process claim"
     else
       echo "ok: codex_webui's in-process engine calls were answered by the real engine, and the fallbacks held"
@@ -337,6 +356,10 @@ echo "engine-boot failed (exit $rc)"
 if [ -f "$WORK/out/webui-report.txt" ]; then
   echo "--- codex_webui checks"
   cut -c1-400 "$WORK/out/webui-report.txt"
+fi
+if [ -f "$WORK/out/route-report.txt" ]; then
+  echo "--- inbound route checks"
+  cat "$WORK/out/route-report.txt"
 fi
 if [ -f "$WORK/out/mode2-report.txt" ]; then
   echo "--- mode 2 checks"

@@ -434,7 +434,7 @@ do
   check("blocker on: resolveip of a cloud host is refused without a lookup",
     ip == nil and err == "host not found" and #dnsLookups == 0, tostring(err))
 
-  for _, host in ipairs({
+  local auditHosts = {
     "ping.myharmony.com",
     "svcs.myharmony.com",
     "lb-svcs.myharmony.com",
@@ -442,17 +442,40 @@ do
     "tobasco.dynamite.myharmony.com",
     "MYHARMONY.COM",
     "myharmony.com.",
+    "accounts.logi.com",
+    "app.sightspeed.com",
+    "appcompatibility.myharmony.com",
+    "cdn-cx-images.dynamite.myharmony.com",
+    "cf-svcs.myharmony.com",
+    "content.dhg.myharmony.com",
+    "d1tk8oqnnsddt5.cloudfront.net",
+    "ems.myharmony.com",
+    "files.myharmony.com",
+    "geo.myharmony.com",
+    "hercules.myharmony.com",
+    "home.myharmony.com",
+    "id.logi.com",
+    "logging.dhg.myharmony.com",
+    "logs-01.loggly.com",
+    "memlip.myharmony.com",
+    "perrier-svcs.myharmony.com",
+    "pro.myharmony.com",
+    "rcbu-prod-ssl-amr.myharmony.com",
+    "revue.logitech.com",
+    "web-hush-int.dynamite.myharmony.com",
     "www.logitech.com",
+    "xmpp-hush-int.dynamite.myharmony.com",
     "logitechharmony.com",
     "pubsub.pubnub.com",
     "ps.pndsn.com.pubnub.net",
-  }) do
+  }
+  for _, host in ipairs(auditHosts) do
     reset()
     ip = socket.dns.toip(host)
     check("blocker on: " .. host .. " is refused", ip == nil and #dnsLookups == 0)
   end
 
-  for _, host in ipairs({ "pool.ntp.org", "time.google.com", "time.cloudflare.com", "192.168.1.10" }) do
+  for _, host in ipairs({ "pool.ntp.org", "time.google.com", "time.cloudflare.com", "192.168.1.10", "github.com" }) do
     reset()
     ip = socket.dns.toip(host, 10000)
     check("blocker on: " .. host .. " still resolves",
@@ -498,6 +521,16 @@ do
   local body, code = http.request("https://svcs.myharmony.com/Discovery/Discovery.svc")
   check("blocker on: the synchronous cloud request is still refused",
     body == nil and code == "host not found" and #httpRequests == 0, tostring(code))
+  for _, host in ipairs(auditHosts) do
+    reset()
+    body, code = http.request("https://" .. host .. "/")
+    check("blocker on: HTTP " .. host .. " is refused before a socket",
+      body == nil and code == "host not found" and #httpRequests == 0, tostring(code))
+  end
+  reset()
+  body, code = http.request("https://github.com/schlambos/harmony-hub-control")
+  check("blocker on: the Melodious repository request still goes out",
+    body == 1 and code == 200 and #httpRequests == 1)
   reset()
   body, code = http.request("http://192.168.1.10/sonos")
   check("blocker on: a synchronous LAN request still goes out",

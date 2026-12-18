@@ -96,6 +96,10 @@ local CLOUD_HOST_PATTERNS = {
   "myharmony%.com$",
   "logitech%.com$",
   "logitechharmony%.com$",
+  "logi%.com$",
+  "loggly%.com$",
+  "sightspeed%.com$",
+  "d1tk8oqnnsddt5%.cloudfront%.net$",
   "pubnub%.com$",
   "pubnub%.net$"
 }
@@ -846,9 +850,8 @@ function timeSync.ntpQuery(ip)
   return seconds
 end
 
--- With the blocker on, the egress guard removes the default route. Open a
--- host route to just this NTP server through the saved gateway for the
--- length of one query.
+-- When no default route covers this NTP server, open a host route through
+-- the saved gateway for the length of one query.
 function timeSync.ntpQueryRouted(ip)
   if timeSync.hasDefaultRoute() or timeSync.hasRouteTo(ip) then
     return timeSync.ntpQuery(ip)
