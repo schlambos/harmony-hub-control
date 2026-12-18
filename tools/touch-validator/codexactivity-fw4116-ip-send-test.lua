@@ -16,39 +16,9 @@
 local scriptDir = debug.getinfo(1, "S").source:match("^@(.*/)") or "./"
 local repoRoot = scriptDir .. "../.."
 
-local NULL = setmetatable({}, { __tostring = function() return "null" end })
-
--- Minimal JSON (test code only), enough for the two resources below.
-local function encodeJson(value)
-  if value == NULL or value == nil then return "null" end
-  local kind = type(value)
-  if kind == "boolean" then return tostring(value) end
-  if kind == "number" then
-    if value == math.floor(value) then return string.format("%d", value) end
-    return tostring(value)
-  end
-  if kind == "string" then
-    return '"' .. value:gsub('[%c"\\]', function(c)
-      local map = { ['"'] = '\\"', ["\\"] = "\\\\", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
-      return map[c] or string.format("\\u%04x", c:byte())
-    end) .. '"'
-  end
-  local count = 0
-  for _ in pairs(value) do count = count + 1 end
-  if count == 0 then return "[]" end
-  if count == #value then
-    local parts = {}
-    for i, item in ipairs(value) do parts[i] = encodeJson(item) end
-    return "[" .. table.concat(parts, ",") .. "]"
-  end
-  local keys = {}
-  for key in pairs(value) do keys[#keys + 1] = tostring(key) end
-  table.sort(keys)
-  local parts = {}
-  for i, key in ipairs(keys) do parts[i] = encodeJson(key) .. ":" .. encodeJson(value[key]) end
-  return "{" .. table.concat(parts, ",") .. "}"
-end
-
+package.path = scriptDir .. "lib/?.lua;" .. package.path
+local H = require("engine_harness")
+local NULL, encodeJson, decodeJson = H.NULL, H.encodeJson, H.decodeJson
 local hub
 local function resetHub(state)
   hub = { files = {}, requests = {}, queued = {} }
@@ -186,23 +156,7 @@ end
 package.path = repoRoot .. "/payload/activity/?.lua;" .. package.path
 local plugin = require("codexactivity")
 
-local function findUpvalue(fn, name, seen)
-  seen = seen or {}
-  if type(fn) ~= "function" or seen[fn] then return nil end
-  seen[fn] = true
-  local i = 1
-  while true do
-    local upName, value = debug.getupvalue(fn, i)
-    if upName == nil then return nil end
-    if upName == name then return value end
-    if type(value) == "function" then
-      local found = findUpvalue(value, name, seen)
-      if found ~= nil then return found end
-    end
-    i = i + 1
-  end
-end
-
+local findUpvalue = H.findUpvalue
 local families = findUpvalue(plugin.discover, "HA_FAMILY")
 if type(families) ~= "table" or type(families.ipSend) ~= "table" then
   print("FAIL codexactivity.lua has no HA_FAMILY.ipSend: on 4.11.6 nothing reaches the webhook")
