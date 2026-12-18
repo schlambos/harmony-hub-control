@@ -22,12 +22,9 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(HERE, "..", "webui-sim", "public");
-// The shell lazy-loads the vendor editor from the hub's absolute routes;
-// in emulation those map onto the vendored copies under public/vendor/.
-const ASSET_ALIASES = {
-  "/assets/activity-ui.js": "/vendor/activity-ui.js",
-  "/assets/activity-ui.css": "/vendor/activity-ui.css"
-};
+// The shell has no absolute asset routes in emulation: the UI is served as
+// ES modules. (/assets/activity-ui.* is the hub's legacy page's only.)
+const ASSET_ALIASES = {};
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.PORT || 8787);
 const BACKEND_PORT = Number(process.env.BACKEND_PORT || 8788);

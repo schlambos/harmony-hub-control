@@ -1,4 +1,7 @@
 /* Finite manifest fields, rendered as DOM controls; plugin data is never HTML. */
+import { pluginPairing } from "./plugin-pairing.js";
+import { RADIO_NOTICE, usesRadio } from "./plugin-pairing-model.js";
+
 function element(tag, text) {
   const node = document.createElement(tag);
   if (text != null) node.textContent = text;
@@ -14,6 +17,7 @@ function makeButton(label, click) {
 }
 
 function scalar(field, value) {
+  const current = value ?? field.default;
   const label = element("label", field.label);
   label.className = "m-field";
   const input = element(field.kind === "enum" ? "select" : "input");
@@ -41,15 +45,19 @@ function scalar(field, value) {
     input.autocomplete = "new-password";
     if (value?.configured) input.placeholder = "Configured";
   } else if (field.kind === "boolean") {
-    input.checked = value === true;
-  } else if (value != null) {
-    input.value = value;
+    input.checked = current === true;
+  } else if (current != null) {
+    input.value = current;
   }
   label.append(input);
   return {
     node: label,
     read: () => field.kind === "boolean" ? input.checked :
       input.value === "" ? undefined : field.kind === "number" ? input.valueAsNumber : input.value,
+    write: (value) => {
+      if (field.kind === "boolean") input.checked = value === true;
+      else if (value != null && !value.configured) input.value = value;
+    },
   };
 }
 
@@ -60,7 +68,14 @@ function repeatable(field, values) {
   const add = makeButton("Add row", () => append({}));
   function append(value) {
     if (entries.length >= field.maxRows) return;
-    const entry = fields(field.fields, value);
+    const control = fields(field.fields, value);
+    const node = element("details");
+    node.className = "m-field";
+    node.append(element("summary", `Row ${entries.length + 1}`), control.node);
+    // Saved rows start collapsed so a 30-row command table stays navigable;
+    // a newly added empty row opens ready for editing.
+    node.open = !value || Object.keys(value).length === 0;
+    const entry = { node, read: control.read };
     entries.push(entry);
     entry.node.append(makeButton("Remove row", () => {
       entries.splice(entries.indexOf(entry), 1);
@@ -108,10 +123,15 @@ function fields(schema, values) {
       }
       return Object.fromEntries(entries);
     },
+    write(values) {
+      for (const [id, control] of controls) {
+        if (values?.[id] !== undefined) control.write?.(values[id]);
+      }
+    },
   };
 }
 
-export function pluginForm(type, device, save, cancel) {
+export function pluginForm(type, device, save, cancel, manifest = null) {
   const form = element("form");
   const name = scalar({ id: "name", label: "Device name", kind: "text", required: true, maxLength: 64 }, device?.name);
   const inputs = fields(type.settings, device?.values);
@@ -120,9 +140,31 @@ export function pluginForm(type, device, save, cancel) {
   const submit = element("button", device ? "Save settings" : "Add device");
   submit.className = "btn btn-filled";
   submit.type = "submit";
-  form.append(name.node, inputs.node, submit, makeButton("Cancel", cancel));
+  let pairing = null;
+  let pairingBusy = false;
+  if (manifest?.id && type.pairing && type.pairing.mode !== "none") {
+    pairing = pluginPairing({
+      pluginId: manifest.id,
+      type,
+      deviceId: id,
+      getParams: () => ({ name: name.read(), values: inputs.read() }),
+      onPaired: (values) => inputs.write(values),
+      onBusy: (busy) => { pairingBusy = busy; submit.disabled = busy; },
+    });
+  }
+  const children = [name.node];
+  if (usesRadio(manifest)) {
+    const notice = element("p", RADIO_NOTICE);
+    notice.className = "list-note";
+    children.push(notice);
+  }
+  children.push(inputs.node);
+  if (pairing) children.push(pairing.node);
+  children.push(submit, makeButton("Cancel", () => { pairing?.cancel(); cancel(); }));
+  form.append(...children);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (pairingBusy) return;
     submit.disabled = true;
     try {
       await save({
@@ -133,7 +175,7 @@ export function pluginForm(type, device, save, cancel) {
         values: inputs.read(),
       });
     } finally {
-      submit.disabled = false;
+      submit.disabled = pairingBusy;
     }
   });
   return form;

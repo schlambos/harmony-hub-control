@@ -1,6 +1,7 @@
 import * as api from "../api.js";
 import { confirmDialog, escapeHtml, listRow, screenTitle, sectionLabel, snackbar } from "../ui/shell.js";
 import { pluginForm } from "./plugin-form.js";
+import { RADIO_NOTICE, usesRadio } from "./plugin-pairing-model.js";
 
 const MAX_PACKAGE = 256 * 1024;
 const HEALTH = {
@@ -97,7 +98,8 @@ export function createPluginsView(section) {
       const { manifest, size } = await api.uploadPlugin(file, { inspect: true });
       const action = plugins.some(({ manifest: item }) => item.id === manifest.id) ? "Update" : "Install";
       const details = [manifest.publisher, `Version ${manifest.version}`,
-        manifest.types.map((type) => type.label).join(", "), `${size.toLocaleString()} bytes`].join(" · ");
+        manifest.types.map((type) => type.label).join(", "), `${size.toLocaleString()} bytes`,
+        ...(usesRadio(manifest) ? [RADIO_NOTICE] : [])].join(" · ");
       if (!await confirmDialog({
         title: `${action} ${manifest.name}?`,
         text: `${details}. This package runs native code on your hub.`,
@@ -159,7 +161,7 @@ export function createPluginsView(section) {
           await showDevices(manifest);
           snackbar(device ? "Plugin device settings saved." : "Plugin device added.");
         });
-      }, () => slot.replaceChildren()));
+      }, () => slot.replaceChildren(), manifest));
       slot.querySelector("input")?.focus();
     }
     for (const button of devices.querySelectorAll("[data-add]")) {

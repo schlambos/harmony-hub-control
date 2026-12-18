@@ -202,6 +202,12 @@ internal fun rejectedMessage(what: String, status: Int, browserHint: Boolean = f
     return "$what: HTTP $status$hint"
 }
 
+// After the browser sign-in already ran: refuse to promise it will run
+// next (#607). Say it is on Logitech's side or the account's instead.
+internal fun refusedAfterBrowserMessage(status: Int): String =
+    "Logitech refused the sign-in; this is on Logitech's side or your account. " +
+        "Check you can sign in at https://www.logitech.com/my-account, then try again later (HTTP $status)"
+
 suspend fun oauthExchange(
     http: CatalogHttp,
     clientId: String?,

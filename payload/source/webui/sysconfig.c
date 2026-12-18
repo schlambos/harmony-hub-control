@@ -26,7 +26,8 @@ static const char *UPDATE_FILES[] = {
     "codex_hbus",
     "codex_hubd",
     "codex_portal",
-    "codex_dhcpd"
+    "codex_dhcpd",
+    "melodious-usbd"
 };
 
 int cloud_value_enabled(const char *raw) {
@@ -1106,12 +1107,15 @@ void render_version_json(int fd) {
         "activity-sync",
         "androidtv-devices",
         "androidtv-inputs",
+        "roku-devices",
         "catalog-import",
         "device-commands",
         "device-screen",
         "device-settings",
         "favorites",
         "firetv-devices",
+        "denon-devices",
+        "heos-devices",
         "ha-devices",
         "ha-devices-v2",
         "ha-state",
@@ -1122,7 +1126,8 @@ void render_version_json(int fd) {
         "remote-diagnostics",
         "remote-pair",
         "remote-images",
-        "switch2-wake"
+        "switch2-wake",
+        "xbox-devices"
     };
     FILE *f = send_json_start(fd, "200 OK");
     size_t i;

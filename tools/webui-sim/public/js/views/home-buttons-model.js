@@ -15,7 +15,9 @@
 
    A Harmony Elite or 950 has the same six buttons. It is a remote with a
    screen (16417), so they live in the 16417 maps under its key names
-   (HomeControl1–4). It sends + and − only while the root map has
+   (HomeControl1–4); the Elite silkscreens them as light and plug icons,
+   the 950 as dots, in the same physical positions. It sends + and − only
+   while the root map has
    HomeControlPlus/HomeControlMinus, so a save puts them there, doing
    nothing, when they are missing; the hub plugin turns them into the keys
    above. A hub whose screen remotes never had a root map gets one. */
@@ -44,50 +46,101 @@ export const HOME_BUTTONS = Object.freeze([
    - `canTurnOff`: whether an activity can turn a button off. A remote with a
      screen shows a key that runs a sequence as one and waits for it, so the
      "Nothing" sequence isn't offered there;
-   - `makesRoot`: whether a save may add the root map. */
+   - `makesRoot`: whether a save may add the root map.
+   The wire keys are the same for the Elite and the 950; only the labels
+   differ. Physical order is top-left, top-right, bottom-left, bottom-right,
+   and Logitech numbered the keys column-major, so the second button is
+   HomeControl3 and the third is HomeControl2. The Elite's pairing is from
+   the remote firmware's own factory button test
+   (appscommon/tde/testhopsbutton.lua: HomeControl1 is light1,
+   HomeControl3 is plug1, HomeControl2 is light2, HomeControl4 is plug2,
+   shared by skins 111 and 112), confirmed on Elite hardware (#154: light
+   top-left, plug top-right, light bottom-left, plug bottom-right). The
+   950's dots sit in the same positions and were verified on hardware. */
+const LIGHT_PLUG_COPY = Object.freeze({
+  section: "Light and plug buttons",
+  introButtons: "light, plug and + / − buttons",
+  hintLast: "light or plug button",
+  hintGroup: "Light and plug buttons",
+});
+const DOT_COPY = Object.freeze({
+  section: "Dot buttons",
+  introButtons: "home control and + / − buttons",
+  hintLast: "dot button",
+  hintGroup: "Dot buttons",
+});
+/* The 950's physical dots, in physical order. */
+const DOT_BUTTONS = Object.freeze([
+  { key: "HomeControl1", label: "• 1 dot" },
+  { key: "HomeControl3", label: "•• 2 dots" },
+  { key: "HomeControl2", label: "••• 3 dots" },
+  { key: "HomeControl4", label: "•••• 4 dots" },
+]);
+/* The Elite's light and plug icons in the same physical positions. The
+   icon is decorative (aria-hidden); the text label is what a screen
+   reader gets. */
+export const ELITE_BUTTONS = Object.freeze([
+  { key: "HomeControl1", label: "Light 1", icon: "lightbulb" },
+  { key: "HomeControl3", label: "Plug 1", icon: "power" },
+  { key: "HomeControl2", label: "Light 2", icon: "lightbulb" },
+  { key: "HomeControl4", label: "Plug 2", icon: "power" },
+]);
+const screenFacts = (name, buttons, copy, skinId) => Object.freeze({
+  equad: SCREEN_EQUAD,
+  name,
+  buttons,
+  copy,
+  gateKeys: ["HomeControlPlus", "HomeControlMinus"],
+  canTurnOff: false,
+  makesRoot: true,
+  skinId,
+});
 const REMOTES = Object.freeze({
   [COMPANION_EQUAD]: {
     equad: COMPANION_EQUAD,
     name: "Harmony Companion",
     buttons: HOME_BUTTONS,
-    copy: Object.freeze({
-      section: "Light and plug buttons",
-      introButtons: "light, plug and + / − buttons",
-      hintLast: "light or plug button",
-      hintGroup: "Light and plug buttons",
-    }),
+    copy: LIGHT_PLUG_COPY,
     gateKeys: [],
     canTurnOff: true,
     makesRoot: false,
+    skinId: "",
   },
-  [SCREEN_EQUAD]: {
-    equad: SCREEN_EQUAD,
-    name: "Harmony Elite or 950",
-    /* Physical dot order (1–4 dots); Logitech numbered the keys column-major
-       so 2 dots is HomeControl3 and 3 dots is HomeControl2. */
-    buttons: Object.freeze([
-      { key: "HomeControl1", label: "• 1 dot" },
-      { key: "HomeControl3", label: "•• 2 dots" },
-      { key: "HomeControl2", label: "••• 3 dots" },
-      { key: "HomeControl4", label: "•••• 4 dots" },
-    ]),
-    copy: Object.freeze({
-      section: "Dot buttons",
-      introButtons: "home control and + / − buttons",
-      hintLast: "dot button",
-      hintGroup: "Dot buttons",
-    }),
-    gateKeys: ["HomeControlPlus", "HomeControlMinus"],
-    canTurnOff: false,
-    makesRoot: true,
-  },
+  /* Skin unknown (or a screen remote whose skin wasn't read): the 950's
+     dots, as before #513. A known skin picks its own entry below. */
+  [SCREEN_EQUAD]: screenFacts("Harmony Elite or 950", DOT_BUTTONS, DOT_COPY, ""),
+});
+/* The screen remotes' own entries, by SkinId. */
+const SCREEN_BY_SKIN = Object.freeze({
+  111: screenFacts("Harmony Elite", ELITE_BUTTONS, LIGHT_PLUG_COPY, "111"),
+  112: screenFacts("Harmony 950", DOT_BUTTONS, DOT_COPY, "112"),
 });
 
-/** The home-button facts of a remote, by EquadID (the Companion's by default). */
-export function homeRemote(equad = COMPANION_EQUAD) {
-  const remote = REMOTES[String(equad)];
+/**
+ * The home-button facts of a remote, by EquadID (the Companion's by default).
+ * A screen remote's skin (111 Elite, 112 950) picks its labels; the maps
+ * and keys are the same either way.
+ */
+export function homeRemote(equad = COMPANION_EQUAD, skinId = "") {
+  const key = String(equad);
+  if (key === SCREEN_EQUAD && SCREEN_BY_SKIN[String(skinId)]) return SCREEN_BY_SKIN[String(skinId)];
+  const remote = REMOTES[key];
   if (!remote) throw new Error(`Remote ${equad} has no home control buttons.`);
   return remote;
+}
+
+/**
+ * Which screen skin's labels apply to a hub's paired skins: the 950's dots
+ * when a 950 is paired, else the Elite's icons when an Elite is, else ""
+ * (no home-button skin read). One set of 16417 maps serves every screen
+ * remote, so labels can only be one model's; the 950 keeps the shipped
+ * default when both are paired.
+ */
+export function screenVariantSkin(skinIds = []) {
+  const skins = new Set([...skinIds].map((s) => String(s ?? "")));
+  if (skins.has("112")) return "112";
+  if (skins.has("111")) return "111";
+  return "";
 }
 
 /* Skins of remotes with a screen that have home control buttons (Elite, 950). */
@@ -117,7 +170,7 @@ const ownedKeysOf = (remote) => new Set([
   ...remote.buttons.flatMap((b) => Object.values(dimKeys(b.key))),
   ...Object.values(ROCKER_KEYS),
 ]);
-const remoteOf = (draft) => homeRemote(draft?.remote);
+const remoteOf = (draft) => homeRemote(draft?.remote, draft?.skinId);
 const OWNED_ACTIONS = ["ButtonCommandAction", "ButtonSequenceAction", "ButtonActivityAction"];
 const SHORT_EVENT = 1;
 const LONG_EVENT = 2;
@@ -242,8 +295,8 @@ export function automationBoundKeys(automationConfig, equad = COMPANION_EQUAD) {
  * one activity's overrides. `entries` are this scope's own keys; in an
  * activity, `globalEntries` are what a key without an override follows.
  */
-export function readHomeButtons(config, activityId = "", equad = COMPANION_EQUAD) {
-  const remote = homeRemote(equad);
+export function readHomeButtons(config, activityId = "", equad = COMPANION_EQUAD, skinId = "") {
+  const remote = homeRemote(equad, skinId);
   const id = activityId ? String(activityId) : "";
   const map = mapById(config, targetIdentifier(id, remote.equad));
   const root = mapById(config, rootMapId(remote.equad));
@@ -251,6 +304,7 @@ export function readHomeButtons(config, activityId = "", equad = COMPANION_EQUAD
   const bound = automationBoundKeys(config?.automationConfig, remote.equad);
   return {
     remote: remote.equad,
+    skinId: remote.skinId,
     activityId: id,
     exists: Boolean(map),
     canEdit: id || remote.makesRoot ? Boolean(map || sibling) : Boolean(root),
@@ -345,7 +399,7 @@ function entriesShape(entries, remote) {
   return JSON.stringify([...ownedKeysOf(remote)].map((key) => entries[key] ?? null));
 }
 
-const reread = (config, draft) => readHomeButtons(config, draft.activityId, draft.remote);
+const reread = (config, draft) => readHomeButtons(config, draft.activityId, draft.remote, draft.skinId);
 
 /** Whether the draft differs from the scope it was read from. */
 export function isChanged(config, draft) {

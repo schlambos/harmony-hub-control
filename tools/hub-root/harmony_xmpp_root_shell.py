@@ -39,6 +39,11 @@ from xml.sax.saxutils import escape
 
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+try:
+    import dropbear_source
+except ImportError:  # a source checkout: the module is beside tools/hub-root
+    sys.path.insert(0, str(SCRIPT_DIR.parent.parent))
+    import dropbear_source
 DEFAULT_XMPP_PORT = 5222
 DEFAULT_HBUS_PORT = 8088
 DEFAULT_SSH_PORT = 22
@@ -1149,7 +1154,11 @@ def sha256_file(path: pathlib.Path) -> str:
 
 
 def elf_machine(path: pathlib.Path) -> tuple[int, str] | None:
-    header = path.read_bytes()[:20]
+    return elf_machine_bytes(path.read_bytes())
+
+
+def elf_machine_bytes(data: bytes) -> tuple[int, str] | None:
+    header = data[:20]
     if len(header) < 20 or header[:4] != b"\x7fELF":
         return None
     endian = "<" if header[5] == 1 else ">" if header[5] == 2 else ""
@@ -1219,9 +1228,9 @@ def split_text(text: str, chunk_size: int) -> list[str]:
     return [text[index:index + chunk_size] for index in range(0, len(text), chunk_size)]
 
 
-def build_payload(dropbearmulti: pathlib.Path, pubkey: pathlib.Path, chunk_size: int) -> tuple[dict[str, Any], dict[str, str]]:
+def build_payload(dropbearmulti: bytes, pubkey: pathlib.Path, chunk_size: int) -> tuple[dict[str, Any], dict[str, str]]:
     public_key = pubkey.read_text(encoding="utf-8").strip() + "\n"
-    dbmulti = dropbearmulti.read_bytes()
+    dbmulti = dropbearmulti
     dropbear_wrapper = b'#!/bin/sh\nexec /data/rootssh/bin/dropbear -s -g -K 300 "$@"\n'
     dropbearkey_wrapper = b'#!/bin/sh\nexec /data/rootssh/bin/dropbearkey "$@"\n'
     files = [
@@ -1467,6 +1476,63 @@ FW_WEDGE_FAILED_MESSAGE = (
     "The hub is stuck waiting on Logitech's servers and did not clear in time. "
     "Nothing on the hub was changed. Please run setup again later."
 )
+
+# The USB HID link is not reliably writable in the seconds right after the
+# race reboot: the gadget re-enumerates and the first bulk (staging) write
+# can fail with Windows 1167/995 or the macOS/Linux equivalents before
+# anything is staged. The LAN path survives its first write after a settle
+# because each write is a fresh connection and its 203 settle-and-retry
+# re-opens it; the USB path keeps one session handle, so it gets the same
+# treatment explicitly here: a short settle, then bounded retries of the
+# staging writes, re-opening the HID device between tries. Staging writes
+# are idempotent (the same manifest/loader bytes rewritten), so retrying a
+# staging write cannot install anything twice; the installer is only
+# triggered after every staging write has landed.
+USB_STAGING_SETTLE_SECONDS = 2.0
+USB_STAGING_RETRY_ATTEMPTS = 3
+USB_STAGING_RETRY_DELAYS = (1.0, 2.0)
+
+USB_STAGING_FAILED_MESSAGE = (
+    "USB staging did not finish: the USB link did not settle after the hub restarted, "
+    "so the installer package could not be staged. Nothing was installed and the hub "
+    "was not changed; you can start setup again. To retry over Wi-Fi instead: connect "
+    "the hub to Wi-Fi (in Troubleshooting, use USB Wi-Fi Connect), then click LAN Root "
+    "in Troubleshooting to root over Wi-Fi."
+)
+
+
+def _is_usb_root_transport(xmpp: Any) -> bool:
+    """True for the USB root transport (JsonRootTransport over UsbHbusTransport)."""
+    inner = getattr(xmpp, "transport", None)
+    return inner is not None and callable(getattr(inner, "begin_session", None)) and callable(getattr(inner, "close_session", None))
+
+
+def _is_transient_usb_error(exc: BaseException) -> bool:
+    try:
+        import harmony_usb_bridge as usb
+
+        return usb.is_transient_usb_write_error(exc)
+    except Exception:  # noqa: BLE001 - text fallback when the bridge is stubbed in tests
+        low = str(exc).lower()
+        return any(
+            needle in low
+            for needle in ("1167", "995", "hid synchronous write failed", "hid write failed", "device not connected", "no such device")
+        )
+
+
+def _reopen_usb_transport(xmpp: Any) -> None:
+    """Drop the stale HID session and open a fresh one on the re-enumerated device."""
+    inner = getattr(xmpp, "transport", None)
+    reopen = getattr(inner, "reopen_session", None)
+    if callable(reopen):
+        reopen()
+        return
+    close = getattr(xmpp, "__exit__", None)
+    if callable(close):
+        close(None, None, None)
+    enter = getattr(xmpp, "__enter__", None)
+    if callable(enter):
+        enter()
 
 
 def _fw_status_value(raw: Any) -> int | None:
@@ -2400,6 +2466,11 @@ def recover_from_wedged_boot(
                 if wait_for_port(host, xmpp_port, 30):
                     transport.open()
             elif isinstance(transport, JsonRootTransport):
+                # The pre-reboot session handle is stale (the gadget
+                # re-enumerated); begin_session() alone would keep it, and
+                # its first write is the 1167/995 staging failure. Force a
+                # fresh handle on the re-enumerated device.
+                transport.__exit__(None, None, None)
                 transport.__enter__()
             return outcome
         print(f"Attempt {attempt}/{max_boots} missed the startup window before Logitech's servers hung.")
@@ -2670,23 +2741,68 @@ def upload_and_install(
             return
         json_put(xmpp, path, file_name, content, label)
 
+    # USB only: the link needs a short settle after the race reboot, and the
+    # first staging writes get the LAN path's settle-and-retry treatment —
+    # bounded retries on the transient post-reboot HID errors (1167/995 and
+    # equivalents), re-opening the HID device between tries. LAN (XMPP /
+    # WebSocket) writes are fresh connections and keep their existing 203
+    # settle-and-retry in raw_log_put above, unchanged.
+    is_usb_staging = _is_usb_root_transport(xmpp)
+
+    def staging_write(write: Any, label: str) -> None:
+        if not is_usb_staging:
+            write()
+            return
+        last_exc: BaseException | None = None
+        for attempt in range(1, USB_STAGING_RETRY_ATTEMPTS + 1):
+            try:
+                write()
+                return
+            except BaseException as exc:  # noqa: BLE001 - re-raised unless transient USB
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)) or not _is_transient_usb_error(exc):
+                    raise
+                last_exc = exc
+                if attempt >= USB_STAGING_RETRY_ATTEMPTS:
+                    break
+                delay = USB_STAGING_RETRY_DELAYS[min(attempt - 1, len(USB_STAGING_RETRY_DELAYS) - 1)]
+                print(
+                    f"{label}: USB link not settled yet ({exc}); waiting {delay:g}s, "
+                    f"re-opening the HID device and retrying "
+                    f"(attempt {attempt + 1}/{USB_STAGING_RETRY_ATTEMPTS})..."
+                )
+                time.sleep(delay)
+                try:
+                    _reopen_usb_transport(xmpp)
+                except Exception as reopen_exc:  # noqa: BLE001 - the retry below reports it
+                    print(f"{label}: re-opening the HID device did not complete: {reopen_exc}")
+        raise SystemExit(USB_STAGING_FAILED_MESSAGE) from last_exc
+
     step("Staging Installer Package")
     info(f"Temporary package: {package_name}")
     info(f"Temporary stage path: {stage_path}")
     info("Writing a tiny Lua loader plus split installer chunks so the hub's log writer does not create empty files.")
     print(f"Uploading Lua installer package {package_name}...")
-    structured_put(data_traversal_path(package_abs), "manifest.json", {"plugin": package_name}, "write package manifest")
-    structured_put(data_traversal_path(stage_chunks_abs), ".mkdir.json", {"ok": True}, "create stage chunks dir")
-    raw_log_put(cache_traversal_path(package_abs + "/" + package_name + ".lua"), build_loader_lua(stage_path), "write package loader lua")
+    if is_usb_staging:
+        info(
+            f"Letting the USB link settle for {USB_STAGING_SETTLE_SECONDS:g}s after the hub restart "
+            "before the first staging write..."
+        )
+        time.sleep(USB_STAGING_SETTLE_SECONDS)
+    staging_write(lambda: structured_put(data_traversal_path(package_abs), "manifest.json", {"plugin": package_name}, "write package manifest"), "write package manifest")
+    staging_write(lambda: structured_put(data_traversal_path(stage_chunks_abs), ".mkdir.json", {"ok": True}, "create stage chunks dir"), "create stage chunks dir")
+    staging_write(lambda: raw_log_put(cache_traversal_path(package_abs + "/" + package_name + ".lua"), build_loader_lua(stage_path), "write package loader lua"), "write package loader lua")
     stager_parts = split_text(build_stager_lua(stage_path), LUA_CHUNK_SIZE)
     info(f"Hub-side installer Lua split into {len(stager_parts)} parts of at most {LUA_CHUNK_SIZE} bytes.")
-    raw_log_put(cache_traversal_path(stage_path + "/loader.count"), str(len(stager_parts)) + "\n", "write loader count")
+    staging_write(lambda: raw_log_put(cache_traversal_path(stage_path + "/loader.count"), str(len(stager_parts)) + "\n", "write loader count"), "write loader count")
     for index, part in enumerate(stager_parts, 1):
-        raw_log_put(cache_traversal_path(stage_path + f"/loader.{index}"), part, f"loader part {index}/{len(stager_parts)}")
-    structured_put(
-        data_traversal_path(stage_path),
-        "manifest.json",
-        json.dumps(manifest, separators=(",", ":")) + "\n",
+        staging_write(lambda part=part, index=index: raw_log_put(cache_traversal_path(stage_path + f"/loader.{index}"), part, f"loader part {index}/{len(stager_parts)}"), f"loader part {index}/{len(stager_parts)}")
+    staging_write(
+        lambda: structured_put(
+            data_traversal_path(stage_path),
+            "manifest.json",
+            json.dumps(manifest, separators=(",", ":")) + "\n",
+            "write stage manifest",
+        ),
         "write stage manifest",
     )
 
@@ -2809,7 +2925,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ignore-saved-hub-id", action="store_true", help="do not use cached Hub IDs; useful after factory reset or when moving between hubs")
     parser.add_argument("--use-global-saved-hub-id", action="store_true", help="also load legacy global hub_id.txt handoff files that are not tied to this host")
     parser.add_argument("--clear-saved-hub-id", action="store_true", help="remove cached Hub ID handoff files before running")
-    parser.add_argument("--dropbearmulti", default=str(SCRIPT_DIR / "dropbearmulti"))
+    parser.add_argument("--dropbearmulti", default="", help="Local dropbearmulti file (the offline fallback); default: fetch the pinned build from the release")
+    parser.add_argument("--dropbear-release", default="", help="Release tag to fetch Dropbear from, e.g. v2.6.0 or desktop-v2.6.0; default: newest")
     parser.add_argument("--private-key", default=str(default_key_path()))
     parser.add_argument("--pubkey", help="Public key to install. Default: <private-key>.pub")
     parser.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
@@ -2893,46 +3010,70 @@ def main(argv: list[str] | None = None) -> None:
         info("XMPP enable-only run complete.")
         return
 
-    dropbearmulti = resolve_input_path(args.dropbearmulti)
+    dropbearmulti = resolve_input_path(args.dropbearmulti) if args.dropbearmulti else None
     private_key = pathlib.Path(args.private_key).expanduser()
     public_key = pathlib.Path(args.pubkey).expanduser() if args.pubkey else pathlib.Path(str(private_key) + ".pub")
     package_name = validate_package_name(args.package_name or fresh_package_name())
     stage_path = f"/data/{package_name}_stage"
 
     step("Local Payload Checks")
-    info("Checking bundled Dropbear binary, SSH key, package name, and chunk limits before touching the hub.")
-    if not dropbearmulti.is_file():
-        raise SystemExit(f"dropbearmulti not found: {dropbearmulti}")
-    machine = elf_machine(dropbearmulti)
-    if machine is None:
-        raise SystemExit("dropbearmulti is not an ELF binary")
-    if machine[0] != 8:
-        raise SystemExit(f"expected MIPS dropbearmulti, got {machine[1]} machine={machine[0]}")
+    info("Checking the Dropbear binary, SSH key, package name, and chunk limits before touching the hub.")
+    bundled = SCRIPT_DIR / "dropbearmulti"
+    source = ""
+    dropbear_bytes: bytes | None = None
+    if dropbearmulti is not None:
+        try:
+            dropbear_bytes = dropbear_source.load_local(dropbearmulti)
+        except dropbear_source.DropbearSourceError as exc:
+            raise SystemExit(str(exc)) from exc
+        source = str(dropbearmulti)
+    elif bundled.is_file():
+        try:
+            dropbear_bytes = dropbear_source.load_local(bundled)
+        except dropbear_source.DropbearSourceError as exc:
+            raise SystemExit(str(exc)) from exc
+        source = str(bundled)
+    elif args.dry_run:
+        info(f"Dropbear would be fetched from {args.dropbear_release or 'the newest release'} and checked against SHA-256 {dropbear_source.DROPBEAR_SHA256}.")
+    else:
+        try:
+            dropbear_bytes, source = dropbear_source.load(tag=args.dropbear_release)
+        except dropbear_source.DropbearSourceError as exc:
+            raise SystemExit(str(exc)) from exc
+    if dropbear_bytes is not None:
+        machine = elf_machine_bytes(dropbear_bytes)
+        if machine is None:
+            raise SystemExit("dropbearmulti is not an ELF binary")
+        if machine[0] != 8:
+            raise SystemExit(f"expected MIPS dropbearmulti, got {machine[1]} machine={machine[0]}")
     if args.chunk_size < 256 or args.chunk_size > 1500:
         raise SystemExit("--chunk-size must be between 256 and 1500 for this firmware's log-write size limit")
 
     if args.dry_run:
-        print(f"dropbearmulti={dropbearmulti}")
-        print(f"dropbearmulti_sha256={sha256_file(dropbearmulti)}")
-        print(f"dropbearmulti_elf_machine={machine[0]} ({machine[1]})")
-        if public_key.is_file():
-            manifest, chunks = build_payload(dropbearmulti, public_key, args.chunk_size)
-            print(f"payload_files={len(manifest['files'])} payload_chunks={len(chunks)}")
+        if dropbear_bytes is not None:
+            print(f"dropbearmulti={source}")
+            print(f"dropbearmulti_sha256={hashlib.sha256(dropbear_bytes).hexdigest()}")
+            print(f"dropbearmulti_elf_machine={machine[0]} ({machine[1]})")
+            if public_key.is_file():
+                manifest, chunks = build_payload(dropbear_bytes, public_key, args.chunk_size)
+                print(f"payload_files={len(manifest['files'])} payload_chunks={len(chunks)}")
         else:
-            info("SSH key/payload preparation deferred to the real run; no files were created.")
+            print("dropbearmulti=release (not downloaded in a dry run)")
         print("dry_run=true")
         info("Dry run complete: no network calls or local changes were made. SSH key matching was not tested.")
         return
 
+    if dropbear_bytes is None:
+        raise SystemExit("Dropbear was not prepared; run again without --dry-run.")
     if not args.no_shell:
         require_tool("ssh")
     ensure_keypair(private_key, public_key)
     if not public_key.is_file():
         raise SystemExit(f"public key not found: {public_key}")
 
-    manifest, chunks = build_payload(dropbearmulti, public_key, args.chunk_size)
-    print(f"dropbearmulti={dropbearmulti}")
-    print(f"dropbearmulti_sha256={sha256_file(dropbearmulti)}")
+    manifest, chunks = build_payload(dropbear_bytes, public_key, args.chunk_size)
+    print(f"dropbearmulti={source}")
+    print(f"dropbearmulti_sha256={hashlib.sha256(dropbear_bytes).hexdigest()}")
     print(f"dropbearmulti_elf_machine={machine[0]} ({machine[1]})")
     print(f"pubkey={public_key}")
     print(f"temporary_package={package_name}")

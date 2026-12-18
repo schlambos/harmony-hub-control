@@ -140,6 +140,7 @@ end
 -- The fake hub: resources with etags, the files the plugin reads directly,
 -- and a record of every reload and publish.
 local hub
+local workerCo
 local uuidCounter = 0
 local function resetHub(state)
   hub = {
@@ -150,6 +151,9 @@ local function resetHub(state)
     saves = {},
     failSave = nil,
     configNewResult = true,
+    syncInProgress = false,
+    messageRegistered = true,
+    onBeforeSave = nil,
   }
   for name, value in pairs(state) do
     uuidCounter = uuidCounter + 1
@@ -164,16 +168,32 @@ package.preload["system"] = function()
       uuidCounter = uuidCounter + 1
       return string.format("00000000-0000-4000-8000-%012d", uuidCounter)
     end,
-    sleep = noop,
+    sleep = function()
+      if coroutine.running() ~= nil then coroutine.yield("slept") end
+    end,
     blockingSleep = noop,
     jiffies = function() return { tomillis = function() return 1000 end } end,
-    -- The engine barrier answers at once.
-    addTask = function(_, fn) fn() return {} end,
+    -- The engine barrier answers at once; the worker loop yields per pass.
+    addTask = function(name, fn)
+      if name == "codexactivity" then
+        workerCo = coroutine.create(fn)
+        return workerCo
+      end
+      fn()
+      return {}
+    end,
     taskStatus = function() return "dead" end,
-    isMessageRegistered = function() return true end,
+    isMessageRegistered = function()
+      if hub.onCheckReady then
+        local fn = hub.onCheckReady
+        hub.onCheckReady = nil
+        fn()
+      end
+      return hub.messageRegistered
+    end,
     sendMessage = function(name, args)
       if name == "config_new" then
-        hub.messages[#hub.messages + 1] = table.concat(args, ",")
+        hub.messages[#hub.messages + 1] = type(args) == "table" and table.concat(args, ",") or tostring(args)
         return hub.configNewResult
       end
       return true
@@ -184,13 +204,23 @@ package.preload["json"] = function()
   return { null = NULL, encode = encodeJson, decode = decodeJson }
 end
 local capturedLogs = {}
+local capturedLogLevels = {}
 package.preload["log"] = function()
-  local function record(...)
+  local function record(level, ...)
     local parts = {}
     for i = 1, select("#", ...) do parts[#parts + 1] = tostring(select(i, ...)) end
-    capturedLogs[#capturedLogs + 1] = table.concat(parts, " ")
+    local text = table.concat(parts, " ")
+    capturedLogs[#capturedLogs + 1] = text
+    capturedLogLevels[#capturedLogLevels + 1] = { level = level, text = text }
   end
-  local logger = { notice = record, error = record, warning = record, debug = noop, info = noop }
+  local logger = {
+    notice = function(...) record("notice", ...) end,
+    error = function(...) record("error", ...) end,
+    warning = function(...) record("warning", ...) end,
+    information = function(...) record("information", ...) end,
+    debug = noop,
+    info = noop,
+  }
   return { logger = function() return logger end }
 end
 -- The stock ipmanager the call-logging hook wraps; tests drive its answers.
@@ -207,7 +237,7 @@ package.preload["tasks.harmonyengine.core.ipmanager"] = function()
 end
 package.preload["tasks.harmonywebservices.core.resourcemanager"] = function()
   return {
-    isAnySyncInProgress = function() return false end,
+    isAnySyncInProgress = function() return hub.syncInProgress end,
     getResource = function(name)
       local file = hub.files[name]
       if not file then return "404" end
@@ -215,6 +245,11 @@ package.preload["tasks.harmonywebservices.core.resourcemanager"] = function()
     end,
     getHubEtag = function(name) return hub.files[name] and hub.files[name].hetag end,
     saveResource = function(_, etag, value, name, _, hetag)
+      if hub.onBeforeSave then
+        local hook = hub.onBeforeSave
+        hub.onBeforeSave = nil
+        hook(name)
+      end
       if hub.failSave == name then
         hub.failSave = nil -- one failed write; the restore after it succeeds
         return nil, "disk full"
@@ -229,13 +264,17 @@ package.preload["tasks.harmonywebservices.core.resourcemanager"] = function()
     end,
   }
 end
-local digest = { configVersion = 7, stateVersion = 3 }
-function digest.saveStateDigest() hub.published = hub.published + 1 end
+local digest = setmetatable({ configVersion = 7, stateVersion = 3 }, {
+  __index = { saveStateDigest = function() hub.published = hub.published + 1 end }
+})
 package.preload["tasks.harmonywebservices.core.statedigest"] = function()
   return { instance = function() return digest end }
 end
 package.preload["tasks.connectserver.core.utils"] = function()
   return { broadcastEvent = noop }
+end
+package.preload["tasks.hal.core.hbus"] = function()
+  return { instance = function() return { command = function() return { code = 200, data = { Devices = {} } } end } end }
 end
 
 -- The plugin reads DeviceList's text and the cloud blocker straight from disk.
@@ -396,7 +435,8 @@ check("saves both lists with new etags",
   hub.files.DeviceList.etag ~= before.devices and hub.files.ProtocolList.etag ~= before.protocols)
 check("saves the protocol before the device",
   hub.saves[1] == "ProtocolList" and hub.saves[2] == "DeviceList", table.concat(hub.saves, ","))
-check("reloads DeviceList and ProtocolList", hub.messages[1] == "DeviceList,ProtocolList", hub.messages[1])
+check("reloads DeviceList (which reloads ProtocolList too)", hub.messages[1] == "DeviceList",
+  table.concat(hub.messages, " | "))
 check("publishes a new revision", hub.published == 1 and digest.configVersion == 8 and
   added.configVersion == 8, digest.configVersion)
 
@@ -802,6 +842,109 @@ check("issue #162: once MapList reference is cleared, Salon and protocol are rem
     #cleanupSalon.retained == 0 and haEntry() == nil and haProtocol() == nil,
   encodeJson(cleanupSalon))
 
+-- #552: a script, scene or button device is one action with no power. The
+-- integration sends it with power null; written as "no power" the stock reader
+-- marks it ManualPower and an activity that lists it never runs it. It is
+-- written with its one action as Power On instead (Off is a no-op), and only
+-- when the command really is that domain's one action.
+resetHub(seedState())
+do
+  local function powerOf(deviceName)
+    for _, e in ipairs(stored("DeviceList").DevicesWithFeatures) do
+      if e.Device.Name == deviceName then return featureOf(e, "PowerFeature") end
+    end
+  end
+  local response = commit({ webhook = WEBHOOK, devices = {
+    { entity = "script.sound_out", name = "Sound Out", commands = { { name = "Set Sound Out", value = "turn_on" } } },
+    { entity = "scene.movie", name = "Movie Scene", commands = { { name = "Activate", value = "turn_on" } }, power = NULL },
+    { entity = "button.doorbell", name = "Doorbell", commands = { { name = "Press", value = "press" } } },
+    { entity = "input_button.reset", name = "Reset", commands = { { name = "Press Reset", value = "press" } } },
+    { entity = "script.two", name = "Two Actions", commands = {
+      { name = "Run", value = "turn_on" }, { name = "Stop", value = "turn_off" } } },
+    { entity = "script.wrong", name = "Wrong Action", commands = { { name = "Off", value = "turn_off" } } },
+    { entity = "media_player.lonely", name = "Lonely Player", commands = { { name = "Turn On", value = "turn_on" } } },
+    { entity = "remote.lonely", name = "Lonely Remote", commands = { { name = "Press", value = "press" } } },
+    { entity = "script.explicit", name = "Explicit", commands = {
+      { name = "Run", value = "turn_on" }, { name = "Quit", value = "turn_on" } },
+      power = { on = "Run", off = "Quit" } },
+  } })
+  check("#552: the one-action set commits", response.ok == true, encodeJson(response))
+  local script = powerOf("Sound Out")
+  check("#552: a script's one command is its Power On, with no Power Off",
+    script and script.PowerTypeId == 1 and #script.PowerOnActions == 1 and
+      script.PowerOnActions[1].IRCommandName == "Set Sound Out" and
+      #script.PowerOffActions == 0 and #script.PowerToggleActions == 0,
+    encodeJson(script))
+  check("#552: power is not manual: the stock reader reads type 1, not 0",
+    script and script.PowerTypeId ~= 0)
+  local scene = powerOf("Movie Scene")
+  check("#552: a scene sent with power null is a Power On too",
+    scene and scene.PowerTypeId == 1 and scene.PowerOnActions[1].IRCommandName == "Activate",
+    encodeJson(scene))
+  local button = powerOf("Doorbell")
+  check("#552: a button is a Power On",
+    button and button.PowerTypeId == 1 and button.PowerOnActions[1].IRCommandName == "Press",
+    encodeJson(button))
+  local inputButton = powerOf("Reset")
+  check("#552: an input_button is a Power On",
+    inputButton and inputButton.PowerTypeId == 1 and inputButton.PowerOnActions[1].IRCommandName == "Press Reset",
+    encodeJson(inputButton))
+  local two = powerOf("Two Actions")
+  check("#552: a script with two commands stays without power (no way to pick one)",
+    two and two.PowerTypeId == 0 and #two.PowerOnActions == 0, encodeJson(two))
+  local wrong = powerOf("Wrong Action")
+  check("#552: a script whose one command is not its run action stays without power",
+    wrong and wrong.PowerTypeId == 0 and #wrong.PowerOnActions == 0, encodeJson(wrong))
+  local player = powerOf("Lonely Player")
+  check("#552: other domains keep no power (a lone media_player turn_on is not a script)",
+    player and player.PowerTypeId == 0 and #player.PowerOnActions == 0, encodeJson(player))
+  local remote = powerOf("Lonely Remote")
+  check("#552: a remote entity's press keeps no power",
+    remote and remote.PowerTypeId == 0 and #remote.PowerOnActions == 0, encodeJson(remote))
+  local explicit = powerOf("Explicit")
+  check("#552: power the integration did send is left as sent",
+    explicit and explicit.PowerTypeId == 1 and explicit.PowerOnActions[1].IRCommandName == "Run" and
+      explicit.PowerOffActions[1].IRCommandName == "Quit", encodeJson(explicit))
+
+  -- Merged (v2) devices: the value is alias:action, and the alias names the entity.
+  resetHub(seedState())
+  local v2 = commit({ webhook = WEBHOOK, devices = {
+    { key = "script.night", name = "Night Script", model = "Script",
+      entities = { { alias = "script.night", entity = "script.night" } },
+      commands = { { name = "Run Night", value = "script.night:turn_on" } }, power = NULL, inputs = {} },
+    { key = "script.bad_alias", name = "Bad Alias", model = "Script",
+      entities = { { alias = "s", entity = "media_player.tv" } },
+      commands = { { name = "Run Bad", value = "s:turn_on" } }, power = NULL, inputs = {} },
+  } })
+  check("#552: the merged set commits", v2.ok == true, encodeJson(v2))
+  check("#552: a merged device that is one script is a Power On",
+    powerOf("Night Script") and powerOf("Night Script").PowerTypeId == 1 and
+      powerOf("Night Script").PowerOnActions[1].IRCommandName == "Run Night",
+    encodeJson(powerOf("Night Script")))
+  check("#552: a merged device whose entity is not a one-action domain keeps no power",
+    powerOf("Bad Alias") and powerOf("Bad Alias").PowerTypeId == 0, encodeJson(powerOf("Bad Alias")))
+
+  -- A device already on the hub with no power is repaired by the next push.
+  resetHub(seedState())
+  commit({ webhook = WEBHOOK, devices = { { entity = "script.sound_out", name = "Sound Out",
+    commands = { { name = "Set Sound Out", value = "turn_on" } } } } })
+  local rewritten = stored("DeviceList")
+  for _, e in ipairs(rewritten.DevicesWithFeatures) do
+    if e.Device.Name == "Sound Out" then
+      local feature = featureOf(e, "PowerFeature")
+      feature.PowerTypeId = 0
+      feature.PowerOnActions = {}
+    end
+  end
+  hub.files.DeviceList.text = encodeJson(rewritten)
+  local repair = commit({ webhook = WEBHOOK, devices = { { entity = "script.sound_out", name = "Sound Out",
+    commands = { { name = "Set Sound Out", value = "turn_on" } } } } })
+  check("#552: the next push repairs a script written before, with its command IDs kept",
+    repair.ok and repair.changed and repair.updated[1] == "Sound Out" and
+      powerOf("Sound Out").PowerTypeId == 1 and powerOf("Sound Out").PowerOnActions[1].IRCommandName == "Set Sound Out",
+    encodeJson(repair))
+end
+
 -- #36: the commit answers with the full webhook URL. Hub logs show only
 -- its origin, including when a failed or discarded call is reported.
 resetHub(seedState())
@@ -851,6 +994,225 @@ check("#36: a discarded Home Assistant call logs the origin and why it was never
   table.concat(capturedLogs, "\n"))
 check("#36: captured logs contain neither the webhook path nor the ID",
   not logContains("/api/webhook/") and not logContains(WEBHOOK_ID))
+
+-- == #552 follow-up: one-time hub repair for existing HA one-action devices ==
+do
+  local function oldOneActionFixture()
+    -- Build an old pre-fix fixture by forcing PowerTypeId = 0 on one-action
+    -- devices alongside non-HA devices and other HA devices.
+    resetHub(seedState())
+    local r = commit({ webhook = WEBHOOK, devices = {
+      { entity = "script.sound_out", name = "Sound Out", commands = { { name = "Set Sound Out", value = "turn_on" } } },
+      { entity = "scene.movie", name = "Movie Scene", commands = { { name = "Activate", value = "turn_on" } } },
+      { entity = "button.doorbell", name = "Doorbell", commands = { { name = "Press", value = "press" } } },
+      { entity = "input_button.reset", name = "Reset", commands = { { name = "Press Reset", value = "press" } } },
+      { key = "script.night", name = "Night Script", model = "Script",
+        entities = { { alias = "script.night", entity = "script.night" } },
+        commands = { { name = "Run Night", value = "script.night:turn_on" } }, power = NULL, inputs = {} },
+      { entity = "script.two", name = "Two Actions", commands = {
+        { name = "Run", value = "turn_on" }, { name = "Stop", value = "turn_off" } } },
+      { entity = "script.wrong", name = "Wrong Action", commands = { { name = "Off", value = "turn_off" } } },
+      { entity = "media_player.lonely", name = "Lonely Player", commands = { { name = "Turn On", value = "turn_on" } } },
+      { key = "script.bad_alias", name = "Bad Alias", model = "Script",
+        entities = { { alias = "s", entity = "media_player.tv" } },
+        commands = { { name = "Run Bad", value = "s:turn_on" } }, power = NULL, inputs = {} },
+      { entity = "script.explicit", name = "Explicit", commands = {
+        { name = "Run", value = "turn_on" }, { name = "Quit", value = "turn_on" } },
+        power = { on = "Run", off = "Quit" } },
+    } })
+    assert(r.ok, "fixture commit failed")
+    local list = stored("DeviceList")
+    -- Also add non-HA devices (an IR device and a Switch 2 / Android TV device)
+    -- with PowerTypeId = 0 and a single command to verify they are untouched.
+    list.DevicesWithFeatures[1].DeviceFeatures = { {
+      __type = "PowerFeature", ["DeviceId-"] = 100, PowerTypeId = 0,
+      PowerOnActions = {}, PowerOffActions = {}, PowerToggleActions = {},
+    } }
+    list.DevicesWithFeatures[#list.DevicesWithFeatures + 1] = {
+      Device = { ["Id-"] = 500, Name = "Switch 2", Transport = 64, Manufacturer = "Nintendo",
+        AutoDetectedDevice = { Id = "melodious-switch2-500" },
+        Tokens = { Parameters = { { Key = "{d}", Value = "switch2abc" } } } },
+      Commands = { { ["Id-"] = 501, Name = "Wake", TransportType = 64,
+        Parameters = { { Key = "{c}", Value = "Wake" } } } },
+      DeviceFeatures = { { __type = "PowerFeature", ["DeviceId-"] = 500, PowerTypeId = 0,
+        PowerOnActions = {}, PowerOffActions = {}, PowerToggleActions = {} } },
+    }
+    list.DevicesWithFeatures[#list.DevicesWithFeatures + 1] = {
+      Device = { ["Id-"] = 502, Name = "Living Room Android", Transport = 64, Manufacturer = "Android TV",
+        AutoDetectedDevice = { Id = "melodious-androidtv-502" },
+        Tokens = { Parameters = { { Key = "{d}", Value = "androidtvabc" } } } },
+      Commands = { { ["Id-"] = 503, Name = "PowerOn", TransportType = 64,
+        Parameters = { { Key = "{c}", Value = "turn_on" } } } },
+      DeviceFeatures = { { __type = "PowerFeature", ["DeviceId-"] = 502, PowerTypeId = 0,
+        PowerOnActions = {}, PowerOffActions = {}, PowerToggleActions = {} } },
+    }
+    local expectedByName = {}
+    for _, entry in ipairs(list.DevicesWithFeatures) do
+      local name = entry.Device.Name
+      if name == "Sound Out" or name == "Movie Scene" or name == "Doorbell" or
+          name == "Reset" or name == "Night Script" then
+        local feature = featureOf(entry, "PowerFeature")
+        expectedByName[name] = decodeJson(encodeJson(feature))
+        feature.PowerTypeId = 0
+        feature.PowerOnActions = {}
+      end
+    end
+    hub.files.DeviceList.text = encodeJson(list)
+    hub.files.DeviceList.etag = '"old-etag"'
+    hub.files.DeviceList.hetag = "42"
+    hub.saves = {}
+    hub.messages = {}
+    hub.published = 0
+    capturedLogs = {}
+    capturedLogLevels = {}
+    return expectedByName
+  end
+
+  local function entryByName(name)
+    for _, e in ipairs(stored("DeviceList").DevicesWithFeatures) do
+      if e.Device.Name == name then return e end
+    end
+  end
+
+  -- 1. Boot repair runs via discover() -> workerLoop() pass 1 and rewrites
+  --    old HA one-action devices exactly as CommitHaDevices writes them.
+  local expected = oldOneActionFixture()
+  local beforeText = hub.files.DeviceList.text
+  local discovered = plugin:discover()
+  check("#552 repair: discover starts the worker task", type(discovered["codex-activity"]) == "table" and workerCo ~= nil)
+  local ok1, why1 = coroutine.resume(workerCo)
+  check("#552 repair: workerLoop pass 1 completes cleanly", ok1 and why1 == "slept", tostring(why1))
+
+  for name, expectedFeature in pairs(expected) do
+    local entry = entryByName(name)
+    local actualFeature = entry and featureOf(entry, "PowerFeature")
+    check("#552 repair: " .. name .. " rewritten identically to new push path",
+      actualFeature and encodeJson(actualFeature) == encodeJson(expectedFeature),
+      encodeJson(actualFeature))
+  end
+
+  -- Non-HA and non-one-action HA devices remain untouched.
+  for _, untouched in ipairs({
+    "TV", "Switch 2", "Living Room Android",
+    "Two Actions", "Wrong Action", "Lonely Player", "Bad Alias",
+  }) do
+    local f = featureOf(entryByName(untouched), "PowerFeature")
+    check("#552 repair: " .. untouched .. " left at PowerTypeId 0",
+      f and f.PowerTypeId == 0 and #f.PowerOnActions == 0, encodeJson(f))
+  end
+  local expFeature = featureOf(entryByName("Explicit"), "PowerFeature")
+  check("#552 repair: Explicit keeps its explicit On and Off actions",
+    expFeature and expFeature.PowerTypeId == 1 and
+      expFeature.PowerOnActions[1].IRCommandName == "Run" and
+      expFeature.PowerOffActions[1].IRCommandName == "Quit",
+    encodeJson(expFeature))
+
+  -- Safe-write invariants: new etag/hetag, Device before Commands, config_new reload,
+  -- revision published, log.notice used, zero crash-level logs.
+  check("#552 repair: saved only DeviceList once with a new etag and hetag",
+    #hub.saves == 1 and hub.saves[1] == "DeviceList" and
+      hub.files.DeviceList.etag ~= '"old-etag"' and hub.files.DeviceList.hetag ~= "42",
+    encodeJson(hub.saves))
+  check("#552 repair: DeviceList keeps Device before Commands for codex_webui",
+    hub.files.DeviceList.text:find('"Device":{', 1, true) <
+      hub.files.DeviceList.text:find('"Commands":[', 1, true))
+  check("#552 repair: reloaded DeviceList and published a new revision",
+    #hub.messages == 1 and hub.messages[1] == "DeviceList" and hub.published == 1,
+    encodeJson(hub.messages))
+  local hasNotice, hasCrashLog = false, false
+  for _, entry in ipairs(capturedLogLevels) do
+    if entry.level == "notice" and entry.text:find("repaired Power On", 1, true) then
+      hasNotice = true
+    end
+    if entry.level == "error" or entry.level == "warning" or entry.level == "information" then
+      hasCrashLog = true
+    end
+  end
+  check("#552 repair: logs repair via log.notice with zero warning/error logs",
+    hasNotice and not hasCrashLog, table.concat(capturedLogs, " | "))
+  check("#552 repair: actually changed DeviceList from the old fixture",
+    hub.files.DeviceList.text ~= beforeText)
+
+  -- 2. Idempotency: a second worker pass and a fresh boot check on the repaired
+  --    DeviceList are both complete no-ops (zero saves, reloads, publishes, logs).
+  hub.saves = {}
+  hub.messages = {}
+  hub.published = 0
+  capturedLogs = {}
+  local ok2, why2 = coroutine.resume(workerCo)
+  check("#552 repair: second worker pass is a no-op",
+    ok2 and why2 == "slept" and #hub.saves == 0 and #hub.messages == 0 and
+      hub.published == 0 and #capturedLogs == 0)
+  haFamily.oneAction.bootChecked = false
+  local ok3, why3 = coroutine.resume(workerCo)
+  check("#552 repair: re-running checkAuto on repaired DeviceList is a no-op",
+    ok3 and why3 == "slept" and #hub.saves == 0 and #hub.messages == 0 and
+      hub.published == 0 and #capturedLogs == 0)
+
+  -- 3. Cloud blocker off refuses/defers; once active, repair runs.
+  oldOneActionFixture()
+  hub.blocker = "0\n"
+  haFamily.oneAction.bootChecked = false
+  coroutine.resume(workerCo)
+  check("#552 repair: cloud blocker off writes nothing",
+    #hub.saves == 0 and featureOf(entryByName("Sound Out"), "PowerFeature").PowerTypeId == 0)
+  hub.blocker = "1\n"
+  coroutine.resume(workerCo)
+  check("#552 repair: once cloud blocker is back on, repair runs",
+    #hub.saves == 1 and featureOf(entryByName("Sound Out"), "PowerFeature").PowerTypeId == 1)
+
+  -- 4. Sync in progress defers; once sync finishes, repair runs.
+  oldOneActionFixture()
+  hub.syncInProgress = true
+  haFamily.oneAction.bootChecked = false
+  coroutine.resume(workerCo)
+  check("#552 repair: sync in progress defers without writing",
+    #hub.saves == 0 and featureOf(entryByName("Sound Out"), "PowerFeature").PowerTypeId == 0)
+  hub.syncInProgress = false
+  coroutine.resume(workerCo)
+  check("#552 repair: once sync finishes, repair runs",
+    #hub.saves == 1 and featureOf(entryByName("Sound Out"), "PowerFeature").PowerTypeId == 1)
+
+  -- 5. Concurrent DeviceList change mid-repair aborts safely without clobbering.
+  oldOneActionFixture()
+  local preFailText = hub.files.DeviceList.text
+  hub.failSave = "DeviceList"
+  local failRes = haFamily.oneAction.repair()
+  check("#552 repair: save failure rolls back DeviceList to exact old text and etags",
+    not failRes.ok and failRes.rolledBack == true and
+      hub.files.DeviceList.text == preFailText and
+      hub.files.DeviceList.etag == '"old-etag"' and hub.files.DeviceList.hetag == "42" and
+      #hub.messages == 0 and hub.published == 0,
+    encodeJson(failRes))
+
+  oldOneActionFixture()
+  local concurrentText = '{"DevicesWithFeatures":[{"Device":{"Id-":999,"Name":"Concurrent"}}]}'
+  hub.onCheckReady = function()
+    hub.files.DeviceList.text = concurrentText
+  end
+  local staleRes = haFamily.oneAction.repair()
+  check("#552 repair: concurrent DeviceList change mid-repair defers without overwriting",
+    not staleRes.ok and staleRes.deferred == true and
+      hub.files.DeviceList.text == concurrentText and
+      #hub.saves == 0 and #hub.messages == 0 and hub.published == 0,
+    encodeJson(staleRes))
+
+  oldOneActionFixture()
+  local preRejectText = hub.files.DeviceList.text
+  hub.configNewResult = false
+  local rejectRes = haFamily.oneAction.repair()
+  check("#552 repair: engine reload rejection rolls back DeviceList and reloads old config",
+    not rejectRes.ok and rejectRes.rolledBack == true and
+      hub.files.DeviceList.text == preRejectText and
+      hub.files.DeviceList.etag == '"old-etag"' and hub.files.DeviceList.hetag == "42" and
+      #hub.messages == 2 and hub.published == 0,
+    encodeJson(rejectRes))
+  hub.configNewResult = true
+
+  -- Stop the worker coroutine cleanly.
+  plugin:exit()
+  coroutine.resume(workerCo)
+end
 
 print(string.format("%d/%d checks passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)

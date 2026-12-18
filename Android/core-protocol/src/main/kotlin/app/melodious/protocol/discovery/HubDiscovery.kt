@@ -163,6 +163,51 @@ class HubDiscovery(
     }
 
     /**
+     * The candidate that is [saved] at a new address, matched by Hub ID
+     * only (#563: Wi-Fi off once Ethernet works, a new DHCP lease). A
+     * saved hub with no Hub ID yet never matches — guessing would risk
+     * substituting a different hub for one that is simply offline — and
+     * the candidate at the saved address itself is not a move.
+     */
+    fun findMovedHub(saved: HubEndpoint, candidates: List<HubEndpoint>): HubEndpoint? {
+        if (saved.hubId.isBlank()) return null
+        return candidates.firstOrNull { candidate ->
+            candidate.hubId.isNotBlank() && candidate.hubId == saved.hubId &&
+                (candidate.host != saved.host || candidate.webUiPort != saved.webUiPort)
+        }
+    }
+
+    /**
+     * Rediscover [saved] after its address stopped answering: scan the
+     * LAN, read each new-address candidate's Hub ID over :8088, and
+     * return [saved] at its new address (with its own saved credential)
+     * when the Hub ID matches. Null when nothing matches — the saved hub
+     * is simply offline and must not be replaced by another hub.
+     */
+    suspend fun rediscoverMovedHub(
+        saved: HubEndpoint,
+        savedHubs: List<HubEndpoint> = listOf(saved),
+        fetchHubId: suspend (HubEndpoint) -> String?,
+    ): HubEndpoint? {
+        if (saved.hubId.isBlank()) return null
+        val candidates = discoverHubs(savedHubs = savedHubs)
+        val identified = candidates.map { candidate ->
+            if (candidate.hubId.isNotBlank() ||
+                (candidate.host == saved.host && candidate.webUiPort == saved.webUiPort)
+            ) {
+                candidate
+            } else {
+                candidate.copy(hubId = fetchHubId(candidate).orEmpty())
+            }
+        }
+        val moved = findMovedHub(saved, identified) ?: return null
+        return moved.copy(
+            hubId = saved.hubId,
+            basicAuthHeader = saved.basicAuthHeader,
+        )
+    }
+
+    /**
      * Verify whether `codex_webui` (or `webui-sim`) is answering at `http://<host>:<port>/api/system-status`.
      * The candidate carries only the credential saved for that exact hub, if any.
      */

@@ -1,0 +1,9 @@
+# Linux x86_64 build host for the hub-vm 2.6.31 Malta kernel (build-kernel.sh --kernel 2631).
+# Base image is pinned by digest; the Bootlin mips32--uclibc--stable-2017.05
+# (GCC 5.4.0) cross toolchain is SHA-256 verified by build-kernel-2631-inner.sh.
+# Runs on amd64 Docker (or Apple Silicon via Docker Desktop binfmt/Rosetta).
+FROM --platform=linux/amd64 ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        bzip2 ca-certificates curl file gcc libc6-dev make patch perl python3 unzip xz-utils \
+    && rm -rf /var/lib/apt/lists/*

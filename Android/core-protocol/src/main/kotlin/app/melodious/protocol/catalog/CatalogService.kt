@@ -19,14 +19,24 @@ data class CatalogSession(val accountId: String, val tokens: CatalogTokens)
 
 data class CatalogStatus(val signedIn: Boolean)
 
-suspend fun harmonySignin(http: CatalogHttp, tokens: CatalogTokens): CatalogSession {
+suspend fun harmonySignin(
+    http: CatalogHttp,
+    tokens: CatalogTokens,
+    afterBrowserSignIn: Boolean = false,
+): CatalogSession {
     val body = buildJsonObject {
         put("access_token", JsonPrimitive(tokens.accessToken))
         put("id_token", JsonPrimitive(tokens.idToken))
     }
     val (status, payload) = http.postJson(HARMONY_SIGNIN_URL, body, bearer = tokens.accessToken)
     if (status != 200) {
-        throw CatalogError(rejectedMessage("Harmony rejected the bootstrap", status, browserHint = true))
+        throw CatalogError(
+            if (afterBrowserSignIn) {
+                refusedAfterBrowserMessage(status)
+            } else {
+                rejectedMessage("Harmony rejected the bootstrap", status, browserHint = true)
+            }
+        )
     }
     val obj = payload as? JsonObject
         ?: throw CatalogError("Harmony's signin did not return an object")
@@ -137,7 +147,7 @@ class CatalogService(
             }
         }
         saveStoredTokens(freshTokens)
-        return harmonySignin(http, freshTokens)
+        return harmonySignin(http, freshTokens, afterBrowserSignIn = true)
     }
 
     private fun loadStoredTokens(): CatalogTokens? {

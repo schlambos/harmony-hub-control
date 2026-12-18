@@ -4,6 +4,7 @@
 #include "config_paths.h"
 
 #define RUN_CMD_TIMED_OUT (-2)
+#define RUN_CMD_REFUSED (-3)
 #define BT_CMD_TIMEOUT_MS 6000
 #define BT_SCAN_TIMEOUT_MS 20000
 #define BT_HAL_SLACK_MS 5000

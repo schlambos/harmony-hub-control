@@ -121,6 +121,18 @@ describe("simulator remote setup diagnostics", () => {
     assert.equal((await post("/api/remotes/diagnostics", { action: "stop" })).status, 200);
   });
 
+  it("tells a remote that was told nothing changed apart from one that stopped (#525)", async () => {
+    await post("/api/sim/diagnostics", { scenario: "unchanged_no_sync", maxMs: 30000 });
+    await post("/api/remotes/diagnostics", { action: "start" });
+    await sleep(2600);
+    const body = await (await post("/api/remotes/diagnostics", { action: "stop" })).json();
+    assert.equal(body.verdict.code, "unchanged_no_sync");
+    assert.equal(body.events.digestReply, 304);
+    assert.equal(body.events.digestUnchanged, true);
+    assert.equal(body.hub.restartedRecently, true);
+    assert.ok(body.hub.uptimeSeconds >= 0 && body.hub.memTotalKb > 0);
+  });
+
   it("puts a bad saved setup ahead of what the capture shows", async () => {
     await post("/api/sim/diagnostics", { saved: { mode: "string3" } });
     assert.equal((await diag()).verdict.code, "hub_state_invalid");
@@ -142,5 +154,88 @@ describe("simulator remote setup diagnostics", () => {
     const cross = await post("/api/remotes/diagnostics", { action: "start" }, { Origin: "https://evil.example.invalid" });
     assert.equal(cross.status, 403);
     assert.equal((await diag()).capture.state, "idle", "a refused request must not start anything");
+  });
+});
+
+/* #278: a hub that Logitech's cloud activated in mode 2, like routes_remote_diag.c. */
+describe("simulator Repair hub setup (#278)", () => {
+  const mode2 = { mode: "number2", isSetupComplete: "false", contextPresent: false, contextIndexed: false, setupSessionType0: "unknown" };
+  const repair = (body = { action: "repair_hub_setup", confirm: true }, headers = {}) => post("/api/remotes/diagnostics", body, headers);
+
+  it("offers the repair for mode 2 with the cloud blocker on, in the hub's own words", async () => {
+    await post("/api/sim/diagnostics", { saved: mode2 });
+    const body = await diag();
+    assert.equal(body.checks.preferences.mode, "number2");
+    assert.equal(body.verdict.code, "hub_state_invalid");
+    assert.match(body.verdict.detail, /^The hub's setup mode is 2 \(a hub set up as an Extender\), and a remote needs the number 3\./);
+    assert.match(body.verdict.detail, /Repair hub setup saves a copy of the hub's setup file as preferences\.mode2\.bak, changes the mode from 2 to 3 and restarts the hub once\./);
+    assert.equal(body.verdict.repair.kind, "mode2");
+    assert.equal(body.verdict.repair.available, true);
+    assert.equal(body.verdict.repair.backup, "preferences.mode2.bak");
+    assert.equal(body.verdict.repair.steps.length, 3);
+    assert.ok(!/authToken|accountId":"[0-9]/i.test(JSON.stringify(body.verdict)));
+  });
+
+  it("does not offer it with the cloud blocker off, and says to turn it on first", async () => {
+    await post("/api/sim/diagnostics", { saved: { ...mode2, cloudBlocker: false } });
+    const body = await diag();
+    assert.deepEqual(body.verdict.repair, { kind: "mode2", available: false, reason: "cloud_blocker_off" });
+    assert.match(body.verdict.detail, /Turn the cloud blocker on in Settings, System first/);
+    assert.ok(!/Repair hub setup saves/.test(body.verdict.detail));
+    const refused = await repair();
+    assert.equal(refused.status, 409);
+    assert.match((await refused.json()).error, /cloud blocker is off.*Nothing was changed/);
+    assert.equal((await diag()).checks.preferences.mode, "number2", "a refused repair changes nothing");
+  });
+
+  it("offers nothing for any other mode", async () => {
+    for (const mode of ["number3", "string3", "missing", "other"]) {
+      await post("/api/sim/reset", {});
+      await post("/api/sim/diagnostics", { saved: { mode, isSetupComplete: "false" } });
+      assert.equal((await diag()).verdict.repair, undefined, mode);
+    }
+  });
+
+  it("needs confirm: true, and refuses any other shape of the request", async () => {
+    await post("/api/sim/diagnostics", { saved: mode2 });
+    for (const body of [{ action: "repair_hub_setup" }, { action: "repair_hub_setup", confirm: false }, { action: "repair_hub_setup", confirm: "true" }]) {
+      const res = await repair(body);
+      assert.equal(res.status, 400, JSON.stringify(body));
+      assert.match((await res.json()).error, /confirm/);
+    }
+    const cross = await repair(undefined, { Origin: "https://evil.example.invalid" });
+    assert.equal(cross.status, 403);
+    assert.equal((await diag()).checks.preferences.mode, "number2", "nothing was changed");
+  });
+
+  it("repairs: mode 3, the setup seeded, the hub reporting a fresh restart, and a second request has nothing to do", async () => {
+    await post("/api/sim/diagnostics", { saved: mode2 });
+    const res = await repair();
+    assert.equal(res.status, 200);
+    const reply = await res.json();
+    assert.equal(reply.ok, true);
+    assert.equal(reply.repaired, true);
+    assert.equal(reply.backup, "preferences.mode2.bak");
+    assert.equal(reply.rebooting, true);
+    assert.match(reply.message, /back in about two minutes/);
+    const body = await diag();
+    assert.equal(body.checks.preferences.mode, "number3");
+    assert.equal(body.checks.statedigest.isSetupComplete, "true");
+    assert.deepEqual(body.checks.context, { present: true, indexed: true, setupSessionType0: "yes" });
+    assert.equal(body.verdict.code, "ready");
+    assert.equal(body.verdict.repair, undefined);
+    assert.equal(body.hub.restartedRecently, true);
+    assert.ok(body.hub.uptimeSeconds < 60, "the restarted hub reports a short uptime");
+    const again = await repair();
+    assert.equal(again.status, 409);
+    assert.match((await again.json()).error, /not the number 2/);
+  });
+
+  it("is unreachable for a while after the repair when asked to play the restart", async () => {
+    await post("/api/sim/diagnostics", { saved: mode2, restartMs: 700 });
+    assert.equal((await repair()).status, 200);
+    await assert.rejects(diag(), "the restarting hub does not answer");
+    await sleep(900);
+    assert.equal((await diag()).checks.preferences.mode, "number3");
   });
 });

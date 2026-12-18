@@ -347,6 +347,30 @@ async function discoverHubs({
   return results.filter(Boolean);
 }
 
+/**
+ * Find where a remembered hub answers now, after its address changed
+ * (#563: Wi-Fi off, DHCP lease, a different subnet). Candidates are
+ * probed discovery results; a candidate only counts when the Hub ID it
+ * reports (:8088 getProvisionInfo) equals the remembered hub's. A
+ * remembered hub with no Hub ID yet can never match — replacing it with
+ * whatever answers would swap in a different hub — and a hub that is
+ * simply offline matches nothing. Returns { host, port, hubId } or null.
+ */
+async function findMovedHub(rememberedHub, found, fetchIdImpl = fetchHubId) {
+  const wantedId = String(rememberedHub?.hubId ?? "").trim();
+  if (!wantedId || !Array.isArray(found)) return null;
+  const wantHost = String(rememberedHub.host ?? "");
+  const wantPort = Number(rememberedHub.port) || 8080;
+  for (const candidate of found) {
+    const host = String(candidate?.host ?? "").trim();
+    const port = Number(candidate?.port || candidate?.webUiPort) || 8080;
+    if (!host || (host === wantHost && port === wantPort)) continue;
+    const id = String(candidate.hubId ?? "").trim() || (await fetchIdImpl({ host }));
+    if (id && id === wantedId) return { host, port, hubId: id };
+  }
+  return null;
+}
+
 module.exports = {
   SSDP_ADDRESS,
   SSDP_PORT,
@@ -358,4 +382,5 @@ module.exports = {
   fetchHubId,
   scanSsdp,
   discoverHubs,
+  findMovedHub,
 };

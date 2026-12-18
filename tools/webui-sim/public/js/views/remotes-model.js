@@ -96,8 +96,18 @@ export const SCREEN_PROVISIONING_STEPS = [
 export const SCREEN_SKIN_IDS = [99, 100, 102, 105, 108, 111, 112];
 export const CRADLE_STEP =
   "Put the remote on its charging cradle now. It asks the hub for its setup a few seconds after it feels charger power. If the remote is already on the charger, lift it off first, then set it back on so it feels the power arrive.";
+/* The order a remote with a screen needs after it pairs, and what its screen
+   shows at each step (#422, #402, #380). Shown at the moment of pairing in
+   the web app, the desktop app and Android (ScreenRemotePairingHelp.kt keeps
+   the same text; tools/webui-sim/test/remotes-model.test.mjs checks it). */
+export const CRADLE_SEQUENCE = [
+  "Pair: hold Menu and Mute for about 5 seconds. The screen says Pairing successful, then Set up remote using Harmony app (or an account conflict message). Both are normal here.",
+  "Lift the remote off its charging cradle (or unplug its charger) and wait 5 seconds.",
+  "Set it back on the cradle, close to the hub, and leave it awake. About 5 seconds after it feels power it asks the hub for its setup, and the screen shows the sync and its percentage.",
+  "Wait for it to finish: the screen then shows your activities. If the percentage stops for more than a few minutes, run Remote setup diagnostics below.",
+];
 export const ACCOUNT_CONFLICT_STEP =
-  "If the remote shows \"An account conflict between your Harmony Remote and hub has been detected\", factory-reset it: hold Off and Menu together for about 20 seconds until the reset screen, restart it with the 15-second Off hold, pair it again, then set it on the charger.";
+  "If the remote shows \"An account conflict between your Harmony Remote and hub has been detected\", lift it off its cradle, wait 5 seconds and set it back on: on charger power it takes this hub's setup by itself. Only if it still shows the conflict after a few minutes, factory-reset it (hold Off and Menu together for about 20 seconds), pair it again, then set it on the cradle.";
 export const REMOTE_FIRMWARE_NOTE =
   "Melodious does not update remote firmware. Old remote firmware can stop the first sync, and only Logitech software can update it.";
 
@@ -158,6 +168,12 @@ export function firstSyncGuidance(outcome, snapshot) {
         title: "The remote has not asked yet",
         text: `Make sure the cradle has power and the remote is close to the hub. Hold Off for about 15 seconds to restart the remote, then set it back on the cradle. ${REMOTE_FIRMWARE_NOTE}`,
       };
+    case "unchanged_no_sync":
+      return {
+        kind: "next",
+        title: "The remote thinks it is already up to date",
+        text: `The hub told the remote nothing had changed, so it fetched nothing. Change the background again (or save the activities again), then put the remote back on its cradle near the hub and let it sync. Do not factory reset the remote for this. ${REMOTE_FIRMWARE_NOTE}`,
+      };
     case "stopped_before_sync":
     case "sync_unfinished":
       return {
@@ -167,12 +183,16 @@ export function firstSyncGuidance(outcome, snapshot) {
       };
     case "hub_state_invalid":
     case "fetch_failed":
-    case "no_screen_remote":
+    case "no_screen_remote": {
+      const detail = String(snapshot?.verdict?.detail || "");
+      /* #278: the repair is in the Remote setup diagnostics card below. */
+      const repair = code === "hub_state_invalid" ? diagnosticsRepair(snapshot?.verdict?.repair) : null;
       return {
         kind: "error",
         title: String(snapshot?.verdict?.title || "Setup did not finish"),
-        text: String(snapshot?.verdict?.detail || ""),
+        text: repair?.available ? `${detail} Open Remote setup diagnostics below and press Repair hub setup.` : detail,
       };
+    }
     default:
       return { kind: "cradle", title: "Put the remote on its cradle", text: CRADLE_STEP };
   }
@@ -348,7 +368,7 @@ export function pairedMessage(outcome) {
   if (outcome.replaced?.length) {
     lines.push(`It replaced the older ${outcome.replaced.map((r) => `${r.short} in slot ${r.slot}`).join(", ")}.`);
   }
-  if (addedScreenRemotes(outcome).length) lines.push(CRADLE_STEP);
+  if (addedScreenRemotes(outcome).length) lines.push(CRADLE_STEP, ...CRADLE_SEQUENCE.slice(1));
   return lines.join(" ");
 }
 
@@ -826,6 +846,7 @@ const VERDICT_TONES = {
   completed: "ok",
   never_asked: "warn",
   stopped_before_sync: "warn",
+  unchanged_no_sync: "warn",
   sync_unfinished: "warn",
   no_screen_remote: "warn",
   account_conflict: "error",
@@ -850,11 +871,47 @@ export function diagnosticsVerdict(snapshot) {
     title: String(v.title || "Result"),
     detail: String(v.detail || ""),
     pending: tone === "pending",
+    repair: diagnosticsRepair(v.repair),
   };
+}
+
+/**
+ * The repair the hub offers for a verdict (#278): { kind, available, backup,
+ * steps, keeps } when "Repair hub setup" can be pressed, { kind, available:
+ * false, reason } when the hub says it can't be yet (the cloud blocker is
+ * off), null when the hub offers none or sends something this page doesn't
+ * know (a newer hub). The steps are the hub's own words: the page shows them
+ * before it sends anything.
+ */
+export function diagnosticsRepair(repair) {
+  if (!repair || typeof repair !== "object") return null;
+  /* "doctor" (Sprint 3): every other problem the hub repairs itself at boot;
+     the button restarts it. Same shape, so the page shows it the same way. */
+  const kind = repair.kind === "mode2" || repair.kind === "doctor" ? repair.kind : null;
+  if (!kind) return null;
+  if (repair.available !== true) {
+    return { kind, available: false, reason: String(repair.reason || "") };
+  }
+  const steps = Array.isArray(repair.steps) ? repair.steps.map((x) => String(x)).filter(Boolean) : [];
+  if (!steps.length) return null;
+  return {
+    kind,
+    available: true,
+    backup: String(repair.backup || ""),
+    steps,
+    keeps: String(repair.keeps || ""),
+  };
+}
+
+/** What the hub doctor changed at boot, as the hub wrote it (Sprint 3). */
+export function diagnosticsDoctorLog(snapshot) {
+  const list = Array.isArray(snapshot?.doctor) ? snapshot.doctor : [];
+  return list.map((x) => String(x)).filter(Boolean).slice(-10);
 }
 
 const modeRow = {
   number3: ["3", "ok"],
+  number2: ["2, the mode of a hub set up as an Extender, but a remote needs the number 3", "error"],
   string3: ["The text \"3\", but a remote needs the number 3", "error"],
   missing: ["Not set", "error"],
   other: ["Not 3", "error"],
@@ -1000,6 +1057,44 @@ export function diagnosticsReportFilename(now = new Date()) {
   return `melodious-remote-setup-${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}-${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}.txt`;
 }
 
+function hubUptimeText(seconds) {
+  const s = Math.floor(seconds);
+  if (s < 60) return plural(s, "second", "seconds");
+  const m = Math.floor(s / 60);
+  if (m < 60) return plural(m, "minute", "minutes");
+  const h = Math.floor(m / 60);
+  if (h < 24) return m % 60 ? `${plural(h, "hour", "hours")} ${plural(m % 60, "minute", "minutes")}` : plural(h, "hour", "hours");
+  const d = Math.floor(h / 24);
+  return h % 24 ? `${plural(d, "day", "days")} ${plural(h % 24, "hour", "hours")}` : plural(d, "day", "days");
+}
+
+/* The hub's own lines for the report (#525): how long it has been up and how
+   much memory it has. A hub that restarted minutes ago shows a clock at
+   Jan 1 in the log and a remote that stopped; say so plainly. Empty when the
+   hub sent nothing (an older hub). Ends with a blank line when it has lines. */
+function hubReportLines(hub) {
+  if (!hub || typeof hub !== "object") return [];
+  const lines = [];
+  const up = Number(hub.uptimeSeconds);
+  if (Number.isFinite(up) && up >= 0) {
+    const text = hubUptimeText(up);
+    lines.push(hub.restartedRecently
+      ? `Hub uptime: ${text} (the hub restarted about ${text} ago)`
+      : `Hub uptime: ${text}`);
+  }
+  const available = Number(hub.memAvailableKb);
+  const free = Number(hub.memFreeKb);
+  const freeKb = Number.isFinite(available) && available >= 0 ? available : free;
+  const totalKb = Number(hub.memTotalKb);
+  if (Number.isFinite(freeKb) && freeKb >= 0) {
+    const freeMb = Math.round(freeKb / 1024);
+    lines.push(Number.isFinite(totalKb) && totalKb > 0
+      ? `Hub memory free: ${freeMb} MB of ${Math.round(totalKb / 1024)} MB`
+      : `Hub memory free: ${freeMb} MB`);
+  }
+  return lines.length ? [...lines, ""] : [];
+}
+
 /**
  * The file to attach to a GitHub issue: { filename, text }. Plain text with
  * the hub version and firmware, the instant checks, the verdict and the
@@ -1018,6 +1113,7 @@ export function buildDiagnosticsReport(snapshot, { now = new Date() } = {}) {
     `Melodious on the hub: ${maskLine(snapshot?.melodious ?? "unknown")}`,
     `Hub firmware: ${maskLine(snapshot?.firmware ?? "unknown")}`,
     "",
+    ...hubReportLines(snapshot?.hub),
     `Verdict: ${verdict ? verdict.title : "none"}${verdict ? ` (${verdict.code})` : ""}`,
   ];
   if (verdict?.detail) out.push(maskLine(verdict.detail));

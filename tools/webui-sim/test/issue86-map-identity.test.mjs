@@ -12,7 +12,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import vm from "node:vm";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -21,22 +20,30 @@ import {
   draftButtonsFromMap,
 } from "../public/js/wizard-model.js";
 import { repairGraph, identityTotals } from "../../activity_graph_repair.mjs";
+import { applyFixes, checkGraph, planFixes } from "../public/js/views/advanced-editor-rules.js";
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(ROOT, "../../..");
-const EDITOR_SRC = fs.readFileSync(join(REPO_ROOT, "payload/web/activity-ui.js"), "utf8");
 const RAW_FIXTURE = JSON.parse(
   fs.readFileSync(join(ROOT, "../fixtures/activity-config.json"), "utf8"),
 );
 
-function createEditor(config) {
-  const context = { __HARMONY_ACTIVITY_TEST__: {} };
-  vm.createContext(context);
-  vm.runInContext(EDITOR_SRC, context, { filename: "activity-ui.js" });
-  const api = context.__HARMONY_ACTIVITY_TEST__.api;
-  api.state.config = structuredClone(config);
-  api.resetIdPool();
-  return api;
+/* The advanced editor's rules over a whole config (js/views/advanced-editor-
+   rules.js): what blocks Save for each activity. Opening repairs nothing;
+   a fix is applied only when asked for. */
+function blocking(config) {
+  return config.activityList.Activities.flatMap((a) =>
+    checkGraph(config, { activityId: a["Id-"] }).filter((i) => i.blocks && (!i.other || i.hub)));
+}
+const assertValid = (config) => assert.deepEqual([...new Set(blocking(config).map((i) => i.message))], []);
+
+function fixAll(config) {
+  const next = structuredClone(config);
+  for (const a of next.activityList.Activities) {
+    const issues = checkGraph(next, { activityId: a["Id-"] });
+    applyFixes(next, planFixes(next, issues, a["Id-"]).map((p) => p.id), a["Id-"]);
+  }
+  return next;
 }
 
 function cleanFixture() {
@@ -68,10 +75,13 @@ function cleanFixture() {
       }
     }
   }
-  const api = createEditor(base);
-  api.reconcileActivityMaps();
-  api.validateGraph();
-  return api.state.config;
+  // Whole device maps for absent devices are curated out of the fixture
+  // here (#560): the editor no longer deletes them in reconcile — Save
+  // lists them and only the confirmed removal strips them.
+  base.mapList.ButtonMaps = base.mapList.ButtonMaps.filter(
+    (m) => m["DeviceId-"] == null || devIds.has(String(m["DeviceId-"])),
+  );
+  return fixAll(base);
 }
 
 function addSharedSurfaceCompanionMaps(config, prefix = "16422") {
@@ -97,12 +107,7 @@ function addSharedSurfaceCompanionMaps(config, prefix = "16422") {
 describe("issue #86 failure 2 — Companion + Smart Control sharing surface ids", () => {
   it("S1: advanced editor accepts 16414Activity + 16422Activity on identical RemoteId|SurfaceId|ButtonMapSurfaceId", () => {
     const s1 = addSharedSurfaceCompanionMaps(cleanFixture());
-    const api = createEditor(s1);
-    const r = api.reconcileActivityMaps();
-    assert.equal(r.changed, false);
-    assert.equal(r.created.length, 0);
-    assert.equal(r.removed.length, 0);
-    assert.doesNotThrow(() => api.validateGraph());
+    assertValid(s1);
   });
 
   it("S1b: deleting one activity's 16422 map is healed by editor reconcile and passes validateGraph", () => {
@@ -111,14 +116,12 @@ describe("issue #86 failure 2 — Companion + Smart Control sharing surface ids"
     s1b.mapList.ButtonMaps = s1b.mapList.ButtonMaps.filter(
       (m) => m.ButtonMapIdentifier !== `16422Activity${firstId}`,
     );
-    const api = createEditor(s1b);
-    const r = api.reconcileActivityMaps();
-    assert.equal(r.changed, true);
-    assert.deepEqual(
-      [...r.created].map((m) => m.ButtonMapIdentifier),
-      [`16422Activity${firstId}`],
-    );
-    assert.doesNotThrow(() => api.validateGraph());
+    const issues = checkGraph(s1b, { activityId: firstId });
+    assert.deepEqual(issues.filter((i) => i.blocks).map((i) => i.rule), ["surface-missing"]);
+    assert.deepEqual(planFixes(s1b, issues, firstId).map((p) => p.changes), [["Add an empty map for remote 16422"]]);
+    const fixed = applyFixes(structuredClone(s1b), ["surfaces"], firstId);
+    assert.equal(fixed.mapList.ButtonMaps.filter((m) => m.ButtonMapIdentifier === `16422Activity${firstId}`).length, 1);
+    assertValid(fixed);
   });
 
   it("S1c: wizard re-save of an activity with shared-surface Companion maps produces a graph the editor accepts", () => {
@@ -140,13 +143,7 @@ describe("issue #86 failure 2 — Companion + Smart Control sharing surface ids"
       buttons: draftButtonsFromMap(wizMap),
     };
     const g = buildActivityGraph({ config: s1, draft, editId: firstId });
-    const api = createEditor({
-      ...s1,
-      activityList: g.activityList,
-      mapList: g.mapList,
-      functionList: g.functionList,
-    });
-    assert.doesNotThrow(() => api.validateGraph());
+    assertValid({ ...s1, activityList: g.activityList, mapList: g.mapList, functionList: g.functionList });
   });
 
   it("repairGraph accepts a Companion hub with shared surface ids and heals a missing Companion map", () => {
@@ -188,11 +185,7 @@ describe("issue #86 failure 2 — Companion + Smart Control sharing surface ids"
     });
     cfg.mapList.ButtonMaps.push(dup);
 
-    const api = createEditor(cfg);
-    assert.throws(
-      () => api.validateGraph(),
-      /has more than one button map for remote surface 16414\|ActivityButtonMap|Button map identifier 16414Activity.*is duplicated/,
-    );
+    assert.ok(blocking(cfg).some((i) => i.rule === "map-duplicate" && i.message.includes(`16414Activity${firstId}`)));
 
     // Also rejected for non-activity maps (e.g., duplicate 16414Root).
     const rootCfg = cleanFixture();
@@ -205,11 +198,9 @@ describe("issue #86 failure 2 — Companion + Smart Control sharing surface ids"
       b.ButtonId = 1990001000 + i;
     });
     rootCfg.mapList.ButtonMaps.push(dupRoot);
-    const rootApi = createEditor(rootCfg);
-    assert.throws(
-      () => rootApi.validateGraph(),
-      /Button map identifier 16414Root is duplicated/,
-    );
+    // The hub accepts a second 16414Root; the editor only checks the
+    // selected activity's own maps, so this is the repair tool's job.
+    assert.deepEqual(blocking(rootCfg).filter((i) => i.rule === "map-duplicate"), []);
   });
 });
 
@@ -257,10 +248,9 @@ describe("issue #86 failure 3 — deleting all activities then creating a new on
       mapList: g2.mapList,
       functionList: g2.functionList,
     };
-    const api = createEditor(s2cfg);
-    api.reconcileActivityMaps();
-    assert.doesNotThrow(() => api.validateGraph());
-    for (const m of api.state.config.mapList.ButtonMaps.filter(
+    const fixed = fixAll(s2cfg);
+    assertValid(fixed);
+    for (const m of fixed.mapList.ButtonMaps.filter(
       (entry) => String(entry["ActivityId-"]) === String(g2.activityId),
     )) {
       const expectedSurface = String(m.ButtonMapIdentifier ?? "").startsWith("16417") ? 14551427 : 13151460;
@@ -289,10 +279,11 @@ describe("issue #86 failure 3 — deleting all activities then creating a new on
 
     // Also inject a broken map with no remote prefix and null surface ids on one activity:
     // repairGraph must not treat "" as a surface key and clone it into every other activity.
-    const api = createEditor(cfg);
-    api.reconcileActivityMaps();
-    assert.doesNotThrow(() => api.validateGraph());
-    const healedSc = api.state.config.mapList.ButtonMaps.find(
+    const issues = checkGraph(cfg, { activityId: firstId });
+    assert.ok(issues.some((i) => i.rule === "map-identity" && i.blocks), "null surface ids block Save");
+    const healed = applyFixes(structuredClone(cfg), ["map-identity"], firstId);
+    assertValid(healed);
+    const healedSc = healed.mapList.ButtonMaps.find(
       (m) => m.ButtonMapIdentifier === `16414Activity${firstId}`,
     );
     assert.equal(healedSc["RemoteId-"], 12345678);

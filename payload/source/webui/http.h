@@ -15,6 +15,10 @@ void send_all(int fd, const char *data, size_t len);
 int http_get_body(const char *host, const char *path, char **body, size_t max_body, char *err, size_t errlen);
 void send_file_download(int fd, const char *path, const char *filename, const char *ctype);
 FILE *send_json_start(int fd, const char *status);
+/* The Retry-After of this request's 503, when the route knows better than
+   the default (a hub that is still starting says how long). One request per
+   child, so it lasts for the one answer. 0 puts the default back. */
+void http_set_retry_after(int seconds);
 void peer_ip_string(int fd, char *out, size_t outlen);
 int peer_is_loopback(int fd);
 void send_embedded_asset(
@@ -41,5 +45,6 @@ int parse_http_request(
 );
 int read_request(int fd, struct request *req);
 void send_payload_too_large(int fd, const struct request *req);
+void send_insufficient_memory(int fd, const struct request *req, const char *detail);
 
 #endif /* WEBUI_HTTP_H */

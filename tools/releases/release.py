@@ -12,7 +12,9 @@
                   GPLv3/GPLv2/LGPL upstream tarball those binaries need
                   (wolfSSL, wpa_supplicant, Linux, musl, libnl-tiny), all
                   pinned in the zip's third_party READMEs and in
-                  build/kernel6-sprint1/build.sh inside the zip.
+                  build/kernel6-sprint1/build.sh inside the zip. Every hub
+                  release also carries dropbearmulti as its own asset, never
+                  inside a download (build/pins/dropbearmulti).
   verify <dir>    Check every checksum, that nothing in <dir> is left out, and
                   that the manifest agrees with the assets. A folder holding
                   only part of the 6.18 set is rejected, never half-shipped.
@@ -41,6 +43,14 @@ REPOSITORY_ID = 1313194597
 REPOSITORY_NAMES = ("schlambos/harmony-hub-control", "schlambos/Melodious")
 RELEASES_URL = f"https://api.github.com/repositories/{REPOSITORY_ID}/releases?per_page=20"
 HUB_BREADCRUMB = "payload/scripts/codex_breadcrumb.sh"
+# The pinned MIPS Dropbear, attached beside each release instead of shipped
+# inside the installers and hub zip. The pin is the one the build script
+# checks against; the shipped clients carry the same SHA-256 and refuse a
+# mismatch (dropbear_source.py, install_webui.ps1, desktop/src/hub-update.js).
+DROPBEAR_ASSET = "dropbearmulti"
+DROPBEAR_PIN_FILE = ROOT / "build" / "pins" / "dropbearmulti"
+# Any of these inside a downloadable asset is the antivirus false positive.
+DROPBEAR_INSIDE = ("payload/bin/dropbearmulti", "tools/hub-root/dropbearmulti")
 
 # Certificate SHA-256 of the Android release key (~/.android/melodious-release.jks).
 ANDROID_RELEASE_CERT = "b22158748f5948aedfea119219a95968aa8b877372d8dd1e16da200c6eec52da"
@@ -57,12 +67,16 @@ HUB_FILES = {
     "payload/bin/codex_ble": ("/data/codex/bin/codex_ble", "755", 1),
     "payload/bin/codex_hubd": ("/data/codex/bin/codex_hubd", "755", 1),
     "payload/bin/codex_usbeth": ("/data/codex/bin/codex_usbeth", "755", 1),
+    "payload/bin/melodious-usbd": ("/data/codex/bin/melodious-usbd", "755", 1),
     "payload/bin/plugin-service": ("/data/codex/bin/plugin-service", "755", 3),
     "payload/activity/codexactivity.lua": ("/pkg/codexactivity/codexactivity.lua", "644", 2),
     "payload/mqtt/codexmqtt.lua": ("/pkg/codexmqtt/codexmqtt.lua", "644", 2),
     "payload/bin/codex_portal": ("/data/codex/bin/codex_portal", "755", 3),
     "payload/bin/codex_dhcpd": ("/data/codex/bin/codex_dhcpd", "755", 3),
-    "payload/bin/dropbearmulti": ("/data/codex/bin/dropbearmulti", "755", 3),
+    # Dropbear is NOT in the hub zip: antivirus products quarantine it there.
+    # It ships as the release asset DROPBEAR_ASSET, fetched in memory only
+    # when a hub needs it (dropbear_source.py). release_assets() and
+    # check_dropbear_asset() enforce that.
     "payload/scripts/dropbear": ("/usr/sbin/dropbear", "755", 3),
     "payload/scripts/dropbearkey": ("/usr/sbin/dropbearkey", "755", 3),
     "payload/scripts/init.sh": ("/data/codex/init.sh", "755", 3),
@@ -82,8 +96,14 @@ HUB_FILES = {
     # RAM staging folder and runs bundled_plugins.sh; nothing keeps a copy on flash.
     "payload/plugins/com.melodious.webos.stamp": ("/data/codex/plugins/bundled/com.melodious.webos.stamp", "644", 3),
     "payload/plugins/com.melodious.androidtv.stamp": ("/data/codex/plugins/bundled/com.melodious.androidtv.stamp", "644", 3),
+    "payload/plugins/com.melodious.roku.stamp": ("/data/codex/plugins/bundled/com.melodious.roku.stamp", "644", 3),
     "payload/plugins/com.melodious.samsung.stamp": ("/data/codex/plugins/bundled/com.melodious.samsung.stamp", "644", 3),
     "payload/plugins/com.melodious.firetv.stamp": ("/data/codex/plugins/bundled/com.melodious.firetv.stamp", "644", 3),
+    "payload/plugins/com.melodious.enigma2.stamp": ("/data/codex/plugins/bundled/com.melodious.enigma2.stamp", "644", 3),
+    "payload/plugins/com.melodious.denon.stamp": ("/data/codex/plugins/bundled/com.melodious.denon.stamp", "644", 3),
+    "payload/plugins/com.melodious.xbox.stamp": ("/data/codex/plugins/bundled/com.melodious.xbox.stamp", "644", 3),
+    "payload/plugins/com.melodious.wii.stamp": ("/data/codex/plugins/bundled/com.melodious.wii.stamp", "644", 3),
+    "payload/plugins/com.melodious.http.stamp": ("/data/codex/plugins/bundled/com.melodious.http.stamp", "644", 3),
     "payload/androidtv/input-presets.json": ("/data/codex/androidtv-input-presets.json", "644", 3),
     "payload/scripts/usb_eth_service.sh": ("/data/codex/usb_eth_service.sh", "755", 3),
     "payload/modules/usb-net/r8152.ko": ("/data/codex/modules/usb-net/r8152.ko", "644", 3),
@@ -104,8 +124,14 @@ HUB_INSTALLER_HELPERS = {"payload/helpers/codex_flash_free"}
 # plugin-service --ensure through bundled_plugins.sh, never installed as files.
 HUB_PLUGIN_PACKAGES = {"payload/plugins/com.melodious.webos.mpk",
                         "payload/plugins/com.melodious.androidtv.mpk",
+                        "payload/plugins/com.melodious.roku.mpk",
                         "payload/plugins/com.melodious.samsung.mpk",
-                        "payload/plugins/com.melodious.firetv.mpk"}
+                        "payload/plugins/com.melodious.firetv.mpk",
+                        "payload/plugins/com.melodious.enigma2.mpk",
+                        "payload/plugins/com.melodious.denon.mpk",
+                        "payload/plugins/com.melodious.xbox.mpk",
+                        "payload/plugins/com.melodious.wii.mpk",
+                        "payload/plugins/com.melodious.http.mpk"}
 # Read by install_webui.py when it starts (the hal edits for --multi-remote
 # and --two-screen); never installed. Hub zips carry them from 2.5.0.
 HUB_PATCH_INPUTS = {"payload/helpers/hal_multiremote_patch.json", "payload/helpers/hal_remotes_patch.json"}
@@ -173,6 +199,48 @@ class ReleaseError(Exception):
     pass
 
 
+def dropbear_pin() -> tuple[str, int]:
+    """(SHA-256, size) from build/pins/dropbearmulti."""
+    text = DROPBEAR_PIN_FILE.read_text()
+    sha = re.search(r"^SHA256=([0-9a-f]{64})$", text, re.M)
+    size = re.search(r"^SIZE=([0-9]+)$", text, re.M)
+    if not sha or not size:
+        raise ReleaseError(f"{DROPBEAR_PIN_FILE}: expected SHA256= and SIZE= lines")
+    return sha.group(1), int(size.group(1))
+
+
+def check_no_dropbear_entries(folder: Path, names: list[str]) -> None:
+    """No downloadable zip may carry the file: its entry name gives it away."""
+    for name in names:
+        path = folder / name
+        if not path.is_file() or not zipfile.is_zipfile(path):
+            continue
+        with zipfile.ZipFile(path) as z:
+            hits = [n for n in z.namelist() if n.rsplit("/", 1)[-1] == DROPBEAR_ASSET]
+        if hits:
+            raise ReleaseError(
+                f"{name} contains {hits[0]}. Dropbear must be the release's separate asset, "
+                "never inside a download (antivirus products quarantine it there)."
+            )
+
+
+def check_dropbear_asset(folder: Path) -> None:
+    """The release's own dropbearmulti must be present and be the pinned build."""
+    path = folder / DROPBEAR_ASSET
+    if not path.is_file():
+        raise ReleaseError(
+            f"missing asset {DROPBEAR_ASSET} in {folder}: each release carries the pinned "
+            "Dropbear separately (see docs/RELEASING.md); it is never inside a download"
+        )
+    sha, size = dropbear_pin()
+    data = path.read_bytes()
+    if len(data) != size or sha256_bytes(data) != sha:
+        raise ReleaseError(
+            f"{DROPBEAR_ASSET}: SHA-256 differs from the pin in {DROPBEAR_PIN_FILE} "
+            "(copy the pinned build; do not rebuild it for the release)"
+        )
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -191,6 +259,7 @@ def asset_names(series: str, version: str, platform_versions: dict[str, str] | N
     move on: {"android": "2.6.0-rc2"} in a 2.6.0-rc2.1 release."""
     platform_versions = platform_versions or {}
     android_version = platform_versions.get("android", version)
+    ios_version = platform_versions.get("ios", version)
     mac = {
         "dmg": {arch: f"Melodious-{version}-{arch}.dmg" for arch in ("arm64", "x64")},
         "zip": {arch: f"Melodious-{version}-{arch}.zip" for arch in ("arm64", "x64")},
@@ -204,7 +273,8 @@ def asset_names(series: str, version: str, platform_versions: dict[str, str] | N
     if series == "desktop":
         return {"mac": mac, "win": win}
     return {"hub": f"melodious-hub-{version}.zip",
-            "apk": f"melodious-{android_version}.apk", "mac": mac, "win": win}
+            "apk": f"melodious-{android_version}.apk",
+            "ios": f"melodious-ios-{ios_version}.ipa", "mac": mac, "win": win}
 
 
 def parse_busybox_pin(text: str, readme: str) -> tuple[str, str]:
@@ -384,7 +454,7 @@ def release_assets(folder: Path, series: str, version: str,
                    platform_versions: dict[str, str] | None = None,
                    kernel6: bool | None = None) -> list[str]:
     """Every asset SHA256SUMS.txt covers, apart from the manifest."""
-    out = ordered_assets(series, version, platform_versions)
+    out = ordered_assets(series, version, platform_versions) + [DROPBEAR_ASSET]
     is_k6 = resolve_kernel6(folder, kernel6) if series == "hub" else False
     if series == "hub":
         ipa = ios_asset(folder, version, platform_versions)
@@ -397,7 +467,9 @@ def release_assets(folder: Path, series: str, version: str,
 
 
 def ordered_assets(series: str, version: str, platform_versions: dict[str, str] | None = None) -> list[str]:
-    """SHA256SUMS order used since 1.0: hub, apk, dmgs, zips; then the Windows installer and zip."""
+    """SHA256SUMS order used since 1.0: hub, apk, dmgs, zips; then the Windows installer and zip.
+
+    The iOS IPA is not listed here: release_assets() adds it when it is in the folder."""
     names = asset_names(series, version, platform_versions)
     out = []
     if series == "hub":
@@ -422,9 +494,9 @@ def hub_zip_archive_paths(kernel6: bool = False, root: Path = ROOT) -> list[str]
         return hits[0]
 
     paths = [
-        "Install_Harmony_Control.cmd", "install_webui.py", "install_webui.ps1",
+        "Install_Harmony_Control.cmd", "install_webui.py", "install_webui.ps1", "dropbear_source.py",
         "payload/bin", "payload/helpers", "payload/activity", "payload/mqtt",
-        "payload/scripts", "payload/androidtv", "payload/modules",
+        "payload/scripts", "payload/androidtv", "payload/modules", "payload/plugins",
         "LICENSE",
         f"third_party/{one('third_party/busybox-*', 'BusyBox third_party directory')}",
         HARMONY_KERNEL_DIR,
@@ -435,6 +507,8 @@ def hub_zip_archive_paths(kernel6: bool = False, root: Path = ROOT) -> list[str]
     if kernel6:
         paths += [f"third_party/{one('third_party/wolfssl-*', 'wolfSSL third_party directory')}",
                   KERNEL6_SOURCE_DIR]
+    # Dropbear is the release's own asset, never inside the zip.
+    paths.append(f":(exclude){DROPBEAR_INSIDE[0]}")
     return paths
 
 
@@ -444,7 +518,10 @@ def hub_zip_files(zip_path: Path, version: str, kernel6: bool = False) -> tuple[
     Also proves the zip carries every licence/corresponding-source file its
     binaries need: BusyBox always, the GPL-2.0 hub kernel directory when
     asix.ko ships, the BearSSL/NimBLE/TinyCrypt notices, and for a 6.18
-    release the wolfSSL notices plus build/kernel6-sprint1/."""
+    release the wolfSSL notices plus build/kernel6-sprint1/.
+
+    Fails if the zip carries Dropbear: the hub downloads it as its own release
+    asset, so no downloadable package contains the file antivirus flags."""
     top = f"melodious-hub-{version}/"
     files = []
     seen = set()
@@ -455,6 +532,12 @@ def hub_zip_files(zip_path: Path, version: str, kernel6: bool = False) -> tuple[
             if not info.filename.startswith(top):
                 raise ReleaseError(f"{zip_path.name}: {info.filename} is outside {top}")
             rel = info.filename[len(top):]
+            if rel in DROPBEAR_INSIDE:
+                raise ReleaseError(
+                    f"{zip_path.name}: {rel} is inside this download. Dropbear must be attached as "
+                    f"the release asset {DROPBEAR_ASSET}, fetched in memory when a hub needs it "
+                    "(antivirus products quarantine it inside downloads)."
+                )
             if not info.is_dir() and (rel in HUB_GPL_SOURCE or rel in HUB_NOTICE_FILES
                                       or BUSYBOX_SOURCE_DIR.match(rel)
                                       or rel.startswith(HARMONY_KERNEL_DIR + "/")
@@ -602,6 +685,8 @@ def build_manifest(folder: Path, series: str, version: str, min_hub: str | None,
     is_k6 = resolve_kernel6(folder, kernel6) if series == "hub" else False
     if series == "desktop" and kernel6:
         raise ReleaseError("--kernel6 is only for hub releases")
+    check_dropbear_asset(folder)
+    check_no_dropbear_entries(folder, ordered_assets(series, version, platform_versions))
     manifest = {
         "schema": SCHEMA,
         "product": "melodious",
@@ -729,7 +814,15 @@ def verify_release(folder: Path, apk_reader=apk_info, kernel6: bool | None = Non
         raise ReleaseError(f"{MANIFEST_NAME}: versions is not an object")
     expected = set(release_assets(folder, series, version, platform_versions, kernel6=k6_mode)) | {MANIFEST_NAME}
     if set(sums) != expected:
-        raise ReleaseError(f"{SUMS_NAME} covers {sorted(set(sums))}, expected {sorted(expected)}")
+        missing = sorted(expected - set(sums))
+        unexpected = sorted(set(sums) - expected)
+        detail = []
+        if missing:
+            detail.append(f"missing {', '.join(missing)}")
+        if unexpected:
+            detail.append(f"unexpected {', '.join(unexpected)}")
+        raise ReleaseError(
+            f"{SUMS_NAME} covers the wrong set (expected {sorted(expected)}): {'; '.join(detail)}")
     min_hub = (manifest.get("android") if series == "hub" else manifest.get("macos", {})).get("minHub")
     rebuilt = build_manifest(folder, series, version, min_hub, manifest.get("commit"),
                              apk_reader=apk_reader, platform_versions=platform_versions, kernel6=k6_mode)

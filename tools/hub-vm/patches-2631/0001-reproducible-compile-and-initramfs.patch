@@ -1,0 +1,81 @@
+hub-vm 2.6.31: honor KBUILD_BUILD_{USER,HOST} and SOURCE_DATE_EPOCH
+in compile.h and gen_init_cpio for reproducible builds.
+
+--- a/scripts/mkcompile_h
++++ b/scripts/mkcompile_h
+@@ -61,11 +61,18 @@
+ 
+   echo \#define UTS_VERSION \"`echo $UTS_VERSION | $UTS_TRUNCATE`\"
+ 
+-  echo \#define LINUX_COMPILE_TIME \"`date +%T`\"
+-  echo \#define LINUX_COMPILE_BY \"`whoami`\"
+-  echo \#define LINUX_COMPILE_HOST \"`hostname | $UTS_TRUNCATE`\"
++  if [ -n "$SOURCE_DATE_EPOCH" ]; then
++    COMPILE_TIME=$(LC_ALL=C date -u -d "@$SOURCE_DATE_EPOCH" +%T)
++  else
++    COMPILE_TIME=$(date +%T)
++  fi
++  echo \#define LINUX_COMPILE_TIME \"$COMPILE_TIME\"
++  echo \#define LINUX_COMPILE_BY \"${KBUILD_BUILD_USER:-$(whoami)}\"
++  echo \#define LINUX_COMPILE_HOST \"`echo ${KBUILD_BUILD_HOST:-$(hostname)} | $UTS_TRUNCATE`\"
+ 
+-  if [ -x /bin/dnsdomainname ]; then
++  if [ -n "$KBUILD_BUILD_HOST" ]; then
++    echo \#define LINUX_COMPILE_DOMAIN
++  elif [ -x /bin/dnsdomainname ]; then
+     echo \#define LINUX_COMPILE_DOMAIN \"`dnsdomainname | $UTS_TRUNCATE`\"
+   elif [ -x /bin/domainname ]; then
+     echo \#define LINUX_COMPILE_DOMAIN \"`domainname | $UTS_TRUNCATE`\"
+--- a/usr/gen_init_cpio.c
++++ b/usr/gen_init_cpio.c
+@@ -22,6 +22,14 @@
+ 
+ static unsigned int offset;
+ static unsigned int ino = 721;
++
++static time_t default_mtime(void)
++{
++	const char *epoch = getenv("SOURCE_DATE_EPOCH");
++	if (epoch && *epoch)
++		return (time_t)strtoul(epoch, NULL, 10);
++	return time(NULL);
++}
+ 
+ struct file_handler {
+ 	const char *type;
+@@ -102,7 +110,7 @@
+ 			 unsigned int mode, uid_t uid, gid_t gid)
+ {
+ 	char s[256];
+-	time_t mtime = time(NULL);
++	time_t mtime = default_mtime();
+ 
+ 	sprintf(s,"%s%08X%08X%08lX%08lX%08X%08lX"
+ 	       "%08X%08X%08X%08X%08X%08X%08X",
+@@ -150,7 +158,7 @@
+ 		       uid_t uid, gid_t gid)
+ {
+ 	char s[256];
+-	time_t mtime = time(NULL);
++	time_t mtime = default_mtime();
+ 
+ 	sprintf(s,"%s%08X%08X%08lX%08lX%08X%08lX"
+ 	       "%08X%08X%08X%08X%08X%08X%08X",
+@@ -238,7 +246,7 @@
+ 		       unsigned int maj, unsigned int min)
+ {
+ 	char s[256];
+-	time_t mtime = time(NULL);
++	time_t mtime = default_mtime();
+ 
+ 	if (dev_type == 'b')
+ 		mode |= S_IFBLK;
+@@ -341,7 +349,7 @@
+ 			(long) uid,		/* uid */
+ 			(long) gid,		/* gid */
+ 			nlinks,			/* nlink */
+-			(long) buf.st_mtime,	/* mtime */
++			(long) (getenv("SOURCE_DATE_EPOCH") ? default_mtime() : buf.st_mtime),	/* mtime */
+ 			size,			/* filesize */
+ 			3,			/* major */
+ 			1,			/* minor */

@@ -90,9 +90,14 @@ def conn_count():
     return engine_log().count("Got client connection")
 
 
-def events_for(rid, wait=8.0):
+def events_for(rid, wait=40.0):
     """(request cmds, response (cmd, errorCode) pairs, sendResponse (cmd, code)
-    pairs) the engine logged for one request id. The engine can answer one
+    pairs) the engine logged for one request id. The engine writes its log in
+    blocks, so on a quiet engine (main's #605 netservicestarter.lua stopped the
+    repeated ifconfig crashlogs that used to fill them) a line can reach the
+    file well after the call: the wait is 40 s, not 8 (the sync of main rc5
+    into next saw 8 s miss lines that were in the log with the right codes).
+    The engine can answer one
     request more than once (a tap is answered 500, then 200, when the device
     configuration reloads under it), so after the first answer it waits a
     moment for the rest; the first answer is the one a client takes."""
@@ -110,7 +115,7 @@ def events_for(rid, wait=8.0):
         time.sleep(0.1)
 
 
-def window_events(offset, cmd, wait=8.0, expect=1):
+def window_events(offset, cmd, wait=40.0, expect=1):
     """Every (id, cmd, first answer code) the engine logged for `cmd` after
     `offset` bytes of its log, waiting for at least `expect` of them, all
     answered (the log is written in blocks, so the tail of a burst lags)."""

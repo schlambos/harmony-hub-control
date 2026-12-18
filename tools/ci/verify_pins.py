@@ -48,16 +48,26 @@ PINNED_BINARIES = {
     "codex_usbeth": "payload/bin/codex_usbeth",
     "codex_webui": "payload/bin/codex_webui",
     "dropbearmulti": "payload/bin/dropbearmulti",
+    "melodious-usbd": "payload/bin/melodious-usbd",
     "plugin-service": "payload/bin/plugin-service",
     #: a first-party device plugin: an MPK1 package, not a payload/bin binary
     "webos-worker": "payload/plugins/com.melodious.webos.mpk",
     "androidtv-worker": "payload/plugins/com.melodious.androidtv.mpk",
+    "roku-worker": "payload/plugins/com.melodious.roku.mpk",
     "samsung-worker": "payload/plugins/com.melodious.samsung.mpk",
     "firetv-worker": "payload/plugins/com.melodious.firetv.mpk",
+    "enigma2-worker": "payload/plugins/com.melodious.enigma2.mpk",
+    "denon-worker": "payload/plugins/com.melodious.denon.mpk",
+    "xbox-worker": "payload/plugins/com.melodious.xbox.mpk",
+    "wii-worker": "payload/plugins/com.melodious.wii.mpk",
+    "http-worker": "payload/plugins/com.melodious.http.mpk",
 }
 
 #: payload/bin files that are lists, not binaries
 INVENTORY_FILES = {"MANIFEST.txt", "FILES", "MD5SUMS"}
+#: kept in the source tree for builds/CI, but never shipped inside a package:
+#: MANIFEST.txt lists only the binaries the installers actually upload.
+NOT_SHIPPED = {"dropbearmulti"}
 
 
 def shipped_bin_names(bin_dir: Path) -> list[str]:
@@ -67,6 +77,7 @@ def shipped_bin_names(bin_dir: Path) -> list[str]:
         p.name
         for p in bin_dir.iterdir()
         if p.is_file() and not p.is_symlink() and p.name not in INVENTORY_FILES
+        and p.name not in NOT_SHIPPED
     )
 
 

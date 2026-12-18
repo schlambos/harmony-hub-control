@@ -33,8 +33,9 @@ def test_canonical_files_are_served_byte_for_byte_and_overlays_replace_only_thei
     assert set(spec["overlay"]) >= {"js/app.js", "js/api.js", "js/state.js", "js/views/key-repeat.js"}
     assert assets["js/views/key-repeat.hub.js"].body == (webui.CANONICAL_DIR / "js/views/key-repeat.js").read_bytes()
     # Only what the allowlist names is served: no editor, wizard, setup-page or simulator code.
-    for absent in ("js/views/wizard.js", "js/views/activities.js", "js/views/settings.js", "js/views/favorites.js",
-                   "vendor/activity-ui.js", "js/setup-parsers.js", "css/activity-overrides.css"):
+    for absent in ("js/views/wizard.js", "js/views/advanced-editor.js", "js/views/advanced-editor-model.js",
+                   "js/views/advanced-editor-rules.js", "js/views/advanced-editor-json.js", "css/advanced-editor.css",
+                   "js/views/settings.js", "js/views/favorites.js", "js/setup-parsers.js"):
         assert absent not in assets
 
 
@@ -59,6 +60,22 @@ def test_index_is_derived_deterministically_and_preloads_the_whole_module_graph(
         assert line in page, line
     for url in ("http://", "https://", "//fonts"):
         assert url not in page.replace("http://www.w3.org", "")
+
+
+@needs_sources
+def test_remote_background_picker_reads_a_data_url_the_gateway_csp_allows():
+    # The screen-remote background picker (canonical shared UI, which the
+    # gateway serves under this same CSP where the view is included) loads
+    # the picked file as an Image. The gateway CSP, like the desktop app's,
+    # allows img-src 'self' data: only, so a blob: URL from
+    # URL.createObjectURL was blocked and every upload failed; the picker
+    # must read a data: URL, which this CSP already allows.
+    remotes = (webui.CANONICAL_DIR / "js/views/remotes.js").read_text(encoding="utf-8")
+    choose_file = remotes[remotes.index("function chooseFile"):remotes.index("function stopFraming")]
+    assert "readAsDataURL" in choose_file
+    assert "createObjectURL" not in choose_file
+    img_src = next(d for d in webui.content_security_policy(None).split("; ") if d.startswith("img-src"))
+    assert "data:" in img_src.split(), img_src
 
 
 def test_index_transform_refuses_a_changed_canonical_page():

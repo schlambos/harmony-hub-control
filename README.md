@@ -5,33 +5,32 @@
 <h1 align="center">Melodious</h1>
 
 <p align="center">
-  Local control for the Logitech Harmony Hub and its remotes, connected to Home Assistant in both directions.<br>
-  Set up a brand-new hub and run it with no Logitech app, account or cloud at all.
+  Keep your Harmony remote, as you know it today, forever.<br>
+  Local control for the Logitech Harmony Hub and its remotes, with two-way Home Assistant support and no Logitech cloud needed.
 </p>
 
 <p align="center"><a href="#start-here">Start here</a> · <a href="#what-it-does">What it does</a> · <a href="#requirements-and-compatibility">Requirements</a> · <a href="#the-apps">Apps</a> · <a href="#install-update-and-roll-back">Install</a> · <a href="#guides-and-reference">Docs</a></p>
 
-Logitech stopped making Harmony remotes in 2021, yet a stock hub still needs Logitech's app and
-cloud to change anything. Melodious ends that. It runs on the hub itself, next to Logitech's own
-firmware, and takes over the cloud's jobs: devices, activities and remote sync, plus two-way Home
-Assistant control. Your setup lives in local files you can back up, restore and edit without an
-account.
+With Melodious, you keep your Harmony remote as you know it today, and it keeps working for good.
+Melodious runs on a rooted hub beside Logitech's own firmware, without reflashing or replacing it.
+You keep the same remote, screens, activities, buttons, Home Control buttons, local sync and feel.
+(Melodious is the project and the apps; this repository is named `harmony-hub-control`.)
 
-The desktop Setup Wizard takes a new, reset or second-hand hub all the way from the box to running
-Melodious, fully offline, without ever touching Logitech. Then run it from the hub's web app, the
-Android app, or the desktop app.
+Your existing devices, activities and remote button bindings carry over unchanged, including setups
+made in the Logitech app. Running the hub, editing your setup and syncing remotes need no Logitech
+account or cloud, so your remotes keep working after Logitech's servers are gone. Your setup lives
+in local files: the hub backs them up before every save, and the Backup page downloads a full copy.
+Melodious can be turned off to return the hub to Logitech's own software without deleting your
+files (experimental, back up first; [Install, update and roll back](#install-update-and-roll-back)).
 
-**Installing Melodious keeps your setup.** Your existing devices, activities and remote button
-bindings stay as they are, including any made with the Logitech app. Melodious runs beside
-Logitech's firmware without reflashing it, the hub backs up its setup before every later save, and
-the Backup page downloads a full copy. `--turn-off` (experimental; back up first) returns the hub to
-Logitech's stock behaviour with nothing of Melodious's deleted
-([Install, update and roll back](#install-update-and-roll-back)).
+The desktop Setup Wizard can also set up a new or reset hub from scratch with no Logitech account.
+Use Melodious from the hub's web app, the desktop app, the Android app or the iOS / iPadOS app
+(experimental).
 
 <p align="center">
-  <img src="docs/screenshots/web/remote.png" alt="The web app's remote on a phone" height="480">
-  <img src="docs/screenshots/android/remote.png" alt="The Android app's remote" height="480">
-  <br><sub>The web app (left) and the Android app (right)</sub>
+  <img src="docs/screenshots/ios/ipad-remote.png" alt="The iPad app, showing activities, devices, the remote and the extra keys on one screen" height="420">
+  <img src="docs/screenshots/android/remote.png" alt="The Android app's remote on a phone" height="420">
+  <br><sub>The iPad app (left, experimental) and the Android app on a phone (right)</sub>
 </p>
 
 <a id="quick-start"></a>
@@ -40,10 +39,8 @@ Logitech's stock behaviour with nothing of Melodious's deleted
 
 New to Melodious? Follow the three guides in order:
 
-1. **[Set up your hub](docs/SETUP_GUIDE.md)** — the desktop Setup Wizard roots the
-   hub and installs Melodious over Wi-Fi or USB. The wizard is available on
-   macOS and Windows, and on Linux from source. You can also use the CLI:
-   [`tools/hub-root/`](tools/hub-root/README.md) + `install_webui` ([INSTALL.md](docs/INSTALL.md)).
+1. **[Set up your hub](docs/SETUP_GUIDE.md):** the desktop Setup Wizard roots the hub and installs
+   Melodious over Wi-Fi or USB.
 2. **[Add devices & import IR codes](docs/DEVICES_AND_CODES_GUIDE.md)** — Logitech catalog, IRDB
    and other imports, learning, and the power, input and timing settings activities need.
 3. **[Create activities & customize your remote](docs/ACTIVITIES_GUIDE.md)** — the activity wizard,
@@ -53,44 +50,42 @@ Then open `http://<hub-ip>:8080/` on your phone or computer.
 
 ## What it does
 
-<table>
-<tr><th width="50%">Harmony</th><th width="50%">Home Assistant</th></tr>
-<tr><td valign="top">
+**Your hub, no Logitech needed**
 
-- **Set up a hub with no Logitech at all:** the Setup Wizard provisions a new or reset hub
-  locally, roots it and installs Melodious. No account, no app, no cloud
-  ([SETUP_GUIDE.md](docs/SETUP_GUIDE.md)).
-- **Two remotes with screens at once:** a Touch and a 950, or two Ultimates, on one hub and kept in
-  sync ([TWO_SCREEN_REMOTES.md](docs/TWO_SCREEN_REMOTES.md)).
-- **Runs offline:** Logitech's cloud is blocked and every paired remote syncs from the hub.
-- **Your remote, your way:** any command on any button or gesture, screen buttons and sequences,
-  Home Control buttons on the Companion, 950 and Elite, and your own backgrounds on screen
-  remotes ([HOME_CONTROL_BUTTONS.md](docs/HOME_CONTROL_BUTTONS.md),
-  [REMOTE_BACKGROUNDS.md](docs/REMOTE_BACKGROUNDS.md)).
-- **Devices and codes:** the Logitech catalog, IRDB, Flipper and Pronto imports, or learn from
-  the original remote.
-- **Activities:** a setup wizard that handles power order and inputs for you.
-- **Network TVs and Bluetooth:** Android and Google TV over the network
-  ([ANDROID_TV.md](docs/ANDROID_TV.md)), LG webOS TVs (experimental,
-  [WEBOS_TV.md](docs/WEBOS_TV.md)), and the hub as a Bluetooth keyboard with saved scripts
-  ([BLUETOOTH_KEYBOARD.md](docs/BLUETOOTH_KEYBOARD.md)).
-- **Apps:** the hub's web app, Android, iPhone and iPad (experimental), and a desktop app for
-  macOS, Windows and Linux.
+- Set up a new or reset hub with no Logitech account ([setup guide](docs/SETUP_GUIDE.md)).
+- Runs fully offline, with Logitech's cloud blocked.
+- Backs up your setup before every save, and the Backup page downloads a full copy.
 
-</td><td valign="top">
+**Remotes**
 
-- **Control HA from Harmony:** whole HA devices or single entities become hub devices for
-  activities and buttons.
-- **Control Harmony from HA:** the hub is a `remote` entity, and every press can trigger an
-  automation.
-- **Mirror hub devices into HA:** IR, Bluetooth and network devices as switches, selectors and
-  buttons.
-- **Live state and smart startup:** power, input and volume shown in the apps, and no redundant
-  power or input commands.
-- Setup and details: **[HOME_ASSISTANT.md](docs/HOME_ASSISTANT.md)**.
+- Any command on any button or gesture, plus screen buttons and sequences ([activities guide](docs/ACTIVITIES_GUIDE.md)).
+- Home Control buttons on the Companion, 950 and Elite ([Home Control buttons](docs/HOME_CONTROL_BUTTONS.md)).
+- Two remotes with screens on one hub ([two remotes with screens](docs/TWO_SCREEN_REMOTES.md)).
+- More than one remote of the same model, for remotes without screens (experimental, [multiple remotes](docs/MULTI_REMOTE.md)).
+- Your own backgrounds on remotes with screens ([remote backgrounds](docs/REMOTE_BACKGROUNDS.md)).
 
-</td></tr>
-</table>
+**Devices and activities**
+
+- Codes from the Logitech catalog, IRDB, Flipper or Pronto, or learned from the original remote ([devices and codes guide](docs/DEVICES_AND_CODES_GUIDE.md)).
+- Activities that handle power order and inputs for you ([activities guide](docs/ACTIVITIES_GUIDE.md)).
+
+**Beyond infrared**
+
+- Android and Google TV over the network ([Android TV](docs/ANDROID_TV.md)).
+- LG webOS TVs over the network (experimental, [LG webOS](docs/WEBOS_TV.md)).
+- The hub as a Bluetooth keyboard, with saved scripts ([Bluetooth keyboard](docs/BLUETOOTH_KEYBOARD.md)).
+- Wake a Nintendo Switch 2 ([Switch 2 wake](docs/SWITCH2_WAKE.md)).
+- A wired network through a USB Ethernet adapter (experimental, [USB Ethernet](docs/USB_ETHERNET.md)).
+
+**Smart home**
+
+- Home Assistant both ways: control HA devices from Harmony, control the hub from HA, and see hub devices in HA ([Home Assistant](docs/HOME_ASSISTANT.md)).
+- Live power, input and volume state from HA, so activities skip commands that aren't needed ([smart startup](docs/HOME_ASSISTANT.md#redundant-commands-are-skipped-smart-startup)).
+- MQTT and a local HTTP API ([API](docs/API.md)).
+
+**Apps**
+
+- The hub's own web app, Android, iPhone and iPad (experimental), and a desktop app for macOS, Windows and Linux ([the apps](#the-apps)).
 
 How the pieces fit, and how presses and gestures are timed: [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -98,9 +93,8 @@ How the pieces fit, and how presses and gestures are timed: [ARCHITECTURE.md](do
 
 - **Harmony Hub** on firmware 4.15.600 or 4.11.6 (tested and contributed by @jupbek), rooted by
   the Setup Wizard or the bundled root tool ([COMPATIBILITY.md](docs/COMPATIBILITY.md)).
-- **A computer** to install from: macOS, Windows, or Linux (Desktop app — Windows and Linux: **Not
-  fully tested, needs confirmation** — PowerShell, or Python 3.10+), or Docker/Unraid
-  ([UNRAID.md](UNRAID.md)).
+- **A computer** to install from: macOS, Windows or Linux, using the desktop app, PowerShell or
+  Python 3.10+, or Docker/Unraid ([UNRAID.md](UNRAID.md)).
 - **A trusted home network:** the web app is plain HTTP ([SECURITY.md](docs/SECURITY.md)).
 - **Home Assistant** (optional), with [HACS](https://hacs.xyz/).
 - **Android 8.0+** or the **Desktop app** (optional).
@@ -129,9 +123,33 @@ One hub, four apps, one design ([DESIGN.md](DESIGN.md)):
 
 ## Install, update and roll back
 
-The guided path is the desktop Setup Wizard: **[SETUP_GUIDE.md](docs/SETUP_GUIDE.md)**. From the
-command line, root the hub with [`tools/hub-root/`](tools/hub-root/README.md), then from the
-unzipped [release](https://github.com/schlambos/harmony-hub-control/releases/latest) or a clone:
+Download the desktop app from the
+[latest release](https://github.com/schlambos/harmony-hub-control/releases/latest) and open it.
+Its Setup Wizard roots the hub and installs Melodious
+(**[Setup Guide](docs/SETUP_GUIDE.md)**).
+
+- **macOS:** `Melodious-<v>-arm64.dmg` (Apple silicon) or `Melodious-<v>-x64.dmg` (Intel).
+- **Windows:** `Melodious-<v>-win-x64-setup.exe`.
+- **Linux:** run from source ([DESKTOP_APP.md](docs/DESKTOP_APP.md)).
+
+**Updating:** use the desktop app's **Update hub…** in App Settings.
+
+**Windows antivirus:** your antivirus may flag or quarantine a download because of Dropbear,
+the SSH server Melodious installs on the hub. Releases up to 2.6.0-rc3 (including 2.5.0) include
+it; from 2.6.0-rc4 the downloads do not, and Melodious fetches it only when a hub needs it.
+Read [Antivirus detections](docs/ANTIVIRUS.md) before allowing a flagged file: it lists what is
+detected and how to check a download's checksum.
+
+**[INSTALL.md](docs/INSTALL.md)** covers every flag, a full flash, turning Melodious off and on
+(`--turn-off`/`--turn-on`, experimental), rolling back and Docker/Unraid. The
+**[2.5 release notes](docs/RELEASE_NOTES_2_5.md)** list what changed and what to check after
+updating. To test the next release, see the
+**[2.6.0-rc5 release notes](docs/RELEASE_NOTES_2_6_0_RC5.md)**.
+
+### From the command line
+
+Root the hub with [`tools/hub-root/`](tools/hub-root/README.md), then from the unzipped
+[release](https://github.com/schlambos/harmony-hub-control/releases/latest) or a clone:
 
 ```bash
 python3 install_webui.py --hub-host <hub-ip> --hub-id <hub-id>
@@ -140,22 +158,14 @@ python3 install_webui.py --hub-host <hub-ip> --hub-id <hub-id>
 On Windows, double-click `Install_Harmony_Control.cmd` or run
 `.\install_webui.ps1 -HubHost <hub-ip> -HubId <hub-id>`.
 
-On Windows, your antivirus may flag or quarantine the download. The flagged
-file is the bundled Dropbear SSH server. Read
-[Antivirus detections](docs/ANTIVIRUS.md) before you allow a flagged file:
-it lists what is detected and how to check a download against its checksum.
-
-Re-run the installer (or use the desktop app's **Update hub…**) to update.
-**[INSTALL.md](docs/INSTALL.md)** covers every flag, a full flash, `--turn-off`/`--turn-on`
-(experimental), rolling back and Docker/Unraid. The
-**[2.5 release notes](docs/RELEASE_NOTES_2_5.md)** list what changed and what to check after
-updating. To test the next release, see the **[2.6.0-rc3 release notes](docs/RELEASE_NOTES_2_6_0_RC3.md)**.
+Re-run the installer to update.
 
 ## Guides and reference
 
 | Category | Documents |
 | --- | --- |
 | **User guides** | [Setup Guide](docs/SETUP_GUIDE.md) · [Devices & codes](docs/DEVICES_AND_CODES_GUIDE.md) · [Activities](docs/ACTIVITIES_GUIDE.md) · [Install, update, roll back](docs/INSTALL.md) · [Home Assistant](docs/HOME_ASSISTANT.md) · [Web app](docs/MELODIOUS_WEB_UI.md) · [Android app](Android/README.md) · [Android catalog](docs/ANDROID_CATALOG.md) · [Desktop app](docs/DESKTOP_APP.md) · [iOS app (experimental)](docs/IOS_APP.md) · [Bluetooth keyboard](docs/BLUETOOTH_KEYBOARD.md) · [USB Bluetooth LE](docs/USB_BLUETOOTH_BLE.md) · [Network TVs](docs/ANDROID_TV.md) · [LG webOS TV (experimental)](docs/WEBOS_TV.md) · [Switch 2 wake](docs/SWITCH2_WAKE.md) · [Remote backgrounds](docs/REMOTE_BACKGROUNDS.md) · [Activity icons and favorite logos](docs/REMOTE_IMAGES.md) · [Docker and Unraid](UNRAID.md) · [Web gateway (optional)](web-gateway/README.md) |
+| **Common problems** | [Hub power and USB](docs/INSTALL.md#power-the-hub-from-its-own-adapter) · [A remote with a screen won't finish setup](docs/SETUP_GUIDE.md#pairing-a-remote-with-a-screen-in-this-order) · [A remote on old firmware](docs/COMPATIBILITY.md#a-remote-on-old-firmware) · [Logitech catalog unavailable](docs/DEVICES_AND_CODES_GUIDE.md#if-logitechs-catalog-is-unavailable) · [Antivirus flags a download](docs/ANTIVIRUS.md) |
 | **Remotes & hardware** | [Compatibility](docs/COMPATIBILITY.md) · [Home control buttons](docs/HOME_CONTROL_BUTTONS.md) · [Two remotes with screens](docs/TWO_SCREEN_REMOTES.md) · [Multiple remotes (experimental)](docs/MULTI_REMOTE.md) · [Fresh hub activation](docs/FRESH_HUB_ACTIVATION.md) · [Root tool](tools/hub-root/README.md) · [USB Ethernet (experimental)](docs/USB_ETHERNET.md) · [BusyBox](docs/BUSYBOX.md) |
 | **Technical reference** | [Architecture](docs/ARCHITECTURE.md) · [HTTP API](docs/API.md) · [Protocols](docs/PROTOCOLS.md) · [Security](docs/SECURITY.md) · [Antivirus detections](docs/ANTIVIRUS.md) · [Touch editor](docs/TOUCH_EDITOR.md) · [Design system](DESIGN.md) · [Catalog CLI](tools/catalog/README.md) · [HA devices design](docs/HA_DEVICES_DESIGN.md) |
 | **Development** | [Building](docs/BUILD.md) · [CI](docs/CI.md) · [CI/build/release design](docs/CI_BUILD_RELEASE_DESIGN.md) · [Releasing](docs/RELEASING.md) · [Desktop app source](desktop/README.md) · [Simulator](tools/webui-sim/README.md) · [Hub emulator](tools/hub-emu/README.md) · [Hardware regression](tools/hw-regression/README.md) · [Contributing](CONTRIBUTING.md) |

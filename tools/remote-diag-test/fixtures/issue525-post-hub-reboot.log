@@ -1,0 +1,36 @@
+Melodious remote setup diagnostics
+Created: 2026-12-12T20:18:33.192Z
+Melodious on the hub: 2.6.0-rc3
+Hub firmware: 4.15.600
+
+Verdict: The hub answered, then the remote stopped (stopped_before_sync)
+The remote asked for its setup and the hub answered, but the remote did not start to sync. Keep the remote close to the hub, hold Off for about 15 seconds to restart it, then set it back on the cradle and run the check again. The radio logged 2 link losses right around then.
+
+Hub checks
+  Paired remotes: Ultimate (slot 1), Smart Control (slot 2)
+  Multiple remotes of one model: Off
+  Two remotes with a screen: Off
+  Setup mode: 3
+  Account id: Present
+  Discovery server: Stock address
+  Setup complete flag: Set
+  Context file: Present and listed in the resource index
+  Setup session: Type 0
+
+Capture
+  Finished after 5:00, 9 lines kept
+  Remote asked for its setup: yes
+  Hub answered: yes
+  Sync started: no, ended: no
+  Failed requests: 0, radio link losses: 2
+
+Captured log lines (masked on the hub: email addresses, Wi-Fi names and passwords, MAC and IP addresses, account, remote and webhook ids, serial numbers)
+Jan  1 00:01:45.559 pimentoblue user.notice luaworks[333]: cs.netservicestarter [34]: codexactivity: statedigest ltcp mode=3 accountId=present discoveryServer=stock isSetupComplete=true replyCode=200
+Jan  1 00:02:15.252 pimentoblue user.debug hal[363]: libhal_hbus_command: > [cmd : setup.account?getProvisionInfo] [id : 9]
+Jan  1 00:02:15.257 pimentoblue user.notice luaworks[333]: cs.c.engine [34]: processMessage(req): [ transport: ltcp ] [ id: 9 ] [ cmd: setup.account?getProvisionInfo ]
+Jan  1 00:02:15.258 pimentoblue user.notice luaworks[333]: cs.c.engine [34]: startWorkflow: [ session: 63119 ] [ initiate: tasks.setup.apihandler.account.getProvisionInfo ]
+Jan  1 00:02:15.260 pimentoblue user.notice luaworks[333]: cs.c.engine [34]: processMessage(res): [ transport: ltcp ] [ id: 9 ] [ cmd: setup.account?getProvisionInfo ] [ errorCode: 200 ] [ errorString: OK ]
+Jan  1 00:02:15.261 pimentoblue user.notice luaworks[333]: cs.netservicestarter [34]: codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200
+Jan  1 00:02:15.270 pimentoblue user.debug hal[363]: libhal_hbus_command: < [cmd : setup.account?getProvisionInfo] [id : 9] [code : 200]
+Jan  1 00:02:30.774 pimentoblue user.debug hal[361]: rf_link_loss_callback: Link Loss Notification Recvd
+Jan  1 00:02:30.775 pimentoblue user.debug hal[362]: hot_inc_stat: 	LINK LOSS         :        1 <=	TIMEOUT           :        0   

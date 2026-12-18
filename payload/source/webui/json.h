@@ -21,6 +21,12 @@ int json_has_nonnull_value(const char *start, const char *end, const char *key);
 void json_write_string(FILE *f, const char *s);
 int sbuf_append_json_escaped(struct sbuf *sb, const char *s);
 void json_write_string_strict(FILE *f, const char *s, size_t n);
+int json_object_value_span(
+    const char *json,
+    const char *key,
+    const char **start_out,
+    size_t *len_out
+);
 int json_object_value_copy(
     const char *json,
     const char *key,

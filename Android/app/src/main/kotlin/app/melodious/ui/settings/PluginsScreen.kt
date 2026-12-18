@@ -28,6 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import app.melodious.protocol.model.HubEndpoint
+import app.melodious.protocol.model.PluginPairingModel
 import app.melodious.protocol.rest.CodexHubRestClient
 import app.melodious.protocol.rest.HubApiException
 import app.melodious.ui.components.DetailPage
@@ -217,7 +218,10 @@ private fun PluginManager(endpoint: HubEndpoint) {
         form?.let { edit ->
             key(edit) {
                 PluginDeviceEditor(
-                    pluginId = deviceList.manifest.pluginText("id"), type = edit.type, existing = edit.existing,
+                    endpoint = endpoint,
+                    pluginId = deviceList.manifest.pluginText("id"),
+                    manifest = deviceList.manifest,
+                    type = edit.type, existing = edit.existing,
                     busy = busy, onCancel = { form = null },
                     onSave = { values ->
                         run {
@@ -239,8 +243,9 @@ private fun PluginManager(endpoint: HubEndpoint) {
             title = { Text("$label ${manifest.pluginText("name")}?") },
             text = {
                 val types = manifest.pluginObjects("types").joinToString(", ") { it.pluginText("label") }
+                val radio = if (PluginPairingModel.usesRadio(manifest)) "\n\n${PluginPairingModel.RADIO_NOTICE}." else ""
                 Text("${manifest.pluginText("publisher")} · Version ${manifest.pluginText("version")}\n" +
-                    "$types · ${candidate.bytes.size} bytes\n\nThis package runs native code on your hub.")
+                    "$types · ${candidate.bytes.size} bytes$radio\n\nThis package runs native code on your hub.")
             },
             confirmButton = {
                 TextButton(onClick = {

@@ -29,6 +29,7 @@ import {
   authProbeFailureMessage,
   authDisabledMessage,
   formatBytes,
+  hubMemorySummary,
   hubVersionSummary,
   missingBinariesRemedy,
   browserTimeZone,
@@ -333,7 +334,7 @@ export function createSystemView(section) {
     if (!probe) return;
     els.firmwareDd.textContent = probe.firmware || "unknown";
     els.uptimeDd.textContent = probe.uptime || "—";
-    els.memoryDd.textContent = probe.memTotal || "—";
+    els.memoryDd.textContent = hubMemorySummary(probe.memTotal);
     els.authModeDd.textContent = probe.authMode || "—";
     els.sysPre.textContent = [
       "--- uname ---",
@@ -642,7 +643,7 @@ export function createSystemView(section) {
         attrs: { id: "hubSoftwareUpdateHint" },
         className: "setup-field-hint",
         text:
-          "In the Melodious desktop app, open Settings… from the Melodious menu (Mac) or the File menu (Windows and Linux): use Update hub… there to upgrade or Reinstall / Repair Hub Software… to repair. Check for Updates… is in that same menu. " +
+          "In the Melodious desktop app, open App Settings… from the Melodious menu (Mac) or the File menu (Windows and Linux): use Update hub… there to upgrade or Reinstall / Repair Hub Software… to repair. Check for Updates… is in that same menu. " +
           "If you can't use the desktop app, run the installer from the release page.",
       }),
     ]),

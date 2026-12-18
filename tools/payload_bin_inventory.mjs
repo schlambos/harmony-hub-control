@@ -4,7 +4,9 @@
  * payload/bin/MANIFEST.txt (md5 + filename lines).
  *
  * Roles derived from the manifest:
- *   install  — every MANIFEST name (uploaded by installers)
+ *   install  — every MANIFEST name (uploaded by installers). Dropbear is no
+ *              longer in MANIFEST.txt: the installer fetches it from the
+ *              release, in memory, only when the hub needs it.
  *   update   — the MANIFEST names in C UPDATE_FILES (GET /api/update-status),
  *              excluding installer/boot components
  *   restart  — daemons init.sh launches and an update must restart
@@ -23,7 +25,7 @@ const MANIFEST_PATH = path.join(ROOT, "payload/bin/MANIFEST.txt");
 const BIN_DIR = path.join(ROOT, "payload/bin");
 
 /** Install-only: not reported by /api/update-status. */
-const INSTALL_ONLY = new Set(["dropbearmulti", "plugin-service"]);
+const INSTALL_ONLY = new Set(["plugin-service"]);
 
 /** Daemons init.sh launches; an update must restart them. */
 const RESTART_SET = [

@@ -163,7 +163,9 @@ void render_led_json(int fd, const struct request *req) {
  * two readers can take each other's answers. The lock is inherited by
  * codex_hal_ltcp, so it holds until the window closes even if this child dies
  * first. */
+#ifndef RF_PAIR_LOCK
 #define RF_PAIR_LOCK "/var/run/codex-rf-pair.lock"
+#endif
 #define RF_PAIR_DEFAULT_SECONDS 60
 #define RF_PAIR_MIN_SECONDS 10
 #define RF_PAIR_MAX_SECONDS 120
@@ -193,6 +195,47 @@ static int read_rf_info(char *out, size_t outlen) {
     return rc == 0 && json_int(out, "code", -1) == 200 ? 0 : -1;
 }
 
+#ifndef REMOTES_CACHE_FILE
+#define REMOTES_CACHE_FILE "/var/volatile/codex-remotes-cache.txt"
+#endif
+/* The paired-remotes list changes only when a remote is paired or unpaired.
+   A slow hal (a radio restart, the engine's boot-time hal calls queueing
+   ahead of this one) used to make the first /api/remotes read after a boot
+   answer 502 anyway. The last good answer is kept in RAM for this one
+   read-only route and served, marked cached, while hal is unreachable;
+   pairing writes never come from it. */
+#define REMOTES_CACHE_MAX_AGE_S 300
+
+static void remember_rf_info(const char *reply) {
+    char text[4400];
+    int n = snprintf(text, sizeof(text), "%ld\n%s", (long)time(NULL), reply);
+    if (n > 0 && (size_t)n < sizeof(text)) write_file_atomic(REMOTES_CACHE_FILE, text, (size_t)n);
+}
+
+/* 1 with the last good reply in out, when it is at most the max age old. */
+static int cached_rf_info(char *out, size_t outlen) {
+    size_t len = 0;
+    char *text = read_file_alloc(REMOTES_CACHE_FILE, outlen + 64, &len);
+    char *nl;
+    long stamp, age;
+    if (!text) return 0;
+    nl = strchr(text, '\n');
+    if (!nl) {
+        free(text);
+        return 0;
+    }
+    stamp = atol(text);
+    age = (long)time(NULL) - stamp;
+    if (stamp <= 0 || age < 0 || age > REMOTES_CACHE_MAX_AGE_S ||
+        json_int(nl + 1, "code", -1) != 200) {
+        free(text);
+        return 0;
+    }
+    snprintf(out, outlen, "%s", nl + 1);
+    free(text);
+    return 1;
+}
+
 #define RF_SLOTS 6
 
 /* 1 when the multi-remote hal runs: rcS.local bind-mounts it over
@@ -219,7 +262,7 @@ static int rf_slot_used(const char *info, int slot) {
 
 void render_remotes_json(int fd) {
     char reply[4096];
-    int lock, ok;
+    int lock, ok, cached = 0;
     FILE *f;
     lock = rf_pair_lock();
     if (lock == -1) {
@@ -235,10 +278,16 @@ void render_remotes_json(int fd) {
     }
     ok = read_rf_info(reply, sizeof(reply)) == 0;
     close(lock);
+    if (ok) {
+        remember_rf_info(reply);
+    } else if (cached_rf_info(reply, sizeof(reply))) {
+        ok = cached = 1;
+    }
     f = send_json_start(fd, ok ? "200 OK" : "502 Bad Gateway");
     if (!f) return;
     fprintf(f, "{\"ok\":%s,\"pairing\":false,\"multiRemote\":%s,\"slots\":%d",
         ok ? "true" : "false", multi_remote_active() ? "true" : "false", RF_SLOTS);
+    if (cached) fputs(",\"cached\":true", f);
     if (!ok) fputs(",\"error\":\"The hub's radio didn't list its paired remotes.\"", f);
     fputs(",\"reply\":", f);
     json_write_string(f, reply[0] ? reply : "no response");

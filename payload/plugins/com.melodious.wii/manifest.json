@@ -1,0 +1,51 @@
+{
+  "id": "com.melodious.wii",
+  "name": "Nintendo Wii",
+  "publisher": "Melodious",
+  "version": "1.0.0",
+  "target": "mips-linux-musleabi",
+  "protocol": {
+    "major": 1,
+    "minMinor": 1,
+    "maxMinor": 1
+  },
+  "capabilities": [
+    "radio",
+    "pairing",
+    "vault",
+    "state"
+  ],
+  "types": [
+    {
+      "id": "wii",
+      "label": "Nintendo Wii",
+      "commands": [
+        { "id": "poweron", "label": "Power On", "mode": "once" },
+        { "id": "poweroff", "label": "Power Off", "mode": "once" },
+        { "id": "powertoggle", "label": "Power Toggle", "mode": "once" }
+      ],
+      "inputs": [],
+      "power": {
+        "mode": "discrete",
+        "on": "poweron",
+        "off": "poweroff"
+      },
+      "state": [
+        { "id": "power", "label": "Power", "kind": "readOnly" },
+        { "id": "paired", "label": "Paired", "kind": "boolean" },
+        { "id": "connected", "label": "Connected", "kind": "boolean" },
+        { "id": "keys_sent", "label": "Power presses sent", "kind": "number", "min": 0, "max": 999999 },
+        { "id": "connects", "label": "Connections", "kind": "number", "min": 0, "max": 999999 },
+        { "id": "error", "label": "Last error", "kind": "readOnly" }
+      ],
+      "settings": [
+        { "id": "mac", "label": "Wii Bluetooth MAC", "kind": "mac", "required": true, "maxLength": 17 }
+      ],
+      "pairing": {
+        "mode": "prompt",
+        "instruction": "Put the Wii in SYNC mode, then choose Find console. SYNC works only while the console is on; it does nothing in standby.",
+        "actionLabel": "Find console"
+      }
+    }
+  ]
+}

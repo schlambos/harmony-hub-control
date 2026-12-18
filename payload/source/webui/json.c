@@ -341,6 +341,50 @@ void json_write_string_strict(FILE *f, const char *s, size_t n) {
     fputc('"', f);
 }
 
+static const char *find_matching_json_bounded(
+    const char *open,
+    const char *limit,
+    char opener,
+    char closer
+) {
+    int depth = 0, in_string = 0, esc = 0;
+    const char *p;
+    for (p = open; p < limit; p++) {
+        if (in_string) {
+            if (esc) esc = 0;
+            else if (*p == '\\') esc = 1;
+            else if (*p == '"') in_string = 0;
+        } else {
+            if (*p == '"') in_string = 1;
+            else if (*p == opener) depth++;
+            else if (*p == closer) {
+                depth--;
+                if (depth == 0) return p;
+            }
+        }
+    }
+    return NULL;
+}
+
+int json_object_value_span(
+    const char *json,
+    const char *key,
+    const char **start_out,
+    size_t *len_out
+) {
+    const char *start, *end;
+    if (start_out) *start_out = NULL;
+    if (len_out) *len_out = 0;
+    if (!json || !key || !start_out) return -1;
+    start = json_top_member(json, key);
+    if (!start || *start != '{') return -1;
+    end = find_matching_json(start, '{', '}');
+    if (!end) return -1;
+    *start_out = start;
+    if (len_out) *len_out = (size_t)(end - start) + 1;
+    return 0;
+}
+
 /* The extra files under /data/resources a full backup carries, by exact
    name: the remote's settings, favourites and content, the capability list,
    the resource index and the remote's custom background images. */
@@ -350,26 +394,19 @@ int json_object_value_copy(
     char **out,
     size_t *outlen
 ) {
-    const char *field, *colon, *start, *end;
+    const char *start = NULL;
+    size_t len = 0;
     char *copy;
     if (out) *out = NULL;
     if (outlen) *outlen = 0;
     if (!json || !key || !out) return -1;
-    field = find_key_range(json, NULL, key);
-    if (!field) return -1;
-    colon = strchr(field + strlen(key) + 2, ':');
-    if (!colon) return -1;
-    start = colon + 1;
-    while (*start && isspace((unsigned char)*start)) start++;
-    if (*start != '{') return -1;
-    end = find_matching_json(start, '{', '}');
-    if (!end) return -1;
-    copy = (char *)malloc((size_t)(end - start) + 2);
+    if (json_object_value_span(json, key, &start, &len) != 0) return -1;
+    copy = (char *)malloc(len + 1);
     if (!copy) return -1;
-    memcpy(copy, start, (size_t)(end - start) + 1);
-    copy[(size_t)(end - start) + 1] = 0;
+    memcpy(copy, start, len);
+    copy[len] = 0;
     *out = copy;
-    if (outlen) *outlen = (size_t)(end - start) + 1;
+    if (outlen) *outlen = len;
     return 0;
 }
 
@@ -380,40 +417,39 @@ int validate_resource_json(
     char *msg,
     size_t msglen
 ) {
-    const char *start = raw, *end, *field, *colon, *array, *array_end, *trail;
+    const char *limit, *start, *end, *array, *array_end, *trail;
     if (!raw || !len || len > MAX_RESOURCE_FILE) {
         snprintf(msg, msglen, "%s is empty or too large.", array_key);
         return -1;
     }
-    while (*start && isspace((unsigned char)*start)) start++;
-    if (*start != '{') {
+    limit = raw + len;
+    start = raw;
+    while (start < limit && isspace((unsigned char)*start)) start++;
+    if (start >= limit || *start != '{') {
         snprintf(msg, msglen, "%s resource must be a JSON object.", array_key);
         return -1;
     }
-    end = find_matching_json(start, '{', '}');
+    end = find_matching_json_bounded(start, limit, '{', '}');
     if (!end) {
         snprintf(msg, msglen, "%s resource contains unbalanced JSON.", array_key);
         return -1;
     }
-    for (trail = end + 1; *trail; trail++) {
+    for (trail = end + 1; trail < limit; trail++) {
         if (!isspace((unsigned char)*trail)) {
             snprintf(msg, msglen, "%s resource has trailing data.", array_key);
             return -1;
         }
     }
-    field = find_key_range(start, end, array_key);
-    colon = field ? strchr(field + strlen(array_key) + 2, ':') : NULL;
-    if (!colon || colon >= end) {
+    array = find_top_level_key(start, end, array_key);
+    if (!array) {
         snprintf(msg, msglen, "%s resource is missing its %s array.", array_key, array_key);
         return -1;
     }
-    array = colon + 1;
-    while (array < end && isspace((unsigned char)*array)) array++;
-    if (array >= end || *array != '[') {
+    if (*array != '[') {
         snprintf(msg, msglen, "%s must be an array.", array_key);
         return -1;
     }
-    array_end = find_matching_json(array, '[', ']');
+    array_end = find_matching_json_bounded(array, end, '[', ']');
     if (!array_end || array_end > end) {
         snprintf(msg, msglen, "%s array contains unbalanced JSON.", array_key);
         return -1;

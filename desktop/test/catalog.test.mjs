@@ -37,6 +37,7 @@ const {
   HARMONY_SIGNIN_URL,
   SEARCH_DEVICE_BASE_URL,
   PROTOCOL_LIST_OPERATION,
+  harmonySignin,
   ensureSession,
   CATALOG_HOSTS,
   SERVICE_GONE_MESSAGE,
@@ -450,7 +451,18 @@ test("ensureSession follows saved -> one silent refresh -> interactive sign-in o
             };
           },
         }),
-      /Harmony rejected the bootstrap/
+      // The prompt sign-in already ran, so the refusal must not promise
+      // it will run next (#607); it points at Logitech/the account instead.
+      (err) => {
+        assert.equal(
+          err.message,
+          "Logitech refused the sign-in; this is on Logitech's side or your account. " +
+            "Check you can sign in at https://www.logitech.com/my-account, then try again later (HTTP 401)"
+        );
+        assert.ok(!err.message.includes("will run next"));
+        assert.ok(!err.message.includes("bootstrap"));
+        return true;
+      }
     );
     assert.deepEqual(order, [
       "signin:dead-acc",
@@ -460,6 +472,64 @@ test("ensureSession follows saved -> one silent refresh -> interactive sign-in o
       "signin:prompt-acc",
     ]);
   }
+});
+
+test("a refused saved sign-in keeps the browser-sign-in-next hint, and a refused renewal says sign in again (#607)", async () => {
+  // Saved sign-in refused: the browser sign-in really does run next
+  // (ensureSession falls through to it), so the current hint stays.
+  await assert.rejects(
+    () =>
+      harmonySignin(
+        { async post() { return { status: 403, payload: {} }; } },
+        { access_token: "saved-acc", id_token: "saved-id" }
+      ),
+    (err) => {
+      assert.equal(
+        err.message,
+        "Harmony rejected the bootstrap: HTTP 403 -- the saved sign-in may have expired; the browser sign-in will run next"
+      );
+      return true;
+    }
+  );
+
+  // oauth.js renewal refusal: checked for the same #607 mistake. It never
+  // promises a browser step that already ran -- both callers swallow this
+  // error (ensureSession falls through to the browser sign-in, the retry
+  // path replaces it), and "sign in again" is the right advice either way.
+  await assert.rejects(
+    () =>
+      oauthRefresh(
+        { async postForm() { return { status: 403, payload: {} }; } },
+        { access_token: "saved-acc", id_token: "saved-id", refresh_token: "saved-ref" }
+      ),
+    (err) => {
+      assert.equal(
+        err.message,
+        "Logitech rejected the renewal: HTTP 403 -- the saved sign-in may have expired; sign in again"
+      );
+      return true;
+    }
+  );
+});
+
+test("a refused sign-in after the browser step points at Logitech's live account page (#607)", async () => {
+  // https://accounts.logi.com answers 404 (checked 2026-12-16); the account
+  // page that opens is https://www.logitech.com/my-account.
+  await assert.rejects(
+    () =>
+      harmonySignin(
+        { async post() { return { status: 403, payload: {} }; } },
+        { access_token: "fresh-acc", id_token: "fresh-id" },
+        { afterBrowserSignIn: true }
+      ),
+    (err) => {
+      assert.ok(
+        err.message.includes("sign in at https://www.logitech.com/my-account, then try again later (HTTP 403)")
+      );
+      assert.ok(!err.message.includes("accounts.logi.com"));
+      return true;
+    }
+  );
 });
 
 test("parseOperations uses Discovery's svcs addresses as given and /json/ to /json2/ (#470)", () => {
