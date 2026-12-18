@@ -39,7 +39,8 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from worker_hub import WorkerHub  # noqa: E402
+sys.path.insert(1, os.path.dirname(os.path.dirname(HERE)))
+from tools.plugins.testkit.worker_hub import WorkerHub  # noqa: E402
 
 
 def free_port() -> int:
@@ -151,7 +152,8 @@ def main() -> int:
         "--prompt-delay", "0.05",
     ])
 
-    hub = WorkerHub(args.webos_worker, state, log_path, ws_port=ws_port, wss_port=wss_port)
+    hub = WorkerHub(args.webos_worker, state, log_path, ws_port=ws_port, wss_port=wss_port,
+                    ready_timeout=5, request_timeout=4.0)
     hub.arp = {}
     hub.start()
     daemon_port = hub

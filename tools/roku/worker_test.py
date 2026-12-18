@@ -23,8 +23,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+sys.path.insert(1, os.path.dirname(os.path.dirname(HERE)))
 from fake_roku import FakeRoku  # noqa: E402
-from worker_hub import HubError, WorkerHub  # noqa: E402
+from tools.plugins.testkit.worker_hub import HubError, WorkerHub  # noqa: E402
 
 FAILED: list[str] = []
 PASSED = 0
@@ -129,7 +130,7 @@ def main() -> int:
     fake = FakeRoku()
     fake.start()
     vault = os.path.join(tmp, "vault")
-    hub = WorkerHub(worker, vault, log_path=os.path.join(tmp, "worker.log"))
+    hub = WorkerHub(worker, vault, log_path=os.path.join(tmp, "worker.log"), vault_key="devices.v1")
     roku_id = None
     try:
         hub.start()
