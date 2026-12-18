@@ -15,319 +15,125 @@ local repoRoot = scriptDir .. "../.."
 
 -- Minimal JSON (test code only). null decodes to the sentinel the plugin
 -- sees as json.null.
-local NULL = setmetatable({}, { __tostring = function() return "null" end })
+package.path = scriptDir .. "lib/?.lua;" .. package.path
+local H = require("engine_harness")
+local NULL, encodeJson, decodeJson = H.NULL, H.encodeJson, H.decodeJson
 
-local function encodeJson(value)
-  if value == NULL or value == nil then return "null" end
-  local kind = type(value)
-  if kind == "boolean" then return tostring(value) end
-  if kind == "number" then
-    if value == math.floor(value) then return string.format("%d", value) end
-    return tostring(value)
-  end
-  if kind == "string" then
-    return '"' .. value:gsub('[%c"\\]', function(c)
-      local map = { ['"'] = '\\"', ["\\"] = "\\\\", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
-      return map[c] or string.format("\\u%04x", c:byte())
-    end) .. '"'
-  end
-  local count = 0
-  for _ in pairs(value) do count = count + 1 end
-  if count == 0 then return "[]" end
-  if count == #value then
-    local parts = {}
-    for i, item in ipairs(value) do parts[i] = encodeJson(item) end
-    return "[" .. table.concat(parts, ",") .. "]"
-  end
-  local keys = {}
-  for key in pairs(value) do keys[#keys + 1] = tostring(key) end
-  table.sort(keys)
-  local parts = {}
-  for i, key in ipairs(keys) do parts[i] = encodeJson(key) .. ":" .. encodeJson(value[key]) end
-  return "{" .. table.concat(parts, ",") .. "}"
-end
-
-local function decodeJson(text)
-  local pos = 1
-  local parseValue
-  local function skipWs()
-    while pos <= #text and text:sub(pos, pos):match("%s") do pos = pos + 1 end
-  end
-  local function parseString()
-    pos = pos + 1
-    local out = {}
-    while pos <= #text do
-      local c = text:sub(pos, pos)
-      if c == '"' then
-        pos = pos + 1
-        return table.concat(out)
-      elseif c == "\\" then
-        local esc = text:sub(pos + 1, pos + 1)
-        if esc == "u" then
-          local code = tonumber(text:sub(pos + 2, pos + 5), 16) or 0
-          if code < 0x80 then
-            out[#out + 1] = string.char(code)
-          elseif code < 0x800 then
-            out[#out + 1] = string.char(0xc0 + math.floor(code / 0x40), 0x80 + (code % 0x40))
-          else
-            out[#out + 1] = string.char(
-              0xe0 + math.floor(code / 0x1000),
-              0x80 + (math.floor(code / 0x40) % 0x40),
-              0x80 + (code % 0x40))
+local F = H.newActivityFixture({
+  hubFields = { syncInProgress = false, messageRegistered = true },
+  stubs = {
+    ["system"] = function(F)
+      return {
+        uuid = function()
+          F.uuidCounter = F.uuidCounter + 1
+          return string.format("00000000-0000-4000-8000-%012d", F.uuidCounter)
+        end,
+        sleep = function()
+          if coroutine.running() ~= nil then coroutine.yield("slept") end
+        end,
+        blockingSleep = H.noop,
+        jiffies = function() return { tomillis = function() return 1000 end } end,
+        -- The engine barrier answers at once; the worker loop yields per pass.
+        addTask = function(name, fn)
+          if name == "codexactivity" then
+            F.workerCo = coroutine.create(fn)
+            return F.workerCo
           end
-          pos = pos + 6
-        else
-          local map = { n = "\n", t = "\t", r = "\r", b = "\b", f = "\f" }
-          out[#out + 1] = map[esc] or esc
-          pos = pos + 2
-        end
-      else
-        out[#out + 1] = c
-        pos = pos + 1
-      end
-    end
-    error("unterminated string")
-  end
-  function parseValue()
-    skipWs()
-    local c = text:sub(pos, pos)
-    if c == "{" then
-      pos = pos + 1
-      local obj = {}
-      skipWs()
-      if text:sub(pos, pos) == "}" then pos = pos + 1 return obj end
-      while true do
-        skipWs()
-        local key = parseString()
-        skipWs()
-        pos = pos + 1
-        obj[key] = parseValue()
-        skipWs()
-        if text:sub(pos, pos) == "}" then pos = pos + 1 return obj end
-        pos = pos + 1
-      end
-    elseif c == "[" then
-      pos = pos + 1
-      local arr = {}
-      skipWs()
-      if text:sub(pos, pos) == "]" then pos = pos + 1 return arr end
-      while true do
-        arr[#arr + 1] = parseValue()
-        skipWs()
-        if text:sub(pos, pos) == "]" then pos = pos + 1 return arr end
-        pos = pos + 1
-      end
-    elseif c == '"' then
-      return parseString()
-    elseif text:sub(pos, pos + 3) == "true" then
-      pos = pos + 4
-      return true
-    elseif text:sub(pos, pos + 4) == "false" then
-      pos = pos + 5
-      return false
-    elseif text:sub(pos, pos + 3) == "null" then
-      pos = pos + 4
-      return NULL
-    end
-    local s = text:match("^%-?%d+%.?%d*[eE]?[%-+]?%d*", pos)
-    if not s or s == "" then error("bad JSON at " .. pos) end
-    pos = pos + #s
-    return tonumber(s)
-  end
-  return parseValue()
-end
-
--- The fake hub: resources with etags, the files the plugin reads directly,
--- and a record of every reload and publish.
-local hub
-local workerCo
-local uuidCounter = 0
-local function resetHub(state)
-  hub = {
-    files = {}, -- name -> { text, etag, hetag }
-    blocker = "1\n",
-    messages = {},
-    published = 0,
-    saves = {},
-    failSave = nil,
-    configNewResult = true,
-    syncInProgress = false,
-    messageRegistered = true,
-    onBeforeSave = nil,
-  }
-  for name, value in pairs(state) do
-    uuidCounter = uuidCounter + 1
-    hub.files[name] = { text = encodeJson(value), etag = '"seed-' .. uuidCounter .. '"', hetag = tostring(uuidCounter) }
-  end
-end
-
-local function noop() return nil end
-package.preload["system"] = function()
-  return {
-    uuid = function()
-      uuidCounter = uuidCounter + 1
-      return string.format("00000000-0000-4000-8000-%012d", uuidCounter)
-    end,
-    sleep = function()
-      if coroutine.running() ~= nil then coroutine.yield("slept") end
-    end,
-    blockingSleep = noop,
-    jiffies = function() return { tomillis = function() return 1000 end } end,
-    -- The engine barrier answers at once; the worker loop yields per pass.
-    addTask = function(name, fn)
-      if name == "codexactivity" then
-        workerCo = coroutine.create(fn)
-        return workerCo
-      end
-      fn()
-      return {}
-    end,
-    taskStatus = function() return "dead" end,
-    isMessageRegistered = function()
-      if hub.onCheckReady then
-        local fn = hub.onCheckReady
-        hub.onCheckReady = nil
-        fn()
-      end
-      return hub.messageRegistered
-    end,
-    sendMessage = function(name, args)
-      if name == "config_new" then
-        hub.messages[#hub.messages + 1] = type(args) == "table" and table.concat(args, ",") or tostring(args)
-        return hub.configNewResult
-      end
-      return true
-    end,
-  }
-end
-package.preload["json"] = function()
-  return { null = NULL, encode = encodeJson, decode = decodeJson }
-end
-local capturedLogs = {}
-local capturedLogLevels = {}
-package.preload["log"] = function()
-  local function record(level, ...)
-    local parts = {}
-    for i = 1, select("#", ...) do parts[#parts + 1] = tostring(select(i, ...)) end
-    local text = table.concat(parts, " ")
-    capturedLogs[#capturedLogs + 1] = text
-    capturedLogLevels[#capturedLogLevels + 1] = { level = level, text = text }
-  end
-  local logger = {
-    notice = function(...) record("notice", ...) end,
-    error = function(...) record("error", ...) end,
-    warning = function(...) record("warning", ...) end,
-    information = function(...) record("information", ...) end,
-    debug = noop,
-    info = noop,
-  }
-  return { logger = function() return logger end }
-end
--- The stock ipmanager the call-logging hook wraps; tests drive its answers.
-local ipBehavior = { send = { true, 200, "OK" }, process = { true, 200, "OK" } }
-package.preload["tasks.harmonyengine.core.ipmanager"] = function()
-  return {
-    sendDeviceCommand = function(params, fallback)
-      return ipBehavior.send[1], ipBehavior.send[2], ipBehavior.send[3]
-    end,
-    ipProcessCommand = function(params)
-      return ipBehavior.process[1], ipBehavior.process[2], ipBehavior.process[3]
-    end,
-  }
-end
-package.preload["tasks.harmonywebservices.core.resourcemanager"] = function()
-  return {
-    isAnySyncInProgress = function() return hub.syncInProgress end,
-    getResource = function(name)
-      local file = hub.files[name]
-      if not file then return "404" end
-      return "200", file.etag, decodeJson(file.text)
-    end,
-    getHubEtag = function(name) return hub.files[name] and hub.files[name].hetag end,
-    saveResource = function(_, etag, value, name, _, hetag)
-      if hub.onBeforeSave then
-        local hook = hub.onBeforeSave
-        hub.onBeforeSave = nil
-        hook(name)
-      end
-      if hub.failSave == name then
-        hub.failSave = nil -- one failed write; the restore after it succeeds
-        return nil, "disk full"
-      end
-      hub.saves[#hub.saves + 1] = name
-      hub.files[name] = {
-        text = type(value) == "string" and value or encodeJson(value),
-        etag = etag,
-        hetag = hetag,
+          fn()
+          return {}
+        end,
+        taskStatus = function() return "dead" end,
+        isMessageRegistered = function()
+          if F.hub.onCheckReady then
+            local fn = F.hub.onCheckReady
+            F.hub.onCheckReady = nil
+            fn()
+          end
+          return F.hub.messageRegistered
+        end,
+        sendMessage = function(name, args)
+          if name == "config_new" then
+            F.hub.messages[#F.hub.messages + 1] = type(args) == "table" and table.concat(args, ",") or tostring(args)
+            return F.hub.configNewResult
+          end
+          return true
+        end,
       }
-      return true
     end,
-  }
-end
-local digest = setmetatable({ configVersion = 7, stateVersion = 3 }, {
-  __index = { saveStateDigest = function() hub.published = hub.published + 1 end }
+    ["log"] = function(F)
+      F.capturedLogs = {}
+      F.capturedLogLevels = {}
+      local function record(level, ...)
+        local parts = {}
+        for i = 1, select("#", ...) do parts[#parts + 1] = tostring(select(i, ...)) end
+        local text = table.concat(parts, " ")
+        F.capturedLogs[#F.capturedLogs + 1] = text
+        F.capturedLogLevels[#F.capturedLogLevels + 1] = { level = level, text = text }
+      end
+      local logger = {
+        notice = function(...) record("notice", ...) end,
+        error = function(...) record("error", ...) end,
+        warning = function(...) record("warning", ...) end,
+        information = function(...) record("information", ...) end,
+        debug = H.noop,
+        info = H.noop,
+      }
+      return { logger = function() return logger end }
+    end,
+    -- The stock ipmanager the call-logging hook wraps; tests drive its answers.
+    ["tasks.harmonyengine.core.ipmanager"] = function(F)
+      return {
+        sendDeviceCommand = function(params, fallback)
+          return F.ipBehavior.send[1], F.ipBehavior.send[2], F.ipBehavior.send[3]
+        end,
+        ipProcessCommand = function(params)
+          return F.ipBehavior.process[1], F.ipBehavior.process[2], F.ipBehavior.process[3]
+        end,
+      }
+    end,
+    ["tasks.harmonywebservices.core.resourcemanager"] = function(F)
+      return {
+        isAnySyncInProgress = function() return F.hub.syncInProgress end,
+        getResource = function(name)
+          local file = F.hub.files[name]
+          if not file then return "404" end
+          return "200", file.etag, decodeJson(file.text)
+        end,
+        getHubEtag = function(name) return F.hub.files[name] and F.hub.files[name].hetag end,
+        saveResource = function(_, etag, value, name, _, hetag)
+          if F.hub.onBeforeSave then
+            local hook = F.hub.onBeforeSave
+            F.hub.onBeforeSave = nil
+            hook(name)
+          end
+          if F.hub.failSave == name then
+            F.hub.failSave = nil -- one failed write; the restore after it succeeds
+            return nil, "disk full"
+          end
+          F.hub.saves[#F.hub.saves + 1] = name
+          F.hub.files[name] = {
+            text = type(value) == "string" and value or encodeJson(value),
+            etag = etag,
+            hetag = hetag,
+          }
+          return true
+        end,
+      }
+    end,
+    ["tasks.hal.core.hbus"] = function(F)
+      return { instance = function() return { command = function() return { code = 200, data = { Devices = {} } } end } end }
+    end,
+  },
 })
-package.preload["tasks.harmonywebservices.core.statedigest"] = function()
-  return { instance = function() return digest end }
-end
-package.preload["tasks.connectserver.core.utils"] = function()
-  return { broadcastEvent = noop }
-end
-package.preload["tasks.hal.core.hbus"] = function()
-  return { instance = function() return { command = function() return { code = 200, data = { Devices = {} } } end } end }
-end
+local hub
+local function resetHub(state) hub = F.reset(state) end
+local plugin, processRequest = F.plugin, F.processRequest
+local digest = F.digest
+F.ipBehavior = { send = { true, 200, "OK" }, process = { true, 200, "OK" } }
+local ipBehavior = F.ipBehavior
+local findUpvalue = H.findUpvalue
 
--- The plugin reads DeviceList's text and the cloud blocker straight from disk.
-local realOpen = io.open
-io.open = function(path, mode)
-  local text
-  if path == "/data/resources/DeviceList.json" then
-    text = hub.files.DeviceList and hub.files.DeviceList.text
-  elseif path == "/data/codex/cloud_blocker.conf" then
-    text = hub.blocker
-  else
-    return realOpen(path, mode)
-  end
-  if not text then return nil end
-  return { read = function() return text end, close = noop }
-end
-
-package.path = repoRoot .. "/payload/activity/?.lua;" .. package.path
-local plugin = require("codexactivity")
-
-local function findUpvalue(fn, name, seen)
-  seen = seen or {}
-  if type(fn) ~= "function" or seen[fn] then return nil end
-  seen[fn] = true
-  local i = 1
-  while true do
-    local upName, value = debug.getupvalue(fn, i)
-    if upName == nil then return nil end
-    if upName == name then return value end
-    if type(value) == "function" then
-      local found = findUpvalue(value, name, seen)
-      if found ~= nil then return found end
-    end
-    i = i + 1
-  end
-end
-
-local processRequest = findUpvalue(plugin.discover, "processRequest")
-if type(processRequest) ~= "function" then
-  io.stderr:write("could not reach processRequest in codexactivity.lua\n")
-  os.exit(2)
-end
-
-local failures, count = 0, 0
-local function check(name, ok, detail)
-  count = count + 1
-  if ok then
-    print("PASS " .. name)
-  else
-    failures = failures + 1
-    print("FAIL " .. name .. (detail and (" (" .. tostring(detail) .. ")") or ""))
-  end
-end
+local check, stats = H.newReporter()
 
 local WEBHOOK_ORIGIN = "http://ha.example:8123"
 local WEBHOOK_ID = "melodious-test"
@@ -948,13 +754,13 @@ end
 -- #36: the commit answers with the full webhook URL. Hub logs show only
 -- its origin, including when a failed or discarded call is reported.
 resetHub(seedState())
-capturedLogs = {}
+F.capturedLogs = {}
 local echoCommit = commit({ webhook = WEBHOOK, devices = { lamp() } })
 check("#36: commit answers with the stored webhook target",
   echoCommit.ok == true and echoCommit.webhook == WEBHOOK,
   encodeJson(echoCommit))
 local function logContains(needle)
-  for _, line in ipairs(capturedLogs) do
+  for _, line in ipairs(F.capturedLogs) do
     if line:find(needle, 1, true) then return true end
   end
   return false
@@ -977,21 +783,21 @@ local sendOk, sendCode, sendMessage = ipManager.sendDeviceCommand(haParams, fals
 check("#36: a failed Home Assistant call logs the origin and status code",
   sendOk == false and sendCode == 593 and sendMessage == sendError and
     logContains("Home Assistant call failed: Sony-FS-JanWZ command PowerOn to " .. WEBHOOK_ORIGIN .. ": 593"),
-  table.concat(capturedLogs, "\n"))
-local logCount = #capturedLogs
+  table.concat(F.capturedLogs, "\n"))
+local logCount = #F.capturedLogs
 ipManager.sendDeviceCommand({
   name = "PowerOn", device = { label = "TV" },
   protocol = { name = "Melodious Android TV", controlSection = { Url = "http://127.0.0.1:8095/cmd" } },
 }, false)
 check("#36: other IP families are not logged as Home Assistant calls",
-  #capturedLogs == logCount, table.concat(capturedLogs, "\n"))
+  #F.capturedLogs == logCount, table.concat(F.capturedLogs, "\n"))
 ipBehavior.process = { false, 595, "IP command discarded" }
 local processOk, processCode = ipManager.ipProcessCommand(haParams)
 check("#36: a discarded Home Assistant call logs the origin and why it was never sent",
   processOk == false and processCode == 595 and
     logContains("Home Assistant call discarded: Sony-FS-JanWZ command PowerOn to " ..
       WEBHOOK_ORIGIN .. ": queued too long on the hub, never sent"),
-  table.concat(capturedLogs, "\n"))
+  table.concat(F.capturedLogs, "\n"))
 check("#36: captured logs contain neither the webhook path nor the ID",
   not logContains("/api/webhook/") and not logContains(WEBHOOK_ID))
 
@@ -1063,8 +869,8 @@ do
     hub.saves = {}
     hub.messages = {}
     hub.published = 0
-    capturedLogs = {}
-    capturedLogLevels = {}
+    F.capturedLogs = {}
+    F.capturedLogLevels = {}
     return expectedByName
   end
 
@@ -1079,8 +885,8 @@ do
   local expected = oldOneActionFixture()
   local beforeText = hub.files.DeviceList.text
   local discovered = plugin:discover()
-  check("#552 repair: discover starts the worker task", type(discovered["codex-activity"]) == "table" and workerCo ~= nil)
-  local ok1, why1 = coroutine.resume(workerCo)
+  check("#552 repair: discover starts the worker task", type(discovered["codex-activity"]) == "table" and F.workerCo ~= nil)
+  local ok1, why1 = coroutine.resume(F.workerCo)
   check("#552 repair: workerLoop pass 1 completes cleanly", ok1 and why1 == "slept", tostring(why1))
 
   for name, expectedFeature in pairs(expected) do
@@ -1120,7 +926,7 @@ do
     #hub.messages == 1 and hub.messages[1] == "DeviceList" and hub.published == 1,
     encodeJson(hub.messages))
   local hasNotice, hasCrashLog = false, false
-  for _, entry in ipairs(capturedLogLevels) do
+  for _, entry in ipairs(F.capturedLogLevels) do
     if entry.level == "notice" and entry.text:find("repaired Power On", 1, true) then
       hasNotice = true
     end
@@ -1129,7 +935,7 @@ do
     end
   end
   check("#552 repair: logs repair via log.notice with zero warning/error logs",
-    hasNotice and not hasCrashLog, table.concat(capturedLogs, " | "))
+    hasNotice and not hasCrashLog, table.concat(F.capturedLogs, " | "))
   check("#552 repair: actually changed DeviceList from the old fixture",
     hub.files.DeviceList.text ~= beforeText)
 
@@ -1138,26 +944,26 @@ do
   hub.saves = {}
   hub.messages = {}
   hub.published = 0
-  capturedLogs = {}
-  local ok2, why2 = coroutine.resume(workerCo)
+  F.capturedLogs = {}
+  local ok2, why2 = coroutine.resume(F.workerCo)
   check("#552 repair: second worker pass is a no-op",
     ok2 and why2 == "slept" and #hub.saves == 0 and #hub.messages == 0 and
-      hub.published == 0 and #capturedLogs == 0)
+      hub.published == 0 and #F.capturedLogs == 0)
   haFamily.oneAction.bootChecked = false
-  local ok3, why3 = coroutine.resume(workerCo)
+  local ok3, why3 = coroutine.resume(F.workerCo)
   check("#552 repair: re-running checkAuto on repaired DeviceList is a no-op",
     ok3 and why3 == "slept" and #hub.saves == 0 and #hub.messages == 0 and
-      hub.published == 0 and #capturedLogs == 0)
+      hub.published == 0 and #F.capturedLogs == 0)
 
   -- 3. Cloud blocker off refuses/defers; once active, repair runs.
   oldOneActionFixture()
   hub.blocker = "0\n"
   haFamily.oneAction.bootChecked = false
-  coroutine.resume(workerCo)
+  coroutine.resume(F.workerCo)
   check("#552 repair: cloud blocker off writes nothing",
     #hub.saves == 0 and featureOf(entryByName("Sound Out"), "PowerFeature").PowerTypeId == 0)
   hub.blocker = "1\n"
-  coroutine.resume(workerCo)
+  coroutine.resume(F.workerCo)
   check("#552 repair: once cloud blocker is back on, repair runs",
     #hub.saves == 1 and featureOf(entryByName("Sound Out"), "PowerFeature").PowerTypeId == 1)
 
@@ -1165,11 +971,11 @@ do
   oldOneActionFixture()
   hub.syncInProgress = true
   haFamily.oneAction.bootChecked = false
-  coroutine.resume(workerCo)
+  coroutine.resume(F.workerCo)
   check("#552 repair: sync in progress defers without writing",
     #hub.saves == 0 and featureOf(entryByName("Sound Out"), "PowerFeature").PowerTypeId == 0)
   hub.syncInProgress = false
-  coroutine.resume(workerCo)
+  coroutine.resume(F.workerCo)
   check("#552 repair: once sync finishes, repair runs",
     #hub.saves == 1 and featureOf(entryByName("Sound Out"), "PowerFeature").PowerTypeId == 1)
 
@@ -1211,8 +1017,8 @@ do
 
   -- Stop the worker coroutine cleanly.
   plugin:exit()
-  coroutine.resume(workerCo)
+  coroutine.resume(F.workerCo)
 end
 
-print(string.format("%d/%d checks passed", count - failures, count))
-os.exit(failures == 0 and 0 or 1)
+print(string.format("%d/%d checks passed", stats.count - stats.failures, stats.count))
+os.exit(stats.failures == 0 and 0 or 1)
