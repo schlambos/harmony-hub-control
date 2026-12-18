@@ -53,6 +53,12 @@ class TransportBadgeTest {
             ),
         )
         assertEquals(
+            "Enigma2",
+            transportBadgeLabel(
+                HubDevice(id = "15", name = "Living room", manufacturer = "Enigma2", transport = 64, autoDetectedId = "melodious-enigma2-15"),
+            ),
+        )
+        assertEquals(
             "Denon",
             transportBadgeLabel(
                 HubDevice(id = "15", name = "Cinema", manufacturer = "Denon", transport = 64, autoDetectedId = "melodious-denonavr-15"),

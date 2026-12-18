@@ -248,6 +248,27 @@ static void handle_client(int client) {
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/firetv/rename") == 0) {
         if (request_same_origin_json(&req)) render_firetv_proxy(client, &req, "POST", "/rename");
         else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/enigma2/devices") == 0) {
+        if (request_same_origin_json(&req)) render_enigma2_devices_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/enigma2/status") == 0) {
+        render_enigma2_proxy(client, &req, "GET", "/status");
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/enigma2/discover") == 0) {
+        render_enigma2_proxy(client, &req, "GET", "/discover");
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/enigma2/pair-start") == 0) {
+        if (request_same_origin_json(&req)) render_enigma2_proxy(client, &req, "POST", "/pair/start");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/enigma2/pair-status") == 0) {
+        render_enigma2_proxy(client, &req, "GET", "/pair/status");
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/enigma2/pair-cancel") == 0) {
+        if (request_same_origin_json(&req)) render_enigma2_proxy(client, &req, "POST", "/pair/cancel");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/enigma2/forget") == 0) {
+        if (request_same_origin_json(&req)) render_enigma2_proxy(client, &req, "POST", "/forget");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/enigma2/rename") == 0) {
+        if (request_same_origin_json(&req)) render_enigma2_proxy(client, &req, "POST", "/rename");
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/denon/devices") == 0) {
         if (request_same_origin_json(&req)) render_denon_devices_json(client, &req);
         else send_cross_site_refused(client);

@@ -16,6 +16,8 @@ void render_denon_devices_json(int fd, const struct request *req);
 void render_heos_devices_json(int fd, const struct request *req);
 void render_denon_proxy(int fd, const struct request *req, const char *method, const char *path);
 void render_firetv_proxy(int fd, const struct request *req, const char *method, const char *path);
+void render_enigma2_devices_json(int fd, const struct request *req);
+void render_enigma2_proxy(int fd, const struct request *req, const char *method, const char *path);
 void render_home_control_devices_json(int fd);
 void render_home_control_remove_json(int fd, const struct request *req);
 void render_home_control_restore_json(int fd, const struct request *req);

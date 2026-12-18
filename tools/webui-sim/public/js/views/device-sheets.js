@@ -14,6 +14,7 @@ import { LIMITS, analyzeCapture, deviceTypeOptions, isSafeLabel, normalizeSignal
 import { openAndroidTvSheet } from "./androidtv-sheet.js";
 import { openSamsungSheet } from "./samsung-sheet.js";
 import { openFireTvSheet } from "./firetv-sheet.js";
+import { openEnigma2Sheet } from "./enigma2-sheet.js";
 import { openDenonSheet } from "./denon-sheet.js";
 import { openXboxSheet } from "./xbox-sheet.js";
 import { openSwitch2Sheet } from "./switch2-sheet.js";
@@ -162,6 +163,12 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
             chevron: true,
             attrs: 'data-act="firetv"',
           })}${listRow({
+            title: "Enigma2 receiver on the network",
+            subtitle: "OpenWebif control: power, every key and numbers, no IR",
+            leading: iconTile("tv", { size: 40 }),
+            chevron: true,
+            attrs: 'data-act="enigma2"',
+          })}${listRow({
             title: "Denon, Marantz or HEOS on the network",
             subtitle: "Receivers and HEOS players over the network: power, inputs, volume and zones, no IR",
             leading: iconTile("speaker", { size: 40 }),
@@ -245,6 +252,11 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
         if (event.target.closest("[data-act='firetv']")) {
           close();
           openFireTvSheet({ onDone });
+          return;
+        }
+        if (event.target.closest("[data-act='enigma2']")) {
+          close();
+          openEnigma2Sheet({ onDone });
           return;
         }
         if (event.target.closest("[data-act='denon']")) {
