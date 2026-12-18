@@ -120,7 +120,7 @@ data class HubDevice(
     val inputCommands: Map<String, String> = emptyMap(),
     /** The Home Assistant device key (the `{d}` token), or null for other devices. */
     val haKey: String? = null,
-    /** `AutoDetectedDevice.Id`: `melodious-ha-…`, `melodious-androidtv-…`, `melodious-webos-…`, `melodious-roku-…`, `melodious-plugin-com.melodious.samsung:…`, `melodious-firetv-…`, `melodious-enigma2-…`, `melodious-denonavr-…`, `melodious-heos-…`, `melodious-xbox-…`, `melodious-switch2-…`, `melodious-bt-…` or `melodious-ble-…` for the hub's IP devices. */
+    /** `AutoDetectedDevice.Id`: `melodious-ha-…`, `melodious-androidtv-…`, `melodious-webos-…`, `melodious-roku-…`, `melodious-plugin-com.melodious.samsung:…`, `melodious-firetv-…`, `melodious-sony-…`, `melodious-enigma2-…`, `melodious-denonavr-…`, `melodious-heos-…`, `melodious-xbox-…`, `melodious-switch2-…`, `melodious-bt-…` or `melodious-ble-…` for the hub's IP devices. */
     val autoDetectedId: String = "",
 ) {
     /** Device.Transport is a bitmask: 1 IR, 32 Bluetooth HID, 64 IP (a Sony TV is 65, IP with an IR fallback). */
@@ -138,6 +138,9 @@ data class HubDevice(
     val isSamsungTv: Boolean get() = autoDetectedId.startsWith("melodious-plugin-com.melodious.samsung:")
     /** An Amazon Fire TV the hub drives directly over the LAN via the com.melodious.firetv plugin (ADB + on-device helper). */
     val isFireTv: Boolean get() = autoDetectedId.startsWith("melodious-firetv-")
+
+    /** A Sony Bravia TV the hub drives directly over the LAN via the com.melodious.sony plugin (ScalarWebAPI + Wake-on-LAN). */
+    val isSonyTv: Boolean get() = autoDetectedId.startsWith("melodious-sony-")
 
     /** An Enigma2 receiver the hub drives directly over the LAN via the com.melodious.enigma2 plugin (OpenWebif HTTP/HTTPS). */
     val isEnigma2Receiver: Boolean get() = autoDetectedId.startsWith("melodious-enigma2-")
@@ -165,7 +168,7 @@ data class HubDevice(
 
     /** The hub's melodious-ha- tag, or a Home Assistant manufacturer, as the web app decides it (isHaDevice). Not Transport: every IP device has 64. */
     val isHomeAssistant: Boolean
-        get() = !isNetworkTv && !isWebOsTv && !isRokuTv && !isSamsungTv && !isFireTv && !isEnigma2Receiver && !isDenonDevice && !isXboxConsole && !isSwitch2Wake && !isHubBluetooth && !isBleDevice &&
+        get() = !isNetworkTv && !isWebOsTv && !isRokuTv && !isSamsungTv && !isFireTv && !isSonyTv && !isEnigma2Receiver && !isDenonDevice && !isXboxConsole && !isSwitch2Wake && !isHubBluetooth && !isBleDevice &&
             (autoDetectedId.startsWith("melodious-ha-") || manufacturer.contains("home assistant", ignoreCase = true))
 
     /**
@@ -173,7 +176,7 @@ data class HubDevice(
      * the engine sends over the network (#324), as the web app's isNetwork decides it.
      */
     val isNetwork: Boolean
-        get() = !isNetworkTv && !isWebOsTv && !isRokuTv && !isSamsungTv && !isFireTv && !isEnigma2Receiver && !isDenonDevice && !isXboxConsole && !isSwitch2Wake && !isHubBluetooth && !isBleDevice && !isHomeAssistant &&
+        get() = !isNetworkTv && !isWebOsTv && !isRokuTv && !isSamsungTv && !isFireTv && !isSonyTv && !isEnigma2Receiver && !isDenonDevice && !isXboxConsole && !isSwitch2Wake && !isHubBluetooth && !isBleDevice && !isHomeAssistant &&
             ((transport > 0 && transport and 64 != 0) || commands.any { it.isNetwork })
 }
 

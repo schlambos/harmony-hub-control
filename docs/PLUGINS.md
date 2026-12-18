@@ -328,9 +328,10 @@ Fire TV, Enigma2, Xbox and Denon never had a legacy daemon; Enigma2 is new in
 3.0 (see [ENIGMA2.md](ENIGMA2.md)), Xbox is wake and status only (see
 `docs/XBOX.md`), and `com.melodious.denon` covers Denon/Marantz receivers plus
 HEOS players (see `docs/DENON.md`). `com.melodious.samsung` (Samsung Tizen TVs,
-`docs/SAMSUNG_TV.md`) and `com.melodious.roku` also ship inside a release but
-replace nothing (the Roku plugin is how Melodious adds a new Roku, which the
-stock engine could only ever route to one already in a hub's setup).
+`docs/SAMSUNG_TV.md`), `com.melodious.sony` (Sony Bravia TVs, `docs/SONY.md`)
+and `com.melodious.roku` also ship inside a release but replace nothing (the
+Roku plugin is how Melodious adds a new Roku, which the stock engine could only
+ever route to one already in a hub's setup).
 `com.melodious.wii` (Nintendo Wii power over Bluetooth, `docs/WII_POWER.md`)
 also ships inside a release and replaces nothing; it is the only bundled plugin
 that declares `radio`. `com.melodious.http` (generic private-LAN HTTP devices

@@ -33,6 +33,8 @@
     "js/views/favorites-model.js",
     "js/views/firetv-model.js",
     "js/views/firetv-sheet.js",
+    "js/views/sony-model.js",
+    "js/views/sony-sheet.js",
     "js/views/enigma2-model.js",
     "js/views/enigma2-sheet.js",
     "js/views/home-control-model.js",

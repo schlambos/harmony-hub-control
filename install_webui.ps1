@@ -420,12 +420,13 @@ $BundledPluginStamps = @("/data/codex/plugins/bundled/com.melodious.webos.stamp"
                          "/data/codex/plugins/bundled/com.melodious.roku.stamp",
                          "/data/codex/plugins/bundled/com.melodious.samsung.stamp",
                          "/data/codex/plugins/bundled/com.melodious.firetv.stamp",
+                         "/data/codex/plugins/bundled/com.melodious.sony.stamp",
                          "/data/codex/plugins/bundled/com.melodious.enigma2.stamp",
                          "/data/codex/plugins/bundled/com.melodious.denon.stamp",
                          "/data/codex/plugins/bundled/com.melodious.xbox.stamp",
                          "/data/codex/plugins/bundled/com.melodious.wii.stamp",
                          "/data/codex/plugins/bundled/com.melodious.http.stamp")
-$BundledPluginPackages = @("plugins/com.melodious.webos.mpk", "plugins/com.melodious.androidtv.mpk", "plugins/com.melodious.roku.mpk", "plugins/com.melodious.samsung.mpk", "plugins/com.melodious.firetv.mpk", "plugins/com.melodious.enigma2.mpk", "plugins/com.melodious.denon.mpk", "plugins/com.melodious.xbox.mpk", "plugins/com.melodious.wii.mpk", "plugins/com.melodious.http.mpk")
+$BundledPluginPackages = @("plugins/com.melodious.webos.mpk", "plugins/com.melodious.androidtv.mpk", "plugins/com.melodious.roku.mpk", "plugins/com.melodious.samsung.mpk", "plugins/com.melodious.firetv.mpk", "plugins/com.melodious.sony.mpk", "plugins/com.melodious.enigma2.mpk", "plugins/com.melodious.denon.mpk", "plugins/com.melodious.xbox.mpk", "plugins/com.melodious.wii.mpk", "plugins/com.melodious.http.mpk")
 $script:PluginsStaged = $false
 $script:PluginsInstalled = $false
 $BinDirScan = @'
@@ -2158,6 +2159,7 @@ function Build-Inventory() {
     Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.roku.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.roku.stamp"))
     Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.samsung.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.samsung.stamp"))
     Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.firetv.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.firetv.stamp"))
+    Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.sony.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.sony.stamp"))
     Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.enigma2.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.enigma2.stamp"))
     Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.denon.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.denon.stamp"))
     Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.xbox.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.xbox.stamp"))

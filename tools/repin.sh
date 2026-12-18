@@ -28,7 +28,7 @@ BEARSSL_VERSION=0.6
 BEARSSL_SHA256=6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14
 BUN_VERSION=1.3.14
 
-ZIG_BINS="codex_webui codex_hubd codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free webos-worker androidtv-worker roku-worker samsung-worker firetv-worker enigma2-worker denon-worker xbox-worker wii-worker http-worker codex_ble plugin-service melodious-usbd"
+ZIG_BINS="codex_webui codex_hubd codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free webos-worker androidtv-worker roku-worker samsung-worker firetv-worker sony-worker enigma2-worker denon-worker xbox-worker wii-worker http-worker codex_ble plugin-service melodious-usbd"
 ALL_BINS="$ZIG_BINS busybox dropbearmulti"
 
 usage() {
@@ -200,6 +200,7 @@ binary_path() {
     roku-worker) echo "payload/plugins/com.melodious.roku.mpk" ;;
     samsung-worker) echo "payload/plugins/com.melodious.samsung.mpk" ;;
     firetv-worker) echo "payload/plugins/com.melodious.firetv.mpk" ;;
+    sony-worker) echo "payload/plugins/com.melodious.sony.mpk" ;;
     enigma2-worker) echo "payload/plugins/com.melodious.enigma2.mpk" ;;
     denon-worker) echo "payload/plugins/com.melodious.denon.mpk" ;;
     xbox-worker) echo "payload/plugins/com.melodious.xbox.mpk" ;;
@@ -401,6 +402,16 @@ build_one() {
       OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
         sh "$REPO_ROOT/tools/plugins/build_firetv_plugin.sh" "$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION" \
         "$REPO_ROOT/payload/plugins/com.melodious.firetv.mpk"
+      ;;
+    sony-worker)
+      # The Sony Bravia device plugin (plain HTTP, no TLS). Its recipe
+      # is tools/plugins/build_sony_plugin.sh.
+      resolve_zig
+      ensure_bearssl
+      echo "repin: building sony-worker..."
+      OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
+        sh "$REPO_ROOT/tools/plugins/build_sony_plugin.sh" "$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION" \
+        "$REPO_ROOT/payload/plugins/com.melodious.sony.mpk"
       ;;
     enigma2-worker)
       # The Enigma2 receiver device plugin (OpenWebif HTTP/HTTPS). Its recipe
@@ -691,6 +702,7 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
       payload/source/roku_worker.c|payload/plugins/com.melodious.roku/*|tools/plugins/build_roku_plugin.sh) add_build roku-worker ;;
       payload/source/samsung_worker.c|payload/plugins/com.melodious.samsung/*|tools/plugins/build_samsung_plugin.sh) add_build samsung-worker ;;
       payload/source/firetv_worker.c|payload/plugins/com.melodious.firetv/*|tools/plugins/build_firetv_plugin.sh|third_party/firetv-inject/inject.jar) add_build firetv-worker ;;
+      payload/source/sony_worker.c|payload/plugins/com.melodious.sony/*|tools/plugins/build_sony_plugin.sh) add_build sony-worker ;;
       payload/source/enigma2_worker.c|payload/plugins/com.melodious.enigma2/*|tools/plugins/build_enigma2_plugin.sh) add_build enigma2-worker ;;
       payload/source/denon_worker.c|payload/plugins/com.melodious.denon/*|tools/plugins/build_denon_plugin.sh) add_build denon-worker ;;
       payload/source/xbox_worker.c|payload/plugins/com.melodious.xbox/*|tools/plugins/build_xbox_plugin.sh) add_build xbox-worker ;;

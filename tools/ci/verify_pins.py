@@ -56,6 +56,7 @@ PINNED_BINARIES = {
     "roku-worker": "payload/plugins/com.melodious.roku.mpk",
     "samsung-worker": "payload/plugins/com.melodious.samsung.mpk",
     "firetv-worker": "payload/plugins/com.melodious.firetv.mpk",
+    "sony-worker": "payload/plugins/com.melodious.sony.mpk",
     "enigma2-worker": "payload/plugins/com.melodious.enigma2.mpk",
     "denon-worker": "payload/plugins/com.melodious.denon.mpk",
     "xbox-worker": "payload/plugins/com.melodious.xbox.mpk",

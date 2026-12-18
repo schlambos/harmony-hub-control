@@ -86,6 +86,10 @@ jobs:
         run: |
           sh tools/webos/wol_test.sh
           sh tools/webos/webos_worker_test.sh
+      - name: "Sony Bravia plugin worker: behaviour suite against the fake TV"
+        run: |
+          sh tools/sony/sony_worker_test.sh
+          sh tools/sony/sony_jail_test.sh
       - name: "Samsung Tizen plugin worker: behaviour suite against the fake TV"
         run: |
           sh tools/samsung/samsung_worker_test.sh

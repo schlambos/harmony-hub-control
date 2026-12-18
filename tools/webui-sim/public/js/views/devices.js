@@ -9,7 +9,7 @@
    command's ⋮ edits or deletes it. The remote sends straight to the device,
    outside any activity. */
 
-import { forgetRoku, forgetSamsungTv, forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getPluginHealth, getRemotes, getRokuStatus, getSamsungStatus, getWebOsStatus, postApiForm, postHubForm, refreshRokuApps, refreshSamsungTv, refreshWebOsTv, removeHomeControlDevice, restoreHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveRokuDevices, saveSwitch2Devices, saveWebOsDevices, forgetDenon, getDenonStatus, refreshDenon, saveDenonDevices, saveHeosDevices } from "../api.js";
+import { forgetRoku, forgetSamsungTv, forgetSony, forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getPluginHealth, getRemotes, getRokuStatus, getSamsungStatus, getSonyStatus, getWebOsStatus, postApiForm, postHubForm, refreshRokuApps, refreshSamsungTv, refreshSonyTv, refreshWebOsTv, removeHomeControlDevice, restoreHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveRokuDevices, saveSonyDevices, saveSwitch2Devices, saveWebOsDevices, forgetDenon, getDenonStatus, refreshDenon, saveDenonDevices, saveHeosDevices } from "../api.js";
 import { onPairingProblems, pairingProblemsFor } from "../pairing-problems.js";
 import * as hub from "../state.js";
 import {
@@ -50,6 +50,8 @@ import { isRokuDevice, rokuAppsFromRoku, rokuConfigOf, rokuDeviceSet, rokuIdOf, 
 import { openRokuSheet } from "./roku-sheet.js";
 import { isSamsungDevice, samsungIdOf, samsungStatusText } from "./samsung-model.js";
 import { openSamsungSheet } from "./samsung-sheet.js";
+import { isSonyDevice, sonyConfigOf, sonyDeviceSet, sonyIdOf, sonyStatusText } from "./sony-model.js";
+import { openSonySheet } from "./sony-sheet.js";
 import { tvInputsHint } from "./androidtv-inputs-model.js";
 import { hubBtIdOf, isHubBtEntry } from "./bluetooth-model.js";
 import {
@@ -425,7 +427,7 @@ export function createDevicesView(section) {
     // Network TV, Switch 2 wake, hub Bluetooth keyboard and Home Assistant
     // commands are owned by their writers: no per-command Edit or Delete
     // (those go through the IR endpoints).
-    const editable = !isAndroidTvDevice(device) && !isSwitch2Device(device) && !isWebOsDevice(device) && !isRokuDevice(device) && !isDenonDevice(device) && !isSamsungDevice(device) &&
+    const editable = !isAndroidTvDevice(device) && !isSwitch2Device(device) && !isWebOsDevice(device) && !isRokuDevice(device) && !isDenonDevice(device) && !isSamsungDevice(device) && !isSonyDevice(device) &&
       !pluginIdentity(device) && !isHubBtEntry(device.entry) && !isHaDevice(device);
     const list = device.commands
       .map((c, i) => ({ c, i }))
@@ -489,12 +491,14 @@ export function createDevicesView(section) {
     const roku = isRokuDevice(device);
     const denon = isDenonDevice(device);
     const samsung = isSamsungDevice(device);
+    const sony = isSonyDevice(device);
     const switch2 = isSwitch2Device(device);
     const ha = isHaDevice(device);
     const s2cfg = switch2 ? switch2ConfigOf(device) : null;
     const webosCfg = webos ? webOsConfigOf(device) : null;
     const rokuCfg = roku ? rokuConfigOf(device) : null;
     const denonCfg = denon ? denonConfigOf(device) : null;
+    const sonyCfg = sony ? sonyConfigOf(device) : null;
     const pairKind = pairingKindOf(device.entry);
     const androidTvLine = androidtv
       ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-androidtv-status>Network TV · checking the connection…</p><div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="pair-again" aria-haspopup="dialog">Pair again…</button></div></div>`
@@ -504,6 +508,8 @@ export function createDevicesView(section) {
           ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-roku-status>Roku · ${escapeHtml(rokuStatusText(null, rokuCfg))}</p><div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="roku-edit">Edit details</button><button type="button" class="btn btn-text" data-act="roku-refresh">Refresh apps</button></div></div>`
         : denon
           ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-denon-status>${denonCfg?.kind === "heos" ? "HEOS" : "Denon"} · ${escapeHtml(denonStatusText(null, denonCfg))}</p><div class="webos-status-actions"><button type="button" class="btn btn-text" data-act="denon-refresh">Refresh ${denonCfg?.kind === "heos" ? "favourites" : "inputs"}</button></div></div>`
+        : sony
+          ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-sony-status>Sony Bravia · ${escapeHtml(sonyStatusText(null, sonyCfg))}</p><div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="sony-edit">Edit details</button><button type="button" class="btn btn-text" data-act="sony-refresh">Refresh buttons &amp; inputs</button></div></div>`
         : samsung
           ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-samsung-status>Samsung TV · checking the connection…</p><div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="samsung-edit">Pair / Edit</button><button type="button" class="btn btn-text" data-act="samsung-refresh">Refresh state</button></div></div>`
         : pluginIdentity(device)
@@ -523,6 +529,8 @@ export function createDevicesView(section) {
           ? `<p class="list-note">Commands are sent directly to your Roku over the LAN; app commands launch installed apps.</p>`
         : denon
           ? `<p class="list-note">Commands are sent directly to your ${denonCfg?.kind === "heos" ? "HEOS player" : "receiver"} over the LAN${denonCfg?.kind === "heos" ? "; a HEOS player has no discrete power, so Play wakes it and Stop ends an activity" : ""}.</p>`
+        : sony
+          ? `<p class="list-note">Commands are sent directly to your Sony Bravia TV over the LAN (discrete power, HDMI and tuner inputs, volume and mute, and every remote button).</p>`
         : samsung
           ? `<p class="list-note">Commands are sent directly to your Samsung TV over the LAN (Power On uses Wake-on-LAN when a MAC is configured).</p>`
         : pluginIdentity(device)
@@ -574,9 +582,10 @@ export function createDevicesView(section) {
     else if (roku) showRokuStatus(device);
     else if (denon) showDenonStatus(device);
     else if (samsung) showSamsungStatus(device);
+    else if (sony) showSonyStatus(device);
     else if (pluginIdentity(device)) showPluginStatus(device);
     else stopAndroidTvStatus();
-    if (pairKind && !androidtv && !webos && !roku && !denon && !samsung) showPairingStatus(device, pairKind);
+    if (pairKind && !androidtv && !webos && !roku && !denon && !samsung && !sony) showPairingStatus(device, pairKind);
     const side = root.querySelector(".remote-side");
     if (side) wireMoreKeys(side, { source: panelSource, send: sendAction, keyEvents: false });
   }
@@ -886,6 +895,47 @@ export function createDevicesView(section) {
     }
   }
 
+  function showSonyStatus(d) {
+    stopAndroidTvStatus();
+    const run = tvStatusRun;
+    const line = root.querySelector("[data-sony-status]");
+    const cfg = sonyConfigOf(d);
+    const live = () => run === tvStatusRun && line?.isConnected && !section.hidden;
+    const tick = async () => {
+      if (!live()) return;
+      if (!document.hidden) {
+        let text;
+        try {
+          const st = await getSonyStatus();
+          const found = (st.tvs ?? []).find((tv) => tv.id === sonyIdOf(d));
+          text = sonyStatusText(found, cfg);
+        } catch (error) {
+          text = error.message || "The hub's Sony Bravia plugin didn't answer.";
+        }
+        if (!live()) return;
+        const next = `Sony Bravia · ${text}`;
+        if (line.textContent !== next) line.textContent = next;
+      }
+      tvStatusTimer = setTimeout(tick, TV_STATUS_REFRESH_MS);
+    };
+    tick();
+  }
+
+  async function refreshSonyDevice(d) {
+    const id = sonyIdOf(d);
+    if (!id) return;
+    snackbar(`Refreshing buttons and inputs from ${d.name}…`);
+    try {
+      const res = await refreshSonyTv({ id });
+      if (!res?.ok) throw new Error(res?.error || "Could not refresh from the TV.");
+      const tv = res.sony;
+      const count = Array.isArray(tv?.inputs) ? tv.inputs.length : (tv?.inputCount ?? 0);
+      snackbar(`Updated ${d.name} (${count} input${count === 1 ? "" : "s"} relearned)`);
+    } catch (error) {
+      snackbar(error.message || "Could not refresh buttons and inputs.", { error: true });
+    }
+  }
+
   /* What a page shows of the setup: a redraw only when it changes, so a
      refresh for something else leaves the page (and its search) alone. */
   function pageData() {
@@ -1039,6 +1089,8 @@ export function createDevicesView(section) {
           await saveAndroidTvDevices(androidTvDeviceSet(config, { remove: androidTvIdOf(d) }));
         } else if (isWebOsDevice(d)) {
           await saveWebOsDevices(webOsDeviceSet(config, { remove: webOsIdOf(d) }));
+        } else if (isSonyDevice(d)) {
+          await saveSonyDevices(sonyDeviceSet(config, { remove: sonyIdOf(d) }));
         } else if (isRokuDevice(d)) {
           await saveRokuDevices(rokuDeviceSet(config, { remove: rokuIdOf(d) }));
         } else if (isSwitch2Device(d)) {
@@ -1070,6 +1122,8 @@ export function createDevicesView(section) {
         ? await forgetTv({ id: androidTvIdOf(d) }).then(() => null, (error) => error)
         : isWebOsDevice(d)
           ? await forgetWebOsTv({ id: webOsIdOf(d) }).then(() => null, (error) => error)
+          : isSonyDevice(d)
+            ? await forgetSony({ id: sonyIdOf(d) }).then(() => null, (error) => error)
           : isRokuDevice(d)
             ? await forgetRoku({ id: rokuIdOf(d) }).then(() => null, (error) => error)
           : isDenonDevice(d)
@@ -1480,6 +1534,8 @@ export function createDevicesView(section) {
                 ? openWebOsSheet({ device: d })
                 : isRokuDevice(d)
                   ? openRokuSheet({ device: d })
+                : isSonyDevice(d)
+                  ? openSonySheet({ device: d })
                 : isSamsungDevice(d)
                   ? openSamsungSheet({ device: d })
                   : openDeviceSheet({ device: d }),
@@ -1575,7 +1631,7 @@ export function createDevicesView(section) {
     }
     const menuBtn = event.target.closest("[data-cmd-menu]");
     if (menuBtn) {
-      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWebOsDevice(device) || isRokuDevice(device) || isDenonDevice(device) || isSamsungDevice(device) || pluginIdentity(device) || isHubBtEntry(device.entry) || isHaDevice(device)) return;
+      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWebOsDevice(device) || isRokuDevice(device) || isDenonDevice(device) || isSamsungDevice(device) || isSonyDevice(device) || pluginIdentity(device) || isHubBtEntry(device.entry) || isHaDevice(device)) return;
       const c = device.commands[Number(menuBtn.dataset.cmdMenu)];
       if (c) openCommandMenu(menuBtn, c);
       return;
@@ -1593,6 +1649,7 @@ export function createDevicesView(section) {
     else if (act === "webos-edit") track(openWebOsSheet({ device }), "[data-act='webos-edit']");
     else if (act === "roku-edit") track(openRokuSheet({ device }), "[data-act='roku-edit']");
     else if (act === "samsung-edit") track(openSamsungSheet({ device }), "[data-act='samsung-edit']");
+    else if (act === "sony-edit") track(openSonySheet({ device }), "[data-act='sony-edit']");
     else if (act === "pair-again") {
       const opened = openPairingSheet({
         device,
@@ -1607,6 +1664,7 @@ export function createDevicesView(section) {
     else if (act === "roku-refresh") refreshRokuDevice(device);
     else if (act === "denon-refresh") refreshDenonDevice(device);
     else if (act === "samsung-refresh") refreshSamsungDevice(device);
+    else if (act === "sony-refresh") refreshSonyDevice(device);
   });
 
   root.addEventListener("input", (event) => {

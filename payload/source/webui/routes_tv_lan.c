@@ -200,6 +200,11 @@ void render_roku_devices_json(int fd, const struct request *req) {
 void render_firetv_devices_json(int fd, const struct request *req) {
     render_device_set_json(fd, req, "CommitFireTvDevices", "Fire TV");
 }
+
+void render_sony_devices_json(int fd, const struct request *req) {
+    render_device_set_json(fd, req, "CommitSonyDevices", "Sony Bravia TV");
+}
+
 void render_xbox_devices_json(int fd, const struct request *req) {
     render_device_set_json(fd, req, "CommitXboxDevices", "Xbox");
 }
@@ -1037,6 +1042,113 @@ void render_firetv_proxy(int fd, const struct request *req, const char *method, 
         }
         firetv_rpc(fd, !strcmp(path, "/rename") ? "settings.apply" : "unpair", params, 5000,
                    !strcmp(path, "/rename"));
+    } else {
+        FILE *f = send_json_start(fd, "200 OK");
+        if (f) {
+            fputs("{\"ok\":false,\"error\":\"unknown request\"}\n", f);
+            fclose(f);
+        }
+    }
+}
+
+/* The Sony Bravia worker is the device plugin com.melodious.sony. The web
+   app's /api/sony/... routes have the same shape as the Fire TV ones; each
+   is one RPC on the service's control socket. Pairing is the pre-shared key
+   the user set on the TV (sent in the pair.start body, over the hub's own
+   signed-in connection), so the worker checks it against the TV itself. */
+#define SONY_PLUGIN_ID "com.melodious.sony"
+#define SONY_REPLY_MAX 32768
+#define SONY_PARAMS_MAX 16384
+
+static void sony_unavailable(int fd) {
+    FILE *f = send_json_start(fd, "503 Service Unavailable");
+    if (f) {
+        fputs("{\"ok\":false,\"error\":\"The hub's Sony Bravia plugin isn't answering. "
+            "Restart the hub; if it keeps happening, reinstall Melodious.\"}\n", f);
+        fclose(f);
+    }
+}
+
+static void sony_rpc(int fd, const char *method, const char *params, unsigned timeout_ms, int cmd_only) {
+    char *request = malloc(SONY_PARAMS_MAX + 512), *reply = malloc(SONY_REPLY_MAX + 1);
+    size_t reply_len = 0, rlen = 0;
+    const char *raw = NULL;
+    FILE *f;
+    int n;
+    if (!request || !reply) goto unavailable;
+    n = snprintf(request, SONY_PARAMS_MAX + 512,
+        "{\"op\":\"rpc\",\"plugin\":\"%s\",\"method\":\"%s\",\"params\":%s,\"timeoutMs\":%u}",
+        SONY_PLUGIN_ID, method, params, timeout_ms);
+    if (n <= 0 || n >= SONY_PARAMS_MAX + 512) goto unavailable;
+    if (plugin_ctl_call(PLUGIN_CONTROL_SOCKET, request, (size_t)n, reply, SONY_REPLY_MAX,
+                        &reply_len, (int)timeout_ms + 1000) != 0) goto unavailable;
+    if (plugin_json_raw_field(reply, reply_len, "result", &raw, &rlen) == 0 && rlen >= 2 && raw[0] == '{') {
+        f = send_json_start(fd, "200 OK");
+        if (!f) goto done;
+        if (cmd_only || rlen == 2) fputs("{\"ok\":true}", f);
+        else {
+            fputs("{\"ok\":true,", f);
+            fwrite(raw + 1, 1, rlen - 1, f);
+        }
+        fputc('\n', f);
+        fclose(f);
+    } else if (plugin_json_raw_field(reply, reply_len, "error", &raw, &rlen) == 0 && rlen >= 2 && raw[0] == '{') {
+        char message[220] = "";
+        if (plugin_json_text(raw, rlen, "message", message, sizeof(message)) != 0 || !message[0]) goto unavailable;
+        f = send_json_start(fd, "200 OK");
+        if (!f) goto done;
+        fputs("{\"ok\":false,\"error\":", f);
+        json_write_string(f, message);
+        fputs("}\n", f);
+        fclose(f);
+    } else {
+        goto unavailable;
+    }
+    goto done;
+unavailable:
+    sony_unavailable(fd);
+done:
+    free(request);
+    free(reply);
+}
+
+void render_sony_proxy(int fd, const struct request *req, const char *method, const char *path) {
+    size_t body_len = req->body ? req->body_len : 0;
+    char params[SONY_PARAMS_MAX + 1], a[80], b[220];
+    size_t pos = 0;
+    (void)method;
+    if (body_len > SONY_PARAMS_MAX) body_len = SONY_PARAMS_MAX;
+    if (!strcmp(path, "/status")) {
+        sony_rpc(fd, "state.get", "{}", 4000, 0);
+    } else if (!strcmp(path, "/discover")) {
+        sony_rpc(fd, "discover.start", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/status")) {
+        sony_rpc(fd, "pair.status", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/cancel")) {
+        sony_rpc(fd, "pair.cancel", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/start")) {
+        androidtv_body_params(params, sizeof(params), req->body, body_len, "{");
+        sony_rpc(fd, "pair.start", params, 15000, 0);
+    } else if (!strcmp(path, "/refresh") || !strcmp(path, "/forget") || !strcmp(path, "/rename")) {
+        a[0] = b[0] = '\0';
+        if (req->body) {
+            (void)plugin_json_text(req->body, body_len, "id", a, sizeof(a));
+            (void)plugin_json_text(req->body, body_len, "name", b, sizeof(b));
+        }
+        if (plugin_buf_printf(params, sizeof(params), &pos, "{") != 0 ||
+            (!strcmp(path, "/refresh") &&
+             plugin_buf_printf(params, sizeof(params), &pos, "\"action\":\"refresh_choices\",") != 0) ||
+            plugin_buf_printf(params, sizeof(params), &pos, "\"deviceId\":") != 0 ||
+            plugin_json_append_str(params, sizeof(params), &pos, a) != 0 ||
+            (!strcmp(path, "/rename") &&
+             (plugin_buf_printf(params, sizeof(params), &pos, ",\"name\":") != 0 ||
+              plugin_json_append_str(params, sizeof(params), &pos, b) != 0)) ||
+            plugin_buf_printf(params, sizeof(params), &pos, "}") != 0) {
+            sony_unavailable(fd);
+            return;
+        }
+        sony_rpc(fd, !strcmp(path, "/refresh") ? "action" : !strcmp(path, "/rename") ? "settings.apply" : "unpair",
+                 params, 8000, !strcmp(path, "/rename"));
     } else {
         FILE *f = send_json_start(fd, "200 OK");
         if (f) {

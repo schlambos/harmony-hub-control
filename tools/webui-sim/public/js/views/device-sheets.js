@@ -14,6 +14,7 @@ import { LIMITS, analyzeCapture, deviceTypeOptions, isSafeLabel, normalizeSignal
 import { openAndroidTvSheet } from "./androidtv-sheet.js";
 import { openSamsungSheet } from "./samsung-sheet.js";
 import { openFireTvSheet } from "./firetv-sheet.js";
+import { openSonySheet } from "./sony-sheet.js";
 import { openEnigma2Sheet } from "./enigma2-sheet.js";
 import { openDenonSheet } from "./denon-sheet.js";
 import { openXboxSheet } from "./xbox-sheet.js";
@@ -163,6 +164,12 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
             chevron: true,
             attrs: 'data-act="firetv"',
           })}${listRow({
+            title: "Sony Bravia TV on the network",
+            subtitle: "Pre-shared key pairing: discrete power, inputs and every button, no IR",
+            leading: iconTile("tv", { size: 40 }),
+            chevron: true,
+            attrs: 'data-act="sony"',
+          })}${listRow({
             title: "Enigma2 receiver on the network",
             subtitle: "OpenWebif control: power, every key and numbers, no IR",
             leading: iconTile("tv", { size: 40 }),
@@ -252,6 +259,11 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
         if (event.target.closest("[data-act='firetv']")) {
           close();
           openFireTvSheet({ onDone });
+          return;
+        }
+        if (event.target.closest("[data-act='sony']")) {
+          close();
+          openSonySheet({ onDone });
           return;
         }
         if (event.target.closest("[data-act='enigma2']")) {
