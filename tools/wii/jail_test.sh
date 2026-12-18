@@ -7,7 +7,7 @@
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$HERE/../.." && pwd)
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/wii-jail-test.XXXXXX")
+TMP=$(mktemp -d "$ROOT/build/wii-jail-test.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 ZIG=${OFFICIAL_ZIG:-$HOME/Repos/harmony/toolchains/zig-aarch64-macos-0.16.0/zig}
 [ -x "$ZIG" ] || ZIG=$(command -v zig)
@@ -26,7 +26,7 @@ cd "$ROOT"
 chmod +x "$TMP/plugin-service"
 
 docker run --rm --name "wii-jail-$$" \
-  --cap-add SYS_ADMIN --cap-add NET_RAW --security-opt seccomp=unconfined \
+  --cap-add SYS_ADMIN --cap-add NET_RAW --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
   -v "$ROOT":/repo:ro -v "$TMP":/test:ro \
   debian:bookworm-slim sh -c '
     set -eu
