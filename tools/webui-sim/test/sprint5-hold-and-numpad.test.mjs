@@ -951,4 +951,59 @@ describe("advanced editor activity menu navigation", () => {
     await createAdvancedEditorView(editorSection).onShow({ args: ["100"] });
     assert.equal(editorSection.querySelector("[data-title]")?.textContent, "Watch TV");
   });
+
+  it("disables Delete on the running activity with stop-first wording while keeping Delete usable on non-running activities", async () => {
+    const hub = await import("../public/js/state.js");
+    const { createActivitiesHomeView } = await import("../public/js/views/activities-home.js");
+    const config = makeConfig();
+    const second = structuredClone(config.activityList.Activities[0]);
+    second["Id-"] = 200;
+    second.Name = second.ActivityDisplayName = "Dune HD";
+    second.ActivityOrder = 1;
+    second.IsTuningDefault = false;
+    config.activityList.Activities.push(second);
+    const { getServer, saves } = wireHubFetch(config, hub);
+    hub.state.currentId = "100";
+
+    const activitiesSection = env.doc.createElement("section");
+    env.doc.body.querySelector("#main").appendChild(activitiesSection);
+    createActivitiesHomeView(activitiesSection).onShow();
+    env.doc.documentElement.clientWidth = 800;
+    globalThis.window.innerHeight = 600;
+    const openActivityMenu = (id) => {
+      const button = activitiesSection.querySelector(`[data-menu-for="${id}"]`);
+      assert.ok(button, `activity ${id} has a menu button`);
+      button.getBoundingClientRect = () => ({ right: 100, bottom: 100, top: 80 });
+      button.click();
+      return env.doc.querySelector("dialog.m-menu");
+    };
+
+    const runningMenu = openActivityMenu("100");
+    const runningDelete = runningMenu.querySelector('[data-menu-item="delete"]');
+    assert.ok(runningDelete, "running activity menu keeps the delete item");
+    assert.equal(runningDelete.disabled, true, "running activity Delete must be disabled");
+    assert.equal(runningDelete.hasAttribute("disabled"), true);
+    assert.equal(runningDelete.textContent.trim(), "Delete (stop it first)");
+    runningDelete.click();
+    assert.equal(env.doc.querySelector("dialog.m-dialog"), null, "clicking disabled Delete must not open confirm dialog");
+    assert.equal(saves.length, 0);
+    runningMenu.close();
+
+    const otherMenu = openActivityMenu("200");
+    const otherDelete = otherMenu.querySelector('[data-menu-item="delete"]');
+    assert.ok(otherDelete, "non-running activity menu keeps the delete item");
+    assert.equal(otherDelete.disabled, false, "non-running activity Delete stays enabled");
+    assert.equal(otherDelete.hasAttribute("disabled"), false);
+    assert.equal(otherDelete.textContent.trim(), "Delete");
+    otherDelete.click();
+    const confirm = env.doc.querySelector("dialog.m-dialog");
+    assert.ok(confirm, "non-running Delete opens confirmation dialog");
+    confirm.querySelector('[data-answer="yes"]').click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(saves.length, 1);
+    assert.deepEqual(
+      getServer().activityList.Activities.map((a) => a["Id-"]),
+      [100],
+    );
+  });
 });
