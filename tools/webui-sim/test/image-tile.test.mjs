@@ -50,3 +50,60 @@ describe("icon picker glyphs", () => {
     assert.match(view, /icon\(icon\$\.glyph\)\.matchAll/);
   });
 });
+
+describe("icon picker backgrounds", () => {
+  const view = readFileSync(new URL("../public/js/views/advanced-editor.js", import.meta.url), "utf8");
+  const sourceFunction = (pattern) => {
+    const source = view.match(pattern)?.[0];
+    assert.ok(source, "function is present");
+    return source;
+  };
+
+  it("keeps the existing colours and adds black and transparent", () => {
+    const colors = JSON.parse(view.match(/const ICON_COLORS = (\[[^\]]*\]);/)[1]);
+    assert.deepEqual(colors, ["#f26e21", "#1e88e5", "#43a047", "#8e24aa", "#e53935", "#455a64", "#000000", "none"]);
+  });
+
+  it("renders black and a labelled, visible transparent choice", () => {
+    const source = sourceFunction(/function iconColorHtml\([^)]*\) \{[\s\S]*?\n\}/);
+    const render = new Function(`${source}; return iconColorHtml;`)();
+    const black = render("#000000", false);
+    const none = render("none", true);
+    assert.match(black, /data-color="#000000"/);
+    assert.match(black, /aria-pressed="false"/);
+    assert.match(black, /aria-label="Colour #000000"/);
+    assert.match(none, /data-color="none"/);
+    assert.match(none, /aria-pressed="true"/);
+    assert.match(none, /aria-label="No background \(transparent\)"/);
+    assert.match(none, />None<\/button>/);
+    assert.match(none, /--swatch:transparent/);
+    assert.doesNotMatch(none, /--swatch:#000000/);
+  });
+
+  it("draws existing colours and black alike, but no background fill for transparent", () => {
+    const source = sourceFunction(/  function tile\(size, draw\) \{[\s\S]*?\n  \}/);
+    const render = (color) => {
+      const calls = [];
+      const g = {
+        fillStyle: "",
+        beginPath() { calls.push(["beginPath"]); },
+        roundRect(...args) { calls.push(["roundRect", ...args]); },
+        fill() { calls.push(["fill", this.fillStyle]); },
+      };
+      const canvas = {
+        getContext: () => g,
+        toDataURL: (type) => { calls.push(["png", type]); return "data:image/png;base64,"; },
+      };
+      const document = { createElement: (tag) => { assert.equal(tag, "canvas"); return canvas; } };
+      const tile = new Function("document", "icon$", `${source}; return tile;`)(document, { color });
+      tile(70, () => calls.push(["glyph"]));
+      return calls;
+    };
+    for (const color of ["#f26e21", "#1e88e5", "#43a047", "#8e24aa", "#e53935", "#455a64", "#000000"]) {
+      assert.deepEqual(render(color), [
+        ["beginPath"], ["roundRect", 0, 0, 70, 70, 70 * 0.22], ["fill", color], ["glyph"], ["png", "image/png"],
+      ]);
+    }
+    assert.deepEqual(render("none"), [["glyph"], ["png", "image/png"]]);
+  });
+});
