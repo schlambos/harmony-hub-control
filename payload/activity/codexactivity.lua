@@ -8053,6 +8053,12 @@ function configReady.deriveFunctionList()
   if not file then
     return
   end
+  local outPath = BASE_RESOURCE_DIR .. "FunctionList.json.codex-new"
+  local outFile = io.open(outPath, "wb")
+  if not outFile then
+    file:close()
+    return
+  end
 
   local key = "FunctionMaps"
   local chunk = file:read(4096)
@@ -8061,16 +8067,14 @@ function configReady.deriveFunctionList()
   local stringDepth, token, tokenOk = 0, "", true
   local candidate, colon = false, false
   local copying, done, failed = false, false, false
-  local out, piece = {}, {}
 
   while chunk and not done and not failed do
     local pos = 1
+    local copyStart = copying and 1 or nil
     while pos <= #chunk and not done and not failed do
-      local ch = string.sub(chunk, pos, pos)
       local byte = strByte(chunk, pos)
       local space = byte == 32 or byte == 9 or byte == 10 or byte == 13
       if copying then
-        piece[#piece + 1] = ch
         if inString then
           if escaped then
             escaped = false
@@ -8096,7 +8100,7 @@ function configReady.deriveFunctionList()
           token = ""
         else
           if stringDepth == 1 and tokenOk then
-            token = token .. ch
+            token = token .. string.sub(chunk, pos, pos)
             if #token > #key then
               tokenOk = false
               token = ""
@@ -8120,8 +8124,10 @@ function configReady.deriveFunctionList()
             escaped = false
             colon = false
             candidate = false
-            out = {'{"' .. key .. '":['}
-            piece = {}
+            copyStart = pos + 1
+            if not outFile:write('{"' .. key .. '":[') then
+              failed = true
+            end
           else
             failed = true
           end
@@ -8167,27 +8173,36 @@ function configReady.deriveFunctionList()
       end
       pos = pos + 1
     end
-    if copying and #piece > 0 then
-      out[#out + 1] = table.concat(piece)
+    if copying and not failed and copyStart and pos > copyStart then
+      if not outFile:write(string.sub(chunk, copyStart, pos - 1)) then
+        failed = true
+      end
     end
-    piece = {}
     if not done and not failed then
       chunk = file:read(4096)
     end
   end
   file:close()
-  if not done then
+  if done and not failed and not outFile:write("}") then
+    failed = true
+  end
+  local closed = outFile:close()
+  if not done or failed or not closed then
+    os.remove(outPath)
+    return
+  end
+  if not os.rename(outPath, BASE_RESOURCE_DIR .. "FunctionList.json") then
+    os.remove(outPath)
     return
   end
 
-  out[#out + 1] = "}"
-  local text = table.concat(out)
   local etag = localEtag()
   tokenCounter = tokenCounter + 1
   local ok, detail = resources.saveResource(
-    "application/json", etag, text, "FunctionList", nil, localHetag()
+    "application/json", etag, nil, "FunctionList", nil, localHetag()
   )
   if not ok then
+    os.remove(BASE_RESOURCE_DIR .. "FunctionList.json")
     log.warning("codexactivity: could not derive FunctionList from MapList",
       tostring(detail or "save failed"))
     return

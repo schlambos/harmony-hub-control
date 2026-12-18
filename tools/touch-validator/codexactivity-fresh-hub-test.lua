@@ -11,8 +11,8 @@
 --
 -- Same loading pattern as codexactivity-device-screens-test.lua: stub the hub
 -- modules and keep the hub's files in memory. The worker is started the way
--- the hub starts it, through discover(). No hub is contacted and nothing is
--- written.
+-- the hub starts it, through discover(). No hub is contacted. The heap-bound
+-- case writes only real temporary files and removes them before exiting.
 --
 -- Run from the repo root:
 --   luajit tools/touch-validator/codexactivity-fresh-hub-test.lua
@@ -294,7 +294,10 @@ io.open = function(path, mode)
         for _, part in ipairs({ ... }) do parts[#parts + 1] = part end
         return self
       end,
-      close = function() hub.fs[path] = table.concat(parts) end,
+      close = function()
+        hub.fs[path] = table.concat(parts)
+        return true
+      end,
     }
   end
   local text = hub.fs[path]
@@ -873,6 +876,37 @@ check("cloud mode does not derive FunctionList",
   #hub.saves == 0 and fileOf("FunctionList") == nil and fileOf("MapList") == originalMap,
   table.concat(hub.saves, ","))
 
+embeddedHub('{"ButtonMaps":[],"FunctionMaps":[{"__type":"DeviceFunctionMap"')
+originalMap = fileOf("MapList")
+boot()
+run(2)
+check("a truncated MapList leaves no FunctionList or derivation temp",
+  fileOf("FunctionList") == nil and hub.fs[RESOURCES .. "FunctionList.json.codex-new"] == nil and
+    fileOf("MapList") == originalMap)
+hub.fs[RESOURCES .. "MapList.json"] = embeddedMapText
+boot()
+run(2)
+derivedFile = fileOf("FunctionList")
+derived = derivedFile and decodeJson(derivedFile) or {}
+check("the next boot retries a truncated derivation without a stale temp",
+  encodeJson(derived.FunctionMaps) == encodeJson(derivedMaps) and
+    hub.fs[RESOURCES .. "FunctionList.json.codex-new"] == nil and
+    fileOf("MapList") == embeddedMapText)
+
+embeddedHub(embeddedMapText)
+hub.failSave = "FunctionList"
+boot()
+run(2)
+check("a failed FunctionList registration leaves no published file or temp",
+  fileOf("FunctionList") == nil and hub.fs[RESOURCES .. "FunctionList.json.codex-new"] == nil)
+boot()
+run(2)
+derivedFile = fileOf("FunctionList")
+derived = derivedFile and decodeJson(derivedFile) or {}
+check("the next boot retries a failed FunctionList registration",
+  encodeJson(derived.FunctionMaps) == encodeJson(derivedMaps) and
+    hub.fs[RESOURCES .. "FunctionList.json.codex-new"] == nil)
+
 local scaleMap = '{"ButtonMaps":[' .. string.rep(" ", 480 * 1024) ..
   '],"FunctionMaps":' .. encodeJson(FRESH.proven.functionList.FunctionMaps) .. '}'
 embeddedHub(scaleMap)
@@ -894,6 +928,163 @@ derived = derivedFile and decodeJson(derivedFile) or {}
 check("the scale fixture derives the same maps and preserves MapList",
   encodeJson(derived.FunctionMaps) == encodeJson(FRESH.proven.functionList.FunctionMaps) and
     fileOf("MapList") == originalMap)
+
+-- Measure derivation with real files: the fake disk would otherwise retain the
+-- streamed output in Lua heap. The array is genuine function data cloned with
+-- distinct IDs, not padding, and live ballast exercises a multi-megabyte baseline.
+do
+  local mapPath, expectedPath = os.tmpname(), os.tmpname()
+  local tempPath, finalPath = os.tmpname(), os.tmpname()
+  local maps = {}
+  local copies = math.ceil((450 * 1024) / #encodeJson(derivedMaps)) + 1
+  local id = 66700269
+  local function appendMap(map)
+    local copy = decodeJson(encodeJson(map))
+    if copy["DeviceId-"] ~= nil then
+      copy["DeviceId-"] = id
+    else
+      copy["ActivityId-"] = id
+    end
+    id = id + 1
+    maps[#maps + 1] = copy
+  end
+  for _ = 1, copies do
+    for _, map in ipairs(derivedMaps) do appendMap(map) end
+  end
+  local array = encodeJson(maps)
+  local nextMap = 1
+  while #array < 450 * 1024 do
+    appendMap(derivedMaps[nextMap])
+    nextMap = nextMap % #derivedMaps + 1
+    array = encodeJson(maps)
+  end
+  local arrayBytes = #array
+  local mapFile = assert(realOpen(mapPath, "wb"))
+  mapFile:write('{"ButtonMaps":[],"FunctionMaps":', array, '}')
+  mapFile:close()
+  local expectedFile = assert(realOpen(expectedPath, "wb"))
+  expectedFile:write('{"FunctionMaps":', array, '}')
+  expectedFile:close()
+  maps, array = nil, nil
+  realRemove(tempPath)
+  realRemove(finalPath)
+
+  resetHub()
+  boot()
+  local function findUpvalue(fn, name, seen)
+    seen = seen or {}
+    if type(fn) ~= "function" or seen[fn] then return nil end
+    seen[fn] = true
+    local i = 1
+    while true do
+      local upName, value = debug.getupvalue(fn, i)
+      if upName == nil then return nil end
+      if upName == name then return value end
+      if type(value) == "function" then
+        local found = findUpvalue(value, name, seen)
+        if found ~= nil then return found end
+      end
+      i = i + 1
+    end
+  end
+  local ready = findUpvalue(plugin.discover, "configReady")
+  local derive = ready and ready.deriveFunctionList
+  local resourceManager = package.loaded["tasks.harmonywebservices.core.resourcemanager"]
+  local originalSave = resourceManager.saveResource
+  local fakeOpen, fakeRemove, fakeRename = io.open, os.remove, os.rename
+  local paths = {
+    [RESOURCES .. "MapList.json"] = mapPath,
+    [RESOURCES .. "FunctionList.json.codex-new"] = tempPath,
+    [RESOURCES .. "FunctionList.json"] = finalPath,
+  }
+  local peak = 0
+  local function sample()
+    peak = math.max(peak, collectgarbage("count"))
+  end
+  local function openSampled(path, mode)
+    local file = realOpen(path, mode)
+    if not file then return nil end
+    return {
+      read = function(_, format)
+        local value = file:read(format)
+        sample()
+        return value
+      end,
+      write = function(_, ...)
+        local value = file:write(...)
+        sample()
+        return value
+      end,
+      close = function(_)
+        local value = file:close()
+        sample()
+        return value
+      end,
+    }
+  end
+  io.open = function(path, mode)
+    if paths[path] then return openSampled(paths[path], mode) end
+    return fakeOpen(path, mode)
+  end
+  os.remove = function(path)
+    local value = realRemove(paths[path] or path)
+    sample()
+    return value
+  end
+  os.rename = function(from, to)
+    local value = realRename(paths[from] or from, paths[to] or to)
+    sample()
+    return value
+  end
+  resourceManager.saveResource = function(_, etag, value, name, _, hetag)
+    sample()
+    hub.saves[#hub.saves + 1] = name
+    if value ~= nil then
+      local file = assert(realOpen(finalPath, "wb"))
+      file:write(value)
+      file:close()
+    end
+    hub.index[name] = { etag = etag, hetag = hetag }
+    sample()
+    return true
+  end
+
+  local ballast = {}
+  for i = 1, 24 do ballast[i] = string.rep(string.char(64 + i), 80 * 1024) end
+  collectgarbage("collect")
+  collectgarbage("collect")
+  local baseline = collectgarbage("count")
+  peak = baseline
+  local ok, err = pcall(function() derive() end)
+  sample()
+  local delta = peak - baseline
+  io.open, os.remove, os.rename = fakeOpen, fakeRemove, fakeRename
+  resourceManager.saveResource = originalSave
+
+  local identical = false
+  local actualFile, expected = realOpen(finalPath, "rb"), realOpen(expectedPath, "rb")
+  if actualFile and expected then
+    identical = true
+    while true do
+      local actual, wanted = actualFile:read(4096), expected:read(4096)
+      if actual ~= wanted then identical = false break end
+      if not actual then break end
+    end
+  end
+  if actualFile then actualFile:close() end
+  if expected then expected:close() end
+  local tempFile = realOpen(tempPath, "rb")
+  local noTemp = tempFile == nil
+  if tempFile then tempFile:close() end
+  check(string.format("a genuine %d KB FunctionMaps array stays below 1200 KB heap delta (%.1f KB)",
+    math.floor(arrayBytes / 1024), delta),
+    ok and arrayBytes >= 450 * 1024 and delta < 1200 and #ballast == 24,
+    string.format("array %d bytes, baseline %.1f KB, peak %.1f KB, %s",
+      arrayBytes, baseline, peak, tostring(err or "completed")))
+  check("the real-file heap fixture derives byte-identical output and registers FunctionList",
+    identical and noTemp and hub.index.FunctionList ~= nil)
+  for _, path in ipairs({ mapPath, expectedPath, tempPath, finalPath }) do realRemove(path) end
+end
 
 print(string.format("%d/%d checks passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)
