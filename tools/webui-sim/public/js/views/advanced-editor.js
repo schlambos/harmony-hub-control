@@ -10,7 +10,7 @@ import { ACTIVITY_TYPES, ROLE_TYPES, parseActivityActions } from "../wizard-mode
 import { buttonPickerSheet, showCurrentRow } from "./button-picker.js";
 import { inputNames } from "./device-settings-model.js";
 import { confirmDialog, escapeHtml as esc, icon, imageTile, openMenu, openSheet, snackbar, spinner } from "../ui/shell.js";
-import { ACTION_FIELDS, activityName, composeFunctionMap, deviceLabel, isActivityMap, remotePrefix, text, typeOf } from "./advanced-editor-rules.js";
+import { ACTION_FIELDS, activityName, autoMapMissingSurfaces, composeFunctionMap, deviceLabel, isActivityMap, remotePrefix, text, typeOf } from "./advanced-editor-rules.js";
 import { PANES, createJsonState } from "./advanced-editor-json.js";
 import { KIND_GROUPS, NEW_ID, actionLabel, clearSurface, createModel, moveRole, nextOrder, pickerRows, rolePositions, samePick, setAction, surfaceName, waitMessage } from "./advanced-editor-model.js";
 import { favoritesRole, tuningDefaultNotice } from "./favorites-model.js";
@@ -47,6 +47,7 @@ export function createAdvancedEditorView(section) {
   let surface = 0;
   let status = { kind: "idle" };
   let saving = false;
+  let loading = false;
   let busyTimer = null;
   let unsubscribe = null;
   const icon$ = { glyph: ICON_GLYPHS[0], color: ICON_COLORS[0], busy: false };
@@ -492,10 +493,29 @@ export function createAdvancedEditorView(section) {
     return discard;
   }
 
+  function autoMapDraft() {
+    const { created, donor } = autoMapMissingSurfaces(config(), model.id, model.alloc);
+    if (!created.length) return;
+    model.apply((d) => { d.maps.push(...created); });
+    const names = [...new Set(created.map(surfaceName))];
+    const remotes = names.length <= 2 ? names.join(" and ") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+    const act = activityName(draft().activity);
+    const from = surfaceName(donor);
+    snackbar(created.length === 1
+      ? `Added a ${remotes} button map to ${act}, copied from your ${from} map. Review it in On-screen buttons.`
+      : `Added ${remotes} button maps to ${act}, copied from your ${from} map. Review them in On-screen buttons.`);
+  }
+
+  function openActivity(id) {
+    if (!model.open(id)) return false;
+    autoMapDraft();
+    return true;
+  }
+
   async function select(id) {
     if (text(id) === model.id && !model.isNew) return;
     if (!(await askDiscard())) return;
-    model.open(id);
+    openActivity(id);
     status = { kind: "idle" };
     surface = 0;
     json.load({ force: true });
@@ -630,7 +650,7 @@ export function createAdvancedEditorView(section) {
       case "more": return moreMenu(t);
       case "diff": return showDiff();
       case "keepmine": model.keepMine(); return setStatus({ kind: "idle" });
-      case "usehub": model.useHub(); json.load({ force: true }); status = { kind: "idle" }; renderRoster(); return renderWork();
+      case "usehub": if (model.useHub()) autoMapDraft(); json.load({ force: true }); status = { kind: "idle" }; renderRoster(); return renderWork();
       default:
     }
   });
@@ -780,7 +800,7 @@ export function createAdvancedEditorView(section) {
   /* -- view lifecycle ------------------------------------------------------------- */
 
   function onHub() {
-    if (section.hidden) return;
+    if (section.hidden || loading) return;
     renderNow();
     if (!saving) renderRoster();
     if (!model.draft && model.ready() && !saving) openFirst();
@@ -789,7 +809,7 @@ export function createAdvancedEditorView(section) {
 
   function openFirst() {
     const first = sortedActivities()[0];
-    if (first && model.open(first["Id-"])) {
+    if (first && openActivity(first["Id-"])) {
       json.load({ force: true });
       renderWork();
     }
@@ -802,7 +822,8 @@ export function createAdvancedEditorView(section) {
       ensureStylesheet();
       unsubscribe ??= hub.subscribe(onHub);
       if (!model.draft) work.innerHTML = `<div class="m-center">${spinner("Loading")}</div>`;
-      await hub.ensureFreshConfig();
+      loading = true;
+      try { await hub.ensureFreshConfig(); } finally { loading = false; }
       if (section.hidden) return;
       if (hub.state.configError) {
         work.innerHTML = `<div class="notice notice-error" role="alert">Couldn't read the hub: ${esc(hub.state.configError.message)}</div>`;
