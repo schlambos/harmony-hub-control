@@ -361,6 +361,7 @@ export const refreshSamsungTv = unavailable;
 export const forgetSamsungTv = unavailable;
 export const sendSamsungCommand = unavailable;
 export const savePluginDevice = unavailable;
+export const getPluginHealth = unavailable;
 export const getXboxStatus = unavailable;
 export const discoverXboxConsoles = unavailable;
 export const startXboxPairing = unavailable;

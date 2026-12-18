@@ -9,7 +9,7 @@
    command's ⋮ edits or deletes it. The remote sends straight to the device,
    outside any activity. */
 
-import { forgetRoku, forgetSamsungTv, forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getRemotes, getRokuStatus, getSamsungStatus, getWebOsStatus, postApiForm, postHubForm, refreshRokuApps, refreshSamsungTv, refreshWebOsTv, removeHomeControlDevice, restoreHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveRokuDevices, saveSwitch2Devices, saveWebOsDevices, forgetDenon, getDenonStatus, refreshDenon, saveDenonDevices, saveHeosDevices } from "../api.js";
+import { forgetRoku, forgetSamsungTv, forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getPluginHealth, getRemotes, getRokuStatus, getSamsungStatus, getWebOsStatus, postApiForm, postHubForm, refreshRokuApps, refreshSamsungTv, refreshWebOsTv, removeHomeControlDevice, restoreHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveRokuDevices, saveSwitch2Devices, saveWebOsDevices, forgetDenon, getDenonStatus, refreshDenon, saveDenonDevices, saveHeosDevices } from "../api.js";
 import { onPairingProblems, pairingProblemsFor } from "../pairing-problems.js";
 import * as hub from "../state.js";
 import {
@@ -35,6 +35,7 @@ import { createDeviceSettings } from "./device-settings.js";
 import { deviceBadge } from "./device-settings-model.js";
 import { PAIRING_BANNER_SLOT, mountPairingBanners } from "./pairing-banner.js";
 import { PAIRING_KINDS, needsPairingList, pairingFiles, pairingIsTheFix, pairingKindOf, pairingStateLabel, pairingStatus } from "./pairing-model.js";
+import { pluginIdentity, pluginOutcomeText } from "./plugin-device-model.js";
 import { openPairingSheet } from "./pairing-sheet.js";
 import { changeNote, hubChange, openCommandSheet, openDeviceSheet, openLearnSheet, storedCommand } from "./device-sheets.js";
 import { createDeviceSweep } from "./device-sweep.js";
@@ -395,7 +396,14 @@ export function createDevicesView(section) {
 
   function sendAction(action, label, el) {
     flash(el);
-    return sendCommand(action, { label, status: setStatus });
+    const pending = sendCommand(action, { label, status: setStatus });
+    const current = device;
+    if (current && pluginIdentity(current) && !isSamsungDevice(current)) {
+      pending.finally(() => {
+        if (device === current) showPluginStatus(current);
+      });
+    }
+    return pending;
   }
 
   function pressKey(entry, which, el) {
@@ -418,7 +426,7 @@ export function createDevicesView(section) {
     // commands are owned by their writers: no per-command Edit or Delete
     // (those go through the IR endpoints).
     const editable = !isAndroidTvDevice(device) && !isSwitch2Device(device) && !isWebOsDevice(device) && !isRokuDevice(device) && !isDenonDevice(device) && !isSamsungDevice(device) &&
-      !isHubBtEntry(device.entry) && !isHaDevice(device);
+      !pluginIdentity(device) && !isHubBtEntry(device.entry) && !isHaDevice(device);
     const list = device.commands
       .map((c, i) => ({ c, i }))
       .filter(({ c }) => !q || c.name.toLowerCase().includes(q));
@@ -498,6 +506,8 @@ export function createDevicesView(section) {
           ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-denon-status>${denonCfg?.kind === "heos" ? "HEOS" : "Denon"} · ${escapeHtml(denonStatusText(null, denonCfg))}</p><div class="webos-status-actions"><button type="button" class="btn btn-text" data-act="denon-refresh">Refresh ${denonCfg?.kind === "heos" ? "favourites" : "inputs"}</button></div></div>`
         : samsung
           ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-samsung-status>Samsung TV · checking the connection…</p><div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="samsung-edit">Pair / Edit</button><button type="button" class="btn btn-text" data-act="samsung-refresh">Refresh state</button></div></div>`
+        : pluginIdentity(device)
+          ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-plugin-status>Plugin · checking the last outcome…</p></div>`
         : switch2
           ? `<p class="list-note s2-status">Switch 2 wake · ${escapeHtml(controllerTypeLabel(s2cfg?.pid))} · Wake only (2 s BLE beacon). Power Off is a no-op — sleep is handled by TV HDMI-CEC standby or the console itself.</p>`
           : pairKind
@@ -515,6 +525,8 @@ export function createDevicesView(section) {
           ? `<p class="list-note">Commands are sent directly to your ${denonCfg?.kind === "heos" ? "HEOS player" : "receiver"} over the LAN${denonCfg?.kind === "heos" ? "; a HEOS player has no discrete power, so Play wakes it and Stop ends an activity" : ""}.</p>`
         : samsung
           ? `<p class="list-note">Commands are sent directly to your Samsung TV over the LAN (Power On uses Wake-on-LAN when a MAC is configured).</p>`
+        : pluginIdentity(device)
+          ? `<p class="list-note">Commands come from this plugin. Tap one to send it directly, outside an activity; the latest result appears above.</p>`
         : switch2
           ? `<p class="list-note">Tap <strong>Wake</strong> below to send the 2-second Bluetooth wake burst. Power Off is a no-op — sleep is handled by TV HDMI-CEC standby or the console itself.</p>`
           : ha
@@ -562,10 +574,36 @@ export function createDevicesView(section) {
     else if (roku) showRokuStatus(device);
     else if (denon) showDenonStatus(device);
     else if (samsung) showSamsungStatus(device);
+    else if (pluginIdentity(device)) showPluginStatus(device);
     else stopAndroidTvStatus();
     if (pairKind && !androidtv && !webos && !roku && !denon && !samsung) showPairingStatus(device, pairKind);
     const side = root.querySelector(".remote-side");
     if (side) wireMoreKeys(side, { source: panelSource, send: sendAction, keyEvents: false });
+  }
+
+  /* Generic plugin result, including an HTTP status returned after the
+     engine's immediate acknowledgement. Reuses the network-TV poll timer. */
+  function showPluginStatus(d) {
+    stopAndroidTvStatus();
+    const run = tvStatusRun;
+    const line = root.querySelector("[data-plugin-status]");
+    const live = () => run === tvStatusRun && line?.isConnected && !section.hidden;
+    const tick = async () => {
+      if (!live()) return;
+      if (!document.hidden) {
+        let text;
+        try {
+          text = pluginOutcomeText(await getPluginHealth(), pluginIdentity(d));
+        } catch (error) {
+          text = error.message || "The hub's plugin service didn't answer.";
+        }
+        if (!live()) return;
+        const next = `Plugin · ${text}`;
+        if (line.textContent !== next) line.textContent = next;
+      }
+      tvStatusTimer = setTimeout(tick, TV_STATUS_REFRESH_MS);
+    };
+    tick();
   }
 
   /* What the hub believes this device is on (#307, GET /api/device-state).
@@ -1421,13 +1459,19 @@ export function createDevicesView(section) {
       anchor,
       label: `${d.name} options`,
       items: [
-        { id: "edit", label: "Edit details", icon: "edit_outlined" },
+        ...(pluginIdentity(d) && !isSamsungDevice(d)
+          ? [{ id: "plugin-edit", label: "Edit in Plugins", icon: "edit_outlined" }]
+          : [{ id: "edit", label: "Edit details", icon: "edit_outlined" }]),
         ...touchScreenItems(d),
         // Generic plugin devices have no removal route yet; unpairing a
         // Samsung TV lives in its Edit sheet instead.
-        ...(isSamsungDevice(d) ? [] : [{ id: "delete", label: "Delete device", icon: "delete_outlined", destructive: true }]),
+        ...(isSamsungDevice(d) || pluginIdentity(d) ? [] : [{ id: "delete", label: "Delete device", icon: "delete_outlined", destructive: true }]),
       ],
       onSelect: (choice) => {
+        if (choice === "plugin-edit") {
+          location.hash = "#plugins";
+          return;
+        }
         if (choice === "edit") {
           track(
             isSwitch2Device(d)
@@ -1531,7 +1575,7 @@ export function createDevicesView(section) {
     }
     const menuBtn = event.target.closest("[data-cmd-menu]");
     if (menuBtn) {
-      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWebOsDevice(device) || isRokuDevice(device) || isDenonDevice(device) || isSamsungDevice(device) || isHubBtEntry(device.entry) || isHaDevice(device)) return;
+      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWebOsDevice(device) || isRokuDevice(device) || isDenonDevice(device) || isSamsungDevice(device) || pluginIdentity(device) || isHubBtEntry(device.entry) || isHaDevice(device)) return;
       const c = device.commands[Number(menuBtn.dataset.cmdMenu)];
       if (c) openCommandMenu(menuBtn, c);
       return;

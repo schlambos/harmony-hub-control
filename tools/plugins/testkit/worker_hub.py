@@ -1,15 +1,25 @@
-#!/usr/bin/env python3
-"""A stand-in for plugin-service, for running the Android TV worker on a host.
+"""A stand-in for plugin-service, for running a plugin worker on a host.
 
 The real supervisor (payload/source/plugins/supervisor.c) starts the worker in a jail,
 speaks the fd-3 protocol to it and brokers its vault, ARP and Wake-on-LAN calls. This does
 the same things for an offline test on any host, with a directory for the vault and a list
 that records the Wake-on-LAN requests (so nothing is ever sent on a network).
 
-`WorkerHub.call(path, body)` takes the daemon's old HTTP paths (/cmd, /status, /discover,
-/pair/start, /pair/status, /pair/finish, /pair/cancel, /inputs, /try, /rename, /forget) and
-returns the JSON that codex_webui's /api/androidtv/* routes return, translating through the
-same RPC methods routes_tv_lan.c uses.
+Tests drive it through `request(method, params)` (the fd-3 protocol) directly.
+
+`WorkerHub.call(path, body)` takes the old daemons' HTTP paths (/cmd, /status, /discover,
+/save, /pair/start, /pair/status, /pair/finish, /pair/cancel, /inputs, /try, /refresh,
+/rename, /forget) and returns the JSON that codex_webui's /api/androidtv/* and /api/webos/*
+routes return, translating through the same RPC methods routes_tv_lan.c uses.
+
+One class serves every plugin's tests; what differs per plugin is an argument:
+  extra_args       appended to the worker's command line
+  verbose=False    leaves out the worker's -v
+  vault_key        the vault record vault_text() reads when it is given no key
+  ready_timeout    seconds start() waits for the worker to report ready
+  request_timeout  seconds request() waits when it is given no timeout
+Any other keyword is one of the worker's test switches: remote_port=4100 becomes
+`--remote-port 4100` (and is left out when it is 0).
 """
 from __future__ import annotations
 
@@ -27,7 +37,7 @@ class HubError(Exception):
     pass
 
 
-def _recv_exact(sock: socket.socket, size: int) -> bytes | None:
+def recv_exact(sock: socket.socket, size: int) -> bytes | None:
     data = b""
     while len(data) < size:
         chunk = sock.recv(size - len(data))
@@ -39,13 +49,20 @@ def _recv_exact(sock: socket.socket, size: int) -> bytes | None:
 
 class WorkerHub:
     def __init__(self, worker: str, vault_dir: str, log_path: str | None = None,
-                 health_interval: float = 0.4, remote_port: int = 0, pair_port: int = 0) -> None:
-        self.remote_port = remote_port
-        self.pair_port = pair_port
+                 health_interval: float = 0.4, *, extra_args=(), verbose: bool = True,
+                 vault_key: str = "tvs.tsv", ready_timeout: float = 8,
+                 request_timeout: float = 8.0, **switches: int) -> None:
         self.worker = worker
+        self.worker_args = (["-v"] if verbose else []) + list(extra_args)
+        for name, value in switches.items():
+            if value:
+                self.worker_args += ["--" + name.replace("_", "-"), str(value)]
         self.vault_dir = vault_dir
+        self.vault_key = vault_key
         self.log_path = log_path
         self.health_interval = health_interval
+        self.ready_timeout = ready_timeout
+        self.request_timeout = request_timeout
         self.proc: subprocess.Popen | None = None
         self.sock: socket.socket | None = None
         self.wol: list[str] = []
@@ -69,16 +86,11 @@ class WorkerHub:
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         child_fd = child.fileno()
         log = open(self.log_path, "ab") if self.log_path else subprocess.DEVNULL
-        extra: list[str] = []
-        if self.remote_port:
-            extra += ["--remote-port", str(self.remote_port)]
-        if self.pair_port:
-            extra += ["--pair-port", str(self.pair_port)]
 
         # The worker expects its channel on fd 3. subprocess closes every other
         # descriptor after any preexec hook, so let the shell do the dup.
         self.proc = subprocess.Popen(
-            ["/bin/sh", "-c", f'exec "$0" "$@" 3<&{child_fd}', self.worker, "-v"] + extra,
+            ["/bin/sh", "-c", f'exec "$0" "$@" 3<&{child_fd}', self.worker] + self.worker_args,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
             pass_fds=(child_fd,), close_fds=True)
         child.close()
@@ -96,7 +108,7 @@ class WorkerHub:
         health = threading.Thread(target=self._health_loop, args=(parent,), daemon=True)
         health.start()
         self._threads = [reader, health]
-        deadline = time.time() + 8
+        deadline = time.time() + self.ready_timeout
         while not self.ready and time.time() < deadline:
             time.sleep(0.02)
         if not self.ready:
@@ -144,11 +156,11 @@ class WorkerHub:
     def _read_loop(self, sock: socket.socket) -> None:
         while not self._stop.is_set():
             try:
-                header = _recv_exact(sock, 4)
+                header = recv_exact(sock, 4)
                 if header is None:
                     return
                 size = struct.unpack(">I", header)[0]
-                body = _recv_exact(sock, size)
+                body = recv_exact(sock, size)
                 if body is None:
                     return
             except OSError:
@@ -176,7 +188,9 @@ class WorkerHub:
                 self.ready = False
             self._stop.wait(self.health_interval)
 
-    def request(self, method: str, params: dict, timeout: float = 8.0) -> dict:
+    def request(self, method: str, params: dict, timeout: float | None = None) -> dict:
+        if timeout is None:
+            timeout = self.request_timeout
         with self._lock:
             self._next_id += 1
             rid = self._next_id
@@ -239,7 +253,7 @@ class WorkerHub:
             return self._send({"id": rid, "result": result})
         self._send({"id": rid, "error": {"code": "unsupported_method"}})
 
-    # -- the legacy HTTP surface as codex_webui's /api/androidtv/* routes return it --
+    # -- the legacy HTTP surface as codex_webui's /api/androidtv/* and /api/webos/* routes return it --
 
     @staticmethod
     def _legacy(reply: dict) -> dict:
@@ -260,6 +274,8 @@ class WorkerHub:
             return self._legacy(self.request("state.get", {}))
         if path == "/discover":
             return self._legacy(self.request("discover.start", {}))
+        if path == "/save":
+            return self._legacy(self.request("settings.apply", body))
         if path == "/pair/start":
             return self._legacy(self.request("pair.start", body))
         if path == "/pair/status":
@@ -268,6 +284,8 @@ class WorkerHub:
             return self._legacy(self.request("pair.submit", {"code": body.get("code", "")}))
         if path == "/pair/cancel":
             return self._legacy(self.request("pair.cancel", {}))
+        if path == "/refresh":
+            return self._legacy(self.request("action", {"action": "refresh_choices", "deviceId": body.get("id", "")}))
         if path == "/rename":
             return self._legacy(self.request("settings.apply", {"deviceId": body.get("id", ""),
                                                                 "name": body.get("name", "")}))
@@ -292,6 +310,6 @@ class WorkerHub:
         with open(path, "rb") as f:
             return f.read()
 
-    def vault_text(self, key: str = "tvs.tsv") -> str | None:
-        raw = self.vault_bytes(key)
+    def vault_text(self, key: str | None = None) -> str | None:
+        raw = self.vault_bytes(self.vault_key if key is None else key)
         return None if raw is None else raw.decode("utf-8", "replace")
