@@ -913,7 +913,10 @@ static void rd_scan_line(const char *line, int lineno, struct rdiag_events *e) {
     }
 
     /* The hub's offline guard: what it served and what it could not. */
-    if (rd_ci_str(line, "served local resource")) {
+    if (rd_ci_str(line, "served local resource") ||
+            rd_ci_str(line, "served empty user content") ||
+            rd_ci_str(line, "served empty device content") ||
+            rd_ci_str(line, "served empty service content")) {
         e->sync_started = 1;
         e->sync_at = lineno;
         if (rd_ci_str(line, "served local resource CapabilityList")) e->capability_at = lineno;
@@ -936,12 +939,14 @@ static void rd_scan_line(const char *line, int lineno, struct rdiag_events *e) {
     }
     if (rd_ci_str(line, "Link Established")) e->link_established++;
     /* A screen remote ends its sync on its own luaworks, so setup.sync?end
-       never reaches the hub: CapabilityList (the last resource served)
-       followed by the hub answering the time, the Bluetooth settings call
-       answered 200, or a later 304 is the pull finishing. */
+       never reaches the hub. getTime runs right after CapabilityList before
+       ContentUser, CD_* and contentChanged, so only contentChanged,
+       getbtsettings 200 or a later 304 after CapabilityList ends the pull. */
     if (e->capability_at && lineno > e->capability_at && !e->sync_end &&
-            (rd_ci_str(line, "answered the time from the hub clock") ||
-             (ltcp && res && rd_ci_str(cmd, "setup.content?getbtsettings") &&
+            (rd_ci_str(line, "acknowledged local-only sync setup.sync?contentChanged") ||
+             (ltcp && res &&
+              (rd_ci_str(cmd, "setup.sync?contentChanged") ||
+               rd_ci_str(cmd, "setup.content?getbtsettings")) &&
               rd_error_code(line) == 200) ||
              e->digest_unchanged_at == lineno)) {
         e->sync_end = 1;

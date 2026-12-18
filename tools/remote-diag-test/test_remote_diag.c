@@ -349,6 +349,8 @@ static void test_verdicts_from_logs(void) {
         {"sync_unfinished.log", RDIAG_CAP_RUNNING, RDIAG_V_SYNCING, NULL},
         {"known_good_950_first_sync.log", RDIAG_CAP_DONE, RDIAG_V_COMPLETED, "finished syncing"},
         {"reporter_completed_sync.log", RDIAG_CAP_DONE, RDIAG_V_COMPLETED, "finished syncing"},
+        {"sync_truncated_after_gettime.log", RDIAG_CAP_DONE, RDIAG_V_SYNC_UNFINISHED, "before it ended the sync"},
+        {"sync_truncated_after_gettime.log", RDIAG_CAP_RUNNING, RDIAG_V_SYNCING, NULL},
     };
     good_static(&s);
     for (i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) run_scenario(&scenarios[i], &s);
@@ -910,6 +912,45 @@ static void test_completed_pull_verdicts(void) {
     CHECK(e.link_loss == 1, "mid-pull link loss counted once, got %d", e.link_loss);
     CHECK(strcmp(v.code, RDIAG_V_SYNC_UNFINISHED) == 0 && has(v.detail, "1 link loss"),
         "mid-pull loss verdict: %s (%s)", v.code, v.detail);
+
+    /* A capture cut right after getTime (before ContentUser, CD_*,
+       contentChanged, getbtsettings or 304) must stay unfinished. */
+    log = slurp("sync_truncated_after_gettime.log");
+    rdiag_diagnose_text(log, &s, RDIAG_CAP_DONE, &e, &v);
+    CHECK(!e.sync_end && strcmp(v.code, RDIAG_V_SYNC_UNFINISHED) == 0,
+        "truncated after getTime: want sync_unfinished got %s (%s)", v.code, v.detail);
+    free(log);
+
+    /* Cutting mid-content-pull (after ContentUser / CD_*, before
+       contentChanged / getbtsettings / 304) also stays unfinished. */
+    rdiag_diagnose_text(
+        "codex offline guard served local resource CapabilityList\n"
+        "codex offline guard answered the time from the hub clock harmony.engine?getTime\n"
+        "codex offline guard served local resource ContentUser\n"
+        "codex offline guard served local resource CD_81897247\n"
+        "codex offline guard served empty device content 91684058\n",
+        &s, RDIAG_CAP_DONE, &e, &v);
+    CHECK(!e.sync_end && strcmp(v.code, RDIAG_V_SYNC_UNFINISHED) == 0,
+        "truncated mid-content-pull: want sync_unfinished got %s (%s)", v.code, v.detail);
+
+    /* Content pull ending at setup.sync?contentChanged (no getbtsettings/304)
+       or a later 304 (no contentChanged/getbtsettings) completes. */
+    rdiag_diagnose_text(
+        "codex offline guard served local resource CapabilityList\n"
+        "codex offline guard answered the time from the hub clock harmony.engine?getTime\n"
+        "codex offline guard served local resource ContentUser\n"
+        "codex offline guard acknowledged local-only sync setup.sync?contentChanged\n",
+        &s, RDIAG_CAP_DONE, &e, &v);
+    CHECK(e.sync_end && strcmp(v.code, RDIAG_V_COMPLETED) == 0,
+        "pull ending at contentChanged: want completed got %s (%s)", v.code, v.detail);
+
+    rdiag_diagnose_text(
+        "codex offline guard served local resource CapabilityList\n"
+        "codex offline guard answered the time from the hub clock harmony.engine?getTime\n"
+        "codexactivity: statedigest ltcp digest=absent replyCode=304\n",
+        &s, RDIAG_CAP_DONE, &e, &v);
+    CHECK(e.sync_end && strcmp(v.code, RDIAG_V_COMPLETED) == 0,
+        "pull ending at later 304: want completed got %s (%s)", v.code, v.detail);
 }
 
 static void test_hubinfo_parsers(void) {
