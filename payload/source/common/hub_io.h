@@ -32,6 +32,10 @@ int hub_write_atomic_ex(const char *path, const void *data, size_t len,
                         int mode, const char *tmp_suffix,
                         int append_newline, int fsync_before, int sync_after);
 
+/* The plain form: write the temp, fsync it, rename it over path. */
+int hub_write_atomic(const char *path, const void *data, size_t len,
+                     int mode, const char *tmp_suffix);
+
 /* Streaming form of the same write: write_fn fills the open temp FILE. */
 typedef int (*hub_atomic_write_fn)(FILE *f, void *ctx);
 int hub_write_atomic_stream(const char *path, int mode, const char *tmp_suffix,

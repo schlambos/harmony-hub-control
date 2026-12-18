@@ -147,6 +147,11 @@ int hub_write_atomic_ex(const char *path, const void *data, size_t len,
                                    &w);
 }
 
+int hub_write_atomic(const char *path, const void *data, size_t len,
+                     int mode, const char *tmp_suffix) {
+    return hub_write_atomic_ex(path, data, len, mode, tmp_suffix, 0, 1, 0);
+}
+
 int hub_lock_acquire(const char *path, int *fd) {
     int f, rc;
     if (!fd) return -EINVAL;
