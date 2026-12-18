@@ -904,7 +904,11 @@ static void rd_scan_line(const char *line, int lineno, struct rdiag_events *e) {
                 rd_note_failure(e, lineno, cmd, strlen(cmd));
             }
         } else if (rd_ci_str(cmd, "setup.firmware?") || rd_ci_str(cmd, "setup.sync")) {
-            if (res && code >= 400) rd_note_failure(e, lineno, cmd, strlen(cmd));
+            /* 506 on a firmware check is the hub's own answer (a screen
+               remote has no Wi-Fi): it is not a failed fetch. */
+            if (res && code >= 400 &&
+                    !(code == 506 && rd_ci_str(cmd, "setup.firmware?check")))
+                rd_note_failure(e, lineno, cmd, strlen(cmd));
         }
     }
 
@@ -912,6 +916,7 @@ static void rd_scan_line(const char *line, int lineno, struct rdiag_events *e) {
     if (rd_ci_str(line, "served local resource")) {
         e->sync_started = 1;
         e->sync_at = lineno;
+        if (rd_ci_str(line, "served local resource CapabilityList")) e->capability_at = lineno;
     }
     {
         const char *miss = rd_ci_str(line, "could not serve local resource");
@@ -930,7 +935,25 @@ static void rd_scan_line(const char *line, int lineno, struct rdiag_events *e) {
         e->end_at = lineno;
     }
     if (rd_ci_str(line, "Link Established")) e->link_established++;
-    if (rd_ci_str(line, "Link Loss")) e->link_loss++;
+    /* A screen remote ends its sync on its own luaworks, so setup.sync?end
+       never reaches the hub: CapabilityList (the last resource served)
+       followed by the hub answering the time, the Bluetooth settings call
+       answered 200, or a later 304 is the pull finishing. */
+    if (e->capability_at && lineno > e->capability_at && !e->sync_end &&
+            (rd_ci_str(line, "answered the time from the hub clock") ||
+             (ltcp && res && rd_ci_str(cmd, "setup.content?getbtsettings") &&
+              rd_error_code(line) == 200) ||
+             e->digest_unchanged_at == lineno)) {
+        e->sync_end = 1;
+        e->end_at = lineno;
+    }
+    /* One loss is logged twice over: the callback line and the hot_inc_stat
+       dump after it. Count the callback only, and only once the sync has
+       started; a loss while the remote sleeps is not the sync's. */
+    if (rd_ci_str(line, "Link Loss") && !rd_ci_str(line, "hot_inc_stat")) {
+        if (e->sync_started) e->link_loss++;
+        else e->link_loss_before_sync++;
+    }
     if (rd_ci_str(line, "Pairing Completed")) e->pairing_completed++;
     if (rd_ci_str(line, "Pairing Failed")) e->pairing_failed++;
 }
@@ -952,6 +975,11 @@ void rdiag_scan_capture(const char *text, struct rdiag_events *e) {
         }
         p += n;
         if (*p == '\n') p++;
+    }
+    /* Losses logged before any sync still explain a remote that never asked. */
+    if (!e->sync_started) {
+        e->link_loss += e->link_loss_before_sync;
+        e->link_loss_before_sync = 0;
     }
 }
 
