@@ -155,6 +155,179 @@ def read_events(event_log):
         return [line.strip() for line in f if line.strip()]
 
 
+def check_reconnect_queue(cc, work, fake_bin):
+    head = "AA:BB:CC:DD:EE:10"
+    ready = ["AA:BB:CC:DD:EE:11", "AA:BB:CC:DD:EE:12"]
+    followers = ready + ["AA:BB:CC:DD:EE:13"]
+    addresses = [head] + followers
+    store = os.path.join(work, "queue-devices.json")
+    lock = os.path.join(work, "queue-webhook.lock")
+    event_log = os.path.join(work, "queue-events.log")
+    exe = os.path.join(work, "queue-harness")
+    started = os.path.join(work, "queue-reconnect.started")
+    release = os.path.join(work, "queue-reconnect.release")
+    output = os.path.join(work, "queue-output.log")
+    error = os.path.join(work, "queue-error.log")
+    fake_hcitool = os.path.join(fake_bin, "hcitool")
+    fake_hal = os.path.join(fake_bin, "codex_hal_ltcp")
+    for path in (started, release, event_log, output, error):
+        if os.path.exists(path):
+            os.unlink(path)
+    with open(store, "w") as f:
+        json.dump({
+            "version": 1,
+            "devices": [{
+                "id": "bt_173000010%d_1" % i,
+                "name": "Queue device %d" % i,
+                "type": "btkeyboard",
+                "bdaddr": address,
+                "harmony": True,
+                "commands": [],
+            } for i, address in enumerate(addresses)],
+        }, f)
+    write_exec(fake_hcitool, """#!/bin/sh
+echo "Connections:"
+if [ -f "$QUEUE_RELEASE" ]; then
+  echo "  > ACL AA:BB:CC:DD:EE:10 handle 1 state 1 lm SLAVE AUTH ENCRYPT"
+  echo "  > ACL AA:BB:CC:DD:EE:13 handle 1 state 1 lm SLAVE AUTH ENCRYPT"
+fi
+echo "  > ACL AA:BB:CC:DD:EE:11 handle 1 state 1 lm SLAVE AUTH ENCRYPT"
+echo "  > ACL AA:BB:CC:DD:EE:12 handle 1 state 1 lm SLAVE AUTH ENCRYPT"
+""")
+    write_exec(fake_hal, """#!/usr/bin/env python3
+import json, sys, time
+params = json.loads(sys.argv[2])
+seq = ""
+for arg in sys.argv[1:]:
+    if arg.startswith("--seq-file="):
+        with open(arg.split("=", 1)[1], "r") as f:
+            seq = f.read().strip().replace("\\n", ";")
+with open(%r, "a") as log:
+    log.write(f"{time.monotonic():.6f} {params.get('bdaddr', '')} {sys.argv[1]} {seq}\\n")
+print('{"id":1,"code":200}')
+""" % event_log)
+    subprocess.run(cc + [
+        "-std=gnu99", "-O1", "-w",
+        "-I", os.path.join(ROOT, "payload/source"),
+        "-I", os.path.join(ROOT, "payload/source/webui"),
+        "-DBT_WEBHOOK_TEST_HOOKS=1",
+        '-DTEST_DIR="%s"' % work,
+        '-DBT_DEVICE_STORE="%s"' % store,
+        '-DBT_WEBHOOK_LOCK_FILE="%s"' % lock,
+        '-DBT_TEXT_FIFO="%s"' % os.path.join(work, "queue-bthid-input"),
+        '-DBT_TEXT_STATUS="%s"' % os.path.join(work, "queue-bthid-status"),
+        '-DBT_TARGET_FILE="%s"' % os.path.join(work, "queue-bthid-target"),
+        '-DBT_PROFILE_FILE="%s"' % os.path.join(work, "queue-bthid-profile"),
+        '-DHUB_FALLBACK_STAMP="%s"' % os.path.join(work, "queue-fallback.stamp"),
+        '-DBTHID_LOCK_PATH="%s"' % os.path.join(work, "queue-bthid.lock"),
+        '-DBTHID_STAMP_PATH="%s"' % os.path.join(work, "queue-bthid.last"),
+        '-DCODEX_HAL_LTCP_BIN="%s"' % fake_hal,
+        "-o", exe, os.path.join(ROOT, "tools/bt_harmony_webui_harness.c"),
+    ], check=True)
+    bodies = [json.dumps({"device": "bt_173000010%d_1" % i, "command": "tvhome"})
+              for i in range(len(addresses))]
+    env = os.environ.copy()
+    env["PATH"] = fake_bin + os.pathsep + env.get("PATH", "")
+    env["QUEUE_RELEASE"] = release
+    marker_seen = False
+    early = []
+    with open(output, "w") as out, open(error, "w") as err:
+        proc = subprocess.Popen([exe, "webhook-saved"] + bodies,
+                                stdout=out, stderr=err, env=env)
+        try:
+            proc.wait(timeout=10)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not os.path.exists(started):
+                time.sleep(0.02)
+            marker_seen = os.path.exists(started)
+            if marker_seen:
+                started_at = time.monotonic()
+                while time.monotonic() - started_at < 10:
+                    time.sleep(0.05)
+                early = read_events(event_log)
+                remaining = 31 - (time.monotonic() - started_at)
+                if remaining > 0:
+                    time.sleep(remaining)
+        finally:
+            with open(release, "w"):
+                pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    check(wait_for_webhook_idle(lock, timeout=10),
+          "reconnect queue workers never went idle: %s" % open(error).read())
+    final = read_events(event_log)
+
+    def event_addresses(events):
+        result = []
+        for line in events:
+            parts = line.split(" ")
+            if len(parts) >= 3 and parts[2] == "bthid.report":
+                result.append(parts[1])
+        return result
+
+    early_addresses = event_addresses(early)
+    final_addresses = event_addresses(final)
+    problems = []
+    if not marker_seen:
+        problems.append("the reconnect head never started")
+    if early_addresses != ready:
+        problems.append("ready followers did not send in arrival order during the reconnect: %r" % early_addresses)
+    if sorted(final_addresses) != sorted(addresses):
+        problems.append("a follower behind the 31 s head was lost: %r" % final_addresses)
+    if [a for a in final_addresses if a in followers] != followers:
+        problems.append("queued followers swapped order: %r" % final_addresses)
+    check(not problems, "; ".join(problems) + "; workers: " + open(error).read())
+
+    # A reconnecting head must rejoin behind presses that became ready while
+    # it waited, not reclaim its old ticket and overtake them.
+    for path in (started, release, event_log, output, error):
+        if os.path.exists(path):
+            os.unlink(path)
+    with open(store, "w") as f:
+        json.dump({
+            "version": 1,
+            "devices": [{
+                "id": "bt_173000010%d_1" % i,
+                "name": "Queue device %d" % i,
+                "type": "btkeyboard",
+                "bdaddr": address,
+                "harmony": True,
+                "commands": ([{"name": "Block", "delayMs": 20, "script": "KEY f5\nWAIT 12000"}]
+                             if i == 1 else []),
+            } for i, address in enumerate(addresses)],
+        }, f)
+    bodies = [json.dumps({"device": "bt_173000010%d_1" % i,
+                          "command": saved_value("Block") if i == 1 else "tvhome"})
+              for i in range(len(ready) + 1)]
+    first_ready_seen = False
+    with open(output, "w") as out, open(error, "w") as err:
+        proc = subprocess.Popen([exe, "webhook-saved"] + bodies,
+                                stdout=out, stderr=err, env=env)
+        try:
+            proc.wait(timeout=10)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if event_addresses(read_events(event_log)) == ready[:1]:
+                    first_ready_seen = True
+                    break
+                time.sleep(0.02)
+        finally:
+            with open(release, "w"):
+                pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    check(wait_for_webhook_idle(lock, timeout=20),
+          "FCFS reconnect workers never went idle: %s" % open(error).read())
+    final_addresses = event_addresses(read_events(event_log))
+    check(first_ready_seen, "the ready script did not start during the reconnect: %s" % open(error).read())
+    check(final_addresses == [ready[0], ready[1], head],
+          "the reconnected head did not rejoin behind ready presses: %r; workers: %s" %
+          (final_addresses, open(error).read()))
+    print("PASS Bluetooth reconnect queue: 31 s head, no loss, and FCFS requeue")
+
+
 def main():
     cc = shlex.split(sys.argv[1] if len(sys.argv) > 1 else os.environ.get("CC", "cc"))
     with tempfile.TemporaryDirectory(prefix="codex-bt-harmony.") as work:
@@ -663,6 +836,7 @@ print('{"id":1,"code":200}')
                           status_reqs[1].get("data") == {"type": "btkeyboard"},
                           "the gate must send no report when hal reports the link down: %r" %
                           (stub.cmd_bodies(),))
+            check_reconnect_queue(cc, work, fake_bin)
         finally:
             fifo_stop.set()
             reader_thread.join(timeout=1.0)

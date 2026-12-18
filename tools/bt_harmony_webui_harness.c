@@ -4,9 +4,33 @@
  * Built and driven by tools/bt_harmony_webui_smoke.py.
  */
 #define BT_HARMONY_TEST_HOOKS 1
+#ifdef BT_WEBHOOK_TEST_HOOKS
+#include <stddef.h>
+static int test_ensure_bt_address_connection(const char *label, const char *address,
+    const char *profile_in, char *detail, size_t detail_len);
+#endif
 #define main codex_webui_main
 #include "webui_test_unity.c"
 #undef main
+
+#ifdef BT_WEBHOOK_TEST_HOOKS
+static int test_ensure_bt_address_connection(const char *label, const char *address,
+    const char *profile_in, char *detail, size_t detail_len) {
+    char path[512];
+    int fd;
+    (void)label;
+    (void)profile_in;
+    (void)detail;
+    (void)detail_len;
+    if (strcmp(address, "AA:BB:CC:DD:EE:10") != 0) return 0;
+    snprintf(path, sizeof(path), "%s/queue-reconnect.started", TEST_DIR);
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) close(fd);
+    snprintf(path, sizeof(path), "%s/queue-reconnect.release", TEST_DIR);
+    while (access(path, F_OK) != 0) usleep(10000);
+    return 1;
+}
+#endif
 
 static void report(const char *key) {
     char press[96], release[32], err[256];
