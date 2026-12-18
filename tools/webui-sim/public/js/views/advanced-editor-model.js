@@ -5,7 +5,7 @@
    freshly read config. Pure apart from the injected `hub` and `api`.
 
    Save always returns a typed result, never nothing:
-     saved     { kind, revision, unknown?, message }
+     saved     { kind, revision, unknown?, unchanged?, message }
      blocked   { kind, reason, issues, plans }       nothing was sent
      conflict  { kind, changes }                     this activity changed on the hub
      busy      { kind, retryAfter, message }         the hub said try again; edits kept
@@ -17,8 +17,13 @@ import { cloneJsonResource as clone, commandAction, createAllocator, deleteActiv
 import { favoritesRole } from "./favorites-model.js";
 import { ACTION_FIELDS, activityName, applyFixes, carrySequence, checkGraph, deviceLabel, isActivityFunctionMap, planFixes, remotePrefix, text, typeOf, uniqueName } from "./advanced-editor-rules.js";
 
-export const BODY_LIMIT = 900 * 1024;
+export const BODY_LIMIT = 2 * 1024 * 1024;
 const NEW_ID = "new";
+const RESOURCES = [
+  ["activityList", "ActivityList"],
+  ["mapList", "MapList"],
+  ["functionList", "FunctionList"],
+];
 
 /** Key-sorted JSON, so two copies of the same data compare equal whatever
     order the hub wrote their keys in. */
@@ -295,8 +300,21 @@ export function createModel({ hub, api }) {
   function build(fresh, fixes) {
     const { slices, id } = reallocate(m.draft, m.base.slices, fresh, m.isNew);
     const graph = clone(compose(fresh, slices, id));
+    const preFix = fixes.length ? {
+      activityList: canonical(graph.activityList),
+      mapList: canonical(graph.mapList),
+      functionList: canonical(graph.functionList),
+    } : null;
     if (fixes.length) applyFixes(graph, fixes, id, createAllocator(graph));
-    return { graph, id, issues: checkGraph(graph, { activityId: id, oldMapList: fresh.mapList }) };
+    const changed = {
+      activityList: m.isNew || canonical(slices.activity) !== canonical(m.base.slices.activity) ||
+        Boolean(preFix && canonical(graph.activityList) !== preFix.activityList),
+      mapList: (m.isNew ? slices.maps.length > 0 : canonical(slices.maps) !== canonical(m.base.slices.maps)) ||
+        Boolean(preFix && canonical(graph.mapList) !== preFix.mapList),
+      functionList: (m.isNew ? Boolean(slices.fn) : canonical(slices.fn) !== canonical(m.base.slices.fn)) ||
+        Boolean(preFix && canonical(graph.functionList) !== preFix.functionList),
+    };
+    return { graph, id, changed, issues: checkGraph(graph, { activityId: id, oldMapList: fresh.mapList }) };
   }
 
   const changedOnHub = (fresh) => !m.isNew && snapshot(fresh, m.id) !== m.base.canon;
@@ -353,17 +371,42 @@ export function createModel({ hub, api }) {
       } : null;
     };
     if (blocked()) return blocked();
-    const payloadOf = (graph, revision) => ({
-      baseRevision: revision,
-      activityList: graph.activityList,
-      mapList: graph.mapList,
-      functionList: graph.functionList,
-      syncRemote,
-    });
-    let payload = payloadOf(built.graph, fresh.revision);
-    const bytes = new TextEncoder().encode(JSON.stringify(payload)).length;
-    if (bytes > BODY_LIMIT) {
-      return { kind: "blocked", reason: `This save is ${Math.round(bytes / 1024)} KB, over the ${BODY_LIMIT / 1024} KB the hub accepts. Remove unused maps first.`, issues: [], plans: [] };
+    const enc = new TextEncoder();
+    const sizeOf = (value) => enc.encode(JSON.stringify(value)).length;
+    const anyChanged = (changed) => changed.activityList || changed.mapList || changed.functionList || syncRemote;
+    const payloadOf = ({ graph, changed }, revision) => {
+      const out = { baseRevision: revision };
+      for (const [key] of RESOURCES) if (changed[key]) out[key] = graph[key];
+      out.syncRemote = syncRemote;
+      return out;
+    };
+    const overLimitReason = (p) => {
+      const bytes = sizeOf(p);
+      if (bytes <= BODY_LIMIT) return "";
+      const sent = RESOURCES
+        .filter(([key]) => p[key] !== undefined)
+        .map(([key, label]) => ({ label, bytes: sizeOf(p[key]) }));
+      const over = sent.filter((r) => r.bytes > BODY_LIMIT);
+      const limit = `${BODY_LIMIT / 1024} KB (${BODY_LIMIT / 1024 / 1024} MiB)`;
+      if (over.length === 1 || sent.length === 1) {
+        const r = over[0] ?? sent[0];
+        const kb = Math.ceil((over.length ? r.bytes : bytes) / 1024);
+        return `${r.label} is ${kb} KB, over the ${limit} the hub accepts. Nothing was sent.`;
+      }
+      if (over.length > 1) {
+        const list = over.map((r) => `${r.label} (${Math.ceil(r.bytes / 1024)} KB)`).join(" and ");
+        return `${list} are over the ${limit} the hub accepts. Nothing was sent.`;
+      }
+      const list = sent.map((r) => `${r.label} ${Math.ceil(r.bytes / 1024)} KB`).join(", ");
+      return `This save (${list}) is ${Math.ceil(bytes / 1024)} KB, over the ${limit} the hub accepts. Nothing was sent.`;
+    };
+    if (!anyChanged(built.changed)) {
+      return { kind: "saved", revision: fresh.revision, unchanged: true, message: "No changes to save." };
+    }
+    let payload = payloadOf(built, fresh.revision);
+    const overLimit = overLimitReason(payload);
+    if (overLimit) {
+      return { kind: "blocked", reason: overLimit, issues: [], plans: [] };
     }
     let retried = false;
     for (;;) {
@@ -379,7 +422,12 @@ export function createModel({ hub, api }) {
           if (changedOnHub(fresh)) return conflict(fresh);
           built = build(fresh, fixes);
           if (blocked()) return blocked();
-          payload = payloadOf(built.graph, fresh.revision);
+          if (!anyChanged(built.changed)) {
+            return { kind: "saved", revision: fresh.revision, unchanged: true, message: "No changes to save." };
+          }
+          payload = payloadOf(built, fresh.revision);
+          const retryLimit = overLimitReason(payload);
+          if (retryLimit) return { kind: "blocked", reason: retryLimit, issues: [], plans: [] };
           continue;
         }
         if (sorted.kind === "conflict") {
@@ -389,7 +437,7 @@ export function createModel({ hub, api }) {
         if (sorted.kind === "busy") {
           return { kind: "busy", retryAfter: sorted.retryAfter, starting: Boolean(sorted.starting), message: waitMessage(sorted.retryAfter, sorted.starting) };
         }
-        if (sorted.kind === "unknown") return judgeUnknown(built, payload);
+        if (sorted.kind === "unknown") return judgeUnknown(built);
         if (Number(error?.status) === 507) {
           return { kind: "error", message: `${LOW_MEMORY_MESSAGE} Your changes are still here.` };
         }
@@ -400,10 +448,10 @@ export function createModel({ hub, api }) {
 
   /* No answer (timeout, 504, lost connection): look at what the hub has, the
      way map-save.js does, and never send it again by itself. */
-  async function judgeUnknown(built, payload) {
+  async function judgeUnknown(built) {
     const after = await reread();
     if (!after) return { kind: "unknown", outcome: "unknown", message: "No answer from the hub, and it can't be read now. Reload in a minute to see whether it saved; your changes are still here." };
-    const sent = canonical(slicesOf(payload, built.id));
+    const sent = canonical(slicesOf(built.graph, built.id));
     if (snapshot(after, built.id) === sent) return finish(built.id, { unknown: true, message: "Saved (the hub was slow to answer)." });
     if (m.isNew ? !slicesOf(after, built.id).activity : snapshot(after, m.id) === m.base.canon) {
       return { kind: "unknown", outcome: "unchanged", message: "Not saved; your changes are still here. The hub may still be busy: wait a minute before you save again." };
