@@ -729,13 +729,32 @@ check(
   rebootForm.status === 200 && rebootForm.text.includes("Rebooting now."),
   rebootForm.text.slice(0, 160)
 );
-checkFormPost("POST /system action=reboot", rebootForm, "Rebooting now.");
+check(
+  "POST /system action=reboot returns the small reboot message",
+  rebootForm.status === 200 &&
+    rebootForm.headers["content-type"]?.startsWith("text/html") &&
+    rebootForm.headers.connection?.toLowerCase() === "close" &&
+    rebootForm.text.includes("<div class='msg'>Rebooting now.</div>") &&
+    !rebootForm.text.includes("<section id='view-overview'") &&
+    Buffer.byteLength(rebootForm.text) < 4096,
+  `status=${rebootForm.status} bytes=${Buffer.byteLength(rebootForm.text)}`
+);
 const aliveAfterReboot = await req(API, "/api/activity-state");
 check(
   "container survived the reboot request (stub never signals PID 1)",
   aliveAfterReboot.status === 200 && aliveAfterReboot.json?.ok === true
 );
-const statusAfter = await req(CTRL, "/status");
+// The reboot runs 3 s after the answer; poll up to 6 s for it to be recorded.
+async function waitForRebootCount(count) {
+  let status;
+  for (let i = 0; i < 30; i++) {
+    status = await req(CTRL, "/status");
+    if (status.json?.rebootCount >= count) break;
+    await sleep(200);
+  }
+  return status;
+}
+const statusAfter = await waitForRebootCount(1);
 check("reboot request was recorded (rebootCount 1)", statusAfter.json?.rebootCount === 1, JSON.stringify(statusAfter.json));
 const cloudRebootForm = await req(API, "/system", form({ action: "cloud_reboot", cloudBlocker: "on" }));
 check(
@@ -746,7 +765,7 @@ check(
 checkFormPost("POST /system action=cloud_reboot", cloudRebootForm, "Cloud blocker enabled. Rebooting now.");
 const expCloud3 = await req(API, "/export/cloud");
 check("cloud_reboot kept the blocker at 1", expCloud3.text.trim() === "1");
-const statusAfter2 = await req(CTRL, "/status");
+const statusAfter2 = await waitForRebootCount(2);
 check("second reboot request recorded (rebootCount 2)", statusAfter2.json?.rebootCount === 2, JSON.stringify(statusAfter2.json));
 
 console.log("\n== auth: set, observed, then cleared by reset ==");
