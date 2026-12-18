@@ -107,11 +107,12 @@ int main(void) {
 }
 EOF
 (cd "$REPO" && zig cc -target x86_64-linux-musl -Os -static \
-    -I payload/source -I payload/source/webui \
+    -I payload/source/common -I payload/source -I payload/source/webui \
     -o "$WORK/sysread_probe" "$WORK/sysread_probe.c" \
     payload/source/webui/sysread.c payload/source/webui/io.c \
     payload/source/webui/proc.c payload/source/webui/hub_ltcp.c \
-    payload/source/webui/hub_hbus.c)
+    payload/source/webui/hub_hbus.c payload/source/common/hub_io.c \
+    payload/source/common/hub_ltcp_wire.c)
 
 start_container() {
     _label=$1

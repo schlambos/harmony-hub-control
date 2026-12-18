@@ -15,6 +15,8 @@
  */
 
 #include "hub_ltcp.h"
+#include "common/hub_io.h"
+#include "common/hub_ltcp_wire.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -31,6 +33,18 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+/* The wire primitives live in payload/source/common/hub_ltcp_wire.c; these
+   are the historical names the rest of this file uses. */
+static int ltcp_decode_payload(const unsigned char *buf, size_t len,
+                               unsigned char *out, size_t out_cap,
+                               size_t *out_len, int *have) {
+    int rc = hub_ltcp_decode_into(buf, len, out, out_cap, out_len, have);
+    /* Callers test only for 0 vs non-zero (need more bytes). */
+    return rc < 0 ? -1 : 0;
+}
+
+
 
 /*
  * Stock hal frees its global Bluetooth HID instance inside
@@ -67,35 +81,20 @@ static char bthid_live_addr[32];
 static int ltcp_json_reply_string(const char *json, const char *key,
                               char *out, size_t outlen);
 
-long long hub_ltcp_now_ms(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
+long long hub_ltcp_now_ms(void) { return hub_now_ms(); }
 
 int hub_ltcp_guard_begin(const char *cmd, long long deadline_ms) {
-    int fd, stamp;
+    int fd, stamp, rc;
     char text[32];
     ssize_t n;
     long long last = 0, wait_ms;
     if (strncmp(cmd, "bthid.", 6) != 0) return -1;
-    fd = open(BTHID_LOCK_PATH, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    if (fd < 0) return -1;
     /* Bounded wait (#550): the lock is taken inside a call that already has
        a hard deadline, so waiting past it would hold the request child with
        nothing to show. Poll the lock until the deadline instead. */
-    for (;;) {
-        if (flock(fd, LOCK_EX | LOCK_NB) == 0) break;
-        if (errno != EWOULDBLOCK && errno != EINTR) {
-            close(fd);
-            return -1;
-        }
-        if (deadline_ms > 0 && hub_ltcp_now_ms() >= deadline_ms) {
-            close(fd);
-            return -2;
-        }
-        usleep(10000);
-    }
+    rc = hub_lock_acquire_deadline(BTHID_LOCK_PATH, deadline_ms, &fd);
+    if (rc == -ETIMEDOUT) return -2;
+    if (rc != 0) return -1;
     stamp = open(BTHID_STAMP_PATH, O_RDONLY | O_CLOEXEC);
     if (stamp >= 0) {
         n = read(stamp, text, sizeof(text) - 1);
@@ -125,8 +124,7 @@ void hub_ltcp_guard_end(int fd, const char *cmd) {
             close(stamp);
         }
     }
-    flock(fd, LOCK_UN);
-    close(fd);
+    (void)hub_lock_release(fd);
 }
 
 static int ltcp_send_all(struct hub_ltcp_conn *conn, const unsigned char *buf, size_t len) {
@@ -161,49 +159,16 @@ int hub_ltcp_wait_seconds(const char *cmd, int timeout) {
 }
 
 int hub_ltcp_open(struct hub_ltcp_conn *conn, int wait_seconds) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    struct sockaddr_in addr;
-    struct timeval tv;
-    unsigned char hello = 0x06;
-
+    int fd;
     conn->fd = -1;
     conn->wrote = 0;
     conn->last_raw_len = 0;
     /* The shared buffers unless the caller assigns its own set afterwards
        (codex_hubd's lanes do, once per open). */
     conn->bufs = NULL;
-    if (fd < 0) {
-        return -1;
-    }
-
-    tv.tv_sec = HUB_LTCP_WAIT_SECONDS;
-    tv.tv_usec = 0;
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    tv.tv_sec = wait_seconds;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(HUB_LTCP_PORT);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        close(fd);
-        return -1;
-    }
-    /* The hello byte is connection setup, not a command: a caller that fails
-       here may still fall back without double-sending anything. */
-    {
-        size_t sent = 0;
-        while (sent < 1) {
-            ssize_t n = send(fd, &hello + sent, 1 - sent, 0);
-            if (n <= 0) {
-                close(fd);
-                return -1;
-            }
-            sent += (size_t)n;
-        }
-    }
+    fd = hub_ltcp_connect_loopback("127.0.0.1", HUB_LTCP_PORT,
+                                   wait_seconds, HUB_LTCP_WAIT_SECONDS, 0, NULL);
+    if (fd < 0) return -1;
     conn->fd = fd;
     return 0;
 }
@@ -211,15 +176,6 @@ int hub_ltcp_open(struct hub_ltcp_conn *conn, int wait_seconds) {
 void hub_ltcp_close(struct hub_ltcp_conn *conn) {
     if (conn->fd >= 0) close(conn->fd);
     conn->fd = -1;
-}
-
-static unsigned long ltcp_read_number(const unsigned char *buf, size_t len) {
-    unsigned long out = 0;
-    size_t i;
-    for (i = 0; i < len; i++) {
-        out = (out << 8) | buf[i];
-    }
-    return out;
 }
 
 /*
@@ -253,177 +209,19 @@ static unsigned long ltcp_read_number(const unsigned char *buf, size_t len) {
  * stub in tools/hub-client-test.
  */
 static int ltcp_send_command(struct hub_ltcp_conn *conn, const unsigned char *payload, size_t len) {
-    unsigned char primary[6] = {0xff, 0x08, 0x00, 0x01, 0x01, 0x02};
-    unsigned char secondary[3];
-    size_t secondary_len;
-    unsigned char *stream = ltcp_bufs(conn)->stream;
     size_t stream_len = 0;
-
-    if (len > HUB_LTCP_MAX_JSON_SIZE || len + sizeof(primary) + sizeof(secondary) > HUB_LTCP_MAX_REQUEST_SIZE) {
+    int rc = hub_ltcp_build_command(ltcp_bufs(conn)->stream,
+                                    HUB_LTCP_MAX_REQUEST_SIZE, payload, len,
+                                    &stream_len);
+    if (rc != 0) {
         fprintf(stderr, "payload too large\n");
         return -1;
     }
-
-    secondary[0] = 0x01;
-    if (len > 63) {
-        secondary[1] = (unsigned char)(0x80 | 0x40 | ((len >> 8) & 0x3f));
-        secondary[2] = (unsigned char)(len & 0xff);
-        secondary_len = 3;
-    } else {
-        secondary[1] = (unsigned char)(0x80 | len);
-        secondary_len = 2;
-    }
-
-    memcpy(stream + stream_len, primary, sizeof(primary));
-    stream_len += sizeof(primary);
-    memcpy(stream + stream_len, secondary, secondary_len);
-    stream_len += secondary_len;
-    memcpy(stream + stream_len, payload, len);
-    stream_len += len;
-
-    return ltcp_send_all(conn, stream, stream_len);
-}
-
-static size_t ltcp_skip_frame_padding(const unsigned char *buf, size_t pos, size_t len) {
-    size_t next_frame = ((pos / HUB_LTCP_FRAME_SIZE) + 1) * HUB_LTCP_FRAME_SIZE;
-    size_t i;
-    if (next_frame <= pos || next_frame >= len) {
-        return pos;
-    }
-    for (i = pos; i < next_frame; i++) {
-        if (buf[i] != 0) {
-            return pos;
-        }
-    }
-    return next_frame;
-}
-
-/* Decodes the payload of a reply stream into out.  Returns 0 when the stream
- * decodes; *have is set once a complete payload is present (it may be empty).
- * Returns -1 when more bytes are needed, or the stream is malformed. */
-static int ltcp_decode_payload(const unsigned char *buf, size_t len,
-                               unsigned char *out, size_t out_cap,
-                               size_t *out_len, int *have) {
-    size_t pos = 0;
-    unsigned int param_count, packets = 0, i;
-
-    *out_len = 0;
-    *have = 0;
-
-    if (len < 4 || buf[0] != 0xff) {
-        return -1;
-    }
-
-    param_count = buf[3] & 0x3f;
-    pos = 4;
-
-    for (i = 0; i < param_count; i++) {
-        unsigned int tag, plen;
-        if (pos >= len) {
-            return -1;
-        }
-        tag = buf[pos++];
-        plen = tag & 0x3f;
-        if (plen == 0) {
-            while (pos < len && buf[pos] != 0) {
-                pos++;
-            }
-            if (pos >= len) {
-                return -1;
-            }
-            pos++;
-        } else {
-            if (pos + plen > len) {
-                return -1;
-            }
-            packets = (unsigned int)ltcp_read_number(buf + pos, plen);
-            pos += plen;
-        }
-    }
-
-    if (packets == 0) {
-        return 0;
-    }
-    packets--;
-
-    while (packets > 0 && pos + 2 <= len) {
-        unsigned int hdr, chunk_len;
-        pos = ltcp_skip_frame_padding(buf, pos, len);
-        if (pos + 2 > len) {
-            return -1;
-        }
-        pos++;
-        hdr = buf[pos++];
-        if (hdr & 0x40) {
-            if (pos >= len) {
-                return -1;
-            }
-            chunk_len = ((hdr & 0x3f) << 8) | buf[pos++];
-        } else {
-            chunk_len = hdr & 0x3f;
-        }
-        if (pos + chunk_len > len) {
-            return -1;
-        }
-        if (*out_len + chunk_len > out_cap) {
-            return -1;
-        }
-        memcpy(out + *out_len, buf + pos, chunk_len);
-        *out_len += chunk_len;
-        out[*out_len] = 0;
-        pos += chunk_len;
-        packets--;
-    }
-    if (packets > 0) {
-        *out_len = 0;
-        return 0;
-    }
-    *have = 1;
-    return 0;
+    return ltcp_send_all(conn, ltcp_bufs(conn)->stream, stream_len);
 }
 
 static int ltcp_parse_hex_payload(const char *hex, unsigned char *out, size_t out_cap, size_t *outlen) {
-    const char *p = hex;
-    size_t len = 0;
-    int high = -1;
-
-    *outlen = 0;
-    if (!hex || !hex[0]) {
-        return 0;
-    }
-
-    while (*p) {
-        int v;
-        if (*p == ' ' || *p == ':' || *p == '-' || *p == '\t' || *p == '\r' || *p == '\n') {
-            p++;
-            continue;
-        }
-        if (*p == '0' && (p[1] == 'x' || p[1] == 'X')) {
-            p += 2;
-            continue;
-        }
-        if (*p >= '0' && *p <= '9') v = *p - '0';
-        else if (*p >= 'a' && *p <= 'f') v = *p - 'a' + 10;
-        else if (*p >= 'A' && *p <= 'F') v = *p - 'A' + 10;
-        else {
-            return -1;
-        }
-        if (high < 0) {
-            high = v;
-        } else {
-            if (len >= out_cap) {
-                return -1;
-            }
-            out[len++] = (unsigned char)((high << 4) | v);
-            high = -1;
-        }
-        p++;
-    }
-    if (high >= 0) {
-        return -1;
-    }
-    *outlen = len;
-    return 0;
+    return hub_ltcp_parse_hex(hex, out, out_cap, outlen);
 }
 
 /* Length of the leading JSON value in a hal reply payload, starting at its

@@ -18,6 +18,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "common/hub_io.h"
+
 /*
  * The Harmony Hub image exposes the controller directly to Logitech's HAL and
  * does not run bluetoothd.  Logitech's mobile app normally relays SSP prompts
@@ -278,35 +280,20 @@ static int find_linkkeys_path(char *out, size_t outlen) {
     return -1;
 }
 
-static int persist_link_key(const char *peer, const unsigned char *key,
-                            unsigned int type, char *saved_path,
-                            size_t saved_path_len) {
-    char path[256], temp[288], line[256], key_hex[33];
-    FILE *input = NULL;
-    FILE *output = NULL;
-    int fd = -1;
-    size_t i;
+struct link_key_write {
+    const char *peer;
+    unsigned int type;
+    char key_hex[33];
+    const char *path;
+};
 
-    if (!safe_bt_address(peer) ||
-        find_linkkeys_path(path, sizeof(path)) != 0) {
-        errno = ENOENT;
-        return -1;
-    }
-    snprintf(temp, sizeof(temp), "%s.codex-%ld", path, (long)getpid());
-    fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return -1;
-    output = fdopen(fd, "w");
-    if (!output) {
-        close(fd);
-        unlink(temp);
-        return -1;
-    }
-    fd = -1;
-
-    input = fopen(path, "r");
+static int write_link_key_file(FILE *output, void *ctx) {
+    struct link_key_write *w = ctx;
+    char line[256];
+    FILE *input = fopen(w->path, "r");
     if (input) {
         while (fgets(line, sizeof(line), input)) {
-            if (strncasecmp(line, peer, 17) == 0 &&
+            if (strncasecmp(line, w->peer, 17) == 0 &&
                 (line[17] == ' ' || line[17] == '\t')) {
                 continue;
             }
@@ -314,27 +301,40 @@ static int persist_link_key(const char *peer, const unsigned char *key,
         }
         fclose(input);
     }
+    fprintf(output, "%s %s %u 0\n", w->peer, w->key_hex, w->type);
+    return 0;
+}
 
+static int persist_link_key(const char *peer, const unsigned char *key,
+                            unsigned int type, char *saved_path,
+                            size_t saved_path_len) {
+    char path[256], key_hex[33];
+    struct link_key_write w;
+    size_t i;
+
+    if (!safe_bt_address(peer) ||
+        find_linkkeys_path(path, sizeof(path)) != 0) {
+        errno = ENOENT;
+        return -1;
+    }
     for (i = 0; i < 16; i++) {
         snprintf(key_hex + (i * 2), sizeof(key_hex) - (i * 2),
             "%02X", key[i]);
     }
     key_hex[32] = 0;
-    fprintf(output, "%s %s %u 0\n", peer, key_hex, type);
-    fflush(output);
-    if (fsync(fileno(output)) != 0) {
-        fclose(output);
-        unlink(temp);
-        return -1;
-    }
-    if (fclose(output) != 0) {
-        unlink(temp);
-        return -1;
-    }
-    output = NULL;
-    if (chmod(temp, 0600) != 0 || rename(temp, path) != 0) {
-        unlink(temp);
-        return -1;
+    w.peer = peer;
+    w.type = type;
+    w.path = path;
+    memcpy(w.key_hex, key_hex, sizeof(key_hex));
+    {
+        char suffix[64];
+        snprintf(suffix, sizeof(suffix), ".codex-%ld", (long)getpid());
+        /* Keep the historical temp name and durability shape: fsync the
+           file, no sync() after the rename. */
+        if (hub_write_atomic_stream(path, 0600, suffix, 0, 1, 0, 1,
+                                    write_link_key_file, &w) != 0) {
+            return -1;
+        }
     }
     if (saved_path && saved_path_len) {
         snprintf(saved_path, saved_path_len, "%s", path);

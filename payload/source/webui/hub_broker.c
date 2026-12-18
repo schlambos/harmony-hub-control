@@ -5,6 +5,7 @@
  */
 
 #include "hub_broker.h"
+#include "common/hub_io.h"
 #include "hub_ltcp.h"
 
 #include <errno.h>
@@ -16,60 +17,14 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-static long long broker_now_ms(void) { return hub_ltcp_now_ms(); }
+static long long broker_now_ms(void) { return hub_now_ms(); }
 
 static int broker_write_all(int fd, const void *buf, size_t len, long long deadline_ms) {
-    size_t sent = 0;
-    while (sent < len) {
-        struct pollfd pfd;
-        long long remaining = deadline_ms - broker_now_ms();
-        ssize_t n;
-        if (remaining <= 0) return -1;
-        pfd.fd = fd;
-        pfd.events = POLLOUT;
-        pfd.revents = 0;
-        n = poll(&pfd, 1, (int)(remaining > 500 ? 500 : remaining));
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (n == 0) continue;
-        n = write(fd, (const unsigned char *)buf + sent, len - sent);
-        if (n < 0) {
-            if (errno == EINTR || errno == EAGAIN) continue;
-            return -1;
-        }
-        if (n == 0) return -1;
-        sent += (size_t)n;
-    }
-    return 0;
+    return hub_write_deadline(fd, buf, len, deadline_ms) == 0 ? 0 : -1;
 }
 
 static int broker_read_exact(int fd, void *buf, size_t len, long long deadline_ms) {
-    size_t got = 0;
-    while (got < len) {
-        struct pollfd pfd;
-        long long remaining = deadline_ms - broker_now_ms();
-        ssize_t n;
-        if (remaining <= 0) return -1;
-        pfd.fd = fd;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        n = poll(&pfd, 1, (int)(remaining > 500 ? 500 : remaining));
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (n == 0) continue;
-        n = read(fd, (unsigned char *)buf + got, len - got);
-        if (n < 0) {
-            if (errno == EINTR || errno == EAGAIN) continue;
-            return -1;
-        }
-        if (n == 0) return -1;
-        got += (size_t)n;
-    }
-    return 0;
+    return hub_read_deadline(fd, buf, len, deadline_ms) == 0 ? 0 : -1;
 }
 
 int hub_broker_present(void) {

@@ -28,6 +28,8 @@
 #define main codex_bthid_main
 #include "../../payload/source/codex_bthid_keyboard.c"
 #undef main
+#include "../../payload/source/common/hub_io.c"
+#include "../../payload/source/common/hub_ltcp_wire.c"
 #include "../../payload/source/webui/hub_ltcp.c"
 
 #define FAKE_HAL_PORT 16716
@@ -198,7 +200,7 @@ static int hal_send_reply(int fd, const char *text) {
     }
     memcpy(frame + out, text, len);
     out += len;
-    return send_all(fd, frame, out);
+    return hub_ltcp_send(fd, frame, out);
 }
 
 static int hal_recv_some(int fd, unsigned char *buf, size_t cap, size_t *total) {
@@ -210,8 +212,10 @@ static int hal_recv_some(int fd, unsigned char *buf, size_t cap, size_t *total) 
 
 /* One connection: hello, then as many requests as the client sends. */
 static void hal_serve_connection(int fd) {
-    unsigned char buf[8192], hello, *payload = NULL;
+    unsigned char buf[8192], hello;
+    unsigned char payload[MAX_RESPONSE_SIZE + 1];
     size_t total = 0, payload_len = 0;
+    int have = 0;
     char reply[512];
     struct timeval tv;
     int flags;
@@ -225,20 +229,17 @@ static void hal_serve_connection(int fd) {
     if (recv(fd, &hello, 1, 0) != 1) return;
     for (;;) {
         int got = 0;
-        payload = NULL;
         payload_len = 0;
+        have = 0;
         while (!got) {
-            if (decode_ltcp_payload(buf, total, &payload, &payload_len) == 0 &&
-                payload) {
+            if (decode_ltcp_payload(buf, total, payload, sizeof(payload),
+                                    &payload_len, &have) == 0 && have) {
                 got = 1;
                 break;
             }
-            free(payload);
-            payload = NULL;
             if (hal_recv_some(fd, buf, sizeof(buf), &total) != 0) return;
         }
         hal_handle_request(payload, payload_len, reply, sizeof(reply));
-        free(payload);
         total = 0;
         if (hal_send_reply(fd, reply) != 0) return;
     }

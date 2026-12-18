@@ -104,25 +104,25 @@ fi
 target_sources() {
     case "$1" in
         fuzz_http_request)
-            echo "tools/fuzz/fuzz_http_request.c payload/source/webui/http.c payload/source/webui/auth.c payload/source/webui/io.c"
+            echo "tools/fuzz/fuzz_http_request.c payload/source/webui/http.c payload/source/webui/auth.c payload/source/webui/io.c payload/source/common/hub_io.c payload/source/common/hub_http_parse.c"
             ;;
         fuzz_form_url)
-            echo "tools/fuzz/fuzz_form_url.c payload/source/webui/http.c payload/source/webui/auth.c payload/source/webui/io.c payload/source/webui/json.c payload/source/webui/sysconfig.c tools/fuzz/fuzz_stubs.c"
+            echo "tools/fuzz/fuzz_form_url.c payload/source/webui/http.c payload/source/webui/auth.c payload/source/webui/io.c payload/source/webui/json.c payload/source/webui/sysconfig.c tools/fuzz/fuzz_stubs.c payload/source/common/hub_io.c payload/source/common/hub_http_parse.c"
             ;;
         fuzz_semantic_json)
-            echo "tools/fuzz/fuzz_semantic_json.c payload/source/webui/semjson.c tools/fuzz/wrap_activities.c payload/source/webui/http.c payload/source/webui/auth.c payload/source/webui/io.c payload/source/webui/json.c tools/fuzz/fuzz_stubs.c"
+            echo "tools/fuzz/fuzz_semantic_json.c payload/source/webui/semjson.c tools/fuzz/wrap_activities.c payload/source/webui/http.c payload/source/webui/auth.c payload/source/webui/io.c payload/source/webui/json.c tools/fuzz/fuzz_stubs.c payload/source/common/hub_io.c payload/source/common/hub_http_parse.c"
             ;;
         fuzz_adhoc_json)
-            echo "tools/fuzz/fuzz_adhoc_json.c payload/source/webui/json.c payload/source/webui/semjson.c tools/fuzz/wrap_catalog.c tools/fuzz/wrap_tv_lan.c tools/fuzz/wrap_backup.c tools/fuzz/wrap_remotes.c tools/fuzz/wrap_activities.c payload/source/webui/http.c payload/source/webui/auth.c payload/source/webui/io.c tools/fuzz/fuzz_stubs.c payload/source/plugins/proto.c payload/source/plugins/wire.c"
+            echo "tools/fuzz/fuzz_adhoc_json.c payload/source/webui/json.c payload/source/webui/semjson.c tools/fuzz/wrap_catalog.c tools/fuzz/wrap_tv_lan.c tools/fuzz/wrap_backup.c tools/fuzz/wrap_remotes.c tools/fuzz/wrap_activities.c payload/source/webui/http.c payload/source/webui/auth.c payload/source/webui/io.c tools/fuzz/fuzz_stubs.c payload/source/plugins/proto.c payload/source/plugins/wire.c payload/source/common/hub_io.c payload/source/common/hub_http_parse.c"
             ;;
         fuzz_paths_and_pairing)
-            echo "tools/fuzz/fuzz_paths_and_pairing.c payload/source/webui/io.c payload/source/webui/http.c payload/source/webui/auth.c payload/source/webui/json.c tools/fuzz/wrap_remotes.c tools/fuzz/wrap_ir.c tools/fuzz/wrap_pairing.c tools/fuzz/wrap_sysconfig.c tools/fuzz/fuzz_stubs.c"
+            echo "tools/fuzz/fuzz_paths_and_pairing.c payload/source/webui/io.c payload/source/webui/http.c payload/source/webui/auth.c payload/source/webui/json.c tools/fuzz/wrap_remotes.c tools/fuzz/wrap_ir.c tools/fuzz/wrap_pairing.c tools/fuzz/wrap_sysconfig.c tools/fuzz/fuzz_stubs.c payload/source/common/hub_io.c payload/source/common/hub_http_parse.c"
             ;;
         fuzz_binary_and_bt)
-            echo "tools/fuzz/fuzz_binary_and_bt.c payload/source/webui/io.c payload/source/webui/http.c payload/source/webui/auth.c payload/source/webui/json.c tools/fuzz/wrap_remotes.c tools/fuzz/wrap_ir.c tools/fuzz/wrap_bt.c tools/fuzz/wrap_tv_lan.c tools/fuzz/fuzz_stubs.c payload/source/plugins/proto.c payload/source/plugins/wire.c payload/source/webui/semjson.c"
+            echo "tools/fuzz/fuzz_binary_and_bt.c payload/source/webui/io.c payload/source/webui/http.c payload/source/webui/auth.c payload/source/webui/json.c tools/fuzz/wrap_remotes.c tools/fuzz/wrap_ir.c tools/fuzz/wrap_bt.c tools/fuzz/wrap_tv_lan.c tools/fuzz/fuzz_stubs.c payload/source/plugins/proto.c payload/source/plugins/wire.c payload/source/webui/semjson.c payload/source/common/hub_io.c payload/source/common/hub_http_parse.c"
             ;;
         fuzz_remote_diag)
-            echo "tools/fuzz/fuzz_remote_diag.c payload/source/webui/remote_diag.c payload/source/webui/io.c payload/source/webui/json.c"
+            echo "tools/fuzz/fuzz_remote_diag.c payload/source/webui/remote_diag.c payload/source/webui/io.c payload/source/webui/json.c payload/source/common/hub_io.c"
             ;;
         *)
             echo "unknown fuzz target: $1" >&2

@@ -172,8 +172,9 @@ check_zig "WEBUI_ZIG" "$WEBUI_ZIG" "$WEBUI_ZIG_SHA256" "$WEBUI_ZIG_FINGERPRINT"
 (
   cd "$REPO_ROOT"
   # shellcheck disable=SC2046
-  "$WEBUI_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
-    -I payload/source -I payload/source/webui \
+  "$WEBUI_ZIG" cc -target mips-linux-musleabi -Os -static -s -flto "$PDR_LDFLAGS" \
+    -I payload/source/common -I payload/source -I payload/source/webui \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -o build/output/codex_webui \
     $(cat payload/source/webui/SOURCES)
 )
@@ -188,36 +189,51 @@ check_zig "OFFICIAL_ZIG" "$OFFICIAL_ZIG" "$OFFICIAL_ZIG_SHA256" "$OFFICIAL_ZIG_F
 
 (
   cd "$REPO_ROOT"
-  "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
+  "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s -flto "$PDR_LDFLAGS" \
+    -I payload/source/common -I payload/source -I payload/source/webui \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -o build/output/codex_bt_pair_agent \
-    payload/source/codex_bt_pair_agent.c
-  "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
+    payload/source/codex_bt_pair_agent.c payload/source/common/hub_io.c
+  "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s -flto "$PDR_LDFLAGS" \
+    -I payload/source/common -I payload/source -I payload/source/webui \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -o build/output/codex_bthid_keyboard \
-    payload/source/codex_bthid_keyboard.c
-  "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
-    -I payload/source/webui \
+    payload/source/codex_bthid_keyboard.c payload/source/common/hub_io.c \
+    payload/source/common/hub_ltcp_wire.c
+  "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s -flto "$PDR_LDFLAGS" \
+    -I payload/source/common -I payload/source -I payload/source/webui \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -o build/output/codex_hal_ltcp \
-    payload/source/codex_hal_ltcp.c payload/source/webui/hub_ltcp.c
+    payload/source/codex_hal_ltcp.c payload/source/webui/hub_ltcp.c \
+    payload/source/common/hub_io.c payload/source/common/hub_ltcp_wire.c
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -mcpu=mips32 -Os -static -s "$PDR_LDFLAGS" \
     -I payload/source/webui \
     -o build/output/codex_hbus \
     payload/source/codex_hbus.c payload/source/webui/hub_hbus.c
-  "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
-    -I payload/source/webui \
+  "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s -flto "$PDR_LDFLAGS" \
+    -I payload/source/common -I payload/source -I payload/source/webui \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -o build/output/codex_hubd \
-    payload/source/codex_hubd.c payload/source/webui/hub_hbus.c payload/source/webui/hub_ltcp.c
+    payload/source/codex_hubd.c payload/source/webui/hub_hbus.c payload/source/webui/hub_ltcp.c \
+    payload/source/common/hub_io.c payload/source/common/hub_ltcp_wire.c
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
     -o build/output/codex_dhcpd \
     payload/source/codex_dhcpd.c
-  "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
+  "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s -flto "$PDR_LDFLAGS" \
+    -I payload/source/common -I payload/source -I payload/source/webui \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -o build/output/codex_portal \
-    payload/source/codex_portal.c
+    payload/source/codex_portal.c payload/source/common/hub_io.c \
+    payload/source/common/hub_http_parse.c
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
     -o build/output/codex_usbeth \
     payload/source/codex_usbeth.c
-  "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
+  "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s -flto "$PDR_LDFLAGS" \
+    -I payload/source/common -I payload/source \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -o build/output/melodious-usbd \
-    payload/source/usbd/melodious_usbd.c
+    payload/source/usbd/melodious_usbd.c payload/source/common/hub_io.c \
+    payload/source/common/hub_ltcp_wire.c
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -mcpu=mips32 -Os -static -s "$PDR_LDFLAGS" \
     -o build/output/codex_flash_free \
     payload/source/codex_flash_free.c

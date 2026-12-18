@@ -39,6 +39,8 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOURCE = os.path.join(ROOT, "payload", "source", "codex_bt_pair_agent.c")
+HUB_IO = os.path.join(ROOT, "payload", "source", "common", "hub_io.c")
+COMMON_INC = os.path.join(ROOT, "payload", "source", "common")
 
 KEYBOARD = bytes.fromhex(
     "05010906A10185010507" "19E029E7150025017501950881029501750881019505"
@@ -229,7 +231,8 @@ def build_agent(cc, workdir, sock_path):
                     '-DSDP_LOCAL_SOCKET_PATH="%s"' % sock_path,
                     '-DBT_DEVICE_STORE_PATH="%s"' % os.path.join(workdir, "bt-devices.json"),
                     '-DBT_TARGET_PATH="%s"' % os.path.join(workdir, "bthid_target"),
-                    "-o", exe, SOURCE], check=True)
+                    "-I", COMMON_INC, "-I", os.path.join(ROOT, "payload", "source"),
+                    "-o", exe, SOURCE, HUB_IO], check=True)
     return RUNNER + [exe]
 
 
@@ -429,7 +432,8 @@ def build_sanitized(cc, workdir, sock_path):
                        '-DSDP_LOCAL_SOCKET_PATH="%s"' % sock_path,
                        '-DBT_DEVICE_STORE_PATH="%s"' % os.path.join(workdir, "bt-devices.json"),
                        '-DBT_TARGET_PATH="%s"' % os.path.join(workdir, "bthid_target"),
-                       "-o", exe, SOURCE], capture_output=True)
+                       "-I", COMMON_INC, "-I", os.path.join(ROOT, "payload", "source"),
+                       "-o", exe, SOURCE, HUB_IO], capture_output=True)
     if p.returncode != 0:
         return None
     # LeakSanitizer's exit scan costs ~0.5 s a run in a container and finds

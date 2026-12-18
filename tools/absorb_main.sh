@@ -175,9 +175,18 @@ scan_inputs() {
         add_src_bin codex_webui
         add_src_bin plugin-service
         ;;
-      payload/source/webui/hub_ltcp.c|payload/source/webui/hub_ltcp.h)
+      payload/source/webui/hub_ltcp.c|payload/source/webui/hub_ltcp.h|payload/source/common/hub_io.c|payload/source/common/hub_io.h|payload/source/common/hub_ltcp_wire.c|payload/source/common/hub_ltcp_wire.h)
         add_src_bin codex_webui
         add_src_bin codex_hal_ltcp
+        add_src_bin codex_hubd
+        add_src_bin codex_bt_pair_agent
+        add_src_bin codex_bthid_keyboard
+        add_src_bin codex_portal
+        add_src_bin melodious-usbd
+        ;;
+      payload/source/common/hub_http_parse.c|payload/source/common/hub_http_parse.h)
+        add_src_bin codex_webui
+        add_src_bin codex_portal
         ;;
       payload/source/webui/hub_hbus.c|payload/source/webui/hub_hbus.h)
         add_src_bin codex_webui

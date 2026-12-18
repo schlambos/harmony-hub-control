@@ -11,6 +11,6 @@
 set -e
 dir=$(mktemp -d "${TMPDIR:-/tmp}/codex-bt-typing-type.XXXXXX")
 trap 'rm -rf "$dir"' EXIT
-${CC:-cc} -std=gnu99 -O1 -w -I payload/source -I payload/source/webui \
+${CC:-cc} -std=gnu99 -O1 -w -I payload/source/common -I payload/source -I payload/source/webui \
   -o "$dir/test" tools/bt-typing-type-test/test_bt_typing_type.c -lpthread
 timeout 120 "$dir/test"

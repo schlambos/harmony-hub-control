@@ -1,3 +1,6 @@
+payload/source/common/hub_io.c
+payload/source/common/hub_ltcp_wire.c
+payload/source/common/hub_http_parse.c
 payload/source/webui/main.c
 payload/source/webui/assets.c
 payload/source/webui/auth.c
