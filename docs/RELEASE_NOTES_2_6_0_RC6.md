@@ -48,9 +48,11 @@ Your devices, activities, buttons and settings are kept. Back up your hub first.
    update. Download `Melodious-2.6.0-rc6` and `melodious-hub-2.6.0-rc6.zip` from
    this release once, install the rc6 app over your old one, then use
    **Reinstall / Repair Hub Software...**, **Choose a Hub Zip...** in the
-   **Melodious** menu on Mac or **File** menu on Windows and Linux. After that,
-   open **Settings...** in that menu and turn on **Release candidates** to see
-   future candidates.
+   **Melodious** menu on Mac or **File** menu on Windows and Linux. On a second
+   computer that does not have the hub's SSH key yet, click **Choose SSH Key...**
+   when asked and pick the `harmony_owner_ed25519` file (without `.pub`) copied
+   from the computer that rooted the hub. After that, open **Settings...** in
+   that menu and turn on **Release candidates** to see future candidates.
 2. **Android.** Install `melodious-2.6.0-rc6.apk` over an earlier candidate (or
    uninstall 2.5.0 first if you are still on 2.5.0; saved hubs in the app are
    cleared, nothing on the hub changes). Turn on **Release candidates** in
