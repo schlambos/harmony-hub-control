@@ -164,6 +164,7 @@ local function resetHub()
     index = {},
     saves = {},
     messages = {},
+    mapReads = {},
     published = 0,
     sync = false,
     engineListening = true,
@@ -298,7 +299,25 @@ io.open = function(path, mode)
   end
   local text = hub.fs[path]
   if not text then return nil end
-  return { read = function() return text end, close = noop }
+  local position = 1
+  return {
+    read = function(_, format)
+      if path == RESOURCES .. "MapList.json" then
+        hub.mapReads[#hub.mapReads + 1] = format
+      end
+      if format == nil or format == "*a" then
+        local result = text:sub(position)
+        position = #text + 1
+        return result
+      end
+      local size = tonumber(format)
+      if not size or position > #text then return nil end
+      local result = text:sub(position, position + size - 1)
+      position = position + #result
+      return result
+    end,
+    close = noop,
+  }
 end
 os.remove = function(path)
   if not onHub(path) then return realRemove(path) end
@@ -739,6 +758,142 @@ run(45)
 check("the readiness file is refreshed without being removed until the worker stops",
   hub.readyWrites >= 3 and hub.readyRemoves == 1,
   string.format("writes %d, removes %d", hub.readyWrites, hub.readyRemoves))
+
+-- A configured hub with the original Logitech layout: FunctionMaps embedded
+-- in MapList and no separate FunctionList. The derivation must copy only the
+-- top-level array, through the resource manager, without reading MapList whole.
+local function embeddedHub(mapText)
+  resetHub()
+  put("ProtocolList", '{"Protocols":[{"Id-":2,"Name":"Toshiba 32 Bit","__type":"IrProtocol"}]}')
+  put("DeviceList", encodeJson(FRESH.blank.deviceList))
+  put("ActivityList", encodeJson(FRESH.proven.activityList))
+  put("MapList", mapText)
+  hub.engineListening = false
+end
+
+local derivedMaps = {
+  FRESH.proven.functionList.FunctionMaps[1],
+  {
+    ["DeviceId-"] = 93387741,
+    __type = "DeviceFunctionMap",
+    UIModeName = "Functions.Default",
+    FunctionGroups = {
+      {
+        Name = "Power ] } \\",
+        Functions = {
+          {
+            ["DeviceId-"] = 93387741,
+            __type = "FunctionAction",
+            Name = "Power",
+            Label = 'Power "] \\',
+            CommandName = "PowerOff",
+            TransportType = 0,
+            ["FunctionId-"] = 114,
+          },
+        },
+      },
+    },
+  },
+}
+local embeddedMapText = '{"ButtonMaps":' .. encodeJson(FRESH.proven.mapList.ButtonMaps) ..
+  ',"Note":' .. encodeJson('literal "FunctionMaps" ] }') ..
+  ',"Nested":{"FunctionMaps":[{"__type":"DeviceFunctionMap","DeviceId-":-1,"FunctionGroups":[]}]},' ..
+  '"FunctionMaps":' .. encodeJson(derivedMaps) .. '}'
+
+embeddedHub(embeddedMapText)
+local originalMap = fileOf("MapList")
+boot()
+check("the embedded-layout fixture starts without activity-config", activityConfigStatus() == 503)
+run(2)
+local derivedFile = fileOf("FunctionList")
+local derived = derivedFile and decodeJson(derivedFile) or {}
+check("embedded FunctionMaps are saved as FunctionList with an index entry",
+  type(derivedFile) == "string" and hub.index.FunctionList ~= nil and
+    encodeJson(derived.FunctionMaps) == encodeJson(derivedMaps), derivedFile)
+check("activity-config opens after the derivation", activityConfigStatus() == 200)
+check("derivation leaves MapList byte-identical", fileOf("MapList") == originalMap)
+check("only FunctionList is saved, through the resource manager",
+  table.concat(hub.saves, ",") == "FunctionList", table.concat(hub.saves, ","))
+
+local afterDerive = snapshot()
+hub.saves = {}
+run(3)
+local same, detail = unchanged(afterDerive)
+check("the derivation does not repeat on later passes", #hub.saves == 0 and same,
+  #hub.saves > 0 and table.concat(hub.saves, ",") or detail)
+
+hub.engineListening = true
+hub.pending = encodeJson({id = "derived-status", op = "Status"})
+run(3)
+local response = hub.fs[RESPONSE] and decodeJson(hub.fs[RESPONSE]) or {}
+check("the Lua status operation can read the derived FunctionList",
+  response.ok == true and response.functionEtag ~= nil, tostring(response.error))
+
+hub.pending = encodeJson({
+  id = "derived-staged", op = "CommitActivityResources", staged = true,
+  activityChanged = false, mapChanged = false, functionChanged = false,
+})
+run(3)
+response = hub.fs[RESPONSE] and decodeJson(hub.fs[RESPONSE]) or {}
+check("the staged Lua activity writer accepts the derived resource",
+  response.ok == true and fileOf("MapList") == originalMap, tostring(response.error))
+
+hub.pending = encodeJson({
+  id = "derived-inline", op = "CommitActivityResources",
+  activityList = FRESH.proven.activityList,
+  mapList = FRESH.proven.mapList,
+  functionList = {FunctionMaps = derivedMaps},
+  activityChanged = true, mapChanged = true, functionChanged = true,
+})
+run(3)
+response = hub.fs[RESPONSE] and decodeJson(hub.fs[RESPONSE]) or {}
+check("the inline Lua activity writer accepts the derived resource",
+  response.ok == true, tostring(response.error))
+
+embeddedHub(embeddedMapText)
+put("FunctionList", '{"FunctionMaps":[]}')
+leftAlone("an existing FunctionList is not replaced by embedded FunctionMaps")
+check("the existing FunctionList bytes stay untouched",
+  fileOf("FunctionList") == '{"FunctionMaps":[]}')
+
+embeddedHub('{"ButtonMaps":[]}')
+leftAlone("a configured hub with no FunctionMaps key keeps today's behaviour")
+check("no FunctionList is synthesised when the key is missing", activityConfigStatus() == 503)
+
+embeddedHub('{"ButtonMaps":[],"FunctionMaps":null}')
+leftAlone("a configured hub with null FunctionMaps keeps today's behaviour")
+check("no FunctionList is synthesised when the key is null", activityConfigStatus() == 503)
+
+embeddedHub(embeddedMapText)
+hub.fs[BLOCKER] = "0\n"
+originalMap = fileOf("MapList")
+boot()
+run(3)
+check("cloud mode does not derive FunctionList",
+  #hub.saves == 0 and fileOf("FunctionList") == nil and fileOf("MapList") == originalMap,
+  table.concat(hub.saves, ","))
+
+local scaleMap = '{"ButtonMaps":[' .. string.rep(" ", 480 * 1024) ..
+  '],"FunctionMaps":' .. encodeJson(FRESH.proven.functionList.FunctionMaps) .. '}'
+embeddedHub(scaleMap)
+originalMap = fileOf("MapList")
+boot()
+hub.mapReads = {}
+run(2)
+local boundedReads = #hub.mapReads > 1
+local maxRead = 0
+for _, format in ipairs(hub.mapReads) do
+  if type(format) ~= "number" or format > 16384 then boundedReads = false end
+  if type(format) == "number" then maxRead = math.max(maxRead, format) end
+end
+check("a 480 KB MapList is extracted in bounded chunks, never read whole",
+  #scaleMap >= 480 * 1024 and boundedReads,
+  string.format("bytes %d, reads %d, largest request %d", #scaleMap, #hub.mapReads, maxRead))
+derivedFile = fileOf("FunctionList")
+derived = derivedFile and decodeJson(derivedFile) or {}
+check("the scale fixture derives the same maps and preserves MapList",
+  encodeJson(derived.FunctionMaps) == encodeJson(FRESH.proven.functionList.FunctionMaps) and
+    fileOf("MapList") == originalMap)
 
 print(string.format("%d/%d checks passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)

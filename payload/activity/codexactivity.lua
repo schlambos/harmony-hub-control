@@ -202,6 +202,7 @@ local configReady = {
   written = nil,
   passes = 0,
   blankHubChecked = false, -- the blank-hub check has started this boot
+  functionListChecked = false,
   seedFailed = false, -- the blank-hub check ran and could not finish
   -- What every writer answers while the hub is in cloud mode: what it means
   -- and what to do, for the person who pressed Save.
@@ -8033,6 +8034,167 @@ local function seedBlankHub()
   log.notice("codexactivity: blank hub; created empty", table.concat(names, ", "))
 end
 
+-- Original Logitech layouts can keep FunctionMaps inside MapList. Copy that
+-- array to the separate resource the offline writers require, reading MapList
+-- in chunks and leaving its bytes untouched.
+function configReady.deriveFunctionList()
+  if configReady.functionListChecked then
+    return
+  end
+  if not blockerActive() or resources.isAnySyncInProgress() then
+    return
+  end
+  configReady.functionListChecked = true
+  local entry = {name = "FunctionList", key = "FunctionMaps"}
+  if baseResourceState(entry) ~= "absent" then
+    return
+  end
+  local file = io.open(BASE_RESOURCE_DIR .. "MapList.json", "rb")
+  if not file then
+    return
+  end
+
+  local key = "FunctionMaps"
+  local chunk = file:read(4096)
+  local depth, arrayDepth = 0, 0
+  local started, inString, escaped = false, false, false
+  local stringDepth, token, tokenOk = 0, "", true
+  local candidate, colon = false, false
+  local copying, done, failed = false, false, false
+  local out, piece = {}, {}
+
+  while chunk and not done and not failed do
+    local pos = 1
+    while pos <= #chunk and not done and not failed do
+      local ch = string.sub(chunk, pos, pos)
+      local byte = strByte(chunk, pos)
+      local space = byte == 32 or byte == 9 or byte == 10 or byte == 13
+      if copying then
+        piece[#piece + 1] = ch
+        if inString then
+          if escaped then
+            escaped = false
+          elseif byte == 92 then
+            escaped = true
+          elseif byte == 34 then
+            inString = false
+          end
+        elseif byte == 34 then
+          inString = true
+        elseif byte == 91 then
+          arrayDepth = arrayDepth + 1
+        elseif byte == 93 then
+          arrayDepth = arrayDepth - 1
+          if arrayDepth == 0 then
+            done = true
+          end
+        end
+      elseif inString then
+        if byte == 34 and not escaped then
+          inString = false
+          candidate = stringDepth == 1 and tokenOk and token == key
+          token = ""
+        else
+          if stringDepth == 1 and tokenOk then
+            token = token .. ch
+            if #token > #key then
+              tokenOk = false
+              token = ""
+            end
+          end
+          if escaped then
+            escaped = false
+          elseif byte == 92 then
+            escaped = true
+          end
+        end
+      else
+        local process = false
+        if colon then
+          if space then
+            -- Wait for the array value.
+          elseif byte == 91 then
+            copying = true
+            arrayDepth = 1
+            inString = false
+            escaped = false
+            colon = false
+            candidate = false
+            out = {'{"' .. key .. '":['}
+            piece = {}
+          else
+            failed = true
+          end
+        elseif candidate then
+          if space then
+            -- Wait for the colon.
+          elseif byte == 58 then
+            colon = true
+            candidate = false
+          else
+            candidate = false
+            process = true
+          end
+        else
+          process = true
+        end
+        if process then
+          candidate = false
+          if not started then
+            if space then
+              -- Wait for the root object.
+            elseif byte == 123 then
+              started = true
+              depth = 1
+            else
+              failed = true
+            end
+          elseif byte == 34 then
+            inString = true
+            escaped = false
+            stringDepth = depth
+            token = ""
+            tokenOk = true
+          elseif byte == 123 or byte == 91 then
+            depth = depth + 1
+          elseif byte == 125 or byte == 93 then
+            depth = depth - 1
+            if depth <= 0 then
+              failed = true
+            end
+          end
+        end
+      end
+      pos = pos + 1
+    end
+    if copying and #piece > 0 then
+      out[#out + 1] = table.concat(piece)
+    end
+    piece = {}
+    if not done and not failed then
+      chunk = file:read(4096)
+    end
+  end
+  file:close()
+  if not done then
+    return
+  end
+
+  out[#out + 1] = "}"
+  local text = table.concat(out)
+  local etag = localEtag()
+  tokenCounter = tokenCounter + 1
+  local ok, detail = resources.saveResource(
+    "application/json", etag, text, "FunctionList", nil, localHetag()
+  )
+  if not ok then
+    log.warning("codexactivity: could not derive FunctionList from MapList",
+      tostring(detail or "save failed"))
+    return
+  end
+  log.notice("codexactivity: derived FunctionList from MapList FunctionMaps")
+end
+
 -- /import may write only with the engine, stock sync, blank-hub check and
 -- reload clear; earlier files lack index entries and the engine boots without
 -- an account. The RAM answer carries this boot's uptime heartbeat; missing or
@@ -8219,6 +8381,10 @@ local function workerLoop()
     -- keeps imports refused instead of reporting a half-made store as ready.
     if seedError == "failed" or (not seeded and configReady.blankHubChecked) then
       configReady.seedFailed = true
+    end
+    if not configReady.seedFailed then
+      local derived, deriveError = pcall(configReady.deriveFunctionList)
+      reportLoopStep("deriveFunctionList", "codexactivity FunctionList derivation failed:", derived, deriveError)
     end
     local published, publishError = pcall(configReady.publish)
     reportLoopStep("configReady", "codexactivity readiness report failed:", published, publishError)
