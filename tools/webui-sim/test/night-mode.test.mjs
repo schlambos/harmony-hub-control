@@ -1,6 +1,6 @@
 // Night mode for the hub light (#279): the Settings switch's model, and the simulator's
-// /api/night-mode and /api/version, on a hub with the 6.18 kernel's light driver and on one
-// without (the stock kernel: the switch is shown, disabled, saying what it needs).
+// /api/night-mode and /api/version. 3.0 is Linux 6.18 only, so the model no longer
+// gates the switch on the hub's supported flag (the sim can still report it).
 import { describe, it, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -43,17 +43,17 @@ describe("night mode switch model", () => {
     assert.equal(nightModeStatus({ supported: true, enabled: true }), "Keeps the light dark. Errors still show red.");
   });
 
-  it("without the capability the switch is disabled and says why, never hidden", () => {
-    // the stock kernel: the hub answers, supported false
-    assert.equal(nightModeStatus({ ok: true, supported: false, enabled: false }), "Needs the newer hub kernel");
-    assert.equal(nightModeDisabled({ ok: true, supported: false, enabled: false }), true);
-    // a hub older than the route (404), or one that can't be reached
-    assert.equal(nightModeStatus(null), "Needs the newer hub kernel");
+  it("no longer gates on the hub's supported flag; unreadable stays disabled", () => {
+    // 3.0 is Linux 6.18 only: whatever the hub reports, a readable state offers the switch.
+    assert.equal(nightModeStatus({ ok: true, supported: false, enabled: false }), "Keeps the light dark. Errors still show red.");
+    assert.equal(nightModeDisabled({ ok: true, supported: false, enabled: false }), false);
+    // a state that couldn't be read at all
+    assert.equal(nightModeStatus(null), "Couldn't check this setting");
     assert.equal(nightModeDisabled(null), true);
     assert.equal(nightModeDisabled(undefined), true);
   });
 
-  it("is on offer only when supported and idle", () => {
+  it("is on offer only when readable and idle", () => {
     assert.equal(nightModeDisabled({ supported: true, enabled: false }), false);
     assert.equal(nightModeDisabled({ supported: true, enabled: true }), false);
     assert.equal(nightModeDisabled({ supported: true, enabled: true }, "saving"), true);

@@ -92,7 +92,7 @@ export function authFormError({
 export const AUTH_ENABLE_WARNING =
   "Enabling sign-in makes every request return 401 until the browser supplies credentials. " +
   "Browsers often cache Basic credentials after the first prompt. " +
-  "Recovery is SSH-only: edit or delete /data/codex/webui_auth.conf on the hub, then restart codex_webui.";
+  "Recovery is SSH-only: edit or delete /data/codex/webui_auth.conf on the hub, then restart the hub's web service.";
 
 /** Two-step confirm consequence; names the username only — never the password. */
 export function authEnableConsequence(username) {
@@ -138,7 +138,7 @@ export function authProbeFailureMessage() {
     "Sign-in was saved on the hub, but the verification probe failed — the credentials you entered " +
     "did not authenticate. The hub may now reject every unauthenticated request. " +
     "Recovery is SSH-only: ssh into the hub and delete or edit /data/codex/webui_auth.conf " +
-    "(set enabled=0 or remove the file), then restart codex_webui. " +
+    "(set enabled=0 or remove the file), then restart the hub's web service. " +
     "If this page can still reach the hub, use Disable sign-in below (it will send the credentials " +
     "you just entered so the disable request can pass the auth gate)."
   );
@@ -168,6 +168,20 @@ export function hubVersionSummary(version, error) {
   }
   if (error) return `Could not read the hub's version: ${error.message}`;
   return "";
+}
+
+/** Plain-words memory size for the System page from GET /api/system-status memTotal. */
+export function hubMemorySummary(memTotal) {
+  const raw = String(memTotal ?? "").trim();
+  if (!raw) return "—";
+  const match = raw.match(/^(\d+)\s*kB$/i);
+  if (!match) return raw;
+  const kb = Number(match[1]);
+  if (!Number.isFinite(kb) || kb <= 0) return "—";
+  if (kb >= 24576 && kb <= 36864) return `32 MB (${kb} kB)`;
+  if (kb >= 53248 && kb <= 73728) return `64 MB (${kb} kB)`;
+  if (kb >= 1024 * 1024) return `${(kb / (1024 * 1024)).toFixed(1)} GB (${kb} kB)`;
+  return `${Math.round(kb / 1024)} MB (${kb} kB)`;
 }
 
 /**

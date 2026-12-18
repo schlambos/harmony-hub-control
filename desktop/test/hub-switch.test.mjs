@@ -34,8 +34,6 @@ function makeTempShellDir() {
   );
   fs.writeFileSync(path.join(dir, "harmony-shell.js"), "console.log('shell');");
   fs.writeFileSync(path.join(dir, "harmony-shell.css"), "body{background:#0e1014}");
-  fs.writeFileSync(path.join(dir, "activity-ui.js"), "console.log('editor');");
-  fs.writeFileSync(path.join(dir, "activity-ui.css"), ".editor{}");
   return dir;
 }
 

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "wire.h"
 #include "proto.h"
+#include "package.h"
 #include "store.h"
 #include "vault.h"
 #include "broker.h"
@@ -10,15 +11,19 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <linux/capability.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -43,6 +48,12 @@
 #define DEVICE_STATES 12
 #define STATE_TTL_MS 30000
 #define STATE_SIZE 1024
+
+#ifndef PR_CAP_AMBIENT
+#define PR_CAP_AMBIENT 47
+#define PR_CAP_AMBIENT_IS_SET 1
+#define PR_CAP_AMBIENT_RAISE 2
+#endif
 
 enum call { NONE = 0, HELLO, HEALTH, SEND, CTL, STOP };
 
@@ -77,6 +88,7 @@ struct worker {
     char id[PLUGIN_ID_SIZE];
     unsigned generation;
     unsigned minor;
+    int radio;
     pid_t pid;
     int fd;
     unsigned seq;
@@ -151,6 +163,74 @@ static int limit(int resource, rlim_t value)
     return setrlimit(resource, &cap) == 0;
 }
 
+static int manifest_capability(const char *jail, const char *wanted)
+{
+    char path[320];
+    if (snprintf(path, sizeof(path), "%s/manifest.json", jail) >= (int)sizeof(path)) return 0;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return 0;
+    unsigned char *text = malloc(PLUGIN_MANIFEST_MAX + 1);
+    size_t used = 0;
+    if (text) {
+        while (used < PLUGIN_MANIFEST_MAX) {
+            ssize_t got = read(fd, text + used, PLUGIN_MANIFEST_MAX - used);
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) break;
+            used += (size_t)got;
+        }
+    }
+    close(fd);
+    int found = 0;
+    struct semantic_json_doc doc;
+    if (text && used > 0 && used <= PLUGIN_MANIFEST_MAX && plugin_json(&doc, (const char *)text, used)) {
+        int caps = plugin_field(&doc, 0, "capabilities");
+        if (plugin_json_type(&doc, caps, SEMANTIC_JSON_ARRAY)) {
+            for (int cap = doc.nodes[caps].first_child; cap >= 0; cap = doc.nodes[cap].next_sibling) {
+                if (plugin_json_eq(&doc, cap, SEMANTIC_JSON_STRING, wanted)) {
+                    found = 1;
+                    break;
+                }
+            }
+        }
+        free(doc.nodes);
+    }
+    free(text);
+    return found;
+}
+
+static int apply_radio_capability(int radio)
+{
+    if (!radio) return 1;
+    struct __user_cap_header_struct header;
+    struct __user_cap_data_struct data[2];
+    memset(&header, 0, sizeof(header));
+    memset(data, 0, sizeof(data));
+    header.version = _LINUX_CAPABILITY_VERSION_3;
+    unsigned word = CAP_NET_RAW / 32;
+    uint32_t mask = (uint32_t)1U << (CAP_NET_RAW % 32);
+    data[word].effective = mask;
+    data[word].permitted = mask;
+    data[word].inheritable = mask;
+    if (syscall(SYS_capset, &header, data) < 0) return 0;
+    return prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_NET_RAW, 0, 0) == 0;
+}
+
+#ifndef PLUGIN_TEST_NO_CHROOT
+static int prepare_radio_mount(const char *jail)
+{
+    struct stat st;
+    if (lstat("/var/run/sdp", &st) < 0) return errno == ENOENT ? 0 : -1;
+    if (!S_ISSOCK(st.st_mode)) return -1;
+    char target[320];
+    if (snprintf(target, sizeof(target), "%s/var/run/sdp", jail) >= (int)sizeof(target) ||
+        lstat(target, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 || (st.st_mode & 022)) return -1;
+    if (unshare(CLONE_NEWNS) < 0 || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0 ||
+        mount("/var/run/sdp", target, NULL, MS_BIND, NULL) < 0 ||
+        mount(NULL, target, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) < 0) return -1;
+    return 0;
+}
+#endif
+
 #ifdef PLUGIN_TEST_NO_CHROOT
 /* TEST BUILDS ONLY, and only ever compiled by tools/hub-emu (see
  * tools/plugins/build_test_service.sh). qemu-user cannot execve a MIPS program
@@ -164,7 +244,7 @@ static int limit(int resource, rlim_t value)
  /* The worker sees it too, so a test can tell which service started it. */
 static char test_switch_marker[] = "MELODIOUS_TEST_ONLY=PLUGIN_TEST_NO_CHROOT";
 
-static void run_worker(int fd, const char *jail, uid_t uid, pid_t parent)
+static void run_worker(int fd, const char *jail, uid_t uid, pid_t parent, int radio)
 {
     char path[320];
     (void)uid;
@@ -173,7 +253,8 @@ static void run_worker(int fd, const char *jail, uid_t uid, pid_t parent)
         dup2(fd, 3) < 0 || fcntl(3, F_SETFD, 0) < 0 ||
         snprintf(path, sizeof(path), "%s/worker", jail) >= (int)sizeof(path)) _exit(125);
     close_other_fds();
-    if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) < 0 || getppid() != parent) _exit(125);
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) < 0 || getppid() != parent ||
+        !apply_radio_capability(radio)) _exit(125);
     char *const env[] = {"LANG=C", test_switch_marker, NULL};
     /* qemu-user runs a foreign binary only through binfmt_misc, which a plain
      * container does not have. Name the emulator and run the worker under it. */
@@ -188,16 +269,19 @@ static void run_worker(int fd, const char *jail, uid_t uid, pid_t parent)
     _exit(126);
 }
 #else
-static void run_worker(int fd, const char *jail, uid_t uid, pid_t parent)
+static void run_worker(int fd, const char *jail, uid_t uid, pid_t parent, int radio)
 {
     int null = open("/dev/null", O_RDWR);
     if (null < 0 || dup2(null, 0) < 0 || dup2(null, 1) < 0 || dup2(null, 2) < 0 ||
         dup2(fd, 3) < 0 || fcntl(3, F_SETFD, 0) < 0) _exit(125);
     close_other_fds();
-    if (!limit(RLIMIT_NOFILE, 24) || !limit(RLIMIT_NPROC, 1) ||
+    if ((radio && prepare_radio_mount(jail) < 0) ||
+        !limit(RLIMIT_NOFILE, 24) || !limit(RLIMIT_NPROC, 1) ||
         !limit(RLIMIT_AS, 8 * 1024 * 1024) || !limit(RLIMIT_CORE, 0) ||
         !limit(RLIMIT_FSIZE, 0) || chroot(jail) < 0 || chdir("/") < 0 ||
-        setgroups(0, NULL) < 0 || setgid(uid) < 0 || setuid(uid) < 0 ||
+        setgroups(0, NULL) < 0 || setgid(uid) < 0 ||
+        (radio && prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) < 0) || setuid(uid) < 0 ||
+        !apply_radio_capability(radio) ||
         prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) < 0 || getppid() != parent) _exit(125);
     char *const argv[] = {"/worker", NULL};
     char *const env[] = {"LANG=C", NULL};
@@ -346,9 +430,10 @@ static int launch_worker(struct worker *w, unsigned index, const char *jail, uin
         !runtime_executable(path)) return 0;
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) < 0) return 0;
+    w->radio = manifest_capability(jail, "radio");
     pid_t parent = getpid();
     pid_t child = plugin_nonblock(pair[0]) ? fork() : -1;
-    if (child == 0) run_worker(pair[1], jail, FIRST_UID + index, parent);
+    if (child == 0) run_worker(pair[1], jail, FIRST_UID + index, parent, w->radio);
     close(pair[1]);
     if (child < 0) {
         close(pair[0]);
@@ -360,7 +445,8 @@ static int launch_worker(struct worker *w, unsigned index, const char *jail, uin
     char entropy[65], params[256];
     plugin_entropy_hex(entropy);
     snprintf(params, sizeof(params),
-             "{\"major\":1,\"minMinor\":0,\"maxMinor\":1,\"entropy\":\"%s\"}", entropy);
+             "{\"major\":1,\"minMinor\":0,\"maxMinor\":%u,\"entropy\":\"%s\"}",
+             PLUGIN_PROTOCOL_MAX_MINOR, entropy);
     return request(w, HELLO, "hello", params, now + HELLO_MS, -1, NULL, NULL);
 }
 
@@ -691,7 +777,8 @@ static int reply(struct worker *w, const char *root, struct ctl_client *ctls, in
     switch (slot->kind) {
     case HELLO: {
         unsigned minor = plugin_json_uint(&doc, plugin_field(&doc, result, "minor"), 99);
-        ok = error < 0 && plugin_json_uint(&doc, plugin_field(&doc, result, "major"), 0) == 1 && minor <= 1;
+        ok = error < 0 && plugin_json_uint(&doc, plugin_field(&doc, result, "major"), 0) == 1 &&
+            minor <= PLUGIN_PROTOCOL_MAX_MINOR;
         if (ok) {
             w->minor = minor;
             w->next_health = now;
@@ -953,9 +1040,9 @@ static size_t format_status_json(char *buf, size_t cap, struct worker *workers, 
         const char *health = (w->crashes >= MAX_CRASHES && !w->ready) ? "quarantined" :
             w->stopping ? "stopping" : w->ready ? "ready" : w->pid > 0 ? "starting" : "backoff";
         if (plugin_buf_printf(buf, cap, &used,
-                              "%s{\"id\":\"%s\",\"generation\":%u,\"minor\":%u,\"health\":\"%s\",\"pid\":%ld,"
+                              "%s{\"id\":\"%s\",\"generation\":%u,\"minor\":%u,\"radio\":%s,\"health\":\"%s\",\"pid\":%ld,"
                               "\"sent\":%u,\"dropped\":%u,\"expired\":%u,\"failed\":%u,\"devices\":[",
-                              comma, w->id, w->generation, w->minor, health, (long)w->pid,
+                              comma, w->id, w->generation, w->minor, w->radio ? "true" : "false", health, (long)w->pid,
                               w->sent, w->dropped, w->expired, w->failed) != 0) break;
         const char *device_comma = "";
         for (unsigned j = 0; j < DEVICE_STATES; j++) {

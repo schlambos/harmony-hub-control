@@ -1,0 +1,110 @@
+{
+  "id": "com.melodious.http",
+  "name": "Generic HTTP",
+  "publisher": "Melodious",
+  "version": "1.0.0",
+  "target": "mips-linux-musleabi",
+  "protocol": {
+    "major": 1,
+    "minMinor": 2,
+    "maxMinor": 2
+  },
+  "capabilities": ["lan", "state"],
+  "types": [
+    {
+      "id": "httpdevice",
+      "label": "HTTP device",
+      "commands": [
+        {"id": "poweron", "label": "Power On", "mode": "once"},
+        {"id": "poweroff", "label": "Power Off", "mode": "once"}
+      ],
+      "inputs": [],
+      "power": {"mode": "discrete", "on": "poweron", "off": "poweroff"},
+      "state": [
+        {"id": "reachable", "label": "Reachable", "kind": "boolean"},
+        {"id": "keys_sent", "label": "Successful commands", "kind": "number", "min": 0, "max": 999999},
+        {"id": "connects", "label": "Connections", "kind": "number", "min": 0, "max": 999999},
+        {"id": "error", "label": "Last outcome", "kind": "readOnly"}
+      ],
+      "settings": [
+        {"id": "host", "label": "Private IPv4 address", "kind": "ip", "required": true, "maxLength": 15},
+        {"id": "port", "label": "Port (default 80)", "kind": "number", "default": 80, "min": 1, "max": 65535, "step": 1},
+        {"id": "poweronmethod", "label": "Power On method", "kind": "enum", "default": "get", "choices": [
+          {"id": "get", "label": "GET"},
+          {"id": "post", "label": "POST"}
+        ]},
+        {"id": "poweronpath", "label": "Power On path and query", "kind": "text", "required": true, "maxLength": 1024},
+        {"id": "poweroncontenttype", "label": "Power On Content-Type (optional)", "kind": "text", "maxLength": 1024},
+        {"id": "poweronaccept", "label": "Power On Accept (optional)", "kind": "text", "maxLength": 1024},
+        {"id": "poweronbody", "label": "Power On POST body (optional)", "kind": "text", "maxLength": 2048,
+          "visibleWhen": {"fieldId": "poweronmethod", "equals": "post"}},
+        {"id": "poweroffmethod", "label": "Power Off method", "kind": "enum", "default": "get", "choices": [
+          {"id": "get", "label": "GET"},
+          {"id": "post", "label": "POST"}
+        ]},
+        {"id": "poweroffpath", "label": "Power Off path and query", "kind": "text", "required": true, "maxLength": 1024},
+        {"id": "poweroffcontenttype", "label": "Power Off Content-Type (optional)", "kind": "text", "maxLength": 1024},
+        {"id": "poweroffaccept", "label": "Power Off Accept (optional)", "kind": "text", "maxLength": 1024},
+        {"id": "poweroffbody", "label": "Power Off POST body (optional)", "kind": "text", "maxLength": 2048,
+          "visibleWhen": {"fieldId": "poweroffmethod", "equals": "post"}},
+        {
+          "id": "commands",
+          "label": "Custom commands (30 slots)",
+          "kind": "rows",
+          "maxRows": 30,
+          "fields": [
+            {"id": "label", "label": "Command label", "kind": "text", "maxLength": 48},
+            {"id": "slot", "label": "Stable command slot", "kind": "enum", "choices": [
+              {"id": "cmd1", "label": "Command 1"},
+              {"id": "cmd2", "label": "Command 2"},
+              {"id": "cmd3", "label": "Command 3"},
+              {"id": "cmd4", "label": "Command 4"},
+              {"id": "cmd5", "label": "Command 5"},
+              {"id": "cmd6", "label": "Command 6"},
+              {"id": "cmd7", "label": "Command 7"},
+              {"id": "cmd8", "label": "Command 8"},
+              {"id": "cmd9", "label": "Command 9"},
+              {"id": "cmd10", "label": "Command 10"},
+              {"id": "cmd11", "label": "Command 11"},
+              {"id": "cmd12", "label": "Command 12"},
+              {"id": "cmd13", "label": "Command 13"},
+              {"id": "cmd14", "label": "Command 14"},
+              {"id": "cmd15", "label": "Command 15"},
+              {"id": "cmd16", "label": "Command 16"},
+              {"id": "cmd17", "label": "Command 17"},
+              {"id": "cmd18", "label": "Command 18"},
+              {"id": "cmd19", "label": "Command 19"},
+              {"id": "cmd20", "label": "Command 20"},
+              {"id": "cmd21", "label": "Command 21"},
+              {"id": "cmd22", "label": "Command 22"},
+              {"id": "cmd23", "label": "Command 23"},
+              {"id": "cmd24", "label": "Command 24"},
+              {"id": "cmd25", "label": "Command 25"},
+              {"id": "cmd26", "label": "Command 26"},
+              {"id": "cmd27", "label": "Command 27"},
+              {"id": "cmd28", "label": "Command 28"},
+              {"id": "cmd29", "label": "Command 29"},
+              {"id": "cmd30", "label": "Command 30"}
+            ]},
+            {"id": "method", "label": "Method", "kind": "enum", "default": "get", "choices": [
+              {"id": "get", "label": "GET"},
+              {"id": "post", "label": "POST"}
+            ]},
+            {"id": "path", "label": "Path and query", "kind": "text", "required": true, "maxLength": 1024},
+            {"id": "contenttype", "label": "Content-Type (optional)", "kind": "text", "maxLength": 1024},
+            {"id": "accept", "label": "Accept (optional)", "kind": "text", "maxLength": 1024},
+            {"id": "body", "label": "POST body (optional)", "kind": "text", "maxLength": 2048,
+              "visibleWhen": {"fieldId": "method", "equals": "post"}}
+          ]
+        }
+      ],
+      "rowCommands": {
+        "rowsField": "commands",
+        "labelField": "label",
+        "slotField": "slot",
+        "mode": "once"
+      },
+      "pairing": {"mode": "none"}
+    }
+  ]
+}

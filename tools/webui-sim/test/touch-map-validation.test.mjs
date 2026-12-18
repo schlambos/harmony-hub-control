@@ -83,7 +83,7 @@ describe("codexactivity.lua validateGraph (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /5\/5 checks passed/);
+    assert.match(out, /7\/7 checks passed/);
   });
 
   it("builds, rebuilds and removes Touch device screens, and keeps Home Assistant devices' screens", (t) => {
@@ -135,7 +135,7 @@ describe("codexactivity.lua validateGraph (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /47\/47 checks passed/);
+    assert.match(out, /56\/56 checks passed/);
   });
 });
 
@@ -163,7 +163,7 @@ describe("netservicestarter.lua Touch Sync guards (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /61\/61 checks passed/);
+    assert.match(out, /100\/100 checks passed/);
   });
 });
 

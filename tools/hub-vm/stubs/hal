@@ -1,0 +1,11 @@
+#!/bin/sh
+# hub-vm HAL stub: used only with run.sh --stub-hal, when the real hal dies
+# without the hub's RF/IR/Bluetooth hardware. The real hal -f -s forks and
+# rcS carries on; this stub does the same dance (background sleeper, exit 0)
+# so boot continues. Nothing answers the hal LTCP socket: the engine boots
+# without hal (tools/engine-boot-test proves that path), but every hal call
+# (wifi.status, rf.info, IR, LED) reports failure or times out. That is the
+# honest extent of the fake: no RF, IR, Bluetooth or LED hardware exists in
+# the VM, and this stub does not pretend otherwise.
+sleep 86400 &
+exit 0

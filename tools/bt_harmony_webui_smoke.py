@@ -14,6 +14,8 @@ payload/source/codex_webui.c) and checks:
 Usage: python3 tools/bt_harmony_webui_smoke.py [CC]
 """
 
+import fcntl
+import importlib.util
 import json
 import os
 import re
@@ -96,6 +98,61 @@ def write_exec(path, content):
     with open(path, "w") as f:
         f.write(content)
     os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def wait_for_webhook_idle(lock_path, timeout=30.0):
+    """Wait until no bt-webhook worker holds the script flock and no
+    script is still queued.
+
+    Workers serialize on BT_WEBHOOK_LOCK_FILE for their whole run and
+    queue first-come-first-served on tickets in <lock>.queue/, taken by
+    the webhook handler before the worker forks. Idle therefore means
+    both conditions: the flock is free AND the ticket queue is empty.
+    Checking the flock alone mistook the handoff gap between queued
+    workers (and the startup gap before a worker first runs) for idle
+    on a loaded host and read a half-written event log; polling the log
+    against a fixed deadline (the old 3s) raced the worker's own
+    startup path the same way. The bound here only fails a worker that
+    never finishes at all (or a ticket file its dead owner left behind,
+    which the next waiter would have pruned)."""
+    def lock_free():
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return True
+        finally:
+            os.close(fd)
+
+    def queue_empty():
+        try:
+            return not os.listdir(lock_path + ".queue")
+        except FileNotFoundError:
+            return True
+
+    def idle():
+        return queue_empty() and lock_free()
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        # Twice, so a handoff gap between two queued workers is not
+        # mistaken for idle.
+        if idle():
+            time.sleep(0.05)
+            if idle():
+                return True
+        time.sleep(0.02)
+    return False
+
+
+def read_events(event_log):
+    if not os.path.exists(event_log):
+        return []
+    with open(event_log) as f:
+        return [line.strip() for line in f if line.strip()]
 
 
 def main():
@@ -346,8 +403,9 @@ print('{"id":1,"code":200}')
                 json.dumps({"device": "bt_1730000000_42", "command": saved_value("Deleted Cmd")}),
                 json.dumps({"device": "bt_1730000000_42", "command": "savedzz"}),
             ]
-            res = subprocess.run([exe, "webhook-saved"] + bodies, capture_output=True, text=True,
-                                 check=True, env=env).stdout.splitlines()
+            res_full = subprocess.run([exe, "webhook-saved"] + bodies, capture_output=True, text=True,
+                                      check=True, env=env)
+            res = res_full.stdout.splitlines()
             statuses = [line for line in res if line.startswith("webhook ")]
             timings = [int(line.split()[1]) for line in res if line.startswith("elapsed_ms ")]
             check(statuses == [
@@ -359,17 +417,13 @@ print('{"id":1,"code":200}')
             ], "saved webhook statuses: %r" % statuses)
             check(len(timings) == 5 and all(ms < 250 for ms in timings[:3]),
                   "saved webhook must return asynchronously without waiting for WAIT 400: %r ms" % timings)
-            # Wait for the serialized background workers to complete all 5 steps.
-            deadline = time.monotonic() + 5.0
-            events = []
-            while time.monotonic() < deadline:
-                if os.path.exists(event_log):
-                    with open(event_log) as f:
-                        events = [line.strip() for line in f if line.strip()]
-                    if len(events) >= 5:
-                        break
-                time.sleep(0.05)
-            check(len(events) == 5, "expected 5 serialized script events, got %d: %r" % (len(events), events))
+            # The serialized workers hold the script flock until all 5 steps
+            # are done; wait for that condition, then read the final log.
+            check(wait_for_webhook_idle(bt_lock),
+                  "bt-webhook workers never went idle: %s" % res_full.stderr.strip())
+            events = read_events(event_log)
+            check(len(events) == 5, "expected 5 serialized script events, got %d: %r (workers: %s)" %
+                  (len(events), events, res_full.stderr.strip()))
             parsed = []
             for line in events:
                 ts_s, kind, payload = line.split(" ", 2)
@@ -412,20 +466,16 @@ print('{"id":1,"code":200}')
             if os.path.exists(event_log):
                 os.unlink(event_log)
             id_body = json.dumps({"device": "bt_1730000000_42", "command": "savedid" + id_add})
-            id_res = subprocess.run([exe, "webhook-saved", id_body], capture_output=True, text=True,
-                                    check=True, env=env).stdout.splitlines()
+            id_full = subprocess.run([exe, "webhook-saved", id_body], capture_output=True, text=True,
+                                     check=True, env=env)
+            id_res = id_full.stdout.splitlines()
             check("webhook HTTP/1.1 200 OK" in id_res, "savedid webhook must succeed: %r" % id_res)
-            deadline = time.monotonic() + 3.0
-            id_events = []
-            while time.monotonic() < deadline:
-                if os.path.exists(event_log):
-                    with open(event_log) as f:
-                        id_events = [line.strip() for line in f if line.strip()]
-                    if id_events:
-                        break
-                time.sleep(0.05)
+            check(wait_for_webhook_idle(bt_lock),
+                  "savedid worker never went idle: %s" % id_full.stderr.strip())
+            id_events = read_events(event_log)
             check(len(id_events) == 1 and "A10100003E0000000000" in id_events[0],
-                  "savedid webhook must run renamed script F5: %r" % id_events)
+                  "savedid webhook must run renamed script F5: %r (worker: %s)" %
+                  (id_events, id_full.stderr.strip()))
 
             # Reviewer finding 2: fork failure (outer OR inner) must NOT report 200 queued!
             for stage in ("outer", "inner"):
@@ -484,21 +534,17 @@ print('{"id":1,"code":200}')
             if os.path.exists(event_log):
                 os.unlink(event_log)
             legacy_body = json.dumps({"device": "bt_1730000000_42", "command": legacy_token})
-            legacy_res = subprocess.run([exe, "webhook-saved", legacy_body], capture_output=True,
-                                        text=True, check=True, env=env).stdout.splitlines()
+            legacy_full = subprocess.run([exe, "webhook-saved", legacy_body], capture_output=True,
+                                         text=True, check=True, env=env)
+            legacy_res = legacy_full.stdout.splitlines()
             check("webhook HTTP/1.1 200 OK" in legacy_res,
                   "legacy token must survive rename instead of returning 404: %r" % legacy_res)
-            deadline = time.monotonic() + 3.0
-            legacy_events = []
-            while time.monotonic() < deadline:
-                if os.path.exists(event_log):
-                    with open(event_log) as f:
-                        legacy_events = [line.strip() for line in f if line.strip()]
-                    if legacy_events:
-                        break
-                time.sleep(0.05)
+            check(wait_for_webhook_idle(bt_lock),
+                  "legacy worker never went idle: %s" % legacy_full.stderr.strip())
+            legacy_events = read_events(event_log)
             check(len(legacy_events) == 1 and "A10100003F0000000000" in legacy_events[0],
-                  "legacy token must execute the renamed F6 script: %r" % legacy_events)
+                  "legacy token must execute the renamed F6 script: %r (worker: %s)" %
+                  (legacy_events, legacy_full.stderr.strip()))
 
             retained_env = env.copy()
             retained_env["BT_HARMONY_TEST_REPLY"] = json.dumps({
@@ -524,21 +570,17 @@ print('{"id":1,"code":200}')
                   "a deleted script must not be republished as an active command")
             if os.path.exists(event_log):
                 os.unlink(event_log)
-            deleted_res = subprocess.run([exe, "webhook-saved", legacy_body], capture_output=True,
-                                         text=True, check=True, env=env).stdout.splitlines()
+            deleted_full = subprocess.run([exe, "webhook-saved", legacy_body], capture_output=True,
+                                          text=True, check=True, env=env)
+            deleted_res = deleted_full.stdout.splitlines()
             check("webhook HTTP/1.1 200 OK" in deleted_res,
                   "referenced deleted token must execute instead of returning 404: %r" % deleted_res)
-            deadline = time.monotonic() + 3.0
-            deleted_events = []
-            while time.monotonic() < deadline:
-                if os.path.exists(event_log):
-                    with open(event_log) as f:
-                        deleted_events = [line.strip() for line in f if line.strip()]
-                    if deleted_events:
-                        break
-                time.sleep(0.05)
+            check(wait_for_webhook_idle(bt_lock),
+                  "deleted-token worker never went idle: %s" % deleted_full.stderr.strip())
+            deleted_events = read_events(event_log)
             check(len(deleted_events) == 1 and "A10100003F0000000000" in deleted_events[0],
-                  "referenced deleted token must run the retained F6 script: %r" % deleted_events)
+                  "referenced deleted token must run the retained F6 script: %r (worker: %s)" %
+                  (deleted_events, deleted_full.stderr.strip()))
 
             cleanup_env = env.copy()
             cleanup_env["BT_HARMONY_TEST_REPLY"] = json.dumps({"ok": True, "changed": True})
@@ -558,6 +600,69 @@ print('{"id":1,"code":200}')
                   any(name.startswith("settings_") for name in os.listdir(backup_dir)),
                   "device saves must back up into the harness's own RESOURCE_BACKUP_DIR: %r" %
                   (os.listdir(backup_dir) if os.path.isdir(backup_dir) else None))
+
+            # --- #574: the /api/bt-call report path over the in-process hal
+            # client. A faithful stub of stock hal's LTCP server (its parser
+            # only accepts unpadded request streams from the second request
+            # on a connection) listens on 127.0.0.1:16716, so the in-process
+            # client -- not the codex_hal_ltcp fallback -- carries the press.
+            hal_module = importlib.util.spec_from_file_location(
+                "test_hub_clients",
+                os.path.join(ROOT, "tools/hub-client-test/test_hub_clients.py"))
+            hal = importlib.util.module_from_spec(hal_module)
+            hal_module.loader.exec_module(hal)
+            report_body = ("action=report&type=btkeyboard&bdaddr=AA:BB:CC:DD:EE:FF"
+                            "&code=directionup&gapMs=15")
+            for connected in (True, False):
+                stub = hal.FaithfulHalServer(status_connected=connected)
+                stub.start()
+                stub.ready.wait(2)
+                try:
+                    res = subprocess.run([exe, "bt-report", report_body], capture_output=True,
+                                         text=True, check=True, env=env).stdout.splitlines()
+                finally:
+                    stub.stop()
+                status = next((l for l in res if l.startswith("bt-report-status ")), "")
+                body = " ".join(l for l in res if l.startswith("bt-report-body "))
+                if connected:
+                    check("HTTP/1.1 200 OK" in status and '"ok":true' in body and
+                          '"nativeCode":200' in body,
+                          "a report must go out when hal says the HID link is up: %r %r" % (status, body))
+                    check(stub.accepted == 1 and
+                          [cmd for cmd, _ in stub.cmd_bodies()] ==
+                          ["bthid.status", "bthid.report", "bthid.status", "bthid.report"],
+                          "one connection, byte-exact gate+press+gate+release: %r" % (stub.cmd_bodies(),))
+                    check([r.hex() for r in stub.reports] ==
+                          ["a1010000520000000000", "a1010000000000000000"],
+                          "hal must put the press and the release on the radio: %r" %
+                          ([r.hex() for r in stub.reports],))
+                    check(all(not events for _, events in stub.cmd_bodies()) and
+                          stub.deaths == [4],
+                          "hal's parser may not see frame padding or garbled requests: %r" %
+                          (stub.cmd_bodies(),))
+                else:
+                    check("HTTP/1.1 502 Bad Gateway" in status and '"connected":false' in body,
+                          "a refused report must answer 502 with connected:false: %r %r" % (status, body))
+                    check("native HID link" in body and "not connected" in body,
+                          "a refused report must say the real reason, not a generic failure: %r" % body)
+                    # The gate asks hal for the live link without naming a
+                    # type first (the engine's isConnected shape), and only
+                    # then runs today's typed check, which is what connects
+                    # a saved pairing.  No report may go out either way.
+                    status_reqs = []
+                    for r in stub.requests:
+                        head = hal.json_head_length(r["body"])
+                        try:
+                            status_reqs.append(json.loads(r["body"][:head]) if head else None)
+                        except ValueError:
+                            status_reqs.append(None)
+                    check(stub.reports == [] and
+                          [r.get("cmd") if isinstance(r, dict) else None
+                           for r in status_reqs] == ["bthid.status", "bthid.status"] and
+                          "data" not in status_reqs[0] and
+                          status_reqs[1].get("data") == {"type": "btkeyboard"},
+                          "the gate must send no report when hal reports the link down: %r" %
+                          (stub.cmd_bodies(),))
         finally:
             fifo_stop.set()
             reader_thread.join(timeout=1.0)

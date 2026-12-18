@@ -513,3 +513,92 @@ class HbusTransportTests(unittest.TestCase):
         self.assertIn("harmony.log?put", calls)
         self.assertIn("connect.jsonfiletransfer?put", calls)
         self.assertIn("harmony.automation?discover", calls)
+
+    # -- #402 rc4: first USB staging write after the race reboot -------------
+
+    def _usb_staging_backend(self, fail_puts: int):
+        import harmony_usb_bridge as _usb
+
+        class FakeUsbBackend:
+            def __init__(self):
+                self.put_calls = 0
+                self.reopens = 0
+                self.calls: list[str] = []
+
+            def begin_session(self):
+                pass
+
+            def close_session(self):
+                pass
+
+            def reopen_session(self):
+                self.reopens += 1
+
+            def call(self, cmd, params, timeout=20):
+                self.calls.append(cmd)
+                if cmd == "connect.jsonfiletransfer?put":
+                    self.put_calls += 1
+                    if self.put_calls <= fail_puts:
+                        raise _usb.UsbBridgeError(
+                            "HID write failed at output report 1/3: [Errno 1167] HID synchronous write failed"
+                        )
+                data = {}
+                if cmd.endswith("?get"):
+                    data = {"tdeenable": "1", "manifest.json": 'testpkg /data/test_stage rootssh-lan-xmpp', "testpkg.lua": "/data/test_stage", "result.json": {"ok": True}}.get(params["file"], {})
+                return {"id": "x", "code": 200, "data": data}
+
+        return FakeUsbBackend()
+
+    def test_usb_first_staging_write_1167_then_succeeds_after_reopen(self):
+        # rc4 #402: the first staging write after the race reboot fails with
+        # 1167 while the HID gadget re-settles; re-opening the device and
+        # retrying the same (idempotent) staging write lets the run finish.
+        backend = self._usb_staging_backend(fail_puts=1)
+        adapter = lan.JsonRootTransport(backend)
+        with patch.object(lan, "WebSocketTransport", side_effect=AssertionError), patch.object(lan, "collect_hub_ids", side_effect=AssertionError), patch.object(lan.time, "sleep") as sleep, contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(lan.upload_and_install(adapter, "unused", 5222, 8088, "domain", "testpkg", "/data/test_stage", {"version": "rootssh-lan-xmpp"}, {"f1.1": "YWJj"}, ""), ("", []))
+        self.assertEqual(backend.reopens, 1)
+        self.assertIn("re-opening the HID device and retrying", out.getvalue())
+        # The settle warm-up ran before the first staging write.
+        sleep.assert_any_call(lan.USB_STAGING_SETTLE_SECONDS)
+        self.assertIn("harmony.automation?discover", backend.calls)
+
+    def test_usb_staging_write_failing_every_time_stops_cleanly(self):
+        # Every retry fails: the run stops before the installer is triggered
+        # (hub unchanged, wizard can start over) with the Wi-Fi retry message.
+        backend = self._usb_staging_backend(fail_puts=999)
+        adapter = lan.JsonRootTransport(backend)
+        with patch.object(lan, "WebSocketTransport", side_effect=AssertionError), patch.object(lan.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                lan.upload_and_install(adapter, "unused", 5222, 8088, "domain", "testpkg", "/data/test_stage", {"version": "rootssh-lan-xmpp"}, {"f1.1": "YWJj"}, "")
+        msg = str(ctx.exception)
+        self.assertEqual(msg, lan.USB_STAGING_FAILED_MESSAGE)
+        self.assertIn("Nothing was installed", msg)
+        self.assertIn("LAN Root", msg)
+        self.assertEqual(backend.put_calls, lan.USB_STAGING_RETRY_ATTEMPTS)
+        self.assertEqual(backend.reopens, lan.USB_STAGING_RETRY_ATTEMPTS - 1)
+        self.assertNotIn("harmony.automation?discover", backend.calls)
+
+    def test_non_usb_staging_write_is_not_retried(self):
+        # LAN/POST transports keep their existing behaviour: a transient-
+        # looking first staging write is raised as-is, once, with no USB
+        # settle, no re-open and no new message.
+        backend = Mock(spec=["call"])
+        backend.call.side_effect = usb.UsbBridgeError("HID write failed at output report 1/3: [Errno 1167] HID synchronous write failed")
+        adapter = lan.JsonRootTransport(backend)
+        opened = lan.XmppResponse("", "200", "OK", "1")
+        with patch.object(lan, "tde_readback", return_value=(True, opened)), patch.object(lan.time, "sleep") as sleep, contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(usb.UsbBridgeError):
+                lan.upload_and_install(adapter, "unused", 5222, 8088, "domain", "testpkg", "/data/test_stage", {"version": "rootssh-lan-xmpp"}, {"f1.1": "YWJj"}, "")
+        self.assertEqual(backend.call.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_transient_usb_write_errno_classification(self):
+        for exc in (
+            OSError(1167, "device not connected"),
+            OSError(995, "operation aborted"),
+            OSError(19, "no such device"),
+            usb.UsbBridgeError("HID write failed at output report 1/2: [Errno 995] HID synchronous write failed"),
+        ):
+            self.assertTrue(usb.is_transient_usb_write_error(exc), exc)
+        self.assertFalse(usb.is_transient_usb_write_error(usb.UsbBridgeError("USB hbus timed out without matching response")))

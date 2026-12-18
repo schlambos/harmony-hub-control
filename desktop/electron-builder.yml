@@ -69,8 +69,15 @@ mac:
         - "!.github/**"
         - "!harmony_hub_id.*"
         - "!**/.DS_Store"
+        # Never bundle Dropbear: antivirus products quarantine it there. It is
+        # fetched from the release, in memory, when a hub needs it.
+        - "!dropbearmulti"
+    - from: ../dropbear_source.py
+      to: hub-root/dropbear_source.py
     - from: ../install_webui.py
       to: installer/install_webui.py
+    - from: ../dropbear_source.py
+      to: installer/dropbear_source.py
     - from: ../payload/helpers
       to: installer/payload/helpers
       filter:
@@ -122,8 +129,15 @@ win:
         - "!.github{,/**}"
         - "!harmony_hub_id.*"
         - "!**/.DS_Store"
+        # Never bundle Dropbear: antivirus products quarantine it there. It is
+        # fetched from the release, in memory, when a hub needs it.
+        - "!dropbearmulti"
+    - from: ../dropbear_source.py
+      to: hub-root/dropbear_source.py
     - from: ../install_webui.py
       to: installer/install_webui.py
+    - from: ../dropbear_source.py
+      to: installer/dropbear_source.py
     - from: ../payload/helpers
       to: installer/payload/helpers
       filter:

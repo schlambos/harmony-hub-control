@@ -7,7 +7,7 @@
    change counts once the re-read setup shows it; otherwise the hub's own
    message says why. */
 
-import { postApiForm, postHubForm } from "../api.js";
+import { getPlugins, postApiForm, postHubForm } from "../api.js";
 import * as hub from "../state.js";
 import { escapeHtml, icon, iconTile, listRow, openSheet, snackbar, spinner } from "../ui/shell.js";
 import { LIMITS, analyzeCapture, deviceTypeOptions, isSafeLabel, normalizeSignal } from "./ir-model.js";
@@ -15,8 +15,14 @@ import { openAndroidTvSheet } from "./androidtv-sheet.js";
 import { openSamsungSheet } from "./samsung-sheet.js";
 import { openFireTvSheet } from "./firetv-sheet.js";
 import { openSonySheet } from "./sony-sheet.js";
+import { openEnigma2Sheet } from "./enigma2-sheet.js";
+import { openDenonSheet } from "./denon-sheet.js";
+import { openXboxSheet } from "./xbox-sheet.js";
 import { openSwitch2Sheet } from "./switch2-sheet.js";
 import { openWebOsSheet } from "./webos-sheet.js";
+import { openRokuSheet } from "./roku-sheet.js";
+import { openPluginDeviceSheet } from "./plugin-device-sheet.js";
+import { RADIO_NOTICE, usesRadio } from "./plugin-pairing-model.js";
 
 /* -- the hub's /ir/* forms --------------------------------------------------- */
 
@@ -110,6 +116,35 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
   let type = editing && types.includes(stored.DeviceTypeDisplayName) ? stored.DeviceTypeDisplayName : types[0];
   const ids = { name: fieldId("devName"), manufacturer: fieldId("devMaker"), model: fieldId("devModel") };
   let busy = false;
+  const pluginChoices = [];
+
+  async function loadPluginChoices(content) {
+    const box = content.querySelector("[data-plugin-entries]");
+    if (!box) return;
+    try {
+      const installed = await getPlugins();
+      if (!box.isConnected) return;
+      pluginChoices.length = 0;
+      box.innerHTML = "";
+      for (const { manifest } of installed.plugins || []) {
+        for (const type of manifest.types || []) {
+          const index = pluginChoices.length;
+          pluginChoices.push({ manifest, type });
+          box.insertAdjacentHTML("beforeend", listRow({
+            title: type.label,
+            subtitle: `${manifest.name}${usesRadio(manifest) ? ` · ${RADIO_NOTICE}` : ""}`,
+            leading: iconTile(type.id === "wii" ? "sports_esports" : "extension", { size: 40 }),
+            chevron: true,
+            attrs: `data-plugin-choice="${index}"`,
+          }));
+        }
+      }
+      box.hidden = pluginChoices.length === 0;
+    } catch (_) {
+      // Older hubs and the control-only gateway have no plugin management.
+      box.hidden = true;
+    }
+  }
 
   return openSheet({
     label: editing ? `Edit ${device.name}` : "Add a device",
@@ -135,11 +170,35 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
             chevron: true,
             attrs: 'data-act="sony"',
           })}${listRow({
+            title: "Enigma2 receiver on the network",
+            subtitle: "OpenWebif control: power, every key and numbers, no IR",
+            leading: iconTile("tv", { size: 40 }),
+            chevron: true,
+            attrs: 'data-act="enigma2"',
+          })}${listRow({
+            title: "Denon, Marantz or HEOS on the network",
+            subtitle: "Receivers and HEOS players over the network: power, inputs, volume and zones, no IR",
+            leading: iconTile("speaker", { size: 40 }),
+            chevron: true,
+            attrs: 'data-act="denon"',
+          })}${listRow({
+            title: "Xbox on the network (wake and status)",
+            subtitle: "Turns the console on and tells whether it's awake; keep the IR Xbox for everything else",
+            leading: iconTile("sports_esports", { size: 40 }),
+            chevron: true,
+            attrs: 'data-act="xbox"',
+          })}${listRow({
             title: "LG webOS TV on the network (experimental)",
             subtitle: "Direct LAN control (SSAP + Wake-on-LAN), no Home Assistant",
             leading: iconTile("tv", { size: 40 }),
             chevron: true,
             attrs: 'data-act="webos"',
+          })}${listRow({
+            title: "Roku on the network",
+            subtitle: "Direct LAN control (players and Roku TVs): every key, inputs and one command per app",
+            leading: iconTile("tv", { size: 40 }),
+            chevron: true,
+            attrs: 'data-act="roku"',
           })}${listRow({
             title: "Samsung Tizen TV on the network",
             subtitle: "Direct LAN control (remote + IP Control + Wake-on-LAN), no cloud",
@@ -153,6 +212,7 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
             chevron: true,
             attrs: 'data-act="switch2"',
           })}</div>
+          <div class="m-list" data-plugin-entries hidden></div>
           <p class="sheet-text">Or a device you control by IR. Then learn its buttons from its own remote, or import codes for it.</p>`}
           ${textField({ id: ids.name, label: "Name", value: stored.Name ?? "", placeholder: "Living room TV", maxlength: LIMITS.name })}
           <fieldset class="m-fieldset">
@@ -182,6 +242,15 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
       };
 
       form.addEventListener("click", (event) => {
+        const pluginButton = event.target.closest("[data-plugin-choice]");
+        if (pluginButton) {
+          const choice = pluginChoices[Number(pluginButton.dataset.pluginChoice)];
+          if (choice) {
+            close();
+            openPluginDeviceSheet({ manifest: choice.manifest, type: choice.type, onDone });
+          }
+          return;
+        }
         if (event.target.closest("[data-act='androidtv']")) {
           close();
           openAndroidTvSheet({ onDone });
@@ -192,14 +261,34 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
           openFireTvSheet({ onDone });
           return;
         }
+        if (event.target.closest("[data-act='sony']")) {
+          close();
+          openSonySheet({ onDone });
+          return;
+        }
+        if (event.target.closest("[data-act='enigma2']")) {
+          close();
+          openEnigma2Sheet({ onDone });
+          return;
+        }
+        if (event.target.closest("[data-act='denon']")) {
+          close();
+          openDenonSheet({ onDone });
+          return;
+        }
+        if (event.target.closest("[data-act='xbox']")) {
+          close();
+          openXboxSheet({ onDone });
+          return;
+        }
         if (event.target.closest("[data-act='webos']")) {
           close();
           openWebOsSheet({ onDone });
           return;
         }
-        if (event.target.closest("[data-act='sony']")) {
+        if (event.target.closest("[data-act='roku']")) {
           close();
-          openSonySheet({ onDone });
+          openRokuSheet({ onDone });
           return;
         }
         if (event.target.closest("[data-act='samsung']")) {
@@ -268,7 +357,10 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
       });
       sync();
 
-      if (!editing) form.querySelector(`#${ids.name}`).focus();
+      if (!editing) {
+        void loadPluginChoices(content);
+        form.querySelector(`#${ids.name}`).focus();
+      }
     },
   });
 }

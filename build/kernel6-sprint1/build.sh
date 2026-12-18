@@ -293,6 +293,7 @@ build_initramfs() {
     case "$b" in */build-malta) init_extra+=(-DK6_MALTA_TEST) ;; esac
     cp "$HERE/initramfs/init.list" "$b/sprint1c-initramfs.list"
     cp "$HERE/initramfs/recovery.sh" "$b/sprint1f-recovery.sh"
+    fetch_regdb "$b"
     if [ -n "$set_dir" ]; then
         id="$(sha256sum "$set_dir/SHA256SUMS" | cut -d ' ' -f1)"
         if [ "$variant" != norescue ]; then
@@ -350,6 +351,16 @@ package_modules() {
     echo "$name-modules.tar: $id ($(wc -l < "$dir/load.list") modules)"
 }
 
+# regulatory.db from wireless-regdb at the pinned commit, copied into $1. cfg80211 asks
+# for it once, at module init, while the initramfs is still the root, so the stage-2
+# initramfs carries it at /lib/firmware/regulatory.db (init.list); the dongle set carries
+# the same file for /lib/firmware in the running system.
+fetch_regdb() {  # $1 target dir
+    fetch "$REGDBBASE/regulatory.db?h=$REGDBCOMMIT" "$DL/fw-regulatory.db" \
+        7e236caecd939c8ec98be4870bf30422f28ffef2565a38aaaa2d9ddabd0c2641
+    cp "$DL/fw-regulatory.db" "$1/regulatory.db"
+}
+
 fetch_firmware() {  # $1 dongle set dir: approved firmware, flat under fw/ (stays inside
     # ustar name limits for the hub's BusyBox tar; the port service maps each file to
     # its real /lib/firmware path)
@@ -361,12 +372,10 @@ fetch_firmware() {  # $1 dongle set dir: approved firmware, flat under fw/ (stay
         1d7a9597349ad89344fa16c1913d3e39e9a12e966e417ca16871bc79bbe59edb
     fetch "$FWBASE/rtl_bt/rtl8761bu_config.bin?h=$FWCOMMIT" "$DL/fw-rtl8761bu_config.bin" \
         6c28a3f07c6a30ed208c4b64862a23f02b7d93543ea980edd24df16bab45095f
-    fetch "$REGDBBASE/regulatory.db?h=$REGDBCOMMIT" "$DL/fw-regulatory.db" \
-        7e236caecd939c8ec98be4870bf30422f28ffef2565a38aaaa2d9ddabd0c2641
+    fetch_regdb "$d"
     cp "$DL/fw-mt7610u.bin" "$d/mt7610u.bin"
     cp "$DL/fw-rtl8761bu_fw.bin" "$d/rtl8761bu_fw.bin"
     cp "$DL/fw-rtl8761bu_config.bin" "$d/rtl8761bu_config.bin"
-    cp "$DL/fw-regulatory.db" "$d/regulatory.db"
     fetch "$FWBASE/rtw88/rtw8822b_fw.bin?h=$FWCOMMIT" "$DL/fw-rtw8822b_fw.bin" \
         a72da690597bfa99d8eb6fc2ab090d18d8ad92ac2befd35db1c9e3662d8d8418
     cp "$DL/fw-rtw8822b_fw.bin" "$d/rtw8822b_fw.bin"

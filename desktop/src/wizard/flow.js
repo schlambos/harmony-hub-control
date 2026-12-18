@@ -1255,6 +1255,12 @@
       next: "Add the OpenSSH client, then try again. On Windows, add it in Settings under Optional features.",
     },
     {
+      key: "usb_staging_failed",
+      pattern: /USB staging did not finish/i,
+      what: "The USB link did not settle after your hub restarted, so the installer package could not be staged. Nothing was installed and the hub was not changed.",
+      next: "To retry over Wi-Fi: connect the hub to Wi-Fi (open Troubleshooting and use USB Wi-Fi Connect), then click LAN Root in Troubleshooting to root over Wi-Fi instead. Or click Try Again to retry over USB.",
+    },
+    {
       key: "no_usb_hid",
       pattern: /No Harmony Hub USB HID|No Harmony Hub[^\n]*USB/i,
       what: "This computer cannot see a Harmony Hub over USB.",
@@ -1271,6 +1277,18 @@
       pattern: /Invalid Hub ID|Hub ID is required|Hub ID[^\n]*(missing|not found|required)|no Hub ID|hub_id[^\n]*(missing|required|not found)/i,
       what: "The hub has no valid Hub ID, so Melodious cannot address it.",
       next: "Run the root tool again so it writes the Hub ID, or pass the numeric Hub ID that the root tool printed. Do not guess the Hub ID.",
+    },
+    {
+      key: "dropbear_download",
+      pattern: /Couldn't download the Dropbear|no Dropbear SSH server to download/i,
+      what: "Melodious could not download the small SSH server the hub needs.",
+      next: "Check this computer's internet connection, then try again. If it stays offline, choose a local dropbearmulti file instead.",
+    },
+    {
+      key: "dropbear_checksum",
+      pattern: /Dropbear SSH server[^\n]*SHA-256 mismatch|not the build Melodious ships/i,
+      what: "The SSH server file Melodious received is not the build it expects, so it was not used.",
+      next: "Download Melodious again from GitHub, or choose a local dropbearmulti file instead.",
     },
     {
       key: "timeout",
@@ -1580,7 +1598,14 @@
             <span class="setup-stage-num" style="background:var(--primary-container);color:var(--on-primary-container)">3</span>
             <span class="m-row-text">
               <span class="m-row-title">Pair your remote in Settings → Remotes</span>
-              <span class="m-row-sub">Start pairing and hold <strong>Menu + Mute</strong> on your Harmony remote for about 5 seconds. A remote with a screen (Touch, Ultimate, Elite, 950) pairs first, then needs its cradle: put the remote on its charging cradle or charger now. It asks the hub for its setup a few seconds after it feels charger power. If it is already on the charger, lift it off first, then set it back on. If it still waits, restart it with a 15-second Off hold, or factory-reset it (Off + Menu for 20 seconds) and pair again. Melodious does not update remote firmware, so old remote firmware can stop the first sync.</span>
+              <span class="m-row-sub">Start pairing and hold <strong>Menu + Mute</strong> on your Harmony remote for about 5 seconds. A remote with a screen (Touch, Ultimate, Elite, 950) then needs its cradle, in this order:</span>
+              <ol class="m-row-sub" data-cradle-sequence>
+                <li>Pair: hold Menu and Mute for about 5 seconds. The screen says Pairing successful, then Set up remote using Harmony app (or an account conflict message). Both are normal here.</li>
+                <li>Lift the remote off its charging cradle (or unplug its charger) and wait 5 seconds.</li>
+                <li>Set it back on the cradle, close to the hub, and leave it awake. About 5 seconds after it feels power it asks the hub for its setup, and the screen shows the sync and its percentage.</li>
+                <li>Wait for it to finish: the screen then shows your activities. If the percentage stops for more than a few minutes, run Remote setup diagnostics below.</li>
+              </ol>
+              <span class="m-row-sub">Still waiting? Restart the remote with a 15-second Off hold and set it back on the cradle. Remote setup diagnostics is in Settings → Remotes. Melodious does not update remote firmware, so old remote firmware can stop the first sync.</span>
             </span>
           </div>
         </div>
@@ -1659,11 +1684,11 @@
         <div style="padding-top:var(--space-3);border-top:1px solid var(--divider);display:grid;gap:var(--space-2)">
           <label style="display:flex;align-items:flex-start;gap:8px;font-size:var(--fs-caption);cursor:pointer">
             <input type="checkbox" id="wizardAllowUnprovenPost" ${wiz.allowUnprovenPost ? "checked" : ""} ${wiz.busy ? "disabled" : ""}>
-            <span><strong>EXPERIMENTAL:</strong> Unlock unproven HTTP POST root transport (smoke-tested only; prefer USB or LAN Root).</span>
+            <span>Unlock unproven HTTP POST root transport (smoke-tested only; prefer USB or LAN Root).</span>
           </label>
           <div>
             <button type="button" class="btn btn-outlined btn-sm" data-wizard-manual-action="post-root" ${wiz.busy || !wiz.allowUnprovenPost ? "disabled" : ""}>
-              Experimental POST Root
+              POST Root
             </button>
           </div>
         </div>

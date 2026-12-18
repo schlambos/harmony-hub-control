@@ -1,18 +1,19 @@
-/* Settings tab (#settings): the app's SettingsScreen. A hub card, then the
-   hub's own setup pages (Bluetooth keyboard, MQTT, Wi-Fi, Backup, System),
-   each opening as a sub-page, then Experimental: the switch for multiple
-   remotes of one model (docs/MULTI_REMOTE.md). It can be turned on only when
-   the hub's hal is exactly the build the change was made for, and turning it
-   on or off restarts the hub. Then the switch for Ethernet over a USB OTG
-   adapter (docs/USB_ETHERNET.md), whose row opens the Wired Ethernet page
-   (views/ethernet.js) for its status, Wi-Fi off and address settings, and
-   the network overview. The simulator also lists its recent events
-   here (the old Home page's debug panel; gated on HARMONY_SIM so the
-   production shell never calls a /sim/ route). */
+/* Settings tab (#settings): the app's SettingsScreen. A hub card, then one
+   Hub group: the hub's own setup pages (Remotes, Bluetooth keyboard,
+   Plugins, MQTT, Wi-Fi, Backup, System), each opening as a sub-page, then
+   the switch rows in the same group — night mode for the hub light, the
+   switch for multiple remotes of one model (docs/MULTI_REMOTE.md; it can be
+   turned on only when the hub's hal is exactly the build the change was
+   made for, and turning it on or off restarts the hub), Ethernet over a USB
+   OTG adapter (docs/USB_ETHERNET.md; its row opens the Wired Ethernet page,
+   views/ethernet.js, for its status, Wi-Fi off and address settings, and the
+   network overview), and external USB Wi-Fi. The simulator also lists its
+   recent events here (the old Home page's debug panel; gated on HARMONY_SIM
+   so the production shell never calls a /sim/ route). */
 
 import * as api from "../api.js";
 import * as hub from "../state.js";
-import { confirmDialog, escapeHtml, icon, iconTile, listRow, screenTitle, sectionLabel, snackbar } from "../ui/shell.js";
+import { confirmDialog, escapeHtml, icon, iconTile, listRow, screenTitle, sectionLabel, snackbar, statusDot } from "../ui/shell.js";
 import { multiRemoteStatus, usbEthStatus } from "./remotes-model.js";
 import { nightModeDisabled, nightModeStatus } from "./night-mode-model.js";
 import { usbWifiDisabled, usbWifiStatus } from "./network-model.js";
@@ -54,6 +55,9 @@ export function createSettingsView(section) {
   let nightBusy = ""; // "" | "saving"
   let usbWifi; // /api/usb-wifi; undefined while loading, null when it couldn't be read
   let usbWifiBusy = ""; // "" | "saving"
+  // Hook for the marketplace work: it sets this when the plugin index offers
+  // a newer version than an installed plugin, and the Plugins row shows a dot.
+  let pluginsUpdateAvailable = false;
 
   section.innerHTML = `<div class="page" id="settingsRoot"></div>`;
   const root = section.querySelector("#settingsRoot");
@@ -117,45 +121,37 @@ export function createSettingsView(section) {
       </div>`;
   }
 
-  /* The hub's front light: one switch. Not hidden on a hub without the 6.18 kernel's driver:
-     disabled, saying what it needs. */
-  function hubLightMarkup() {
-    const status = nightModeStatus(night, nightBusy);
-    const disabled = nightModeDisabled(night, nightBusy);
-    return `${sectionLabel("Hub light")}
-      <div class="m-list">
-        <label class="m-row ds-switch">
-          <span class="m-row-text"><span class="ds-title">Night mode for the hub light</span><span class="m-row-sub" data-night-mode-status>${escapeHtml(status)}</span></span>
-          <input type="checkbox" role="switch" class="m-switch" data-night-mode${night?.enabled ? " checked" : ""}${disabled ? " disabled" : ""} aria-label="Night mode for the hub light">
-        </label>
-      </div>`;
-  }
-
-  function experimentalMarkup() {
-    const status = multiRemoteStatus(multi, multiBusy);
-    const disabled = multi === undefined || multi === null || Boolean(multiBusy);
+  /* The Hub group's switch rows, after the setup-page rows: night mode for
+     the hub light, multiple remotes of one model, Ethernet (USB OTG) and
+     external USB Wi-Fi. Each row's subtitle is its live status plus what
+     the switch needs. */
+  function switchesMarkup() {
+    const nightStatus = nightModeStatus(night, nightBusy);
+    const nightDisabled = nightModeDisabled(night, nightBusy);
+    const multiStatus = multiRemoteStatus(multi, multiBusy);
+    const multiDisabled = multi === undefined || multi === null || Boolean(multiBusy);
     const ethStatus = usbEthStatus(usbEth, usbEthBusy);
     const ethDisabled = usbEth === undefined || usbEth === null || Boolean(usbEthBusy);
-    return `${sectionLabel("Experimental")}
-      <div class="m-list">
+    return `
         <label class="m-row ds-switch">
-          <span class="m-row-text"><span class="ds-title">Multiple remotes of one model</span><span class="m-row-sub" data-multi-status>${escapeHtml(status)}</span></span>
-          <input type="checkbox" role="switch" class="m-switch" data-multi-remote${multi?.enabled ? " checked" : ""}${disabled ? " disabled" : ""} aria-label="Multiple remotes of one model">
+          <span class="m-row-text"><span class="ds-title">Night mode for the hub light</span><span class="m-row-sub" data-night-mode-status>${escapeHtml(nightStatus)}</span></span>
+          <input type="checkbox" role="switch" class="m-switch" data-night-mode${night?.enabled ? " checked" : ""}${nightDisabled ? " disabled" : ""} aria-label="Night mode for the hub light">
+        </label>
+        <label class="m-row ds-switch">
+          <span class="m-row-text"><span class="ds-title">Multiple remotes of one model</span><span class="m-row-sub" data-multi-status>${escapeHtml(multiStatus)} · Turning it on or off restarts the hub.</span></span>
+          <input type="checkbox" role="switch" class="m-switch" data-multi-remote${multi?.enabled ? " checked" : ""}${multiDisabled ? " disabled" : ""} aria-label="Multiple remotes of one model">
         </label>
         <div class="m-row ds-switch eth-row">
           <a class="eth-row-link" href="#ethernet">
-            <span class="m-row-text"><span class="ds-title">Ethernet (USB OTG)</span><span class="m-row-sub" data-usb-eth-status>${escapeHtml(ethStatus)}</span></span>
+            <span class="m-row-text"><span class="ds-title">Ethernet (USB OTG)</span><span class="m-row-sub" data-usb-eth-status>${escapeHtml(ethStatus)} · Adapter needs its own power.</span></span>
             ${icon("keyboard_arrow_right", { cls: "m-row-chevron" })}
           </a>
           <input type="checkbox" role="switch" class="m-switch" data-usb-eth${usbEth?.enabled ? " checked" : ""}${ethDisabled ? " disabled" : ""} aria-label="Ethernet (USB OTG)">
         </div>
         <label class="m-row ds-switch">
-          <span class="m-row-text"><span class="ds-title">External USB Wi-Fi (5 GHz)</span><span class="m-row-sub" data-usb-wifi-status>${escapeHtml(usbWifiStatus(usbWifi, usbWifiBusy))}</span></span>
+          <span class="m-row-text"><span class="ds-title">External USB Wi-Fi (5 GHz)</span><span class="m-row-sub" data-usb-wifi-status>${escapeHtml(usbWifiStatus(usbWifi, usbWifiBusy))} · Needs a powered OTG Y-adapter before power-on.</span></span>
           <input type="checkbox" role="switch" class="m-switch" data-usb-wifi${usbWifi?.enabled ? " checked" : ""}${usbWifiDisabled(usbWifi, usbWifiBusy) ? " disabled" : ""} aria-label="External USB Wi-Fi (5 GHz)">
-        </label>
-      </div>
-      <p class="list-note">External USB Wi-Fi needs a <strong>powered OTG Y-adapter</strong> (the hub cannot power the dongle) connected before power-on. Unplugging the dongle switches the hub back to its built-in radio by itself.</p>
-      <p class="list-note">Multiple remotes lets the hub keep two or more remotes without a screen of the same model, such as two Smart Controls (turning it on or off restarts the hub). Ethernet uses a <strong>self-powered OTG micro-USB Ethernet adapter</strong> with a supported chipset (see docs/USB_ETHERNET.md) — the hub's micro-USB port cannot supply power, so the adapter must have its own power leg. Open the row for its status, a static address, Wi-Fi off while the cable works, and a network overview.</p>`;
+        </label>`;
   }
 
   function render() {
@@ -166,10 +162,10 @@ export function createSettingsView(section) {
         title,
         subtitle: route === "bluetooth" ? keyboardSubtitle() : subtitle,
         href: `#${route}`,
+        trailing: route === "plugins" && pluginsUpdateAvailable ? `<span data-plugins-update-dot>${statusDot(true)}</span>` : "",
         chevron: true,
-      })).join("")}</div>
-      ${hubLightMarkup()}
-      ${experimentalMarkup()}
+      })).join("")}${switchesMarkup()}
+      </div>
       ${eventsMarkup()}
       ${aboutMarkup()}`;
   }
@@ -202,7 +198,7 @@ export function createSettingsView(section) {
   }
 
   async function switchNight(enabled) {
-    if (!night?.supported || nightBusy) return;
+    if (!night || nightBusy) return;
     nightBusy = "saving";
     render();
     try {
@@ -232,7 +228,7 @@ export function createSettingsView(section) {
   }
 
   async function switchUsbWifi(enabled) {
-    if (!usbWifi || usbWifiBusy || !usbWifi.supported) return;
+    if (!usbWifi || usbWifiBusy) return;
     const ok = await confirmDialog({
       title: enabled ? "Turn on external USB Wi-Fi?" : "Turn off external USB Wi-Fi?",
       text: enabled
@@ -338,7 +334,7 @@ export function createSettingsView(section) {
     const ok = await confirmDialog({
       title: enabled ? "Turn on multiple remotes of one model?" : "Turn off multiple remotes of one model?",
       text: enabled
-        ? "Experimental. The hub makes a changed copy of its own remote software (hal), checks that it matches the expected checksum exactly, and runs it from now on. You can then pair more than one remote without a screen of the same model; they share their buttons. The hub restarts now to apply it. That takes about two minutes, and the remotes and this app won't respond until it's back."
+        ? "The hub makes a changed copy of its own remote software (hal), checks that it matches the expected checksum exactly, and runs it from now on. You can then pair more than one remote without a screen of the same model; they share their buttons. The hub restarts now to apply it. That takes about two minutes, and the remotes and this app won't respond until it's back."
         : "The hub goes back to its stock remote software, which keeps one remote of each model. The hub restarts now. That takes about two minutes, and the remotes and this app won't respond until it's back.",
       confirmLabel: enabled ? "Turn on and restart" : "Turn off and restart",
     });
@@ -462,5 +458,11 @@ export function createSettingsView(section) {
       loadEvents();
     },
     onHide() {},
+    /* Marketplace hook (filled in by WP5): show or clear the update dot on
+       the Plugins row. */
+    setPluginsUpdateAvailable(available) {
+      pluginsUpdateAvailable = Boolean(available);
+      if (!section.hidden) render();
+    },
   };
 }

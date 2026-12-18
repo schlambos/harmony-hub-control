@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   COMPANION_EQUAD,
+  ELITE_BUTTONS,
   HOME_BUTTONS,
   NOTHING_NAME,
   ROCKER_KEYS,
@@ -21,6 +22,7 @@ import {
   readHomeButtons,
   revertKeys,
   saveOutcome,
+  screenVariantSkin,
   setAction,
   setNothing,
 } from "../public/js/views/home-buttons-model.js";
@@ -551,6 +553,85 @@ describe("a screen remote with home buttons (Elite, 950)", () => {
     const cfg = config();
     assert.throws(() => setAction(readHomeButtons(cfg), ROCKER_KEYS.up, "long", MUTE), /Light 1, Light 2, Plug 1 and Plug 2/);
     assert.throws(() => setAction(read(cfg), ROCKER_KEYS.up, "long", MUTE), /• 1 dot, •• 2 dots, ••• 3 dots and •••• 4 dots/);
+  });
+
+  /* #513: the Elite's buttons are light and plug icons, not the 950's dots.
+     The pairing (physical order top-left, top-right, bottom-left,
+     bottom-right) is Logitech's own factory button test
+     (testhopsbutton.lua) and Elite hardware (#154). */
+  it("labels the 950 by its dots and the Elite by its icons, in physical order", () => {
+    const ninetyFifty = homeRemote(SCREEN_EQUAD, "112");
+    assert.equal(ninetyFifty.name, "Harmony 950");
+    assert.equal(ninetyFifty.skinId, "112");
+    assert.deepEqual(ninetyFifty.buttons, [
+      { key: "HomeControl1", label: "• 1 dot" },
+      { key: "HomeControl3", label: "•• 2 dots" },
+      { key: "HomeControl2", label: "••• 3 dots" },
+      { key: "HomeControl4", label: "•••• 4 dots" },
+    ]);
+    assert.equal(ninetyFifty.copy.section, "Dot buttons");
+
+    const elite = homeRemote(SCREEN_EQUAD, "111");
+    assert.equal(elite.name, "Harmony Elite");
+    assert.equal(elite.skinId, "111");
+    assert.deepEqual(elite.buttons, [
+      { key: "HomeControl1", label: "Light 1", icon: "lightbulb" },
+      { key: "HomeControl3", label: "Plug 1", icon: "power" },
+      { key: "HomeControl2", label: "Light 2", icon: "lightbulb" },
+      { key: "HomeControl4", label: "Plug 2", icon: "power" },
+    ]);
+    assert.deepEqual(elite.buttons, ELITE_BUTTONS);
+    assert.equal(elite.copy.section, "Light and plug buttons");
+    assert.equal(elite.copy.introButtons, "light, plug and + / − buttons");
+    assert.equal(elite.copy.hintLast, "light or plug button");
+    assert.equal(elite.copy.hintGroup, "Light and plug buttons");
+    // Same positions and keys as the 950, only the labels differ.
+    assert.deepEqual(elite.buttons.map((b) => b.key), ninetyFifty.buttons.map((b) => b.key));
+
+    assert.equal(screenVariantSkin(["111"]), "111");
+    assert.equal(screenVariantSkin(["99", "111"]), "111");
+    assert.equal(screenVariantSkin(["112"]), "112");
+    assert.equal(screenVariantSkin(["99", "112"]), "112");
+    assert.equal(screenVariantSkin(["111", "112"]), "112");
+    assert.equal(screenVariantSkin(["99"]), "");
+    assert.equal(screenVariantSkin([]), "");
+
+    const cfg = config();
+    const eliteDraft = readHomeButtons(cfg, "", SCREEN_EQUAD, "111");
+    assert.equal(eliteDraft.skinId, "111");
+    assert.throws(() => setAction(eliteDraft, ROCKER_KEYS.up, "long", MUTE), /Light 1, Plug 1, Light 2 and Plug 2/);
+  });
+
+  it("an Elite draft assigns and dims through the same keys as a 950 draft", () => {
+    const cfg = config();
+    let draft = readHomeButtons(cfg, "", SCREEN_EQUAD, "111");
+    draft = setAction(draft, "HomeControl1", "press", MUTE);
+    draft = setAction(draft, "HomeControl1", "long", START_MUSIC);
+    draft = setAction(draft, "HomeControl1Up", "press", MUTE);
+    draft = setAction(draft, "HomeControl3", "press", MUTE);
+    draft = setAction(draft, "HomeControl3Down", "press", MUTE);
+    const mapList = built(cfg, draft);
+    const root = mapOf(mapList, SCREEN_ROOT);
+    for (const key of ["HomeControl1", "HomeControl1Up", "HomeControl3", "HomeControl3Down", "HomeControlPlus", "HomeControlMinus"]) {
+      assert.ok(keyOf(root, key), `${key} written`);
+    }
+    const saved = { ...cfg, mapList };
+    const reread = readHomeButtons(saved, "", SCREEN_EQUAD, "111");
+    assert.equal(reread.skinId, "111");
+    assert.deepEqual(reread.entries, draft.entries);
+    assert.equal(isChanged(saved, draft), false);
+    // The wire result is the same whatever the labels: a 950 draft with
+    // the same edits builds the same button keys.
+    let dots = readHomeButtons(cfg, "", SCREEN_EQUAD, "112");
+    dots = setAction(dots, "HomeControl1", "press", MUTE);
+    dots = setAction(dots, "HomeControl1", "long", START_MUSIC);
+    dots = setAction(dots, "HomeControl1Up", "press", MUTE);
+    dots = setAction(dots, "HomeControl3", "press", MUTE);
+    dots = setAction(dots, "HomeControl3Down", "press", MUTE);
+    assert.deepEqual(
+      mapOf(built(cfg, dots), SCREEN_ROOT).Buttons.filter((b) => b.__type === "HardRemoteButton").map((b) => b.ButtonKey),
+      root.Buttons.filter((b) => b.__type === "HardRemoteButton").map((b) => b.ButtonKey),
+    );
   });
 
   it("only the Elite's and the 950's skins have them", () => {

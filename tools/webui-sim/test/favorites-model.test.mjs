@@ -10,6 +10,8 @@ import {
   cleanAction,
   favoriteErrors,
   favoritesFromReply,
+  favoritesRemoteHint,
+  favoritesRole,
   favoritesSaveBody,
   favoritesSignature,
   fitRect,
@@ -20,6 +22,10 @@ import {
   newFavorite,
   nextActionNumber,
   sharingActivities,
+  applyTuningDefault,
+  shouldAutoTuningDefault,
+  tuningDefaultNotice,
+  tuningDeviceConflicts,
 } from "../public/js/views/favorites-model.js";
 
 const tv = { "Id-": 1, Name: "TV", Roles: [
@@ -29,6 +35,9 @@ const tv = { "Id-": 1, Name: "TV", Roles: [
 const film = { "Id-": 2, Name: "Film", Roles: [{ __type: "DisplayActivityRole", "DeviceId-": 10 }] };
 const guest = { "Id-": 3, Name: "Guest TV", Roles: [{ __type: "ChannelChangingActivityRole", "DeviceId-": 20 }] };
 const other = { "Id-": 4, Name: "Radio", Roles: [{ __type: "ChannelChangingActivityRole", "DeviceId-": 30 }] };
+const roku = { "Id-": 5, Name: "Watch using Roku", IsTuningDefault: true,
+  Roles: [{ __type: "ControlsRokuActivityRole", "DeviceId-": 40 }] };
+const sonos = { "Id-": 6, Name: "Listen", Roles: [{ __type: "ControlsSonosActivityRole", "DeviceId-": 41 }] };
 
 const reply = { ok: true, etag: "\"e1\"", positions: [
   { number: "2", name: "Kids", station: "s1", image: "aa-01.png", logo: "ci_aa-01", stored: true },
@@ -36,11 +45,16 @@ const reply = { ok: true, etag: "\"e1\"", positions: [
 ] };
 
 describe("favorites model", () => {
-  it("finds the device an activity changes channels on", () => {
+  it("finds the device an activity shows favorites for: tuning or an IP role", () => {
     assert.equal(channelDeviceId(tv), "20");
     assert.equal(channelDeviceId(film), "");
     assert.equal(channelDeviceId(null), "");
     assert.equal(channelDeviceId({ Roles: [{ __type: "ChannelChangingActivityRole" }] }), "");
+    assert.deepEqual(favoritesRole(roku), { role: "ControlsRokuActivityRole", deviceId: "40" });
+    assert.deepEqual(favoritesRole(sonos), { role: "ControlsSonosActivityRole", deviceId: "41" });
+    assert.equal(channelDeviceId(roku), "40", "a Roku activity has no channel changing role");
+    assert.equal(channelDeviceId(sonos), "41");
+    assert.equal(channelDeviceId({ Roles: [{ __type: "ControlsRokuActivityRole" }] }), "");
   });
 
   it("names the other activities that show the same list", () => {
@@ -197,6 +211,86 @@ describe("action tiles (#310)", () => {
   });
 });
 
+describe("which activity the remote shows favorites in (#518)", () => {
+  // Stock (appscommon/favoritesmanager.lua updateInfoFromActivity): every
+  // activity with IsTuningDefault and one of the four roles gets favorites,
+  // keyed by activity; there can be several, one per device.
+  const rokuDefault = { "Id-": 5, Name: "Watch using Roku", IsTuningDefault: true,
+    Roles: [{ __type: "ControlsRokuActivityRole", "DeviceId-": 40 }] };
+  const rokuSecond = { "Id-": 7, Name: "Roku in the bedroom", IsTuningDefault: false,
+    Roles: [{ __type: "ControlsRokuActivityRole", "DeviceId-": 40 }] };
+  const pvrDefault = { "Id-": 8, Name: "Watch PVR", IsTuningDefault: true,
+    Roles: [{ __type: "ChannelChangingActivityRole", "DeviceId-": 20 }] };
+  const guestTv = { "Id-": 3, Name: "Guest TV", IsTuningDefault: false,
+    Roles: [{ __type: "ChannelChangingActivityRole", "DeviceId-": 20 }] };
+  const deviceNames = { "40": "Roku", "20": "Cable box" };
+  const hintFor = (activity) => favoritesRemoteHint({
+    tuningDefault: activity.IsTuningDefault === true ? true : activity.IsTuningDefault === false ? false : null,
+    activityName: activity.Name,
+    deviceName: deviceNames[channelDeviceId(activity)],
+    ipFavorites: favoritesRole(activity)?.role !== "ChannelChangingActivityRole",
+  });
+  const rokuEditing = " Their order, names and which ones are shown are saved on the hub." +
+    " Apps and channels the device reports stay in its list, so a refresh brings back any you remove here.";
+
+  it("a Roku activity that is its device's default: the remote shows them there", () => {
+    assert.equal(hintFor(rokuDefault),
+      "The remote shows these favorites in this activity because it is the default activity for Roku." + rokuEditing);
+  });
+
+  it("a Roku activity that isn't: plainly, the remote won't show them there", () => {
+    assert.equal(hintFor(rokuSecond),
+      "The remote won't show these favorites in “Roku in the bedroom” because it isn't the default activity for Roku." + rokuEditing);
+  });
+
+  it("a TV activity that isn't: plainly, with no Roku editing sentence", () => {
+    assert.equal(hintFor(guestTv),
+      "The remote won't show these favorites in “Guest TV” because it isn't the default activity for Cable box.");
+  });
+
+  it("two default activities at once both get favorites", () => {
+    const activities = [pvrDefault, guestTv, rokuDefault, rokuSecond];
+    assert.deepEqual(activities.filter((a) => a.IsTuningDefault === true).map((a) => a.Name),
+      ["Watch PVR", "Watch using Roku"]);
+    assert.equal(hintFor(pvrDefault),
+      "The remote shows these favorites in this activity because it is the default activity for Cable box.");
+    assert.ok(hintFor(rokuDefault).startsWith("The remote shows these favorites in this activity"));
+    for (const activity of activities) {
+      assert.ok(!hintFor(activity).includes("one activity only"), activity.Name);
+    }
+  });
+
+  it("when the hub doesn't say, it claims nothing about this activity", () => {
+    assert.equal(hintFor(tv),
+      "The remote shows favorites in an activity that is the default activity for its device.");
+  });
+
+  it("enabling default clears other activities on the same tuning device while keeping other devices' defaults", () => {
+    const before = { Activities: [pvrDefault, guestTv, rokuDefault, rokuSecond] };
+    assert.deepEqual(tuningDeviceConflicts(before.Activities, 3, "20").map((a) => a["Id-"]), [8]);
+    assert.match(
+      tuningDefaultNotice({ activities: before.Activities, activityId: 3, deviceId: "20", deviceName: "Cable box", enabled: true }),
+      /Saving turns this off on “Watch PVR”, so Cable box shows its favourites here instead\./,
+    );
+    assert.equal(
+      tuningDefaultNotice({ activities: before.Activities, activityId: 3, deviceId: "20", deviceName: "Cable box", enabled: false }),
+      "",
+    );
+    const updated = applyTuningDefault(before, 3, true, "/Date(123+0000)/");
+    assert.equal(updated.Activities.find((a) => a["Id-"] === 3).IsTuningDefault, true);
+    assert.equal(updated.Activities.find((a) => a["Id-"] === 8).IsTuningDefault, false);
+    assert.equal(updated.Activities.find((a) => a["Id-"] === 5).IsTuningDefault, true, "other tuning device keeps its default");
+    assert.equal(updated.Activities.find((a) => a["Id-"] === 7).IsTuningDefault, false);
+    assert.equal(updated.Activities.find((a) => a["Id-"] === 5).DateModified, undefined, "untouched device not re-stamped");
+    assert.equal(updated.Activities.find((a) => a["Id-"] === 3).DateModified, "/Date(123+0000)/");
+
+    assert.equal(shouldAutoTuningDefault([], rokuSecond), true);
+    assert.equal(shouldAutoTuningDefault([rokuDefault], rokuSecond), false);
+    assert.equal(shouldAutoTuningDefault([pvrDefault], rokuSecond), true);
+    assert.equal(shouldAutoTuningDefault([], film), false);
+  });
+});
+
 describe("the favorites page", () => {
   const view = readFileSync(new URL("../public/js/views/favorites.js", import.meta.url), "utf8");
 
@@ -210,9 +304,10 @@ describe("the favorites page", () => {
     assert.ok(view.includes("Update the hub to add action tiles"));
   });
 
-  it("says that a remote shows favorites only in the tuning default activity", () => {
-    assert.ok(view.includes("A remote shows favorites in one activity only: the one set as the hub's default for watching TV."));
-    assert.ok(view.includes("isn't that activity, so the remote won't list these in it."));
+  it("shows the one hint built from IsTuningDefault, for every role", () => {
+    assert.ok(view.includes("favoritesRemoteHint("), "the page asks the model for the hint");
+    assert.ok(!view.includes("one activity only"), "several activities can be tuning defaults");
+    assert.ok(!view.includes("because it controls"), "an IP role alone does not mean the remote shows them here");
   });
 
 });

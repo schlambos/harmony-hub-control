@@ -6,7 +6,10 @@ Subjects under test (repo root):
 * ``install_webui.py``  -- Python installer.
   [PYTHON BEHAVIORAL] coverage: the real installer code is executed through a
   fake SSH/transport harness (a simulated BusyBox hub that answers the
-  installer's shell commands). No network, no real ssh, no subprocesses.
+  installer's shell commands). No network, no real ssh. One exception: the
+  /cache OTA probe is executed for real under /bin/sh against fixture
+  directories (ProbeRealSh), because its exit code is the behavior
+  and a faked exit code hid exactly that bug.
 
 * ``install_webui.ps1`` -- PowerShell installer.
   [PS1 STATIC] coverage: structured assertions on flags, constants, path
@@ -56,6 +59,7 @@ Python stdlib only. The Python behavioral suite does NOT require pwsh.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import hashlib
 import fnmatch
@@ -117,6 +121,21 @@ def md5_bytes(data: bytes) -> str:
 
 def flip_digest(digest: str) -> str:
     return digest[:-1] + ("0" if digest[-1] != "0" else "1")
+
+
+def run_probe_against_fixture(probe: str, replacements: dict[str, str]) -> tuple[int, str, str]:
+    """Run a hub shell probe string under the host's real /bin/sh.
+
+    Absolute hub paths in the probe are rewritten to fixture directories
+    (``replacements`` maps hub prefix -> fixture path); everything else --
+    including the probe's exit code, the thing a fake can hide -- is the
+    actual string's real behavior. POSIX only; callers skip elsewhere.
+    """
+    cmd = probe
+    for hub_path, fixture in replacements.items():
+        cmd = re.sub(re.escape(hub_path) + r"(?=[/\s;\]]|$)", fixture, cmd)
+    run = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, timeout=30)
+    return run.returncode, run.stdout, run.stderr
 
 
 class FakeHub:
@@ -185,6 +204,9 @@ class FakeHub:
         # (killall <name>, the services restart, or a reboot).
         self.held_open: set[str] = set()
         self.held_flash: dict[str, int] = {}
+        # What the held-open scan reports (/proc exe/fd targets), which the
+        # preflight must not count as flash a tier-1 replace frees.
+        self.held_open_scan: set[str] = set()
         # Files still executing after 15 s: emptying them is refused.
         self.busy_text: set[str] = set()
         # Charge the handoff backup written to flash (off: free, as before).
@@ -314,16 +336,37 @@ class FakeHub:
     def leftovers(self) -> list[str]:
         return sorted(p for p in self.fs if p.endswith((INST.NEW_SUFFIX, INST.RESTORE_SUFFIX)))
 
+    def real_cache_ota_probe(self) -> tuple[int, str, str]:
+        """#460: run the installer's actual CACHE_OTA_PROBE under a real sh
+        against a fixture /cache holding this hub's staged artifacts. The
+        probe's exit code is part of the behavior -- when the test faked it
+        (always 0 with invented output) it hid that the loop exited 1 with
+        nothing staged, which turned /cache staging off on every hub.
+        cache_ota_probe_fail leaves the fixture dir missing so the real
+        probe exits non-zero. Windows has no hub /bin/sh: fabricate there."""
+        if os.name != "posix":
+            if self.cache_ota_probe_fail:
+                return 1, "", "probe failed"
+            return 0, "".join(f"ota={p}\n" for p in self.cache_ota), ""
+        with tempfile.TemporaryDirectory(prefix="fake-cache-") as td:
+            cache_dir = Path(td) / "cache"
+            if not self.cache_ota_probe_fail:
+                cache_dir.mkdir()
+                for p in self.cache_ota:
+                    (cache_dir / Path(p).name).touch()
+            return run_probe_against_fixture(INST.CACHE_OTA_PROBE, {"/cache": str(cache_dir)})
+
     # ------------------------------------------------------------ dispatch
 
     def dispatch(self, command: str, input_bytes: bytes | None = None) -> tuple[int, str, str]:
         self.events.append(("cmd", command))
         c = command.strip()
 
-        # The real hub's BusyBox has none of these applets.
-        for missing in ("mktemp", "stat ", "readlink", "df ", "statvfs"):
-            if missing in c:
-                raise AssertionError(f"fake hub has no {missing.strip()!r}: {c!r}")
+        # The real hub's BusyBox has none of these applets. Match whole words:
+        # a bare substring check also matched an MD5 digest ending in "df".
+        for missing in ("mktemp", "stat", "readlink", "df", "statvfs"):
+            if re.search(rf"(?<![\w-]){missing}(?![\w-])", c):
+                raise AssertionError(f"fake hub has no {missing!r}: {c!r}")
 
         if c == "id; uname -a":
             return 0, self.uname, ""
@@ -333,6 +376,32 @@ class FakeHub:
 
         if c == "if [ -f /var/k6-data-unavailable ]; then echo recovery; fi":
             return 0, "recovery\n" if "/var/k6-data-unavailable" in self.fs else "", ""
+
+        # #575: the installer's first hub command trims an oversized
+        # last-boot.log before anything is measured. Accept it and model
+        # the recovery: an oversized file is cut to the newest 32 KB
+        # (whole lines) and the flash comes back.
+        if c == INST.TRIM_BREADCRUMB_COMMAND:
+            entry = self.fs.get(INST.BREADCRUMB_LOG)
+            if not entry or len(entry["data"]) <= 32768:
+                return 0, "", ""
+            before = len(entry["data"])
+            kept = entry["data"][-32768:]
+            nl = kept.find(b"\n")
+            if nl != -1:
+                kept = kept[nl + 1:]
+            freed = max(entry.get("flash", before) - len(kept), 0)
+            entry["data"] = kept
+            entry["flash"] = len(kept)
+            self.available_bytes += freed
+            freed_kb = (before - len(kept) + 1023) // 1024
+            return 0, f"freed {freed_kb} KB from an oversized log ({INST.BREADCRUMB_LOG})\n", ""
+
+        # codex_webui supervision stand-aside hold (RAM): set/clear are
+        # not persistent mutations.
+        if c == INST.WEBUI_HOLD_SET.rstrip("; ") or c == INST.WEBUI_HOLD_CLEAR.rstrip("; "):
+            self.events.append(("webui_hold", "set" if "awk" in c else "clear"))
+            return 0, "", ""
 
         if c == INST.MELODIOUS_OFF_CHECK_CMD:
             is_off = INST.MELODIOUS_OFF_MARKER in self.fs or INST.LEGACY_MELODIOUS_OFF_MARKER in self.fs
@@ -412,11 +481,10 @@ class FakeHub:
             return 0, "".join(f"swept={p}\n" for p in swept), ""
 
         if c == INST.CACHE_OTA_PROBE:
-            # #460: stock's firmware-download probe of /cache.
+            # #460: stock's firmware-download probe of /cache -- the actual
+            # string, really executed (see real_cache_ota_probe).
             self.events.append(("cache_ota_probe",))
-            if self.cache_ota_probe_fail:
-                return 1, "", "probe failed"
-            return 0, "".join(f"ota={p}\n" for p in self.cache_ota), ""
+            return self.real_cache_ota_probe()
 
         if c.startswith("cat > "):
             segments = c.split(" && ")
@@ -514,6 +582,10 @@ class FakeHub:
                 return 0, "", ""
             size, files = self.moosehead
             return 0, f"extender_package bytes={size} files={files} path={INST.EXTENDER_PACKAGE}\n", ""
+
+        if c == INST.HELD_OPEN_SCAN:
+            self.events.append(("held_open_scan",))
+            return 0, "".join(f"held_open path={p}\n" for p in sorted(self.held_open_scan)), ""
 
         if c == INST.BIN_DIR_SCAN:
             lines = []
@@ -638,6 +710,19 @@ class FakeHub:
                 return 0, "pairing\n", ""
             return 0, self.rf_info + "\n", ""
 
+        # Rollback restores (rc4 hub-VM gate): the safe write beside the new
+        # copy, and the freed-first write that removes the new copy first
+        # after checking the rollback copy's MD5. Both are simulated with
+        # the same flash accounting as a real cp onto jffs2.
+        _safe = re.match(r"^rm -f (\S+); cp (\S+) (\S+) && chmod (\S+) (\S+) && mv -f (\S+) (\S+)$", c)
+        if _safe and _safe.group(3) == _safe.group(5) == _safe.group(6) and _safe.group(3).endswith(INST.RESTORE_SUFFIX):
+            return self.simulate_restore(_safe.group(2), _safe.group(3), _safe.group(4), _safe.group(7), freed_first=False)
+        _free = re.match(
+            r"^set -- \$\(md5sum (\S+)\); \[ \"\$1\" = (\S+) \] && rm -f (\S+) (\S+) && cp (\S+) (\S+) && chmod (\S+) (\S+) && mv -f (\S+) (\S+)$", c)
+        if _free:
+            return self.simulate_restore(_free.group(5), _free.group(6), _free.group(7), _free.group(10),
+                                         freed_first=True, expected_md5=_free.group(2))
+
         if c.startswith("rm -f "):
             target = shlex.split(c)[2]
             self.remove_file(target)
@@ -718,8 +803,10 @@ class FakeHub:
             self.backup_listing.append(created)
             return 0, f"handoff={created}\n", ""
 
-        if c.startswith("killall codex_webui") and "killall codex_bthid_keyboard" in c:
+        if "killall codex_webui" in c and "killall codex_bthid_keyboard" in c:
             self.events.append(("service", "start"))
+            if INST.WEBUI_HOLD_SET in c and "/data/codex/bin/codex_webui 8080" in c:
+                self.events.append(("webui_hold", "start-services"))
             self.stop_holding()
             if self.fail_service_start_times > 0:
                 self.fail_service_start_times -= 1
@@ -882,6 +969,46 @@ class FakeHub:
             return 0, "", ""
         raise AssertionError(f"unexpected copy destination {dst!r}")
 
+    def simulate_restore(self, rb: str, tmp: str, mode: str, dest: str,
+                         freed_first: bool, expected_md5: str | None = None) -> tuple[int, str, str]:
+        """One rollback restore on the fake hub's jffs2 accounting: writing
+        the original costs its flash estimate (and fails at the write floor
+        leaving a truncated temp, as cp does); freed-first checks the
+        rollback copy's MD5, then removing the temp and the new copy gives
+        their flash back before the write."""
+        entry = self.fs.get(rb)
+        if entry is None:
+            return 1, "", f"cp: {rb}: No such file or directory"
+        if self.fail_rollback_restore_dest == dest:
+            return 1, "", "simulated rollback restore failure"
+        if freed_first:
+            if expected_md5 is not None and md5_bytes(entry["data"]) != expected_md5:
+                return 1, "", "md5 mismatch"
+            for path in (tmp, dest):
+                if path in self.fs:
+                    self.remove_file(path)
+                    self.events.append(("rm", path))
+        elif tmp in self.fs:
+            self.remove_file(tmp)
+            self.events.append(("rm", tmp))
+        self.events.append(("rollback_restore_try", dest, freed_first))
+        cost = INST.flash_estimate(entry["data"], tmp.rsplit("/", 1)[-1])
+        if cost + self.write_floor > self.available_bytes:
+            wrote = max(0, self.available_bytes - self.write_floor)
+            self.set_file(tmp, entry["data"][:wrote], mode)
+            self.fs[tmp]["flash"] = wrote
+            self.available_bytes -= wrote
+            self.events.append(("no_space_restore", dest, freed_first))
+            return 1, "", "cp: write error: No space left on device"
+        self.available_bytes -= cost
+        self.set_file(tmp, entry["data"], mode)
+        self.release(dest)
+        self.fs[dest] = self.fs.pop(tmp)
+        self.events.append(("persistent_write", dest))
+        self.events.append(("install_file", dest, True))
+        self.events.append(("rollback_restore", dest, freed_first))
+        return 0, f"{md5_bytes(entry['data'])}  {tmp}\n", ""
+
     def do_link(self, command: str) -> tuple[int, str, str]:
         """`ln SRC DST && chmod MODE DST && md5sum DST`: a second name, same file."""
         segments = command.split(" && ")
@@ -946,6 +1073,10 @@ def prime_upgrade_hub(hub: FakeHub, pre_modes: dict[str, str] | None = None) -> 
     for name in INST.bin_manifest_names():
         put(f"/data/codex/bin/{name}", f"fake-original-binary {name} v0\n".encode() * 4,
             pre_modes.get(f"/data/codex/bin/{name}", "755"))
+    # The pinned build, as an installed Melodious hub has it (Dropbear is no
+    # longer in payload/bin/MANIFEST.txt, so bin_manifest_names() misses it).
+    put(INST.DROPBEAR_DEST, (INST.PAYLOAD / "bin" / "dropbearmulti").read_bytes(),
+        pre_modes.get(INST.DROPBEAR_DEST, "755"))
     for path in ("/usr/sbin/dropbear", "/usr/sbin/dropbearkey"):
         put(path, f"fake-original {path}\n".encode() * 3, pre_modes.get(path, "755"))
     for path in (
@@ -989,7 +1120,8 @@ def prime_current_hub(hub: FakeHub) -> None:
     installer.hub_id = FAKE_HUB_ID
     installer.build_inventory()
     for cand in installer.candidates:
-        hub.fs[cand.dest] = {"data": cand.data(), "mode": cand.mode}
+        data = cand.data() if cand.local is not None else (INST.PAYLOAD / "bin" / "dropbearmulti").read_bytes()
+        hub.fs[cand.dest] = {"data": data, "mode": cand.mode}
 
 
 class InstallerHarness:
@@ -1003,6 +1135,11 @@ class InstallerHarness:
 
     def __init__(self, hub: FakeHub) -> None:
         self.hub = hub
+        # Dropbear is fetched, not bundled; tests answer from the pinned build
+        # and count the calls (a hub that already has it must download nothing).
+        self.dropbear_fetches = 0
+        self.dropbear_body = (INST.PAYLOAD / "bin" / "dropbearmulti").read_bytes()
+        self.dropbear_raises: Exception | None = None
         self._tmpdir = tempfile.mkdtemp(prefix="installer-contract-")
         self.key_path = os.path.join(self._tmpdir, "fake_id_ed25519")
         with open(self.key_path, "w", encoding="utf-8") as handle:
@@ -1050,6 +1187,15 @@ class InstallerHarness:
         old_sleep = INST.time.sleep
         old_suffix = INST.stage_suffix
         old_known = INST.known_hubs_by_host
+        old_fetch = INST.dropbear_source.fetch
+
+        def fake_dropbear_fetch(tag="", *args, **kwargs):
+            self.dropbear_fetches += 1
+            if self.dropbear_raises is not None:
+                raise self.dropbear_raises
+            return self.dropbear_body
+
+        INST.dropbear_source.fetch = fake_dropbear_fetch
         INST.Installer.run_remote_rc = fake_run_remote_rc
         INST.Installer.run_remote_raw = fake_run_remote_raw
         INST.wait_for_port = fake_wait_for_port
@@ -1457,7 +1603,10 @@ class PythonInstallerMutating(unittest.TestCase):
         self.hub.flash_probe = False
         webui = INST.flash_estimate((INST.PAYLOAD / "bin" / "codex_webui").read_bytes(), "codex_webui.codex-new")
         self.hub.available_bytes = webui  # earlier copies use some of it
-        code, stdout, stderr = self.harness.run(self.harness.base_argv())
+        # Unmeasured flash refuses by default now; --skip-flash-check is the
+        # owner saying "install anyway", which is where the two-phase commit
+        # is the only protection left.
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--skip-flash-check"))
         self.assertEqual(code, 2, stderr or stdout)
         self.assertEqual(kv_multi(stdout, "verdict")[-1], INST.VERDICT_CAPACITY)
         self.assertEqual(kv_value(stdout, "flash_capacity_check"), "two-phase-commit")
@@ -1496,11 +1645,22 @@ class PythonInstallerMutating(unittest.TestCase):
         self.assertNotIn(self.webui_dest, forward)
         self.assertTrue(forward)
         restored = install_file_dests(self.hub, rollback=True)
-        self.assertEqual(
-            restored,
-            [d for d in reversed(forward) if d in self.originals],
-            "rollback must restore replaced files in reverse order",
-        )
+        expected = [d for d in reversed(forward) if d in self.originals]
+        self.assertCountEqual(restored, expected, "rollback restores every replaced file")
+        # rc4 hub-VM gate: restores run biggest flash gain first (the space a
+        # restore frees comes before a file whose original is bigger than its
+        # replacement needs it), reverse install order among equals.
+        _inst = INST.Installer.__new__(INST.Installer)
+        _inst.args = INST.parse_args(["--hub-host", FAKE_HUB_HOST])
+        _inst.hub_id = FAKE_HUB_ID
+        _inst.build_inventory()
+        _new = {c.dest: c for c in _inst.candidates}
+        def _delta(dest: str) -> int:
+            cand = _new[dest]
+            return cand.flash_bytes - cand.flash_bytes * len(self.originals[dest]) // max(cand.bytes, 1)
+        deltas = [_delta(d) for d in restored if d in _new]
+        self.assertEqual(deltas, sorted(deltas, reverse=True),
+                         "rollback restores in descending flash-gain order")
         self.assert_originals_restored({"/data/codex/init.sh": "600"})
         for path in self.created_paths:
             self.assertNotIn(path, self.hub.fs, f"created {path} must be removed")
@@ -1796,6 +1956,33 @@ class PythonInstallerLowRam(unittest.TestCase):
             if e[0] == "staged_upload" and e[1] != helper and "/plugins/" not in e[1]
         ]
 
+    def cache_needs(self) -> tuple[int, int]:
+        """(/cache free the whole update needs staged at once, /cache free
+        its largest single file needs), from this payload and this fake
+        hub's files, as the planner counts them: derived at test time, so a
+        payload that grows can't silently turn a test of one path into a
+        test of another (#505, #518, #556 hit exactly that)."""
+        inst = INST.Installer.__new__(INST.Installer)
+        inst.args = INST.parse_args(["--hub-host", FAKE_HUB_HOST, "--hub-id", FAKE_HUB_ID])
+        inst.hub_id = FAKE_HUB_ID
+        inst.build_inventory()
+        per_file = []
+        for cand in inst.candidates:
+            old = self.hub.fs.get(cand.dest)
+            if cand.condition == "if-missing" and old is not None:
+                continue
+            if old is not None and md5_bytes(old["data"]) == cand.md5:
+                continue
+            old_size = len(old["data"]) if old is not None else 0
+            on_cache = cand.flash_bytes + (cand.flash_bytes * old_size // max(cand.bytes, 1) if old is not None else 0)
+            per_file.append(on_cache)
+
+        def need(total: int) -> int:
+            on = total + INST.HANDOFF_BUDGET_BYTES
+            return on + INST.flash_margin(on) + INST.CACHE_MIN_FREE_BYTES
+
+        return need(sum(per_file)), need(max(per_file))
+
     def test_ram_is_measured_before_anything_is_uploaded(self):
         """[PYTHON BEHAVIORAL] /proc/meminfo is read before the first candidate
         byte reaches the hub, and a hub that fits nowhere uploads nothing."""
@@ -1823,12 +2010,9 @@ class PythonInstallerLowRam(unittest.TestCase):
         rollback copies are staged on /cache flash, the install finishes, every
         file is verified, and the /cache staging tree is removed."""
         self.hub.ram_free_kb = 1024
-        # This fixture models a hub's real /cache (4.4 MB). The fake's
-        # default 4,000,000-byte value no longer holds the whole update in
-        # one batch now that the combined web UI is ~11 KB larger (#505)
-        # and the #504 payload growth sits on top of that, which would
-        # make this test exercise batching instead.
-        self.hub.cache_available_bytes = 4_400_000
+        # Exactly what the whole update needs on /cache, from this payload:
+        # one batch, however the payload grows.
+        self.hub.cache_available_bytes = self.cache_needs()[0]
         code, stdout, stderr = self.harness.run(self.harness.base_argv())
         self.assertEqual(code, 0, stderr or stdout)
         self.assertEqual(kv_value(stdout, "stage_placement"), "cache")
@@ -1859,7 +2043,7 @@ class PythonInstallerLowRam(unittest.TestCase):
         """[PYTHON BEHAVIORAL] a RAM-short hub whose last rename fails rolls
         every touched file back from the /cache rollback copies, byte for byte."""
         self.hub.ram_free_kb = 1024
-        self.hub.cache_available_bytes = 4_400_000
+        self.hub.cache_available_bytes = self.cache_needs()[0]
         self.hub.fail_rename_dest = self.webui_dest
         code, _stdout, stderr = self.harness.run(self.harness.base_argv())
         self.assertEqual(code, 1, stderr)
@@ -1877,9 +2061,11 @@ class PythonInstallerLowRam(unittest.TestCase):
         """[PYTHON BEHAVIORAL] a hub too small for the whole update anywhere
         installs it in batches, each with its own verified rollback copies."""
         self.hub.ram_free_kb = 6000
-        # #460: the reserve leaves /cache usable for one big file but not the
-        # whole update, so the installer still batches.
-        self.hub.cache_available_bytes = 3_000_000
+        # /cache holds the largest file alone but not the whole update
+        # (derived from this payload), so the installer has to batch.
+        whole, largest = self.cache_needs()
+        self.assertLess(largest, whole)
+        self.hub.cache_available_bytes = (largest + whole) // 2
         code, stdout, stderr = self.harness.run(self.harness.base_argv())
         self.assertEqual(code, 0, stderr or stdout)
         self.assertGreater(int(kv_value(stdout, "batch_count")), 1)
@@ -1893,7 +2079,8 @@ class PythonInstallerLowRam(unittest.TestCase):
         """[PYTHON BEHAVIORAL] a hub too small even for one file gets a clear
         refusal with the real numbers, before anything is written."""
         self.hub.ram_free_kb = 1024
-        self.hub.cache_available_bytes = 200_000
+        # One byte short of what the largest file needs on its own.
+        self.hub.cache_available_bytes = self.cache_needs()[1] - 1
         code, stdout, _ = self.harness.run(self.harness.base_argv())
         self.assertEqual(code, 2, stdout)
         self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ROLLBACK_CAPACITY)
@@ -2447,6 +2634,106 @@ class PythonInstallerUsbNetModules(unittest.TestCase):
         self.assertNotIn(("service", "reboot"), self.hub.events)
         self.assertIn("reboot the hub to load it", stdout)
 
+    def test_kernel6_hub_does_not_get_the_modules_and_a_2x_hub_still_does(self):
+        """[PYTHON BEHAVIORAL] the 2.6.31 modules are dead on a Linux 6.18 hub
+        (the dongle set on mtd5 supplies them): a 6.18 hub gets none of them,
+        and its copies are left alone. A 2.x hub is still updated."""
+        code, stdout, stderr = self.harness.run(self.argv())
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertIn(self.ASIX, install_file_dests(self.hub, rollback=False))
+
+        hub = FakeHub()
+        prime_current_hub(hub)
+        hub.fs[self.ASIX] = {"data": b"an older asix.ko\n", "mode": "644"}
+        hub.uname = "uid=0(root) gid=0(root)\nLinux harmony-hub 6.18.65 #1 MIPS\n"
+        harness = InstallerHarness(hub)
+        self.addCleanup(harness.close)
+        code, stdout, stderr = harness.run([a for a in harness.base_argv() if a != "--no-apply-cloud-restart"])
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual([d for d in install_file_dests(hub) if d.startswith(INST.USB_NET_MODULES_DIR)], [])
+        self.assertEqual(hub.fs[self.ASIX]["data"], b"an older asix.ko\n")
+        self.assertNotIn(("proc_modules",), hub.events)
+
+
+class PythonInstallerDropbearOnDemand(unittest.TestCase):
+    """[PYTHON BEHAVIORAL] Dropbear is fetched from the release, in memory,
+    only when the hub needs it; a hub that already runs it downloads nothing."""
+
+    DROPBEAR = (INST.PAYLOAD / "bin" / "dropbearmulti").read_bytes()
+
+    def setUp(self):
+        self.hub = FakeHub()
+        self.harness = InstallerHarness(self.hub)
+        self.addCleanup(self.harness.close)
+        prime_upgrade_hub(self.hub)
+
+    def run_install(self, *extra: str):
+        return self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID, *extra))
+
+    def test_the_pinned_size_sha_and_flash_cost_match_the_binary(self):
+        self.assertEqual(len(self.DROPBEAR), INST.dropbear_source.DROPBEAR_SIZE)
+        self.assertEqual(md5_bytes(self.DROPBEAR), INST.DROPBEAR_PIN_MD5)
+        self.assertEqual(
+            INST.flash_estimate(self.DROPBEAR, "dropbearmulti.codex-new"),
+            INST.dropbear_source.DROPBEAR_FLASH_BYTES,
+        )
+
+    def test_a_hub_without_it_fetches_the_pinned_build_in_memory(self):
+        self.hub.fs.pop(INST.DROPBEAR_DEST, None)
+        before = sorted(os.listdir(self.harness._tmpdir))
+        code, stdout, stderr = self.run_install()
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(self.harness.dropbear_fetches, 1)
+        self.assertEqual(self.hub.fs[INST.DROPBEAR_DEST]["data"], self.DROPBEAR)
+        after = sorted(os.listdir(self.harness._tmpdir))
+        self.assertEqual(before, after, "nothing was written beside the installer")
+
+    def test_a_hub_that_already_has_it_downloads_nothing(self):
+        code, stdout, stderr = self.run_install()
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(self.harness.dropbear_fetches, 0)
+        self.assertEqual(self.hub.fs[INST.DROPBEAR_DEST]["data"], self.DROPBEAR)
+
+    def test_the_root_tools_copy_is_linked_without_downloading(self):
+        self.hub.fs.pop(INST.DROPBEAR_DEST, None)
+        self.hub.fs[INST.ROOT_TOOL_DROPBEAR] = {"data": self.DROPBEAR, "mode": "755"}
+        self.hub.fs["/usr/sbin/dropbear"] = {"data": ROOT_TOOL_WRAPPER, "mode": "755"}
+        code, stdout, stderr = self.run_install()
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(self.harness.dropbear_fetches, 0)
+        self.assertEqual(self.hub.fs[INST.DROPBEAR_DEST]["data"], self.DROPBEAR)
+
+    def test_a_tampered_download_is_refused_with_a_plain_message(self):
+        self.hub.fs.pop(INST.DROPBEAR_DEST, None)
+        self.harness.dropbear_raises = INST.dropbear_source.DropbearSourceError(
+            INST.dropbear_source.CHECKSUM_MISMATCH)
+        code, stdout, stderr = self.run_install()
+        self.assertNotEqual(code, 0)
+        self.assertIn("SHA-256 mismatch", stderr + stdout)
+        self.assertIn("Nothing was used", stderr + stdout)
+        self.assertNotIn(INST.DROPBEAR_DEST, self.hub.fs)
+        self.assertEqual(install_file_dests(self.hub), [])
+
+    def test_a_local_file_is_the_offline_fallback(self):
+        self.hub.fs.pop(INST.DROPBEAR_DEST, None)
+        local = os.path.join(self.harness._tmpdir, "chosen-dropbearmulti")
+        with open(local, "wb") as handle:
+            handle.write(self.DROPBEAR)
+        code, stdout, stderr = self.run_install("--dropbearmulti", local)
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(self.harness.dropbear_fetches, 0)
+        self.assertEqual(self.hub.fs[INST.DROPBEAR_DEST]["data"], self.DROPBEAR)
+
+    def test_a_local_file_with_another_build_is_refused(self):
+        self.hub.fs.pop(INST.DROPBEAR_DEST, None)
+        local = os.path.join(self.harness._tmpdir, "wrong-dropbearmulti")
+        with open(local, "wb") as handle:
+            handle.write(b"not the pinned build")
+        code, stdout, stderr = self.run_install("--dropbearmulti", local)
+        self.assertNotEqual(code, 0)
+        self.assertIn("SHA-256 mismatch", stderr + stdout)
+        self.assertEqual(install_file_dests(self.hub), [])
+
 
 class PythonInstallerFlash(unittest.TestCase):
     """[PYTHON BEHAVIORAL] measured free flash, harmony-hub-root's Dropbear
@@ -2508,9 +2795,15 @@ class PythonInstallerFlash(unittest.TestCase):
 
     def test_flash_estimate_models_compression(self):
         """[PYTHON BEHAVIORAL] the jffs2 estimate charges compressed 4 KiB
-        nodes: binaries about half, zeros almost nothing, random bytes raw."""
+        nodes: binaries about half, zeros almost nothing, random bytes raw.
+        codex_webui is no longer "about half": its text assets are stored
+        gzip-9, so jffs2 keeps those pages raw (an ordinary binary is the
+        sample for that bound)."""
         webui = (INST.PAYLOAD / "bin" / "codex_webui").read_bytes()
-        ratio = INST.flash_estimate(webui, "codex_webui") / len(webui)
+        webui_ratio = INST.flash_estimate(webui, "codex_webui") / len(webui)
+        self.assertTrue(0.6 < webui_ratio < 0.7, webui_ratio)
+        binary = (INST.PAYLOAD / "bin" / "codex_ble").read_bytes()
+        ratio = INST.flash_estimate(binary, "codex_ble") / len(binary)
         self.assertTrue(0.35 < ratio < 0.6, ratio)
         self.assertLess(INST.flash_estimate(bytes(65536), "z"), 2048)
         # One page of incompressible bytes is stored raw.
@@ -2568,28 +2861,36 @@ class PythonInstallerFlash(unittest.TestCase):
         self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ALLOWED)
         self.assertEqual(install_file_dests(self.hub, rollback=False)[-1], INST.WEBUI_DEST)
 
-    def test_unmeasurable_flash_falls_back_to_two_phase_commit(self):
-        """[PYTHON BEHAVIORAL] when the probe fails the run is not blocked;
-        the two-phase commit still protects the hub."""
+    def test_unmeasurable_flash_refuses_before_any_write(self):
+        """[PYTHON BEHAVIORAL] rc3 virtual test, finding 4: when the probe
+        can't answer the preflight refuses (BLOCKED_CAPACITY, with the reason
+        and what to do) instead of guessing ALLOWED, and writes nothing.
+        --skip-flash-check still installs, behind the two-phase commit."""
         prime_upgrade_hub(self.hub)
         self.hub.flash_probe = False
-        code, stdout, _ = self.harness.run(self.harness.base_argv("--preflight-only"))
-        self.assertEqual(code, 0, stdout)
+        code, stdout, _ = self.harness.run(self.harness.base_argv())
+        self.assertEqual(code, 2, stdout)
         self.assertEqual(kv_value(stdout, "flash_capacity_check"), "two-phase-commit")
         self.assertIsNone(kv_value(stdout, "flash_free_bytes"))
-        self.assertIn("couldn't be measured", stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_CAPACITY)
+        self.assertIn("couldn't measure the hub's free flash", stdout)
+        self.assertIn("--skip-flash-check", stdout)
+        self.assertEqual(self.persistent_writes(), [])
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--preflight-only", "--skip-flash-check"))
+        self.assertEqual(code, 0, stderr or stdout)
         self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ALLOWED)
 
-    def test_missing_helper_falls_back(self):
+    def test_missing_helper_refuses(self):
         """[PYTHON BEHAVIORAL] a payload without the probe binary uploads no
-        probe and falls back to the two-phase commit."""
+        probe, so flash is unmeasured and the preflight refuses."""
         prime_upgrade_hub(self.hub)
         old = INST.FLASH_HELPER
         INST.FLASH_HELPER = INST.PAYLOAD / "helpers" / "missing-flash-probe"
         self.addCleanup(setattr, INST, "FLASH_HELPER", old)
         code, stdout, _ = self.harness.run(self.harness.base_argv("--preflight-only"))
-        self.assertEqual(code, 0, stdout)
+        self.assertEqual(code, 2, stdout)
         self.assertEqual(kv_value(stdout, "flash_capacity_check"), "two-phase-commit")
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_CAPACITY)
         self.assertIn("is missing", stdout)
         self.assertNotIn(("flash_probe",), self.hub.events)
 
@@ -3142,13 +3443,106 @@ class PythonInstallerLowFlash(unittest.TestCase):
         inst.build_inventory()
         return {c.dest: c.data() for c in inst.candidates if c.local is not None}
 
+    def _low_flash_bounds(self) -> dict[str, int]:
+        """Derive sequential low-flash budgets from the seeded hub and
+        current payload sizes using the flash-estimate contract directly."""
+        inst = INST.Installer.__new__(INST.Installer)
+        inst.args = INST.parse_args(["--hub-host", FAKE_HUB_HOST, "--hub-id", FAKE_HUB_ID])
+        inst.hub_id = FAKE_HUB_ID
+        inst.build_inventory()
+        net_spent = 0
+        tier1_peak = 0
+        webui_need1 = 0
+        webui_need2 = 0
+        webui_old_flash = 0
+        webui_net = 0
+        for cand in inst.candidates:
+            cand.prepare()
+            old_entry = self.hub.fs.get(cand.dest)
+            if cand.condition == "if-missing" and old_entry is not None:
+                continue
+            if old_entry is not None and md5_bytes(old_entry["data"]) == cand.md5:
+                continue
+            new_cost = cand.flash_bytes
+            old_flash = new_cost * len(old_entry["data"]) // max(cand.bytes, 1) if old_entry is not None else 0
+            margin = INST.flash_margin(new_cost)
+            if cand.dest == INST.WEBUI_DEST:
+                webui_old_flash = old_flash
+                webui_need1 = new_cost + margin
+                webui_need2 = max(0, new_cost - old_flash) + margin
+                webui_net = new_cost - old_flash
+                continue
+            tier1_peak = max(tier1_peak, net_spent + new_cost + margin)
+            net_spent += new_cost - old_flash
+        seq_need = max(tier1_peak, net_spent + webui_need2)
+        handoff_est = sum(
+            len(self.hub.fs[p]["data"])
+            for p in INST.HANDOFF_REQUIRED_PATHS
+            if p in self.hub.fs
+        )
+        handoff_flash = handoff_est // 2 + 1024
+        persist_need = handoff_flash + INST.flash_margin(handoff_flash)
+        prune_freed = 0
+        for root in (INST.RESOURCE_BACKUP_ROOT, INST.HANDOFF_ROOT):
+            gens = sorted({
+                root + "/" + p[len(root) + 1:].split("/", 1)[0]
+                for p in self.hub.fs
+                if p.startswith(root + "/")
+            })
+            for old_gen in gens[:-INST.LOW_FLASH_KEEP]:
+                for p, entry in self.hub.fs.items():
+                    if p.startswith(old_gen + "/"):
+                        prune_freed += INST.flash_estimate(entry["data"], p.rsplit("/", 1)[-1])
+        return {
+            "seq_need": seq_need,
+            "net_before_webui": net_spent,
+            "total_net": net_spent + webui_net,
+            "webui_need1": webui_need1,
+            "webui_need2": webui_need2,
+            "webui_old_flash": webui_old_flash,
+            "handoff_flash": handoff_flash,
+            "persist_need": persist_need,
+            "prune_freed": prune_freed,
+        }
+
+    def _seed_for_prune(self) -> tuple[dict[str, bytes], dict[str, int]]:
+        """Seed a hub whose free flash needs prune-to-one (fits after pruning,
+        too short before it, and codex_webui still requires tier 2)."""
+        originals = self.seed_hub(0)
+        bounds = self._low_flash_bounds()
+        lower = bounds["seq_need"] - bounds["prune_freed"]
+        upper = bounds["seq_need"]
+        self.assertLess(lower, upper)
+        self.assertLess(lower + bounds["prune_freed"] - bounds["net_before_webui"], bounds["webui_need1"])
+        avail = (
+            self.HIS_AVAIL
+            if lower + 32_768 <= self.HIS_AVAIL <= upper - 32_768
+            else (lower + upper) // 2
+        )
+        self.hub.available_bytes = avail
+        return originals, bounds
+
+    def _ram_handoff_old_sizes(self) -> dict[str, int]:
+        """Derive old hub file sizes from the current payload so the handoff
+        estimate stays big and codex_webui stays a tier-2 replacement."""
+        new = self.new_bytes()
+        return {
+            INST.WEBUI_DEST: max(1, len(new[INST.WEBUI_DEST]) * 3 // 4),
+            "/pkg/codexactivity/codexactivity.lua": max(
+                1, len(new["/pkg/codexactivity/codexactivity.lua"]) - 1024
+            ),
+            "/opt/luaworks/tasks/connectserver/netservicestarter.lua": max(
+                1, len(new["/opt/luaworks/tasks/connectserver/netservicestarter.lua"]) * 7 // 10
+            ),
+        }
+
     def test_516k_installs_pruning_backups_to_newest(self):
         """[PYTHON BEHAVIORAL] the #411 fixture (516096 bytes free, three
         backup generations of each kind, 2.5.0 -> rc1): the install goes
         sequential, prunes backups to the newest generation (told and
         logged), frees codex_webui's old copy first (tier 2) because its
         new copy alone exceeds the free flash, and lands rc1 bytes."""
-        originals = self.seed_hub(self.HIS_AVAIL)
+        originals, _bounds = self._seed_for_prune()
         code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 0, stderr or stdout)
         self.assertEqual(kv_value(stdout, "install_mode"), "sequential")
@@ -3169,17 +3563,22 @@ class PythonInstallerLowFlash(unittest.TestCase):
         _ = originals
 
     def test_516k_ram_handoff_when_handoff_itself_is_big(self):
-        """[PYTHON BEHAVIORAL] his files again (handoff estimate 447344)
-        with 119 KB more free than he had (the #452 margin, plus #504's
-        payload growth of about 11 KB of flash cost; at his 516096 it now
-        prunes backups instead):
-        with the handoff backup too big for flash, the sequential install
-        keeps it in RAM, writes codex_webui tier-2, and discards the RAM
-        handoff afterwards because the final free flash cannot keep it."""
-        self.seed_hub(self.HIS_AVAIL + 108_000 + 11_000, old_sizes={
-            "/pkg/codexactivity/codexactivity.lua": 359153,
-            "/opt/luaworks/tasks/connectserver/netservicestarter.lua": 87232,
-        })
+        """[PYTHON BEHAVIORAL] a low-flash hub whose live files already
+        resemble the current payload (so the handoff estimate is big), with
+        free flash derived from current payload sizes so sequential RAM
+        handoff fits without pruning while flash handoff and post-install
+        persistence do not: keeps the handoff in RAM, writes codex_webui
+        tier-2, and discards the RAM handoff afterwards."""
+        self.seed_hub(0, old_sizes=self._ram_handoff_old_sizes())
+        bounds = self._low_flash_bounds()
+        lower = bounds["seq_need"]
+        upper = min(
+            bounds["seq_need"] + bounds["handoff_flash"],
+            bounds["total_net"] + bounds["persist_need"],
+            bounds["net_before_webui"] + bounds["webui_need1"],
+        )
+        self.assertLess(lower, upper)
+        self.hub.available_bytes = lower + min(32_768, (upper - lower) // 2)
         code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 0, stderr or stdout)
         self.assertEqual(kv_value(stdout, "install_mode"), "sequential")
@@ -3198,7 +3597,9 @@ class PythonInstallerLowFlash(unittest.TestCase):
         backup generation each kind): rc1's net flash growth alone exceeds
         the free space, so the run blocks with the exact shortfall and
         steps, leaving backups and live files untouched."""
-        originals = self.seed_hub(307200, resource_gens=1, handoff_gens=1)
+        originals = self.seed_hub(0, resource_gens=1, handoff_gens=1)
+        bounds = self._low_flash_bounds()
+        self.hub.available_bytes = min(307200, max(0, bounds["seq_need"] - 250_000))
         code, stdout, _ = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 2, stdout)
         self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_CAPACITY)
@@ -3215,7 +3616,7 @@ class PythonInstallerLowFlash(unittest.TestCase):
         """[PYTHON BEHAVIORAL] --preflight-only at 516096 free: ALLOWED with
         the prune-to-one plan reported as planned, zero persistent writes,
         backup generations intact."""
-        self.seed_hub(self.HIS_AVAIL)
+        self._seed_for_prune()
         code, stdout, _ = self.harness.run(
             self.harness.base_argv("--preflight-only", "--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 0, stdout)
@@ -3230,7 +3631,7 @@ class PythonInstallerLowFlash(unittest.TestCase):
         """[PYTHON BEHAVIORAL] flash fills during the tier-2 codex_webui
         write (its old copy already freed): every touched file is restored
         from the RAM rollback copies, codex_webui included."""
-        originals = self.seed_hub(self.HIS_AVAIL)
+        originals, _bounds = self._seed_for_prune()
         self.hub.fail_new_copy_dest = INST.WEBUI_DEST
         code, stdout, _ = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertNotEqual(code, 0, stdout)
@@ -3245,7 +3646,7 @@ class PythonInstallerLowFlash(unittest.TestCase):
         partial), every other file is complete-old or complete-new, the
         hub files are otherwise intact, and re-running the installer
         finishes the install."""
-        originals = self.seed_hub(self.HIS_AVAIL)
+        originals, bounds = self._seed_for_prune()
         self.hub.crash_copy_dest = INST.WEBUI_DEST
         # The fake hub raises KeyboardInterrupt mid-copy; main() turns it
         # into a cancellation and drops the staging tree — the same end
@@ -3264,7 +3665,7 @@ class PythonInstallerLowFlash(unittest.TestCase):
             self.assertIn(have, (data, new.get(dest, data)), dest)
         # Re-running the installer (fresh staging) completes the update.
         self.hub.crash_copy_dest = None
-        self.hub.available_bytes = 1_500_000
+        self.hub.available_bytes = max(1_500_000, bounds["webui_need1"] + 250_000)
         self.hub.events.clear()
         code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 0, stderr or stdout)
@@ -3320,6 +3721,34 @@ class PythonInstallerLowFlash452(unittest.TestCase):
         inst.build_inventory()
         return {c.dest: c.data() for c in inst.candidates if c.local is not None}
 
+    def _rc1_costs(self, changed: list[str] | None = None) -> dict[str, dict[str, int]]:
+        """Per-file flash estimates and tier-1/tier-2 needs for same-sized
+        replacements derived from the current payload."""
+        new = self.new_bytes()
+        targets = changed if changed is not None else self.HIS_FILES + [self.FAILED_ON, INST.WEBUI_DEST]
+        costs: dict[str, dict[str, int]] = {}
+        for dest in targets:
+            nc = INST.flash_estimate(new[dest], dest.rsplit("/", 1)[-1] + INST.NEW_SUFFIX)
+            margin = INST.flash_margin(nc)
+            costs[dest] = {"nc": nc, "need1": nc + margin, "need2": margin}
+        return costs
+
+    def _held_before(self, costs: dict[str, dict[str, int]], held: set[str] | None = None) -> int:
+        """Flash held by running HIS_FILES replaced at tier 1 before codexactivity.lua."""
+        active = self.RUNNING if held is None else held
+        return sum(costs[p]["nc"] for p in self.HIS_FILES if p in active)
+
+    def _failed_at_avail(self) -> int:
+        """Free flash where the eight prior files fit, codexactivity.lua
+        must take tier 2 (below its need1), and codex_webui still fits at
+        tier 2 even with the open HIS_FILES holding their flash."""
+        costs = self._rc1_costs()
+        held_before = self._held_before(costs)
+        lower = held_before + costs[INST.WEBUI_DEST]["need2"]
+        upper = held_before + costs[self.FAILED_ON]["need1"]
+        self.assertLess(lower, upper)
+        return (lower + upper) // 2
+
     def seed_rc1_hub(self, avail: int, changed: list[str] | None = None) -> dict[str, bytes]:
         """A hub on the previous build: every file current except `changed`
         (his nine and codex_webui by default), which hold same-sized older
@@ -3358,7 +3787,7 @@ class PythonInstallerLowFlash452(unittest.TestCase):
         sees the new copy will not fit beside the old one, and frees the old
         copy first (its rollback copy is in RAM) instead of running out of
         flash and rolling everything back."""
-        self.seed_rc1_hub(self.HUB1_FAILED_AT)
+        self.seed_rc1_hub(self._failed_at_avail())
         code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 0, stderr or stdout)
         self.assertEqual(kv_value(stdout, "install_mode"), "sequential")
@@ -3375,7 +3804,8 @@ class PythonInstallerLowFlash452(unittest.TestCase):
         """[PYTHON BEHAVIORAL] the same update at the 504 KB he reported
         free: it installs, each step choosing from the flash measured
         there and then."""
-        self.seed_rc1_hub(self.HIS_AVAIL)
+        costs = self._rc1_costs()
+        self.seed_rc1_hub(max(self.HIS_AVAIL, self._held_before(costs) + costs[INST.WEBUI_DEST]["need2"] + 50_000))
         code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 0, stderr or stdout)
         steps = kv_multi(stdout, "step_flash dest")
@@ -3393,7 +3823,8 @@ class PythonInstallerLowFlash452(unittest.TestCase):
         tier 2: the partial copy is removed, the old copy freed, the new
         one written and renamed in. No rollback, and the files already
         replaced are not touched again."""
-        self.seed_rc1_hub(900_000)
+        costs = self._rc1_costs()
+        self.seed_rc1_hub(max(900_000, self._held_before(costs) + costs[self.FAILED_ON]["need1"] + 100_000))
         self.hub.no_space_beside = {self.FAILED_ON: 1}
         code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 0, stderr or stdout)
@@ -3419,15 +3850,16 @@ class PythonInstallerLowFlash452(unittest.TestCase):
         """[PYTHON BEHAVIORAL] too full even to replace codex_webui with its
         old copy freed first, and nothing to prune: the preflight says so,
         with the shortfall, before anything is written."""
-        originals = self.seed_rc1_hub(180_000)
+        costs = self._rc1_costs()
+        need = costs[INST.WEBUI_DEST]["need2"]   # same size as the old copy: no growth
+        avail = min(180_000, max(1, need - 40_000))
+        originals = self.seed_rc1_hub(avail)
         code, stdout, _ = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 2, stdout)
         self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_CAPACITY)
-        webui = INST.flash_estimate(self.new_bytes()[INST.WEBUI_DEST], "codex_webui" + INST.NEW_SUFFIX)
-        need = INST.flash_margin(webui)   # same size as the old copy: no growth
         required = int(kv_value(stdout, "flash_required_bytes"))
         self.assertGreaterEqual(required, need)
-        self.assertEqual(int(kv_value(stdout, "flash_shortfall_bytes")), required - 180_000)
+        self.assertEqual(int(kv_value(stdout, "flash_shortfall_bytes")), required - avail)
         self.assertIn("short by", stdout)
         self.assertIn("Nothing was installed", stdout)
         self.assertFalse(any(e[0] in ("install_file", "new_copy", "handoff", "killall") for e in self.hub.events))
@@ -3441,7 +3873,7 @@ class PythonInstallerLowFlash452(unittest.TestCase):
         open. If it is still executing after the wait, the hub refuses to
         empty it: the file is left exactly as it was, the files already
         replaced are rolled back, and the services are started again."""
-        originals = self.seed_rc1_hub(self.HUB1_FAILED_AT)
+        originals = self.seed_rc1_hub(self._failed_at_avail())
         self.hub.busy_text = {INST.WEBUI_DEST}
         code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertNotEqual(code, 0, stdout)
@@ -3455,7 +3887,7 @@ class PythonInstallerLowFlash452(unittest.TestCase):
     def test_freed_old_copy_is_emptied_before_it_is_removed(self):
         """[PYTHON BEHAVIORAL] tier 2 empties the old file, then removes it,
         then writes the new copy, in that order."""
-        self.seed_rc1_hub(self.HUB1_FAILED_AT)
+        self.seed_rc1_hub(self._failed_at_avail())
         code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 0, stderr or stdout)
         order = [e[0] for e in self.hub.events
@@ -3468,7 +3900,9 @@ class PythonInstallerLowFlash452(unittest.TestCase):
         to free. When its write runs out of flash, older backup generations
         are pruned to the newest of each kind and the write tried once
         more, before any rollback."""
-        self.seed_rc1_hub(400_000, changed=self.HIS_FILES)
+        costs = self._rc1_costs(self.HIS_FILES)
+        avail = max(400_000, self._held_before(costs) + max(c["need1"] for c in costs.values()) + 50_000)
+        self.seed_rc1_hub(avail, changed=self.HIS_FILES)
         new_file = "/data/codex/usb_port_service.sh"
         del self.hub.fs[new_file]
         listing = []
@@ -3486,6 +3920,100 @@ class PythonInstallerLowFlash452(unittest.TestCase):
         self.assertEqual(self.hub.fs[new_file]["data"], self.new_bytes()[new_file])
         self.assertNotIn("Rolling back", stdout)
         self.assertEqual(self.hub.leftovers(), [])
+
+
+class PythonInstallerLowFlashRollbackRc4(unittest.TestCase):
+    """[PYTHON BEHAVIORAL] rc4 hub-VM gate, 184 KB /data free: the preflight
+    credited the flash of replaced files a running process still has open
+    (jffs2 keeps that copy until the process stops), let the install start,
+    and the rollback then ran out of flash beside the new copies, leaving
+    a mixed-version hub with the web UI gone. Two fixes: the planner gives
+    a tier-1 replace of a held-open file no credit, and a rollback restore
+    that has no room beside the new copy removes the new copy first (its
+    flash pays for the original), restoring biggest flash gain first."""
+
+    def setUp(self):
+        self.hub = FakeHub()
+        self.harness = InstallerHarness(self.hub)
+        self.addCleanup(self.harness.close)
+        self.lowflash = PythonInstallerLowFlash452("test_his_nine_files_install_where_rc2_ran_out_of_flash")
+        self.lowflash.hub = self.hub
+
+    def _held_open_bounds(self) -> tuple[set[str], int, int]:
+        """(held_open_scan, lower, upper): the free-flash window where
+        codexactivity.lua takes tier 1 (so held-open accounting withholds
+        its flash) and the install fits only if that held flash is present."""
+        costs = self.lowflash._rc1_costs()
+        held_scan = {self.lowflash.FAILED_ON} | self.lowflash.RUNNING
+        held_before = self.lowflash._held_before(costs, held_scan)
+        lower = held_before + costs[self.lowflash.FAILED_ON]["need1"]
+        upper = held_before + costs[self.lowflash.FAILED_ON]["nc"] + costs[INST.WEBUI_DEST]["need2"]
+        self.assertLess(lower, upper)
+        return held_scan, lower, upper
+
+    def test_preflight_refuses_when_held_open_files_hold_the_flash(self):
+        """[PYTHON BEHAVIORAL] between the unheld requirement and the
+        held-open requirement the old planner (which credited every replaced
+        file's flash at tier 1) allowed the install; with the held-open
+        files' flash not credited it refuses before any write, every file
+        still at its old bytes, web UI untouched."""
+        held_scan, lower, upper = self._held_open_bounds()
+        avail = (lower + upper) // 2
+        originals = self.lowflash.seed_rc1_hub(avail)
+        self.hub.held_open_scan = held_scan
+        code, stdout, _ = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assertEqual(code, 2, stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_CAPACITY)
+        self.assertIn(f"held_open dest={self.lowflash.FAILED_ON}", stdout)
+        self.assertIn(f"held_open dest={INST.WEBUI_DEST}", stdout)
+        required = int(kv_value(stdout, "flash_required_bytes"))
+        self.assertGreater(required, avail)
+        self.assertEqual(int(kv_value(stdout, "flash_shortfall_bytes")), required - avail)
+        self.assertFalse(any(e[0] in ("install_file", "new_copy", "handoff", "killall") for e in self.hub.events))
+        for dest, data in originals.items():
+            self.assertEqual(self.hub.fs[dest]["data"], data, dest)
+
+    def test_same_hub_installs_when_the_held_open_flash_is_counted_and_present(self):
+        """[PYTHON BEHAVIORAL] the same hub with enough flash above the
+        held-open requirement installs: the planner's held-open accounting
+        is not a blanket refusal."""
+        held_scan, _lower, upper = self._held_open_bounds()
+        self.lowflash.seed_rc1_hub(upper + 100_000)
+        self.hub.held_open_scan = held_scan
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertIn(self.lowflash.FAILED_ON, kv_values(stdout, "held_open dest"))
+        self.lowflash.assert_installed(stdout)
+
+    def test_rollback_restores_beside_a_new_copy_it_has_no_room_for(self):
+        """[PYTHON BEHAVIORAL] the install runs out of flash mid-write; the
+        rollback's first restore of codexactivity.lua beside its new copy
+        has no room, so the new copy is removed first (after the rollback
+        copy's MD5 check) and the original goes back byte-exact. Every file
+        ends at its old bytes and the services start again."""
+        changed = self.lowflash.HIS_FILES + [self.lowflash.FAILED_ON, "/pkg/codexmqtt/codexmqtt.lua"]
+        costs = self.lowflash._rc1_costs(changed)
+        avail = self.lowflash._held_before(costs) + self.lowflash.HUB1_WRITE_FLOOR + costs[self.lowflash.FAILED_ON]["nc"] - 20_000
+        originals = self.lowflash.seed_rc1_hub(avail, changed=changed)
+        self.hub.fail_new_copy_dest = "/pkg/codexmqtt/codexmqtt.lua"
+        code, stdout, stderr = self.harness.run(
+            self.harness.base_argv("--hub-id", FAKE_HUB_ID, "--skip-flash-check"))
+        self.assertNotEqual(code, 0, stdout)
+        self.assertIn("install failed and was rolled back", stderr)
+        self.assertIn(f"{self.lowflash.FAILED_ON}: no room to write the original beside the new copy", stdout)
+        self.assertIn(("rollback_restore", self.lowflash.FAILED_ON, True), self.hub.events)
+        for dest, data in originals.items():
+            self.assertEqual(self.hub.fs[dest]["data"], data, dest)
+        self.assertEqual(self.hub.leftovers(), [])
+        self.assertIn(("service", "start"), self.hub.events)
+
+    def test_restore_order_is_biggest_flash_gain_first(self):
+        """[UNIT] restore_order: reverse install order, then descending
+        flash_delta (stable for equals)."""
+        items = [{"dest": d, "flash_delta": delta} for d, delta in
+                 [("a", 0), ("b", 100), ("c", 100), ("d", -50), ("e", 0)]]
+        self.assertEqual([i["dest"] for i in INST.restore_order(items)],
+                         ["c", "b", "e", "a", "d"])
 
 
 class PythonInstallerLegacyCleanup(unittest.TestCase):
@@ -5856,7 +6384,7 @@ class PowerShellStaticContract(unittest.TestCase):
         cls.inventory = cls.text.split("function Build-Inventory()", 1)[1].split(
             "# --------------------------------------------------------------- staging", 1
         )[0]
-        cls.rollback = cls.text.split("function Invoke-Rollback(", 1)[1].split(
+        cls.rollback = cls.text.split("function Restore-ChangedItem(", 1)[1].split(
             "function Remove-StagingTree()", 1
         )[0]
 
@@ -5991,6 +6519,16 @@ class PowerShellStaticContract(unittest.TestCase):
         changed = self.text.split("function Test-UsbNetModulesChanged(", 1)[1].split("\n}\n", 1)[0]
         self.assertNotIn("Read-LoadedModules", changed)
         self.assertIn("-or $usbNetChanged)", self.main)
+
+    def test_usb_net_modules_are_gated_on_kernel6_like_python(self):
+        """[PS1 STATIC] like Python: a Linux 6.18 hub does not get the 2.6.31
+        USB Ethernet modules (the dongle set on mtd5 supplies them); a 2.x hub
+        still does."""
+        self.assertIn("if (-not $IsKernel6) {", self.inventory)
+        gated = self.inventory.split("if (-not $IsKernel6) {", 1)[1].split("\n    }", 1)[0]
+        for name in ("r8152.ko", "usbnet.ko", "asix.ko", "cdc_ether.ko", "cdc_ncm.ko", "ax88179_178a.ko", "README.md"):
+            self.assertIn(f'Add-Candidate (New-Candidate "/data/codex/modules/usb-net/{name}"', gated)
+        self.assertEqual(self.inventory.count('Add-Candidate (New-Candidate "/data/codex/modules/usb-net/'), 7)
 
     def test_contract_switches_present(self):
         """[PS1 STATIC] -PreflightOnly and -CleanInstall switches exist."""
@@ -6257,8 +6795,10 @@ class PowerShellStaticContract(unittest.TestCase):
                 continue
             longs = [ast.literal_eval(arg) for arg in node.args]
             kw = {k.arg: k.value for k in node.keywords if k.arg}
-            primary = kebab_to_pascal(longs[0])
-            aliases = [kebab_to_pascal(o) for o in longs[1:]]
+            # PowerShell's own spelling of the two Dropbear options.
+            special = {"--dropbearmulti": "DropbearMulti", "--dropbear-release": "DropbearRelease"}
+            primary = special.get(longs[0], kebab_to_pascal(longs[0]))
+            aliases = [special.get(o, kebab_to_pascal(o)) for o in longs[1:]]
             is_switch = "action" in kw and ast.literal_eval(kw["action"]) == "store_true"
             choices = eval_choices(kw["choices"]) if "choices" in kw else None
             py_params[primary] = {"aliases": aliases, "switch": is_switch, "choices": choices}
@@ -6354,12 +6894,18 @@ class PowerShellStaticContract(unittest.TestCase):
         self.assertIn("$WebuiDest", add_lines[-1])
 
     def test_rollback_contract_tokens(self):
-        """[PS1 STATIC] rollback removes leftover copies, restores in reverse
-        via copy-then-rename, and an incomplete rollback preserves staging."""
+        """[PS1 STATIC] rollback removes leftover copies, restores biggest
+        flash gain first via copy-then-rename (removing the new copy first
+        when there is no room beside it, rc4 hub-VM gate), and an incomplete
+        rollback preserves staging."""
         self.assertIn("Remove-NewCopies", self.rollback)
         self.assertIn("$RestoreSuffix", self.rollback)
         self.assertIn("mv -f", self.rollback)
         self.assertIn("[Array]::Reverse($pending)", self.rollback)
+        self.assertIn("FlashDelta", self.rollback)
+        self.assertIn("Restore-ChangedItem $item", self.rollback)
+        self.assertIn("no room to write the original beside the new copy", self.rollback)
+        self.assertIn("$RestoreAttempts", self.rollback)
         self.assertIn("$script:PreserveStage = $true", self.rollback)
         self.assertIn("rollback incomplete", self.rollback)
         self.assertIn("Do NOT reboot", self.rollback)
@@ -6391,7 +6937,7 @@ class PowerShellStaticContract(unittest.TestCase):
         )[0]
         self.assertIn("Get-FileStatus", probe)
         verify = self.text.split("function Test-Installed()", 1)[1].split(
-            "function Invoke-Rollback(", 1
+            "function Restore-ChangedItem(", 1
         )[0]
         self.assertIn("Get-FileStatus", verify)
         self.assertNotIn("md5sum", verify)
@@ -6422,6 +6968,7 @@ class PowerShellStaticContract(unittest.TestCase):
         ):
             self.assertIn(f"${variable} = {value}\n", self.text)
         self.assertIn(f"$FlashMarginBytes = {INST.FLASH_MARGIN_BYTES // 1024} * 1024", self.text)
+        self.assertIn(f"$RestoreAttempts = {INST.RESTORE_ATTEMPTS}\n", self.text)
         self.assertEqual(self.ps_scalar("FlashHelperName"), INST.FLASH_HELPER_NAME)
         self.assertEqual(INST.FLASH_HELPER.name, INST.FLASH_HELPER_NAME)
         self.assertEqual(self.ps_scalar("FlashPath"), INST.FLASH_PATH)
@@ -6461,6 +7008,7 @@ class PowerShellStaticContract(unittest.TestCase):
     def test_root_tool_commands_match_python(self):
         """[PS1 STATIC] the leftover scan and the Dropbear removal run the
         same hub commands as Python, byte for byte."""
+        self.assertEqual(self.ps_here_string("HeldOpenScan"), INST.HELD_OPEN_SCAN)
         self.assertEqual(self.ps_here_string("RootToolScan"), INST.ROOT_TOOL_SCAN)
         self.assertEqual(self.ps_here_string("RootToolDropbearRemove"), INST.ROOT_TOOL_DROPBEAR_REMOVE)
         self.assertEqual(self.ps_here_string("BinDirScan"), INST.BIN_DIR_SCAN)
@@ -6581,7 +7129,7 @@ class PowerShellStaticContract(unittest.TestCase):
         seq = self.ps_function("Install-FilesSequentially")
         # The tier comes from the flash measured at this step.
         self.assertLess(seq.index("Measure-StepFlash $need1"), seq.index("Write-NewCopy $cand $new"))
-        self.assertIn("$tier2 = ($replace -and ($avail -lt $need1))", seq)
+        self.assertIn("$tier2 = ($replace -and (($avail -lt $need1) -or $plannedStop))", seq)
         self.assertIn('KV "step_flash dest=$($cand.Dest) free=$avail need=$need1 tier=$tierShown"', seq)
         # Planned tiers only when the probe gives no answer.
         self.assertRegex(seq, r"if \(\$null -eq \$avail\) \{\s+\$tier2 = \(\$Tier2Dests -ccontains \$cand\.Dest\)")
@@ -6605,7 +7153,7 @@ class PowerShellStaticContract(unittest.TestCase):
         # Python carries the same steps under the same key=value names.
         for text in ('kv(f"step_flash dest={cand.dest} free={avail} need={need1} tier={2 if tier2 else 1}")',
                      'kv(f"step_no_space dest={cand.dest} tier=1")', 'kv(f"step_no_space dest={cand.dest} tier=2")',
-                     'kv(f"low_flash_prune_for={dest}")', "tier2 = replace and avail < need1"):
+                     'kv(f"low_flash_prune_for={dest}")', "tier2 = replace and (avail < need1 or planned_stop)"):
             self.assertIn(text, INST_SOURCE, text)
 
     def test_trap_guarantees_staging_cleanup(self):
@@ -6683,6 +7231,58 @@ def shipped_ps1_files() -> list[Path]:
         dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in skip)
         found.extend(Path(root) / name for name in sorted(files) if name.lower().endswith(".ps1"))
     return found
+
+
+@unittest.skipUnless(shutil.which("pwsh") and os.name == "posix", "[PS1 RUNTIME-OPTIONAL] needs pwsh and a POSIX /bin/sh")
+class PowerShellRemoteQuote(unittest.TestCase):
+    """[PS1 RUNTIME-OPTIONAL] Remote-Quote, taken from the script and run
+    under pwsh, quotes for the hub's sh: every value comes back unchanged
+    through a real /bin/sh, including the nested
+    quotes of the Harmony-NG restore command (Sprint 2 matrix, state ng: the
+    old quoting made that command a shell syntax error)."""
+
+    VALUES = ["plain", "/usr/sbin/dropbearkey", "it's", "a'b'c", "'", "''", 'say "hi"', "x y $HOME `id`"]
+
+    def test_values_survive_a_real_shell(self):
+        driver = r"""
+$path = '__PS1__'; $t = $null; $e = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$t, [ref]$e)
+foreach ($fn in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+    if (@("Remote-Quote", "Get-HarmonyNgRemoveCommand") -contains $fn.Name) { Invoke-Expression $fn.Extent.Text }
+}
+$HarmonyNgBackupPrefix = "/data/codex-backups/harmony-ng-"
+$vals = Get-Content -Raw '__VALS__' | ConvertFrom-Json
+$links = [ordered]@{ "/usr/sbin/dropbearkey" = "/data/dropbearmulti" }
+ConvertTo-Json -Compress -InputObject @{ quoted = @($vals | ForEach-Object { Remote-Quote $_ }); ng = (Get-HarmonyNgRemoveCommand $links) }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            vals = Path(tmp) / "vals.json"
+            vals.write_text(json.dumps(self.VALUES))
+            proc = subprocess.run(["pwsh", "-NoProfile", "-Command",
+                                   driver.replace("__PS1__", str(INSTALLER_PS1)).replace("__VALS__", str(vals))],
+                                  capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout)
+        for value, quoted in zip(self.VALUES, out["quoted"]):
+            got = subprocess.run(["/bin/sh", "-c", f"printf %s {quoted}"], capture_output=True, text=True, check=True).stdout
+            self.assertEqual(got, value)
+        # The whole Harmony-NG command parses under sh, and the restore
+        # script it writes is the same text Python's command writes.
+        ng = out["ng"]
+        self.assertEqual(subprocess.run(["/bin/sh", "-n", "-c", ng], capture_output=True).returncode, 0, ng)
+        def restore_text(cmd: str) -> str:
+            part = cmd.split("printf '%s\\n' ", 1)[1].split(' > "$B/restore.sh"', 1)[0]
+            return subprocess.run(["/bin/sh", "-c", f"printf '%s\\n' {part}"], capture_output=True, text=True, check=True).stdout
+        # Both restore scripts, run against a scratch root, put the same link back.
+        py = INST.harmony_ng_remove_command({"/usr/sbin/dropbearkey": "/data/dropbearmulti"})
+        made = []
+        for cmd in (ng, py):
+            with tempfile.TemporaryDirectory() as root:
+                (Path(root) / "usr/sbin").mkdir(parents=True)
+                script = restore_text(cmd).replace("/usr/sbin/", f"{root}/usr/sbin/")
+                subprocess.run(["/bin/sh", "-c", script], check=True)
+                made.append(os.readlink(Path(root) / "usr/sbin/dropbearkey"))
+        self.assertEqual(made, ["/data/dropbearmulti", "/data/dropbearmulti"])
 
 
 class PowerShell51Encoding(unittest.TestCase):
@@ -6781,6 +7381,10 @@ foreach ($v in "FlashMarginBytes", "FlashMarginPercent", "FlashSettleReads", "Fl
     if (-not $m.Success) { Write-Error "install_webui.ps1 has no `$$v"; exit 1 }
     Set-Variable -Name $v -Value (Invoke-Expression $m.Groups[1].Value) -Scope Script
 }
+# #575: the installer's first hub command, exactly as shipped.
+$m = [regex]::Match($text, "(?s)\`$TrimBreadcrumbCommand = @'\r?\n(.*?)\r?\n'@")
+if (-not $m.Success) { Write-Error "install_webui.ps1 has no `$TrimBreadcrumbCommand"; exit 1 }
+$TrimBreadcrumbCommand = $m.Groups[1].Value
 $Stage = "/var/volatile/codex-install-fake01"
 
 # Everything around them: a fake hub whose flash behaves as Hub 1's real
@@ -6803,6 +7407,11 @@ function Remove-PruneToOne() {
 function Invoke-RemoteRc($Command, $InputBytes, $Timeout) {
     $c = [string]$Command
     $ok = @{ Code = 0; Out = ""; Err = "" }
+    if ($c -eq $TrimBreadcrumbCommand) {
+        # #575: the installer's first hub command trims an oversized
+        # last-boot.log; no fake hub state carries one, so it is a no-op.
+        return $ok
+    }
     if ($c.StartsWith("killall ")) {
         $Hub.Events.Add("killall " + $c.Split(' ')[1]) | Out-Null
         $m = [regex]::Match($c, "until cp /dev/null (\S+) 2>/dev/null")
@@ -7082,39 +7691,159 @@ class InstallerParityContract(unittest.TestCase):
         self.assertEqual(INST.LOW_FLASH_KEEP, 1)
         self.assertEqual(int(re.search(r"\$LowFlashKeep\s*=\s*(\d+)", self.ps1).group(1)), INST.LOW_FLASH_KEEP)
 
-    def test_placement_formulas_match(self):
-        """[PARITY] fits_ram / fits_cache / placementFor are the same
-        formulas with the same operands in all three decision makers."""
-        self.assertIn(
-            "self.ram_free_bytes >= staged + rollback + HANDOFF_BUDGET_BYTES + RAM_MARGIN_BYTES",
-            INST_SOURCE,
+    def test_planners_agree_on_every_vector(self):
+        """[PARITY] One capacity planner: every hub state in
+        tools/capacity_vectors.json goes through install_webui.py
+        capacity_placement, install_webui.ps1 Get-CapacityPlacement (its own
+        function, taken from the script and run under pwsh) and
+        desktop/src/hub-update.js capacityPlacement (run under node). All
+        three must return the same batches, placements and refusal."""
+        vectors = json.loads((TOOLS_DIR / "capacity_vectors.json").read_text())["vectors"]
+        py = {}
+        for v in vectors:
+            batches, refused = INST.capacity_placement([tuple(c) for c in v["costs"]], v["ram_free"], v["cache_avail"])
+            py[v["name"]] = {"batches": [[list(idx), where] for idx, where in batches], "refused": refused}
+        # The planner must reach every outcome somewhere in the vectors.
+        kinds = {("refused" if r["refused"] is not None else
+                  "batched" if len(r["batches"]) > 1 else
+                  r["batches"][0][1] if r["batches"] else "nothing") for r in py.values()}
+        self.assertEqual(kinds, {"ram", "cache", "batched", "refused", "nothing"}, kinds)
+
+        js_driver = (
+            "const { capacityPlacement } = require(process.argv[1]);"
+            "const vs = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8')).vectors;"
+            "const out = {};"
+            "for (const v of vs) { const r = capacityPlacement(v.costs, v.ram_free, v.cache_avail);"
+            " out[v.name] = { batches: r.batches.map((b) => [b.idx, b.where]), refused: r.refused }; }"
+            "process.stdout.write(JSON.stringify(out));"
         )
-        self.assertIn(
-            "self.cache_avail >= cache_bytes + flash_margin(cache_bytes) + CACHE_MIN_FREE_BYTES",
-            INST_SOURCE,
+        proc = subprocess.run(
+            ["node", "-e", js_driver, str(HUB_UPDATE_JS), str(TOOLS_DIR / "capacity_vectors.json")],
+            capture_output=True, text=True, timeout=120, check=False,
         )
-        self.assertIn(
-            "$RamFreeBytes -ge ($Staged + $Rollback + $HandoffBudgetBytes + $RamMarginBytes)",
-            self.ps1,
-        )
-        self.assertIn(
-            "$CacheAvail -ge ($CacheBytes + (Get-FlashMargin $CacheBytes) + $CacheMinFreeBytes)",
-            self.ps1,
-        )
-        self.assertIn(
-            "memfreeBytes >= staged + rollback + HANDOFF_BYTES + RAM_MARGIN_BYTES",
-            self.js,
-        )
-        self.assertIn(
-            "cacheAvail >= onFlash + flashMargin(onFlash) + CACHE_MIN_FREE_BYTES",
-            self.js,
-        )
-        # Batching when neither fits exists in all three decision makers.
-        self.assertIn("plan_placement", INST_SOURCE)
-        self.assertIn("function Set-Placement(", self.ps1)
-        self.assertIn("function planBatches(", self.js)
-        # And on the hub, hub_update.sh refuses with the measured numbers
-        # rather than a bare verdict word.
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), py, "desktop/src/hub-update.js disagrees with install_webui.py")
+
+        if not shutil.which("pwsh"):
+            self.skipTest("pwsh not installed: PowerShell planner checked statically only")
+        ps_driver = r"""
+$ErrorActionPreference = "Stop"
+$path = '__PS1__'
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+if ($errors.Count -gt 0) { exit 1 }
+foreach ($fn in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+    if (@("Get-FlashMargin", "Get-CapacityPlacement") -contains $fn.Name) { Invoke-Expression $fn.Extent.Text }
+}
+$text = [IO.File]::ReadAllText($path)
+foreach ($v in "FlashMarginBytes", "FlashMarginPercent", "RamMarginBytes", "HandoffBudgetBytes", "CacheMinFreeBytes", "CacheStageRamFloorBytes") {
+    $m = [regex]::Match($text, "(?m)^\`$$v = (.+?)\r?$")
+    if (-not $m.Success) { Write-Error "no `$$v"; exit 1 }
+    Set-Variable -Name $v -Value (Invoke-Expression $m.Groups[1].Value) -Scope Script
+}
+$vs = (Get-Content -Raw '__VEC__' | ConvertFrom-Json).vectors
+$out = [ordered]@{}
+foreach ($v in $vs) {
+    $costs = @(); foreach ($c in $v.costs) { $costs += ,@([long]$c[0], [long]$c[1], [long]$c[2]) }
+    $cache = $null; if ($null -ne $v.cache_avail) { $cache = [long]$v.cache_avail }
+    $r = Get-CapacityPlacement $costs ([long]$v.ram_free) $cache
+    $b = @(); foreach ($x in $r.Batches) { $b += ,@(@($x.Idx | ForEach-Object { [int]$_ }), $x.Where) }
+    $refused = $null; if ($r.Refused -ge 0) { $refused = [int]$r.Refused }
+    $out[$v.name] = [ordered]@{ batches = $b; refused = $refused }
+}
+ConvertTo-Json -InputObject $out -Depth 8 -Compress
+"""
+        ps_driver = ps_driver.replace("__PS1__", str(INSTALLER_PS1)).replace("__VEC__", str(TOOLS_DIR / "capacity_vectors.json"))
+        proc = subprocess.run(["pwsh", "-NoProfile", "-Command", ps_driver],
+                              capture_output=True, text=True, timeout=300, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        ps = json.loads(proc.stdout)
+        for name, want in py.items():
+            got = ps[name]
+            # ConvertTo-Json flattens a one-element array: normalize.
+            batches = got["batches"] or []
+            if batches and not isinstance(batches[0], list):
+                batches = [batches]
+            batches = [[idx if isinstance(idx, list) else [idx], where] for idx, where in batches]
+            self.assertEqual({"batches": batches, "refused": got["refused"]}, want, f"install_webui.ps1 disagrees on {name}")
+
+    def test_flash_planners_agree_on_every_vector(self):
+        """[PARITY] One flash forecast: every sequential vector in
+        tools/capacity_vectors.json goes through install_webui.py
+        sequential_flash_plan, install_webui.ps1 Get-SequentialFlashPlan
+        (under pwsh) and hub_update.sh's flash_plan_short (under /bin/sh,
+        via its flashplan command). Python and PowerShell must agree on fit,
+        tier 2 and the flash required; hub_update.sh on the shortfall."""
+        vectors = json.loads((TOOLS_DIR / "capacity_vectors.json").read_text())["sequential"]
+        py = {}
+        for v in vectors:
+            fits, tier2, req = INST.sequential_flash_plan([tuple(bool(x) if i >= 2 else x for i, x in enumerate(st)) for st in v["steps"]], v["avail"])
+            py[v["name"]] = {"fits": fits, "tier2": tier2, "required": req, "short": max(0, req - v["avail"])}
+        self.assertTrue(any(r["fits"] for r in py.values()) and not all(r["fits"] for r in py.values()))
+        self.assertTrue(py["hub1-rc4-584896"]["fits"] and not py["hub1-rc4-584895"]["fits"], py["hub1-rc4-584896"])
+        if os.name == "posix":
+            for v in vectors:
+                # hub_update.sh gets "<new flash> <new bytes> <old bytes>" and
+                # scales: old flash = new flash * old bytes / new bytes, so
+                # passing new bytes = new flash gives old flash exactly. The
+                # desktop updater never hard-links a file, so a step with no
+                # new flash (a link) does not reach it.
+                if any(st[0] == 0 for st in v["steps"]):
+                    continue
+                text = "".join(f"{n} {n} {o} {h} {r} {st}\n" for n, o, h, r, st in v["steps"])
+                proc = subprocess.run(["/bin/sh", str(HUB_UPDATE_SH), "flashplan", str(v["avail"])],
+                                      input=text, capture_output=True, text=True, timeout=30, check=False)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(int(proc.stdout.strip()), py[v["name"]]["short"], f"hub_update.sh disagrees on {v['name']}")
+        if not shutil.which("pwsh"):
+            self.skipTest("pwsh not installed")
+        ps_driver = r"""
+$ErrorActionPreference = "Stop"
+$path = '__PS1__'
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+if ($errors.Count -gt 0) { exit 1 }
+foreach ($fn in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+    if (@("Get-FlashMargin", "Get-SequentialFlashPlan") -contains $fn.Name) { Invoke-Expression $fn.Extent.Text }
+}
+$text = [IO.File]::ReadAllText($path)
+foreach ($v in "FlashMarginBytes", "FlashMarginPercent") {
+    $m = [regex]::Match($text, "(?m)^\`$$v = (.+?)\r?$")
+    Set-Variable -Name $v -Value (Invoke-Expression $m.Groups[1].Value) -Scope Script
+}
+$vs = (Get-Content -Raw '__VEC__' | ConvertFrom-Json).sequential
+$out = [ordered]@{}
+foreach ($v in $vs) {
+    $steps = @(); foreach ($st in $v.steps) { $steps += ,@([long]$st[0], [long]$st[1], [bool]$st[2], [bool]$st[3], [bool]$st[4]) }
+    $r = Get-SequentialFlashPlan $steps ([long]$v.avail)
+    $out[$v.name] = [ordered]@{ fits = [bool]$r.Fits; tier2 = @($r.Tier2 | ForEach-Object { [int]$_ }); required = [long]$r.Required }
+}
+ConvertTo-Json -InputObject $out -Depth 6 -Compress
+"""
+        ps_driver = ps_driver.replace("__PS1__", str(INSTALLER_PS1)).replace("__VEC__", str(TOOLS_DIR / "capacity_vectors.json"))
+        proc = subprocess.run(["pwsh", "-NoProfile", "-Command", ps_driver], capture_output=True, text=True, timeout=300, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        ps = json.loads(proc.stdout)
+        for name, want in py.items():
+            got = ps[name]
+            tier2 = got["tier2"] if isinstance(got["tier2"], list) else [got["tier2"]]
+            self.assertEqual({"fits": got["fits"], "tier2": tier2, "required": got["required"]},
+                             {k: want[k] for k in ("fits", "tier2", "required")}, f"install_webui.ps1 disagrees on {name}")
+
+    def test_planner_entry_points_use_the_one_planner(self):
+        """[PARITY] Each installer's placement goes through its planner
+        function (nothing re-derives a placement on its own), the PowerShell
+        installer installs in batches like the other two, and hub_update.sh,
+        which re-checks RAM on the hub, uses the same numbers."""
+        self.assertIn("capacity_placement(costs, self.ram_free_bytes, self.cache_avail)", INST_SOURCE)
+        self.assertIn("Get-CapacityPlacement $costs $RamFreeBytes $CacheAvail", self.ps1)
+        self.assertIn("capacityPlacement(changed.map((f) => fileCosts(f, ctx)), ctx.memfreeBytes, ctx.cacheAvail)", self.js)
+        self.assertIn("for ($bi = 0; $bi -lt $Batches.Count; $bi++)", self.ps1)
+        self.assertNotIn("placementFor(", self.js)
+        self.assertEqual(_eval_product(self.ps1, r"\$CacheStageRamFloorBytes\s*=\s*([\d\s\*]+)"), INST.CACHE_STAGE_RAM_FLOOR_BYTES)
+        self.assertEqual(_eval_product(self.js, r"FLASH_STAGE_RAM_MARGIN_BYTES\s*=\s*([\d\s\*]+)"), INST.CACHE_STAGE_RAM_FLOOR_BYTES)
+        self.assertEqual(int(re.search(r"^  ram_need=(\d+)$", self.sh, re.M).group(1)) * 1024, INST.CACHE_STAGE_RAM_FLOOR_BYTES)
+        self.assertEqual(int(re.search(r"^HANDOFF_BUDGET=(\d+)$", self.sh, re.M).group(1)), INST.HANDOFF_BUDGET_BYTES)
         self.assertIn('result nothing-changed "The hub doesn\'t have enough free memory for a safe update (${free} kB free, ${ram_need} kB needed). Nothing changed."', self.sh)
         self.assertIn("stage_on_flash", self.sh)
 
@@ -7134,6 +7863,221 @@ class InstallerParityContract(unittest.TestCase):
         self.assertIn("result nothing-changed", self.sh)
         self.assertIn("result refused", self.sh)
         self.assertIn("result rolled-back", self.sh)
+
+
+def _eval_string_expr(node: ast.AST) -> str:
+    """Evaluate a string literal/concatenation AST node (probe cmd built
+    from pieces in install_webui.py) without executing installer code."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _eval_string_expr(node.left) + _eval_string_expr(node.right)
+    raise AssertionError(f"not a plain string expression: {ast.dump(node)[:120]}")
+
+
+def _string_in_function(func_name: str, *, assign_target: str | None = None, call_attr: str | None = None) -> str:
+    """The exact remote-command string built inside an install_webui.py
+    function: an assignment to `assign_target`, or the first argument of a
+    `.<call_attr>(...)` call."""
+    for node in ast.walk(ast.parse(INST_SOURCE)):
+        if not (isinstance(node, ast.FunctionDef) and node.name == func_name):
+            continue
+        for sub in ast.walk(node):
+            if assign_target and isinstance(sub, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == assign_target for t in sub.targets
+            ):
+                return _eval_string_expr(sub.value)
+            if (
+                call_attr
+                and isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr == call_attr
+                and sub.args
+            ):
+                return _eval_string_expr(sub.args[0])
+    raise AssertionError(f"string not found in {func_name}()")
+
+
+@POSIX_HUB_SHELL
+class ProbeRealSh(unittest.TestCase):
+    """[REAL SH] Remote shell probes executed under a real /bin/sh against
+    fixture directories -- actual strings, actual exit codes.
+
+    Regression cover for the exit-code trap: a probe whose last command is
+    a conditional test exits 1 exactly when the thing it looks for is
+    absent, and consumers read non-zero as "didn't answer". CACHE_OTA_PROBE
+    did that whenever /cache/factoryreset was missing, turning /cache
+    staging off on every hub; the fake hub used to invent the probe's exit
+    code, so nothing caught it. The same trap shape (unpinned loop exit)
+    was audited and pinned in the scans and count/sweep commands below.
+    Host /bin/sh is bash-as-sh or dash, not BusyBox ash; loop-exit semantics
+    are POSIX, and the hub-vm run covers the hub's own ash.
+    """
+
+    OTA_FILES = (
+        "tempOta",
+        "tempOta4.15.600.zip",
+        "ota-update.zip",
+        "ota-update-complete.zip",
+        "factoryreset",
+    )
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.ps1 = INSTALLER_PS1.read_text(encoding="utf-8")
+        cls.js = (REPO_ROOT / "desktop/src/hub-update.js").read_text(encoding="utf-8")
+        ps1_probe = re.search(r"\$CacheOtaProbe = '([^']*)'", cls.ps1)
+        assert ps1_probe, "$CacheOtaProbe not found in install_webui.ps1"
+        js_match = re.search(r"const CACHE_OTA_PROBE =\s*((?:'[^']*'\s*\+?\s*)+);", cls.js)
+        assert js_match, "CACHE_OTA_PROBE not found in hub-update.js"
+        js_probe = "".join(re.findall(r"'([^']*)'", js_match.group(1)))
+        cls.ota_probes = {
+            "install_webui.py": INST.CACHE_OTA_PROBE,
+            "install_webui.ps1": ps1_probe.group(1),
+            "desktop hub-update.js": js_probe,
+        }
+
+    def run_ota(self, probe: str, files: tuple[str, ...] = (), *, present: bool = True, mode: int | None = None) -> tuple[int, str, Path]:
+        with tempfile.TemporaryDirectory(prefix="probe-cache-") as td:
+            cache = Path(td) / "cache"
+            if present:
+                cache.mkdir()
+                for name in files:
+                    (cache / name).touch()
+                if mode is not None:
+                    cache.chmod(mode)
+            try:
+                code, out, _err = run_probe_against_fixture(probe, {"/cache": str(cache)})
+            finally:
+                if mode is not None and present:
+                    cache.chmod(0o755)
+            return code, out, cache
+
+    def test_ota_probe_copies_are_byte_identical(self):
+        """[PARITY] one probe string in all three installers."""
+        values = set(self.ota_probes.values())
+        self.assertEqual(len(values), 1, self.ota_probes)
+
+    def test_ota_probe_real_sh(self):
+        """[REAL SH] exit 0 with ota= lines for whatever is staged (each
+        artifact alone, factoryreset included), exit 0 when nothing is,
+        non-zero only when /cache cannot be probed at all."""
+        for source, probe in self.ota_probes.items():
+            with self.subTest(source=source):
+                code, out, _ = self.run_ota(probe)
+                self.assertEqual((code, out), (0, ""), "empty /cache must exit 0")
+                for name in self.OTA_FILES:
+                    code, out, cache = self.run_ota(probe, (name,))
+                    self.assertEqual(code, 0, name)
+                    self.assertEqual(out.strip(), f"ota={cache / name}", name)
+                code, out, cache = self.run_ota(probe, self.OTA_FILES)
+                self.assertEqual(code, 0)
+                self.assertEqual(
+                    [line[4:] for line in out.splitlines()],
+                    [str(cache / n) for n in self.OTA_FILES],
+                )
+                code, _out, _ = self.run_ota(probe, present=False)
+                self.assertNotEqual(code, 0, "a missing /cache must not read as safe")
+
+    def test_ota_probe_unreadable_cache_real_sh(self):
+        """[REAL SH] an unsearchable /cache exits non-zero (root ignores
+        permission bits, so there is nothing to test as euid 0)."""
+        if os.geteuid() == 0:  # type: ignore[attr-defined]
+            self.skipTest("root bypasses directory permissions")
+        for source, probe in self.ota_probes.items():
+            with self.subTest(source=source):
+                code, out, _ = self.run_ota(probe, mode=0o000)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(out, "")
+
+    def test_backup_generation_listing_real_sh(self):
+        """[REAL SH] count_backup_generations' inline listing (and its PS1
+        twin) exits 0 with the backup roots absent or empty -- on the old
+        string, all roots present but empty exited 1 (last inner test
+        false) and run_remote() failed the whole install."""
+        cmd = _string_in_function("count_backup_generations", assign_target="cmd")
+        ps1_cmd = re.search(r"'(for d in /data/codex-backups[^']*)'", self.ps1)
+        self.assertIsNotNone(ps1_cmd, "PS1 backup listing not found")
+        self.assertEqual(ps1_cmd.group(1), cmd)
+        with tempfile.TemporaryDirectory(prefix="probe-data-") as td:
+            data = Path(td) / "data"
+            data.mkdir()
+            code, out, _ = run_probe_against_fixture(cmd, {"/data": str(data)})
+            self.assertEqual((code, out), (0, ""), "roots absent")
+            for root in ("codex-backups", "codex/resource-backups", "codex/update-backups"):
+                (data / root).mkdir(parents=True)
+            code, out, _ = run_probe_against_fixture(cmd, {"/data": str(data)})
+            self.assertEqual((code, out), (0, ""), "roots present but empty")
+            entry = data / "codex/update-backups" / "webui-handoff-20260101-000000"
+            entry.mkdir()
+            code, out, _ = run_probe_against_fixture(cmd, {"/data": str(data)})
+            self.assertEqual(code, 0)
+            self.assertEqual(out.strip(), str(entry))
+
+    def test_scans_real_sh(self):
+        """[REAL SH] ROOT_TOOL_SCAN and BACKUP_SCAN exit 0 on an empty hub
+        (their value is stdout; the trailing ':' pins it instead of
+        resting on loop-exit semantics) and still report what they find."""
+        with tempfile.TemporaryDirectory(prefix="probe-data-") as td:
+            data = Path(td) / "data"
+            data.mkdir()
+            for name, cmd in (("ROOT_TOOL_SCAN", INST.ROOT_TOOL_SCAN), ("BACKUP_SCAN", INST.BACKUP_SCAN)):
+                code, out, _ = run_probe_against_fixture(cmd, {"/data": str(data)})
+                self.assertEqual((code, out), (0, ""), name)
+            stage = data / "codexssh_cache1_stage" / "chunks"
+            stage.mkdir(parents=True)
+            (data / "codexssh_cache1_stage" / "dropbearmulti").write_bytes(b"x" * 10)
+            (stage / "f1.1").write_bytes(b"y" * 5)
+            code, out, _ = run_probe_against_fixture(INST.ROOT_TOOL_SCAN, {"/data": str(data)})
+            self.assertEqual(code, 0)
+            self.assertIn("root_tool_stage bytes=15 files=2", out)
+            gen = data / "codex-backups" / "webui-handoff-20260101-000000"
+            gen.mkdir(parents=True)
+            (gen / "file").write_bytes(b"z" * 7)
+            code, out, _ = run_probe_against_fixture(INST.BACKUP_SCAN, {"/data": str(data)})
+            self.assertEqual(code, 0)
+            self.assertIn(f"backup_file bytes=7 path={gen / 'file'}", out)
+
+    def test_cache_stage_sweep_real_sh(self):
+        """[REAL SH] sweep_cache_stages' command exits 0 when there is
+        nothing to sweep and when a sweep target cannot be removed (the
+        swept= lines are the value; a failed rm must not read as a failed
+        probe and discard the report)."""
+        cmd = _string_in_function("sweep_cache_stages", call_attr="run_remote_rc")
+        with tempfile.TemporaryDirectory(prefix="probe-cache-") as td:
+            cache = Path(td) / "cache"
+            cache.mkdir()
+            code, out, _ = run_probe_against_fixture(cmd, {"/cache": str(cache)})
+            self.assertEqual((code, out), (0, ""), "nothing staged")
+            kept = cache / "codex-install-XYZ"
+            kept.mkdir()
+            swept = cache / "codex-install-abc123"
+            swept.mkdir()
+            code, out, _ = run_probe_against_fixture(cmd, {"/cache": str(cache)})
+            self.assertEqual(code, 0)
+            self.assertEqual(out.strip(), f"swept={swept}")
+            self.assertFalse(swept.exists())
+            self.assertTrue(kept.exists())
+            if os.geteuid() != 0:  # type: ignore[attr-defined]
+                stuck = cache / "codex-install-def456"
+                stuck.mkdir()
+                cache.chmod(0o555)
+                try:
+                    code, out, _ = run_probe_against_fixture(cmd, {"/cache": str(cache)})
+                finally:
+                    cache.chmod(0o755)
+                self.assertEqual(code, 0, "an undeletable stage must not fail the sweep")
+
+    def test_powershell_sweeps_the_same_cache_stages(self):
+        """[PARITY] install_webui.ps1 sweeps a crashed run's /cache stage
+        before staging, with Python's exact command (Sprint 2 matrix, state
+        half: the PowerShell installer left it there)."""
+        cmd = _string_in_function("sweep_cache_stages", call_attr="run_remote_rc")
+        ps1 = INSTALLER_PS1.read_text(encoding="utf-8")
+        body = ps1.split("function Clear-StaleCacheStages() {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("$cmd = '" + cmd + "'", body.replace("\r", ""))
+        main = ps1.replace("\r", "")
+        self.assertLess(main.index("\nClear-StaleCacheStages\n"), main.index("\nNew-StagingTree\n"))
 
 
 if __name__ == "__main__":

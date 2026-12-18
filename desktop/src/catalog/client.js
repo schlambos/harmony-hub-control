@@ -303,7 +303,16 @@ function rejectedMessage(what, status) {
   return `${what}: HTTP ${status}${hint}`;
 }
 
-async function harmonySignin(client, tokens) {
+// After the browser sign-in already ran: refuse to promise it will run
+// next (#607). Say it is on Logitech's side or the account's instead.
+function refusedAfterBrowserMessage(status) {
+  return (
+    "Logitech refused the sign-in; this is on Logitech's side or your account. " +
+    `Check you can sign in at https://www.logitech.com/my-account, then try again later (HTTP ${status})`
+  );
+}
+
+async function harmonySignin(client, tokens, { afterBrowserSignIn = false } = {}) {
   const { status, payload } = await client.post(
     HARMONY_SIGNIN_URL,
     {
@@ -313,7 +322,11 @@ async function harmonySignin(client, tokens) {
     { token: tokens.access_token }
   );
   if (status !== 200) {
-    throw new CatalogError(rejectedMessage("Harmony rejected the bootstrap", status));
+    throw new CatalogError(
+      afterBrowserSignIn
+        ? refusedAfterBrowserMessage(status)
+        : rejectedMessage("Harmony rejected the bootstrap", status)
+    );
   }
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     throw new CatalogError("Harmony's signin did not return an object");
@@ -380,7 +393,7 @@ async function ensureSession(
   if (typeof saveTokens === "function") {
     await saveTokens(freshTokens);
   }
-  return harmonySignin(client, freshTokens);
+  return harmonySignin(client, freshTokens, { afterBrowserSignIn: true });
 }
 
 function swapHost(address, hosts, newHost) {

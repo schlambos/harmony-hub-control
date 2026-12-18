@@ -259,6 +259,13 @@ def main():
     check(5, 'handing over to stock /sbin/init' in boot_log and 'BusyBox v1.13.4' in boot_log,
            'QEMU: stock /sbin/init ran')
     check(5, 'Loading module ath_hal' in boot_log, 'QEMU: stock /etc/init.d/rcS.local ran')
+    slim_log_path = os.path.join(out, 'qemu', 'lr-proof1-normal.log')
+    if os.path.exists(slim_log_path):
+        slim_log = open(slim_log_path, errors='replace').read()
+        check(5, not re.search(r'Loading module .*?(asf|adf|ath_hal|ath_rate_atheros|ath_dev|umac|athrs_gmac|ath_i2s|cc2544|ath_udc|gadgetfs)\b', slim_log),
+              'QEMU: no stock 2.6 module loads on the 6.18 slim root')
+    else:
+        check(5, False, 'QEMU: lr-proof1-normal.log exists (run the layout-r gate for the slim-root module check)')
     check(5, re.search(r'^RESULT overlay_files=OK$', boot_log, re.M),
           'QEMU: /data, Dropbear, root authorized keys, rcS.local and Wi-Fi config visible')
     check(5, 'Kernel panic' not in boot_log, 'QEMU: no kernel panic during the stock boot')

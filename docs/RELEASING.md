@@ -6,6 +6,7 @@ A release is a GitHub release `v<version>` ("Melodious <major.minor>") with:
 - the four macOS files;
 - the two Windows files (unsigned);
 - the unsigned iOS / iPadOS IPA, `melodious-ios-<v>.ipa` (experimental, sideload-only; see [IOS_APP.md](IOS_APP.md));
+- `dropbearmulti`, the pinned MIPS Dropbear, as its own asset (never inside another download; see [ANTIVIRUS.md](ANTIVIRUS.md));
 - BusyBox's upstream source tarball, `busybox-<version>.tar.bz2` (hub releases);
 - the GPL-2.0 hub kernel source archive, `Harmony.hub.4.3.48.mips-linux-2.6.31.tar.zip` (hub releases shipping `asix.ko`; see `third_party/linux-2.6.31-harmony/README.md`);
 - for a 3.0 / Linux 6.18 release (`--kernel6`): `harmony-hub-loader.uImage` (one-slot
@@ -78,13 +79,18 @@ APK's own versionCode, and the rc2 APK's file name.
 
      ```sh
      git archive --format=zip --prefix="melodious-hub-$v/" -o "$folder/melodious-hub-$v.zip" HEAD \
-       Install_Harmony_Control.cmd install_webui.py install_webui.ps1 \
+       Install_Harmony_Control.cmd install_webui.py install_webui.ps1 dropbear_source.py \
        payload/bin payload/helpers payload/activity payload/mqtt payload/scripts payload/androidtv payload/modules payload/plugins \
        LICENSE third_party/busybox-1.37.0 third_party/linux-2.6.31-harmony \
        third_party/bearssl-0.6 third_party/nimble-1.8.0 third_party/tinycrypt \
        build/build_harmony_tools_kali.sh \
-       build/busybox-zig-cc.sh build/busybox-zig-ar.sh build/discard-mips-pdr.ld
+       build/busybox-zig-cc.sh build/busybox-zig-ar.sh build/discard-mips-pdr.ld \
+       ':(exclude)payload/bin/dropbearmulti'
      ```
+
+     The exclusion keeps Dropbear out of the hub zip: it goes out as the
+     release's own `dropbearmulti` asset, and the installers fetch it only
+     when a hub needs it. `release.py` fails if the zip still contains it.
 
      For a 3.0 zip append `third_party/wolfssl-5.9.4 build/kernel6-sprint1` (the
      helper's `--kernel6` list says the same; build the list from the helper so a
@@ -118,7 +124,10 @@ APK's own versionCode, and the rc2 APK's file name.
      `./ios/build-ipa.sh` (unsigned sideload IPA; see [IOS_APP.md](IOS_APP.md)).
      When present it is a first-class asset: `release.py` checksums it into
      `SHA256SUMS.txt` and records it in `melodious-update.json` — no
-     move-out-then-back hack.
+     move-out-then-back hack;
+   - `dropbearmulti`: copy `payload/bin/dropbearmulti` (the pinned build,
+     `build/pins/dropbearmulti`) into the folder unchanged. Do not rebuild it
+     for the release; `release.py` checks its SHA-256 and size against the pin.
 2. **Write the manifest and checksums** (the agent runs this):
 
    ```sh
@@ -149,7 +158,9 @@ APK's own versionCode, and the rc2 APK's file name.
 
    It also checks:
    - the APK is signed with the release key;
-   - the hub zip's `MANIFEST.txt` matches its binaries;
+   - the hub zip's `MANIFEST.txt` matches its binaries, and the zip does not
+     contain `payload/bin/dropbearmulti` (it is the separate release asset);
+   - `dropbearmulti` is in the folder and matches the pin;
    - every payload file has a known destination;
    - the hub zip carries the installers' flash probe,
      `payload/helpers/codex_flash_free`. Add `payload/helpers` to the
@@ -165,8 +176,7 @@ APK's own versionCode, and the rc2 APK's file name.
      pins, as is the Harmony kernel archive when `asix.ko` ships (pinned in
      the zip's `third_party/linux-2.6.31-harmony/README.md`);
    - the zip carries the BearSSL, NimBLE and TinyCrypt licence notices for
-     the binaries that link them (`codex_androidtv`, `codex_webos`,
-     `codex_ble`);
+     the binaries that link them (the plugin workers, `codex_ble`);
    - for a 6.18 release: the zip carries `third_party/wolfssl-5.9.4/`
      (licence, exception list, README) and `build/kernel6-sprint1/`
      (build/docker scripts, configs, DTS, patches, `initramfs/`, `drivers/`,
@@ -197,14 +207,103 @@ APK's own versionCode, and the rc2 APK's file name.
 
    It puts the hub into each user hub type in turn (flash filled to about
    260 KB free, RAM filled to about 5 MB free, a dummy Extender package,
-   a Harmony-NG leftover link, and a clean upgrade), runs the Python
-   installer and the desktop Update path against each, and undoes every
-   simulation afterwards, verifying each undo. It never rolls back the
-   installed software. Every write it makes goes to
-   `../onboarding-matrix/WRITES.md` beside the repo; keep that log and
-   the run outputs with the release evidence. See
-   [`tools/hub1-matrix/README.md`](../tools/hub1-matrix/README.md). Do
+   a Harmony-NG leftover link, and a clean baseline), runs both installers'
+   decision paths against each state, and undoes every simulation
+   afterwards, verifying each undo. The decision runs are read-only:
+   Python runs with `--preflight-only`, and the desktop Update path runs
+   `hub_update.sh status` from a RAM stage. With `--apply`, it then runs
+   one real clean upgrade at the end, after every simulation is undone and
+   verified: first the Python installer, then the desktop updater
+   (`desktop-update.cjs`). It never rolls back the installed software.
+   Every write it makes goes to `../onboarding-matrix/WRITES.md` beside
+   the repo; keep that log and the run outputs with the release evidence.
+   See [`tools/hub1-matrix/README.md`](../tools/hub1-matrix/README.md). Do
    not publish with an unexplained FAIL in the summary.
+
+   Fixes proven only on the virtual hub or against models get a Hub 1
+   check at each release candidate. The checklist for each candidate is
+   kept in the release PR.
+6. **Run the virtual hub VM gate on Linux 2.6.31** (`tools/hub-vm`, Path A):
+
+   ```sh
+   HUBVM_RAM=64 sh tools/hub-vm/check.sh --kernel 2631
+   HUBVM_RAM=32 sh tools/hub-vm/check.sh --kernel 2631
+   sh tools/hub-vm/lowflash.sh --kernel 2631 --free-kb 184
+   sh tools/hub-vm/lowflash.sh --kernel 2631 --free-kb 106 --skip-flash-check
+   ```
+
+   All four must report `RESULT PASS`, with one known exception:
+   `check.sh` at 32 MB (`HUBVM_RAM=32`) currently reports `RESULT FAIL`
+   at the Python stage — the rc3 zip's installer refuses at faithful
+   32 MB RAM levels (`BLOCKED_ROLLBACK_CAPACITY`, usable RAM 5505024 B
+   vs #453's real 5513216 B) because its `/cache` probe never enables
+   cache staging; the desktop Update stage in the same run installs
+   and passes, as on a real 32 MB hub. Treat that stage failure as
+   expected/faithful, not as a gate regression, until check.sh drives
+   a fixed installer. That Python stage installs the published rc3 zip,
+   not this repository's installer, so its known failure there says
+   nothing about `main`'s installer.
+   Separately: the VM is **known more generous than
+   a real 32 MB hub for rc2-class RAM verdicts** — rc2 measures RAM
+   after staging, and in the VM the staging allocation OOM-kills
+   residents, inflating the measured sum past rc2's threshold. An
+   rc2-style ALLOWED at 32 MB in the VM proves nothing; see the
+   Calibration section of `tools/hub-vm/README.md`. Use `--kernel 2631`
+   (the default) for Path A releases; `--kernel 618` is reserved for
+   Path B kernel/userland work.
+
+   Also run these VM checks:
+
+   **Installer matrix** (`tools/hub-vm/matrix.sh` and `matrix-all.sh`):
+
+   ```sh
+   sh tools/hub-vm/matrix.sh --state data184 --via python
+   sh tools/hub-vm/matrix-all.sh --vias "python ps1 desktop" --out results.txt
+   ```
+
+   `matrix.sh` boots a fresh copy of Hub 1's flash in one resource state,
+   runs one installer (`--via python`, `ps1`, or `desktop`, with `--mode`
+   `update`, `install`, or `reinstall`), and judges the hub after a reboot.
+   Each cell takes about 2.5 to 3 minutes. `matrix-all.sh` runs 19 states
+   for each of the three installers (57 cells; desktop first install and
+   reinstall report `N/A`) and takes about 2.5 hours. A pass is every cell
+   `CELL ... outcome=INSTALLED` or `outcome=REFUSED` (or `N/A`); any
+   `MIXED`, `ROLLED-BACK`, `BROKEN`, or `FAILED` cell fails. The header of
+   each script lists the states and modes.
+
+   **Remote setup matrix** (`tools/hub-vm/remote_matrix.py`): build a base
+   work image with the build under test installed, then run all states:
+
+   ```sh
+   HUBVM_SSH_PORT=12241 HUBVM_WEB_PORT=18141 sh tools/hub-vm/run.sh --reset --mode ide --name base
+   python3 install_webui.py --hub-host 127.0.0.1 --port 12241 --no-prompt
+   sh tools/hub-vm/run.sh --stop --name base
+   cp tools/hub-vm/work/base/flash.bin tools/hub-vm/work/base/image.bin
+   python3 tools/hub-vm/remote_matrix.py --base tools/hub-vm/work/base/image.bin --all --jobs 3
+   python3 tools/hub-vm/remote_matrix_report.py
+   ```
+
+   It runs 23 provisioning states through 8 screen-remote flows and writes
+   `matrix.md`. Each state takes about 5 minutes; all 23 with `--jobs 3`
+   take about an hour. A pass is no `FAIL` cell in `matrix.md`: every cell
+   is `ok`, `repaired`, `told`, or `n/a`. See
+   [`docs/REMOTE_SETUP_STATES.md`](REMOTE_SETUP_STATES.md) for the flows
+   and verdicts.
+
+   **Flash-log replay** (`tools/hub-vm/replay.sh flash-log-575`):
+
+   ```sh
+   sh tools/hub-vm/replay.sh flash-log-575
+   ```
+
+   It boots the VM with an oversized `last-boot.log`, checks the breadcrumb
+   flush, then refills the log and runs the installer preflight. It takes
+   about 1 to 2 minutes. A pass is both legs reporting `PASS` and exit code
+   0: `flash-log-575-flush` trims the log to 32768 bytes or less with a trim
+   awk peak of 4096 kB or less and `/data` free of at least 1000 KiB while
+   the engine stays alive, and `flash-log-575-update` shows the installer
+   freeing the log as its first hub command and leaving it at 32768 bytes
+   or less.
 
 For a `desktop-v<v>` release, add `--series desktop --commit <sha>` in step 2.
 

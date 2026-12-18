@@ -489,7 +489,7 @@
           </span>
           ${
             state.hub
-              ? `<button type="button" class="btn btn-danger btn-sm" id="forgetHubBtn">Forget hub</button>`
+              ? `<button type="button" class="btn btn-danger btn-sm" id="forgetHubBtn">Remove hub</button>`
               : ""
           }
         </div>
@@ -518,7 +518,7 @@
           <button type="submit" class="btn btn-tonal" id="saveHubAuthBtn">Save sign-in</button>
           ${
             state.hasHubAuth
-              ? '<button type="button" class="btn btn-outlined" id="clearHubAuthBtn">Forget sign-in</button>'
+              ? '<button type="button" class="btn btn-outlined" id="clearHubAuthBtn">Remove sign-in</button>'
               : ""
           }
         </div>
@@ -560,6 +560,19 @@
           <button type="submit" class="btn btn-tonal" id="saveClientIdBtn">Save client_id</button>
         </div>
       </form>
+      ${
+        state.hub
+          ? `<h3 class="m-section">Hub settings</h3>
+      <div class="m-list">
+        <button type="button" class="m-row" id="openHubSettingsBtn">
+          <span class="m-row-text">
+            <span class="m-row-title">Open hub Settings</span>
+            <span class="m-row-sub">Paired remotes, Wi-Fi, MQTT, Bluetooth keyboard, backup, and experimental features live on your hub's Settings tab.</span>
+          </span>
+        </button>
+      </div>`
+          : ""
+      }
     `;
   }
 
@@ -606,14 +619,14 @@
     }
     lastWizardViewKey = "";
 
-    document.title = `${isSettings ? "Settings" : "Connect"} · Melodious`;
+    document.title = `${isSettings ? "App Settings" : "Connect"} · Melodious`;
     if (appbar) {
       appbar.hidden = !isSettings;
       if (backBtn) {
         backBtn.hidden = !state.hub;
       }
       if (appbarTitle) {
-        appbarTitle.textContent = "Settings";
+        appbarTitle.textContent = "App Settings";
       }
       if (appbarActions) {
         appbarActions.innerHTML = "";
@@ -2174,6 +2187,12 @@
       formPass = "";
       showSnackbar("Removed saved hub sign-in.");
       render();
+      return;
+    }
+    if (target.closest("#openHubSettingsBtn") && state.hub) {
+      await bridge.openShell();
+      window.location.hash = "#settings";
+      window.location.reload();
       return;
     }
     if (target.closest("#syncUserImagesBtn")) {

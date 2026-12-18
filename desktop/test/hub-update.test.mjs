@@ -11,13 +11,17 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
-const { DROPBEAR_BUILDS, FLASH_PROBE, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HUB_PLUGIN_PACKAGES, HubUpdateError, changedFiles, defaultSshPath, findHubKey, flashEstimate, placementFor, planBatches, readHubPayload, readLocalHubZip, unzipCommand, updateHub } = require("../src/hub-update.js");
+const { DROPBEAR_BUILDS, DROPBEAR_DEST, DROPBEAR_SHA256, FLASH_PROBE, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HUB_PLUGIN_PACKAGES, HubUpdateError, changedFiles, defaultSshPath, fetchDropbear, findHubKey, flashEstimate, planBatches, readHubPayload, readLocalHubZip, unzipCommand, updateHub: realUpdateHub } = require("../src/hub-update.js");
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const mac = process.platform === "darwin";
 const win = process.platform === "win32";
 const linux = process.platform === "linux";
 const md5 = (b) => crypto.createHash("md5").update(b).digest("hex");
 const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
+const PINNED_DROPBEAR = fs.readFileSync(path.join(ROOT, "payload/bin/dropbearmulti"));
+// Every update in these tests uses the pinned Dropbear as the offline copy,
+// unless a test passes its own (or none, to prove the fetch/refusal paths).
+const updateHub = (options) => realUpdateHub({ dropbearBody: PINNED_DROPBEAR, ...options });
 
 function tmp() {
   return fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "melodious-hubupdate-"));
@@ -81,7 +85,7 @@ test("another build of the same Dropbear counts as current, as in install_webui.
   assert.ok(DROPBEAR_BUILDS.has(ours));
   const twin = [...DROPBEAR_BUILDS.keys()].find((m) => m !== ours && DROPBEAR_BUILDS.get(m) === DROPBEAR_BUILDS.get(ours));
   assert.ok(twin, "another build of our Dropbear version is listed");
-  const dropbear = { dest: HUB_FILES["payload/bin/dropbearmulti"][0], md5: ours };
+  const dropbear = { dest: DROPBEAR_DEST, md5: ours };
   const webui = { dest: HUB_FILES["payload/bin/codex_webui"][0], md5: "a".repeat(32) };
   const names = (current) => changedFiles([dropbear, webui], new Map(current)).map((f) => f.dest);
   // The hub has the other build of our Dropbear (the root tool's, linked): nothing to send.
@@ -91,6 +95,144 @@ test("another build of the same Dropbear counts as current, as in install_webui.
   assert.deepEqual(names([[webui.dest, webui.md5]]), [dropbear.dest]);
   // Equivalence is only for Dropbear.
   assert.deepEqual(names([[dropbear.dest, ours], [webui.dest, twin]]), [webui.dest]);
+});
+
+test("the hub zip no longer carries Dropbear", async () => {
+  const dir = tmp();
+  try {
+    const payload = await readLocalHubZip(makeHubZip(dir, "9.5.0"));
+    assert.ok(payload.files.every((f) => f.rel !== "payload/bin/dropbearmulti"));
+    assert.equal(payload.dropbear, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a hub without Dropbear gets it from the release, in memory", async () => {
+  const dir = tmp();
+  try {
+    const payload = await readLocalHubZip(makeHubZip(dir, "9.5.0"));
+    const hub = makeFakeHub(dir);
+    fs.rmSync(path.join(hub.hubRoot, "data/codex/bin/dropbearmulti"));
+    const urls = [];
+    const result = await realUpdateHub({
+      payload,
+      release: { version: "9.5.0", assets: { dropbearmulti: "https://github.com/schlambos/harmony-hub-control/releases/download/v9.5.0/dropbearmulti" } },
+      host: "127.0.0.1",
+      keyPath: hub.keyPath,
+      sshPath: hub.sshPath,
+      pollMs: 10,
+      versionProbe: async () => ({ version: "9.5.0" }),
+      fetchImpl: async (url) => {
+        urls.push(url);
+        return { ok: true, status: 200, arrayBuffer: async () => PINNED_DROPBEAR };
+      },
+      allowUrl: () => true,
+    });
+    assert.equal(result.ok, true);
+    assert.deepEqual(urls, ["https://github.com/schlambos/harmony-hub-control/releases/download/v9.5.0/dropbearmulti"]);
+    // It was streamed to the hub's RAM stage and installed there, never saved here.
+    assert.match(hub.commands(), /cat > \/var\/volatile\/codex-update-\d+\/files\/payload_bin_dropbearmulti/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a hub that already has our Dropbear downloads nothing", async () => {
+  const dir = tmp();
+  try {
+    const payload = await readLocalHubZip(makeHubZip(dir, "9.5.0"));
+    const hub = makeFakeHub(dir);
+    const result = await realUpdateHub({
+      payload,
+      release: { version: "9.5.0", assets: { dropbearmulti: "https://github.com/schlambos/harmony-hub-control/releases/download/v9.5.0/dropbearmulti" } },
+      host: "127.0.0.1",
+      keyPath: hub.keyPath,
+      sshPath: hub.sshPath,
+      pollMs: 10,
+      versionProbe: async () => ({ version: "9.5.0" }),
+      fetchImpl: () => assert.fail("must not download Dropbear"),
+    });
+    assert.equal(result.ok, true);
+    assert.ok(!hub.commands().includes("files/payload_bin_dropbearmulti"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a Dropbear that doesn't match the pin is refused", async () => {
+  const dir = tmp();
+  try {
+    const payload = await readLocalHubZip(makeHubZip(dir, "9.5.0"));
+    const hub = makeFakeHub(dir);
+    fs.rmSync(path.join(hub.hubRoot, "data/codex/bin/dropbearmulti"));
+    await assert.rejects(
+      realUpdateHub({
+        payload,
+        release: { version: "9.5.0", assets: { dropbearmulti: "https://github.com/schlambos/harmony-hub-control/releases/download/v9.5.0/dropbearmulti" } },
+        host: "127.0.0.1",
+        keyPath: hub.keyPath,
+        sshPath: hub.sshPath,
+        pollMs: 10,
+        versionProbe: async () => ({ version: "9.5.0" }),
+        fetchImpl: async () => ({ ok: true, status: 200, arrayBuffer: async () => Buffer.from("tampered") }),
+        allowUrl: () => true,
+      }),
+      new RegExp("SHA-256 mismatch")
+    );
+    assert.ok(!hub.commands().includes("apply"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a chosen local Dropbear file is the offline fallback", async () => {
+  const dir = tmp();
+  try {
+    const payload = await readLocalHubZip(makeHubZip(dir, "9.5.0"));
+    const hub = makeFakeHub(dir);
+    fs.rmSync(path.join(hub.hubRoot, "data/codex/bin/dropbearmulti"));
+    const result = await realUpdateHub({
+      payload,
+      dropbearBody: PINNED_DROPBEAR,
+      host: "127.0.0.1",
+      keyPath: hub.keyPath,
+      sshPath: hub.sshPath,
+      pollMs: 10,
+      versionProbe: async () => ({ version: "9.5.0" }),
+      fetchImpl: () => assert.fail("must not download when a local file is chosen"),
+    });
+    assert.equal(result.ok, true);
+    assert.match(hub.commands(), /payload_bin_dropbearmulti/);
+    await assert.rejects(
+      realUpdateHub({
+        payload,
+        dropbearBody: Buffer.from("wrong build"),
+        host: "127.0.0.1",
+        keyPath: hub.keyPath,
+        sshPath: hub.sshPath,
+        pollMs: 10,
+        versionProbe: async () => ({ version: "9.5.0" }),
+      }),
+      new RegExp("SHA-256 mismatch")
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fetchDropbear only accepts this project's GitHub release asset", async () => {
+  const good = "https://github.com/schlambos/harmony-hub-control/releases/download/v9.5.0/dropbearmulti";
+  const opts = (url, body = PINNED_DROPBEAR) => ({
+    release: { version: "9.5.0", assets: { dropbearmulti: url } },
+    fetchImpl: async () => ({ ok: true, status: 200, arrayBuffer: async () => body }),
+  });
+  assert.equal(sha(await fetchDropbear(opts(good))), DROPBEAR_SHA256);
+  for (const url of ["https://cdn.example.com/dropbearmulti", "http://github.com/x/dropbearmulti"]) {
+    await assert.rejects(fetchDropbear(opts(url)), /Couldn't download the Dropbear/);
+  }
+  await assert.rejects(fetchDropbear(opts(good, Buffer.from("tampered"))), /SHA-256 mismatch/);
+  await assert.rejects(fetchDropbear({ release: { version: "9.5.0", assets: {} } }), /no Dropbear SSH server/);
 });
 
 test("finds the installer's key: newest harmony_owner_* that isn't .pub", () => {
@@ -245,6 +387,87 @@ function writeMd5Helper(dir) {
   return helper;
 }
 
+/**
+ * The Windows stand-in ssh for makeFakeHub: a hard link to this Node binary,
+ * named fake-ssh.exe. Production passes real ssh flags (`-p`, `-i`, …) that
+ * Node would reject as its own, so NODE_OPTIONS=--require=<preload> loads
+ * the fake before Node parses its command line; the preload reads stdin
+ * synchronously, answers the one hub command, and exits — the ssh flags are
+ * never parsed. (A .cmd shim would need shell:true, which Node refuses for
+ * .bat/.cmd spawns since CVE-2024-27980, and a .sh script is `spawn EFTYPE`
+ * on Windows.) It emulates only the status/apply surface makeFakeHub's
+ * shell fake has: status answers from hubRoot as hub_update.sh status does,
+ * apply records its RESULT line. POSIX keeps the shell fake, which runs the
+ * real hub_update.sh status. The preload lives at a stable per-process path
+ * (not in the per-test dir, which the test deletes) and ignores any Node
+ * launch whose arguments are not ssh-shaped.
+ */
+function writeWindowsFakeSsh(dir, { hubRoot, realStage, fakeStage, realCacheStage, fakeCacheStage, log, cacheAvail, cacheOta, cacheOtaProbeFails }) {
+  const preload = path.join(fs.realpathSync(os.tmpdir()), `melodious-fake-ssh-${process.pid}.cjs`);
+  fs.writeFileSync(preload, [
+    "'use strict';",
+    'if (!process.argv.some((a) => /^root@/.test(a))) return; // not a fake-ssh launch: a plain Node child runs on',
+    'const fs = require("fs"), path = require("path"), crypto = require("crypto");',
+    "const HUB_ROOT = " + JSON.stringify(hubRoot) + ";",
+    "const REAL_STAGE = " + JSON.stringify(realStage) + ";",
+    "const FAKE_STAGE = " + JSON.stringify(fakeStage) + ";",
+    "const REAL_CACHE = " + JSON.stringify(realCacheStage) + ";",
+    "const FAKE_CACHE = " + JSON.stringify(fakeCacheStage) + ";",
+    "const LOG = " + JSON.stringify(log) + ";",
+    "const CACHE_AVAIL = " + JSON.stringify(cacheAvail) + ";",
+    "const CACHE_OTA = " + JSON.stringify(cacheOta) + ";",
+    "const CACHE_OTA_FAILS = " + JSON.stringify(cacheOtaProbeFails) + ";",
+    'const cmd = process.argv[process.argv.length - 1] || "";',
+    "function readStdin() { const chunks = [], buf = Buffer.alloc(65536); for (;;) { let n; try { n = fs.readSync(0, buf, 0, buf.length, null); } catch { break; } if (!n) break; chunks.push(Buffer.from(buf.subarray(0, n))); } return Buffer.concat(chunks); }",
+    "const input = readStdin();",
+    'try { fs.appendFileSync(LOG, cmd + "\\n"); } catch {}',
+    "const out = (s) => { if (s) fs.writeSync(1, s); };",
+    "const hubPath = (d) => path.join(HUB_ROOT, ...d.split(\"/\").filter(Boolean));",
+    "const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };",
+    "const md5File = (p) => crypto.createHash(\"md5\").update(fs.readFileSync(p)).digest(\"hex\");",
+    "function statusText(dests) {",
+    "  const lines = [];",
+    "  for (const d of dests) { const p = hubPath(d);",
+    '    if (isFile(p)) lines.push("file " + md5File(p) + " " + d, "file_size " + fs.statSync(p).size + " " + d);',
+    '    else lines.push("file absent " + d); }',
+    "  let mem = 0;",
+    '  try { for (const line of fs.readFileSync(hubPath("/proc/meminfo"), "utf8").split("\\n")) { const m = /^(MemFree|Inactive\\(file\\)|SReclaimable):\\s+(\\d+)/.exec(line); if (m) mem += Number(m[2]); } } catch {}',
+    '  let wiring = "ok";',
+    '  try { if (!isFile(hubPath("/data/codex/bin/dropbearmulti")) || fs.readlinkSync(hubPath("/data/codex/bin/dropbear")) !== "dropbearmulti" || fs.readlinkSync(hubPath("/data/codex/bin/dropbearkey")) !== "dropbearmulti") wiring = "broken"; } catch { wiring = "broken"; }',
+    '  lines.push("memfree_kb " + mem, "wiring " + wiring, "hub_id " + (isFile(hubPath("/data/codex/hub_id")) ? "yes" : "no"));',
+    '  if (isFile(hubPath("/etc/melodious-off")) || isFile(hubPath("/data/codex/melodious-off"))) lines.push("melodious off");',
+    '  return lines.join("\\n") + "\\n"; }',
+    'if (cmd.startsWith("S=/var/volatile/codex-update-")) { fs.mkdirSync(path.join(REAL_STAGE, "files"), { recursive: true }); out(FAKE_STAGE + "\\n"); process.exit(0); }',
+    'if (cmd.startsWith("S=/cache/codex-update-")) { fs.mkdirSync(path.join(REAL_CACHE, "files"), { recursive: true }); out(FAKE_CACHE + "\\n"); process.exit(0); }',
+    "for (const [fake, real] of [[FAKE_STAGE, REAL_STAGE], [FAKE_CACHE, REAL_CACHE]]) {",
+    '  const md5pre = "md5sum " + fake + "/";',
+    '  if (cmd.startsWith(md5pre)) { out(md5File(path.join(real, ...cmd.slice(md5pre.length).split("/"))) + "  " + cmd.slice(7) + "\\n"); process.exit(0); }',
+    '  const rmpre = "rm -f " + fake + "/";',
+    '  if (cmd.startsWith(rmpre)) { try { fs.rmSync(path.join(real, ...cmd.slice(rmpre.length).split("/")), { force: true }); } catch {} process.exit(0); }',
+    '  const spre = "sh " + fake + "/hub_update.sh status ";',
+    "  if (cmd.startsWith(spre)) { out(statusText(cmd.slice(spre.length).trim().split(/\\s+/).filter(Boolean))); process.exit(0); }",
+    '  const ppre = "sh " + fake + "/hub_update.sh preflight ";',
+    '  if (cmd.startsWith(ppre)) { out("RESULT ok preflight\\n"); process.exit(0); }',
+    '  if (cmd === fake + "/codex_flash_free /cache") {',
+    "    if (CACHE_AVAIL === null) process.exit(1);",
+    '    out("flash type=0x72b6 total_bytes=5242880 free_bytes=" + CACHE_AVAIL + " avail_bytes=" + CACHE_AVAIL + " path=/cache\\n"); process.exit(0); }',
+    '  if (cmd === "mkdir " + fake + "/plugins") { fs.mkdirSync(path.join(real, "plugins"), { recursive: true }); process.exit(0); }',
+    '  const catpre = "cat > " + fake + "/";',
+    '  if (cmd.startsWith(catpre)) { const dest = path.join(real, ...cmd.slice(catpre.length).split(" ")[0].split("/")); fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.writeFileSync(dest, input); process.exit(0); }',
+    '  if (cmd.includes("hub_update.sh apply " + fake)) { fs.mkdirSync(real, { recursive: true }); fs.writeFileSync(path.join(real, "log"), "RESULT ok restarted\\n"); process.exit(0); }',
+    '  if (cmd.startsWith("cat " + fake + "/log")) { try { out(fs.readFileSync(path.join(real, "log"), "utf8")); } catch {} process.exit(0); }',
+    '  if (cmd.includes("rm -rf " + fake + "; fi")) { fs.rmSync(real, { recursive: true, force: true }); process.exit(0); }',
+    "}",
+    'if (cmd.startsWith("[ -d /cache ] && [ -x /cache ] || exit 1; for p in /cache/tempOta ")) { if (CACHE_OTA_FAILS) process.exit(1); out(CACHE_OTA.map((p) => "ota=" + p + "\\n").join("")); process.exit(0); }',
+    "process.exit(99);",
+    "",
+  ].join("\n"));
+  process.env.NODE_OPTIONS = `--require=${preload}`;
+  const sshPath = path.join(dir, "fake-ssh.exe");
+  try { fs.linkSync(process.execPath, sshPath); } catch { fs.copyFileSync(process.execPath, sshPath); }
+  return sshPath;
+}
+
 /** A stand-in ssh: the real hub_update.sh answers `status` from hubRoot; `apply` only records a result. */
 function makeFakeHub(dir, { memFreeKb = 16384, cacheAvail = null, cacheType = "0x72b6", cacheOta = [], cacheOtaProbeFails = false, osrelease = null, mtd = null } = {}) {
   const hubRoot = path.join(dir, "hubroot");
@@ -267,13 +490,26 @@ function makeFakeHub(dir, { memFreeKb = 16384, cacheAvail = null, cacheType = "0
   }
   // Intact post-install wiring, as on a hub whose install finished.
   fs.mkdirSync(path.join(hubRoot, "data/codex/bin"), { recursive: true });
-  fs.writeFileSync(path.join(hubRoot, "data/codex/bin/dropbearmulti"), "dropbearmulti\n", { mode: 0o755 });
+  // The pinned build, as an installed Melodious hub has it. Dropbear is no
+  // longer in the zip; an update only fetches it when this is not current.
+  fs.writeFileSync(path.join(hubRoot, "data/codex/bin/dropbearmulti"), PINNED_DROPBEAR, { mode: 0o755 });
   for (const name of ["dropbear", "dropbearkey"]) {
     fs.symlinkSync("dropbearmulti", path.join(hubRoot, `data/codex/bin/${name}`));
   }
   const md5helper = writeMd5Helper(dir);
-  const sshPath = path.join(dir, "fake-ssh.sh");
-  fs.writeFileSync(sshPath, [
+  // The POSIX fake runs the app's actual CACHE_OTA_PROBE string under /bin/sh
+  // against this fixture /cache (path-substituted), so its exit code is real
+  // -- faking it always-0 hid the loop-exits-1 bug that disabled /cache
+  // staging on every hub. cacheOtaProbeFails points it at a missing dir.
+  const probeCacheDir = cacheOtaProbeFails ? path.join(dir, "probe-cache-missing") : path.join(dir, "probe-cache");
+  if (!cacheOtaProbeFails) {
+    fs.mkdirSync(probeCacheDir, { recursive: true });
+    for (const p of cacheOta) fs.writeFileSync(path.join(probeCacheDir, path.basename(p)), "");
+  }
+  const sshPath = win
+    ? writeWindowsFakeSsh(dir, { hubRoot, realStage, fakeStage, realCacheStage, fakeCacheStage, log, cacheAvail, cacheOta, cacheOtaProbeFails })
+    : path.join(dir, "fake-ssh.sh");
+  if (!win) fs.writeFileSync(sshPath, [
     "#!/bin/sh",
     "shift $(( $# - 1 ))",
     "cmd=$1",
@@ -289,13 +525,16 @@ function makeFakeHub(dir, { memFreeKb = 16384, cacheAvail = null, cacheType = "0
     `  "mkdir ${fakeStage}/plugins") mkdir -p "${realStage}/plugins" ;;`,
     `  "mkdir ${fakeCacheStage}/plugins") mkdir -p "${realCacheStage}/plugins" ;;`,
     `  "sh ${fakeCacheStage}/hub_update.sh status "*) HUB_UPDATE_ROOT="${hubRoot}" /bin/sh "${realCacheStage}/hub_update.sh" status \${cmd#* status } ;;`,
+    `  "sh ${fakeStage}/hub_update.sh preflight "*) echo "RESULT ok preflight" ;;`,
+    `  "sh ${fakeCacheStage}/hub_update.sh preflight "*) echo "RESULT ok preflight" ;;`,
     `  "${fakeStage}/codex_flash_free /cache") ${cacheAvail === null ? "exit 1" : `echo "flash type=${cacheType} total_bytes=5242880 free_bytes=${cacheAvail} avail_bytes=${cacheAvail} path=/cache"`} ;;`,
-    `  "for p in /cache/tempOta "*) ${cacheOtaProbeFails ? "exit 1" : (cacheOta.length ? cacheOta.map((p) => `printf 'ota=${p}\\n'`).join("; ") : "true")} ;;`,
+    `  "[ -d /cache ] && [ -x /cache ] || exit 1; for p in /cache/tempOta "*) eval "$(printf '%s' "$cmd" | sed 's|/cache|${probeCacheDir}|g')" ;;`,
     `  "cat > ${fakeStage}/codex_flash_free"*) cat > "${realStage}/codex_flash_free"; chmod 700 "${realStage}/codex_flash_free" ;;`,
     `  "cat > ${fakeCacheStage}/codex_flash_free"*) cat > "${realCacheStage}/codex_flash_free"; chmod 700 "${realCacheStage}/codex_flash_free" ;;`,
     `  "cat > ${fakeStage}/"*) cat > "${realStage}/\${cmd#cat > ${fakeStage}/}" ;;`,
     `  "cat > ${fakeCacheStage}/"*) cat > "${realCacheStage}/\${cmd#cat > ${fakeCacheStage}/}" ;;`,
     `  *"hub_update.sh apply ${fakeStage}"*) echo "RESULT ok restarted" > "${realStage}/log" ;;`,
+    `  "uname -r") cat "${hubRoot}/proc/sys/kernel/osrelease" 2>/dev/null || echo 2.6.31-g89d565c ;;`,
     `  *"hub_update.sh apply ${fakeCacheStage}"*) echo "RESULT ok restarted" > "${realCacheStage}/log" ;;`,
     `  "cat ${fakeStage}/log "*) cat "${realStage}/log" ;;`,
     `  "cat ${fakeCacheStage}/log "*) cat "${realCacheStage}/log" ;;`,
@@ -748,6 +987,13 @@ test("status sweeps stale update stages but never a live apply's, its own, or a 
     fs.writeFileSync(path.join(outside, "files", "keep"), "keep");
     fs.symlinkSync(outside, path.join(volatile, "codex-update-7777"), "dir");
     fs.mkdirSync(path.join(volatile, "codex-other"), { recursive: true });
+    // A /cache stage a crashed install_webui.py left (Sprint 2 matrix, "half"):
+    // swept. A lookalike name is not.
+    const cacheLeft = path.join(fakeRoot, "cache/codex-install-0123456789ab");
+    fs.mkdirSync(cacheLeft, { recursive: true });
+    fs.writeFileSync(path.join(cacheLeft, "rb-00-x"), "old copy");
+    const cacheOther = path.join(fakeRoot, "cache/codex-install-NOT.ours");
+    fs.mkdirSync(cacheOther, { recursive: true });
 
     // A live apply for `live`: a shell staying alive with that command line.
     fs.writeFileSync(path.join(live, "hub_update.sh"), "sleep 60\n");
@@ -781,6 +1027,8 @@ test("status sweeps stale update stages but never a live apply's, its own, or a 
     assert.equal(fs.existsSync(own), true, "the caller's own stage is never swept");
     assert.equal(fs.readFileSync(path.join(outside, "files", "keep"), "utf8"), "keep", "a symlinked stage is left alone");
     assert.equal(fs.existsSync(path.join(volatile, "codex-other")), true);
+    assert.equal(fs.existsSync(cacheLeft), false, "a crashed installer's /cache stage is swept");
+    assert.equal(fs.existsSync(cacheOther), true, "only the exact codex-install-<hex> shape");
   } finally {
     sleeper?.kill("SIGKILL");
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1098,6 +1346,60 @@ test("hub_update.sh refuses before writing anything when the update can't fit ev
   }
 });
 
+test("hub_update.sh refuses before writing anything when the flash probe it was sent gives no answer", { skip: win }, () => {
+  // rc3 virtual test, finding 4: "couldn't measure" used to fall through to
+  // write-and-see. A probe that was sent and stays silent is not a
+  // measurement: refuse, say so, change nothing.
+  const dir = tmp();
+  try {
+    const files = [{ name: "big", flash: 139568 }];
+    const { realStage, hubRoot } = flashStage(dir, { avail: 4000000, files });
+    fs.writeFileSync(path.join(realStage, "codex_flash_free"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    const script = path.join(ROOT, "desktop/src/hub-update/hub_update.sh");
+    assert.throws(() => execFileSync("/bin/sh", [script, "apply", realStage], {
+      env: { ...process.env, HUB_UPDATE_ROOT: hubRoot, HUB_FLASH_SETTLE: "0" }, stdio: "pipe",
+    }), { status: 1 });
+    const log = fs.readFileSync(path.join(realStage, "log"), "utf8");
+    assert.match(log, /^RESULT nothing-changed The hub's free flash couldn't be measured.* Nothing changed\.$/m);
+    assert.doesNotMatch(log, /STEP backing up|STEP installing/);
+    assert.equal(fs.readFileSync(files[0].dest, "utf8"), "old-big");
+    assert.equal(fs.existsSync(path.join(realStage, "files")), false, "staged files released");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("hub_update.sh drops its staged files and rollback copies before it reboots (#338 follow-up)", { skip: win }, () => {
+  // If the reboot silently fails, nothing would ever free that RAM. The
+  // files are installed by then, so the copies are not needed any more.
+  const dir = tmp();
+  try {
+    const { realStage } = makeApplyingHub(dir, { memFreeKb: 16384 });
+    const hubRoot = path.join(dir, "hubroot");
+    const dest = path.join(hubRoot, "data/codex/plugin.lua");
+    fs.mkdirSync(path.join(realStage, "files"), { recursive: true });
+    fs.writeFileSync(dest, "old");
+    fs.writeFileSync(path.join(realStage, "files", "p"), "new");
+    fs.writeFileSync(path.join(realStage, "plan"), `${md5("new")} 644 1 p ${dest}\n`);
+    // A reboot that does nothing: the script must not depend on it.
+    const bin = path.join(dir, "bin");
+    fs.mkdirSync(bin);
+    for (const name of ["reboot", "sleep"]) fs.writeFileSync(path.join(bin, name), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const script = path.join(ROOT, "desktop/src/hub-update/hub_update.sh");
+    execFileSync("/bin/sh", [script, "apply", realStage], {
+      env: { ...process.env, HUB_UPDATE_ROOT: hubRoot, PATH: `${bin}:${process.env.PATH}` }, stdio: "pipe",
+    });
+    const log = fs.readFileSync(path.join(realStage, "log"), "utf8");
+    assert.match(log, /^RESULT ok reboot$/m);
+    assert.equal(fs.readFileSync(dest, "utf8"), "new");
+    assert.equal(fs.existsSync(path.join(realStage, "files")), false, "staged files freed before the reboot");
+    assert.equal(fs.existsSync(path.join(realStage, "rb")), false, "rollback copies freed before the reboot");
+    assert.equal(fs.existsSync(path.join(realStage, "log")), true, "the log stays for the app");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("the app's flash estimate is the installer's (install_webui.py flash_estimate)", () => {
   // 40-byte directory entry + name, then one 68-byte node header per 4 KiB
   // page holding the smaller of the page and its zlib level-3 stream.
@@ -1154,12 +1456,18 @@ test("placement: RAM first, then /cache flash, then batches, then a refusal", ()
   const one = [file("a", 300_000, "/data/codex/a")];
   estimates.set("/data/codex/a", 150_000);
   sizes.set("/data/codex/a", 100_000);
+  const placementFor = (files, c) => planBatches(files, c)?.[0]?.where ?? null;
   assert.equal(placementFor(one, ctx), "ram");
 
   // @clemon79's hub: about 5.5 MB of RAM free against 2.55 MB of rollback
   // copies plus the 4 MiB margin, so RAM is short and /cache flash takes it.
   const tight = { ...ctx, memfreeBytes: 4_000_000 };
   assert.equal(placementFor(one, tight), "cache", "RAM is short, so /cache flash takes it");
+
+  // Below the flash-stage RAM floor /cache is not offered either (rc4
+  // hub-VM gate: hub_update.sh would refuse after the upload).
+  const tooLittleRam = { ...ctx, memfreeBytes: 900 * 1024 };
+  assert.equal(placementFor(one, tooLittleRam), null, "below the 1 MiB flash-stage floor, /cache flash is not placed");
 
   // Nothing fits anywhere: no placement at all, and no batch either.
   const none = { ...ctx, memfreeBytes: 1_000_000, cacheAvail: 10_000 };
@@ -1170,15 +1478,15 @@ test("placement: RAM first, then /cache flash, then batches, then a refusal", ()
   const many = [file("a", 300_000, "/data/codex/a"), file("b", 300_000, "/data/codex/b"), file("c", 300_000, "/data/codex/c")];
   for (const f of many) { estimates.set(f.dest, 150_000); sizes.set(f.dest, 100_000); }
   const batches = planBatches(many, { ...ctx, memfreeBytes: 5_200_000, cacheAvail: 600_000 });
-  assert.ok(batches && batches.length > 1, `expected several batches, got ${JSON.stringify(batches?.map((b) => b.length))}`);
-  assert.equal(batches.flat().length, 3, "every file is in exactly one batch");
+  assert.ok(batches && batches.length > 1, `expected several batches, got ${JSON.stringify(batches?.map((b) => b.files.length))}`);
+  assert.equal(batches.flatMap((b) => b.files).length, 3, "every file is in exactly one batch");
 });
 
 test("a RAM-short hub stages the update on /cache flash, not in RAM (#453)", { skip: win }, async () => {
   const dir = tmp();
   try {
     const payload = await readLocalHubZip(makeHubZip(dir, "9.3.0", { extra: { [FLASH_PROBE]: Buffer.from("probe\n") } }));
-    const hub = makeFakeHub(dir, { memFreeKb: 1000, cacheAvail: 4_000_000 });
+    const hub = makeFakeHub(dir, { memFreeKb: 2000, cacheAvail: 4_000_000 });
     const result = await updateHub({
       payload, host: "127.0.0.1", keyPath: hub.keyPath, sshPath: hub.sshPath,
       fetchImpl: () => assert.fail("a chosen zip downloads nothing"),
@@ -1194,11 +1502,31 @@ test("a RAM-short hub stages the update on /cache flash, not in RAM (#453)", { s
   }
 });
 
+test("below the flash-stage RAM floor the app refuses before uploading (rc4 hub-VM gate)", { skip: win }, async () => {
+  const dir = tmp();
+  try {
+    const payload = await readLocalHubZip(makeHubZip(dir, "9.3.1", { extra: { [FLASH_PROBE]: Buffer.from("probe\n") } }));
+    const hub = makeFakeHub(dir, { memFreeKb: 900, cacheAvail: 4_000_000 });
+    const err = await updateHub({
+      payload, host: "127.0.0.1", keyPath: hub.keyPath, sshPath: hub.sshPath,
+      fetchImpl: () => assert.fail("a chosen zip downloads nothing"),
+      pollMs: 10, versionProbe: async () => ({ version: "9.3.1" }),
+    }).then(() => null, (e) => e);
+    assert.ok(err, "rejects");
+    assert.match(err.message, /900 kB free, 1024 kB needed/);
+    assert.ok(!hub.commands().includes("S=/cache/codex-update-"), "no /cache staging folder was created");
+    assert.ok(!hub.commands().includes("codex-update-1700000000/files/"), "no file was uploaded");
+    assert.ok(!hub.commands().includes("hub_update.sh apply"), "nothing was installed");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("/cache staging is refused while a Logitech firmware download is staged there (#460)", { skip: win }, async () => {
   const dir = tmp();
   try {
     const payload = await readLocalHubZip(makeHubZip(dir, "9.3.2", { extra: { [FLASH_PROBE]: Buffer.from("probe\n") } }));
-    const hub = makeFakeHub(dir, { memFreeKb: 1000, cacheAvail: 4_000_000, cacheOta: ["/cache/tempOta4.15.600.zip"] });
+    const hub = makeFakeHub(dir, { memFreeKb: 2000, cacheAvail: 4_000_000, cacheOta: ["/cache/tempOta4.15.600.zip"] });
     const err = await updateHub({
       payload, host: "127.0.0.1", keyPath: hub.keyPath, sshPath: hub.sshPath,
       fetchImpl: () => assert.fail("a chosen zip downloads nothing"),
@@ -1218,7 +1546,7 @@ test("/cache staging is refused when its update probe cannot answer (#460)", { s
   const dir = tmp();
   try {
     const payload = await readLocalHubZip(makeHubZip(dir, "9.3.3", { extra: { [FLASH_PROBE]: Buffer.from("probe\n") } }));
-    const hub = makeFakeHub(dir, { memFreeKb: 1000, cacheAvail: 4_000_000, cacheOtaProbeFails: true });
+    const hub = makeFakeHub(dir, { memFreeKb: 2000, cacheAvail: 4_000_000, cacheOtaProbeFails: true });
     const err = await updateHub({
       payload, host: "127.0.0.1", keyPath: hub.keyPath, sshPath: hub.sshPath,
       fetchImpl: () => assert.fail("a chosen zip downloads nothing"),
@@ -1238,7 +1566,7 @@ test("/cache staging leaves stock's 1 MiB reserve free (#460)", { skip: win }, a
     const payload = await readLocalHubZip(makeHubZip(dir, "9.3.4", { extra: { [FLASH_PROBE]: Buffer.from("probe\n") } }));
     // The payload's one changed file needs little /cache, but 1 MiB must stay
     // free for stock's crash logs and firmware download.
-    const hub = makeFakeHub(dir, { memFreeKb: 1000, cacheAvail: 1024 * 1024 - 1 });
+    const hub = makeFakeHub(dir, { memFreeKb: 2000, cacheAvail: 1024 * 1024 - 1 });
     const err = await updateHub({
       payload, host: "127.0.0.1", keyPath: hub.keyPath, sshPath: hub.sshPath,
       fetchImpl: () => assert.fail("a chosen zip downloads nothing"),
@@ -1256,7 +1584,7 @@ test("a hub that can hold the update nowhere is refused before anything is uploa
   const dir = tmp();
   try {
     const payload = await readLocalHubZip(makeHubZip(dir, "9.3.1", { extra: { [FLASH_PROBE]: Buffer.from("probe\n") } }));
-    const hub = makeFakeHub(dir, { memFreeKb: 1000, cacheAvail: 10_000 });
+    const hub = makeFakeHub(dir, { memFreeKb: 2000, cacheAvail: 10_000 });
     const err = await updateHub({
       payload, host: "127.0.0.1", keyPath: hub.keyPath, sshPath: hub.sshPath,
       fetchImpl: () => assert.fail("a chosen zip downloads nothing"),
@@ -1318,7 +1646,9 @@ function makeRebootingHub(dir, { installed, persistent }) {
   fs.mkdirSync(path.join(hubRoot, "proc"), { recursive: true });
   fs.writeFileSync(path.join(hubRoot, "data/codex/hub_id"), "1234\n");
   fs.writeFileSync(path.join(hubRoot, "proc/meminfo"), "MemFree: 16384 kB\n");
-  fs.writeFileSync(path.join(hubRoot, "data/codex/bin/dropbearmulti"), "dropbearmulti\n", { mode: 0o755 });
+  // The pinned build, as an installed Melodious hub has it. Dropbear is no
+  // longer in the zip; an update only fetches it when this is not current.
+  fs.writeFileSync(path.join(hubRoot, "data/codex/bin/dropbearmulti"), PINNED_DROPBEAR, { mode: 0o755 });
   for (const name of ["dropbear", "dropbearkey"]) {
     fs.symlinkSync("dropbearmulti", path.join(hubRoot, `data/codex/bin/${name}`));
   }
@@ -1436,5 +1766,226 @@ test("/cache staging is skipped on Linux 6.18 / Layout R and non-JFFS2 /cache", 
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  }
+});
+
+test("a Linux 6.18 hub does not get the 2.6.31 USB Ethernet modules; a 2.x hub does", { skip: win }, async () => {
+  for (const [label, osrelease, wantsModules] of [["2.x", null, true], ["6.18", "6.18.65", false]]) {
+    const dir = tmp();
+    try {
+      const payload = await readLocalHubZip(makeHubZip(dir, "9.5.0"));
+      const hub = makeFakeHub(dir, { osrelease });
+      const result = await updateHub({
+        payload, host: "127.0.0.1", keyPath: hub.keyPath, sshPath: hub.sshPath,
+        fetchImpl: () => assert.fail("a chosen zip downloads nothing"),
+        pollMs: 10, versionProbe: async () => ({ version: "9.5.0" }),
+      });
+      assert.equal(result.ok, true);
+      const sent = /\/files\/payload_modules_usb-net_/.test(hub.commands());
+      assert.equal(sent, wantsModules, `${label}: the modules were ${sent ? "sent" : "not sent"}`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("multi-batch update runs whole-update flash preflight before batch 1 and refuses cleanly without touching batch 1", { skip: win }, async () => {
+  const dir = tmp();
+  try {
+    // Two large files so capacityPlacement splits them into 2 /cache batches
+    // (onCache sum for both > cacheAvail - 1 MiB reserve, each alone fits).
+    // Batch 1 fits /data alone, but Batch 1 + Batch 2 together exceed /data.
+    const helperBody = crypto.randomBytes(1_100_000);
+    const webuiBody = crypto.randomBytes(1_100_000);
+    const payloadFiles = [
+      { rel: "payload/bin/codex_hbus", dest: "/data/codex/bin/codex_hbus", mode: "755", reboot: 0, body: helperBody, md5: md5(helperBody), name: "payload_bin_codex_hbus" },
+      { rel: "payload/bin/codex_webui", dest: "/data/codex/bin/codex_webui", mode: "755", reboot: 1, body: webuiBody, md5: md5(webuiBody), name: "payload_bin_codex_webui" },
+    ];
+    payloadFiles.flashProbe = Buffer.from("#!/bin/sh\necho \"flash type=0xf15f083d total_bytes=5242880 free_bytes=300000 avail_bytes=300000 path=$1\"\n");
+    const payload = {
+      version: "9.6.0",
+      files: payloadFiles,
+    };
+    const hubRoot = path.join(dir, "hubroot");
+    const realRam = path.join(hubRoot, "var/volatile/codex-update-1700000000");
+    const fakeRam = "/var/volatile/codex-update-1700000000";
+    const realCache = path.join(hubRoot, "cache/codex-update-1700000001");
+    const fakeCache = "/cache/codex-update-1700000001";
+    fs.mkdirSync(path.join(hubRoot, "data/codex/bin"), { recursive: true });
+    fs.mkdirSync(path.join(hubRoot, "proc"), { recursive: true });
+    fs.writeFileSync(path.join(hubRoot, "data/codex/hub_id"), "1234\n");
+    fs.writeFileSync(path.join(hubRoot, "proc/meminfo"), "MemFree: 2048 kB\n");
+    fs.writeFileSync(path.join(hubRoot, "data/codex/bin/dropbearmulti"), PINNED_DROPBEAR, { mode: 0o755 });
+    for (const name of ["dropbear", "dropbearkey"]) fs.symlinkSync("dropbearmulti", path.join(hubRoot, `data/codex/bin/${name}`));
+    fs.writeFileSync(path.join(hubRoot, "data/codex/bin/codex_hbus"), "old-hbus");
+    fs.writeFileSync(path.join(hubRoot, "data/codex/bin/codex_webui"), "old-webui");
+    const probeCacheDir = path.join(dir, "probe-cache");
+    fs.mkdirSync(probeCacheDir, { recursive: true });
+    const log = path.join(dir, "ssh.log");
+    const sshPath = path.join(dir, "fake-ssh.sh");
+    fs.writeFileSync(sshPath, [
+      "#!/bin/sh",
+      "shift $(( $# - 1 ))",
+      "cmd=$1",
+      `printf '%s\\n' "$cmd" >> "${log}"`,
+      "case \"$cmd\" in",
+      `  S=/var/volatile/codex-update-*) mkdir -p "${realRam}/files" && echo "${fakeRam}" ;;`,
+      `  S=/cache/codex-update-*) mkdir -p "${realCache}/files" && echo "${fakeCache}" ;;`,
+      `  "sh ${fakeRam}/hub_update.sh status "*) HUB_UPDATE_ROOT="${hubRoot}" /bin/sh "${realRam}/hub_update.sh" status \${cmd#* status } ;;`,
+      `  "sh ${fakeRam}/hub_update.sh preflight "*) HUB_UPDATE_ROOT="${hubRoot}" HUB_FLASH_SETTLE=0 /bin/sh "${realRam}/hub_update.sh" preflight "${realRam}" || true ;;`,
+      `  "${fakeRam}/codex_flash_free /cache") echo "flash type=0x72b6 total_bytes=5242880 free_bytes=3000000 avail_bytes=3000000 path=/cache" ;;`,
+      `  "[ -d /cache ] && [ -x /cache ] || exit 1; for p in /cache/tempOta "*) eval "$(printf '%s' "$cmd" | sed 's|/cache|${probeCacheDir}|g')" ;;`,
+      `  "cat > ${fakeRam}/codex_flash_free"*) cat > "${realRam}/codex_flash_free"; chmod 700 "${realRam}/codex_flash_free" ;;`,
+      `  "cat > ${fakeRam}/"*) cat > "${realRam}/\${cmd#cat > ${fakeRam}/}" ;;`,
+      `  *"rm -rf ${fakeRam}; fi") rm -rf "${realRam}" ;;`,
+      "  *) exit 99 ;;",
+      "esac",
+    ].join("\n"), { mode: 0o755 });
+    const keyPath = path.join(dir, "key");
+    fs.writeFileSync(keyPath, "fake-key\n");
+
+    const err = await updateHub({
+      payload, host: "127.0.0.1", keyPath, sshPath,
+      fetchImpl: () => assert.fail("a chosen zip downloads nothing"),
+      pollMs: 10, versionProbe: async () => ({ version: "9.6.0" }),
+    }).then(() => null, (e) => e);
+
+    assert.ok(err, "refuses before starting batch 1");
+    assert.match(err.message, /doesn't have enough free flash.*Nothing changed/);
+    assert.ok(!fs.readFileSync(log, "utf8").includes("hub_update.sh apply"), "apply never ran");
+    assert.ok(!fs.readFileSync(log, "utf8").includes("S=/cache/codex-update-"), "batch 1 stage never created");
+    assert.equal(fs.readFileSync(path.join(hubRoot, "data/codex/bin/codex_hbus"), "utf8"), "old-hbus");
+    assert.equal(fs.readFileSync(path.join(hubRoot, "data/codex/bin/codex_webui"), "utf8"), "old-webui");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("multi-batch update passes preflight-ok, pruned, and no-handoff flags and applies intermediate batches without mid-update handoff", { skip: win }, async () => {
+  const dir = tmp();
+  try {
+    const helperBody = crypto.randomBytes(1_100_000);
+    const webuiBody = crypto.randomBytes(1_100_000);
+    const hubRoot = path.join(dir, "hubroot");
+    const oldBackup = path.join(hubRoot, "data/codex-backups/webui-handoff-20260101-000001");
+    const newBackup = path.join(hubRoot, "data/codex-backups/webui-handoff-20260102-000001");
+    fs.mkdirSync(oldBackup, { recursive: true });
+    fs.mkdirSync(newBackup, { recursive: true });
+    fs.writeFileSync(path.join(oldBackup, "f"), "old");
+    fs.writeFileSync(path.join(newBackup, "f"), "new");
+    // Flash free starts tight (300 KB, needs prune) and rises to 4 MB once preflight prunes oldBackup.
+    const probeScript = [
+      "#!/bin/sh",
+      `if [ -d "${oldBackup}" ]; then avail=300000; else avail=4000000; fi`,
+      'echo "flash type=0xf15f083d total_bytes=5242880 free_bytes=$avail avail_bytes=$avail path=$1"',
+      "",
+    ].join("\n");
+    const payloadFiles = [
+      { rel: "payload/bin/codex_hbus", dest: "/data/codex/bin/codex_hbus", mode: "755", reboot: 0, body: helperBody, md5: md5(helperBody), name: "payload_bin_codex_hbus" },
+      { rel: "payload/bin/codex_webui", dest: "/data/codex/bin/codex_webui", mode: "755", reboot: 1, body: webuiBody, md5: md5(webuiBody), name: "payload_bin_codex_webui" },
+    ];
+    payloadFiles.flashProbe = Buffer.from(probeScript);
+    const payload = {
+      version: "9.6.1",
+      files: payloadFiles,
+    };
+    const realRam = path.join(hubRoot, "var/volatile/codex-update-1700000000");
+    const fakeRam = "/var/volatile/codex-update-1700000000";
+    const realB1 = path.join(hubRoot, "cache/codex-update-1700000001");
+    const realB2 = path.join(hubRoot, "cache/codex-update-1700000002");
+    const fakeB1 = "/cache/codex-update-1700000001";
+    const fakeB2 = "/cache/codex-update-1700000002";
+    fs.mkdirSync(path.join(hubRoot, "data/codex/bin"), { recursive: true });
+    fs.mkdirSync(path.join(hubRoot, "proc"), { recursive: true });
+    fs.writeFileSync(path.join(hubRoot, "data/codex/hub_id"), "1234\n");
+    fs.writeFileSync(path.join(hubRoot, "proc/meminfo"), "MemFree: 2048 kB\n");
+    fs.writeFileSync(path.join(hubRoot, "data/codex/bin/dropbearmulti"), PINNED_DROPBEAR, { mode: 0o755 });
+    for (const name of ["dropbear", "dropbearkey"]) fs.symlinkSync("dropbearmulti", path.join(hubRoot, `data/codex/bin/${name}`));
+    fs.writeFileSync(path.join(hubRoot, "data/codex/bin/codex_hbus"), "old-hbus");
+    fs.writeFileSync(path.join(hubRoot, "data/codex/bin/codex_webui"), "old-webui");
+    const probeCacheDir = path.join(dir, "probe-cache");
+    fs.mkdirSync(probeCacheDir, { recursive: true });
+    const countFile = path.join(dir, "batch-num");
+    fs.writeFileSync(countFile, "0");
+    const md5helper = writeMd5Helper(dir);
+    const seen = [];
+    const sshPath = path.join(dir, "fake-ssh.sh");
+    fs.writeFileSync(sshPath, [
+      "#!/bin/sh",
+      "shift $(( $# - 1 ))",
+      "cmd=$1",
+      "case \"$cmd\" in",
+      `  S=/var/volatile/codex-update-*) mkdir -p "${realRam}/files" && echo "${fakeRam}" ;;`,
+      `  S=/cache/codex-update-*) n=$(($(cat "${countFile}") + 1)); echo "$n" > "${countFile}"; s="${hubRoot}/cache/codex-update-170000000$n"; mkdir -p "$s/files" && echo "/cache/codex-update-170000000$n" ;;`,
+      `  "sh ${fakeRam}/hub_update.sh status "*) HUB_UPDATE_ROOT="${hubRoot}" /bin/sh "${realRam}/hub_update.sh" status \${cmd#* status } ;;`,
+      `  "sh ${fakeRam}/hub_update.sh preflight "*) HUB_UPDATE_ROOT="${hubRoot}" HUB_FLASH_SETTLE=0 /bin/sh "${realRam}/hub_update.sh" preflight "${realRam}" || true ;;`,
+      `  "${fakeRam}/codex_flash_free /cache") echo "flash type=0x72b6 total_bytes=5242880 free_bytes=3000000 avail_bytes=3000000 path=/cache" ;;`,
+      `  "[ -d /cache ] && [ -x /cache ] || exit 1; for p in /cache/tempOta "*) eval "$(printf '%s' "$cmd" | sed 's|/cache|${probeCacheDir}|g')" ;;`,
+      `  "cat > ${fakeRam}/codex_flash_free"*) cat > "${realRam}/codex_flash_free"; chmod 700 "${realRam}/codex_flash_free" ;;`,
+      `  "cat > ${fakeRam}/"*) cat > "${realRam}/\${cmd#cat > ${fakeRam}/}" ;;`,
+      `  "cat > ${fakeB1}/codex_flash_free"*) cat > "${realB1}/codex_flash_free"; chmod 700 "${realB1}/codex_flash_free" ;;`,
+      `  "cat > ${fakeB2}/codex_flash_free"*) cat > "${realB2}/codex_flash_free"; chmod 700 "${realB2}/codex_flash_free" ;;`,
+      `  "cat > ${fakeB1}/"*) cat > "${realB1}/\${cmd#cat > ${fakeB1}/}" ;;`,
+      `  "cat > ${fakeB2}/"*) cat > "${realB2}/\${cmd#cat > ${fakeB2}/}" ;;`,
+      `  "md5sum ${fakeB1}/"*) node "${md5helper}" "${realB1}/\${cmd#md5sum ${fakeB1}/}" "\${cmd#md5sum }" ;;`,
+      `  "md5sum ${fakeB2}/"*) node "${md5helper}" "${realB2}/\${cmd#md5sum ${fakeB2}/}" "\${cmd#md5sum }" ;;`,
+      `  *"hub_update.sh apply ${fakeB1}"*)`,
+      `    echo "$(ls "${realB1}" | tr '\\n' ' ')" > "${dir}/b1-files"`,
+      `    cp "${realB1}/files/payload_bin_codex_hbus" "${hubRoot}/data/codex/bin/codex_hbus"`,
+      `    echo "RESULT ok restarted" > "${realB1}/log" ;;`,
+      `  *"hub_update.sh apply ${fakeB2}"*)`,
+      `    echo "$(ls "${realB2}" | tr '\\n' ' ')" > "${dir}/b2-files"`,
+      `    cp "${realB2}/files/payload_bin_codex_webui" "${hubRoot}/data/codex/bin/codex_webui"`,
+      `    echo "RESULT ok reboot" > "${realB2}/log" ;;`,
+      `  "cat ${fakeB1}/log"*) cat "${realB1}/log" ;;`,
+      `  "cat ${fakeB2}/log"*) cat "${realB2}/log" ;;`,
+      `  "rm -f ${hubRoot}"*|"rm -f /data/codex/.hub-update-result"*) ;;`,
+      `  *"rm -rf ${fakeRam}; fi") rm -rf "${realRam}" ;;`,
+      `  *"rm -rf ${fakeB1}; fi") rm -rf "${realB1}" ;;`,
+      `  *"rm -rf ${fakeB2}; fi") rm -rf "${realB2}" ;;`,
+      "  *) exit 99 ;;",
+      "esac",
+    ].join("\n"), { mode: 0o755 });
+    const keyPath = path.join(dir, "key");
+    fs.writeFileSync(keyPath, "fake-key\n");
+
+    const res = await updateHub({
+      payload, host: "127.0.0.1", keyPath, sshPath,
+      fetchImpl: () => assert.fail("a chosen zip downloads nothing"),
+      pollMs: 10, rebootWaitMs: 10, versionProbe: async () => ({ version: "9.6.1" }),
+      onStep: (s) => seen.push(s),
+    });
+    assert.equal(res.ok, true);
+    assert.equal(fs.existsSync(oldBackup), false, "preflight pruned old handoff backup");
+    assert.equal(fs.existsSync(newBackup), true, "preflight kept newest handoff backup");
+    const b1Files = fs.readFileSync(path.join(dir, "b1-files"), "utf8");
+    const b2Files = fs.readFileSync(path.join(dir, "b2-files"), "utf8");
+    assert.match(b1Files, /\bpreflight-ok\b/);
+    assert.match(b1Files, /\bpruned\b/);
+    assert.match(b1Files, /\bno-handoff\b/);
+    assert.match(b2Files, /\bpreflight-ok\b/);
+    assert.match(b2Files, /\bpruned\b/);
+    assert.doesNotMatch(b2Files, /\bno-handoff\b/);
+
+    // Also run the real hub_update.sh apply with preflight-ok + no-handoff on a
+    // tight flash stage: verify it skips per-batch flash_short and writes no handoff.
+    const stageDir = path.join(dir, "stage2");
+    fs.mkdirSync(stageDir);
+    const { realStage: s2, hubRoot: hr2 } = flashStage(stageDir, { avail: 100000, files: [{ name: "big", flash: 139568 }] });
+    fs.writeFileSync(path.join(s2, "preflight-ok"), "");
+    fs.writeFileSync(path.join(s2, "no-handoff"), "");
+    const bin = path.join(dir, "bin");
+    fs.mkdirSync(bin);
+    for (const name of ["reboot", "sleep"]) fs.writeFileSync(path.join(bin, name), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    // Replace plan line with reboot=1 so apply exits without running hub-wide start_services.
+    fs.writeFileSync(path.join(s2, "plan"), `${md5("new-big")} 755 1 big ${path.join(hr2, "data/codex/bin/big")}\n`);
+    execFileSync("/bin/sh", [path.join(ROOT, "desktop/src/hub-update/hub_update.sh"), "apply", s2], {
+      env: { ...process.env, HUB_UPDATE_ROOT: hr2, HUB_FLASH_SETTLE: "0", PATH: `${bin}:${process.env.PATH}` }, stdio: "pipe",
+    });
+    const log2 = fs.readFileSync(path.join(s2, "log"), "utf8");
+    assert.match(log2, /^RESULT ok reboot$/m);
+    assert.equal(fs.existsSync(path.join(hr2, "data/codex-backups")), false, "no-handoff wrote no intermediate handoff backup");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

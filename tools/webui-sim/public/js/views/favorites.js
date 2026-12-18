@@ -7,8 +7,9 @@
    tuning: a picture, a device and a command, with a number no channel uses.
    Nothing reaches the hub until Save. docs/REMOTE_IMAGES.md */
 
-import { ApiError, getFavorites, saveFavorites } from "../api.js";
+import { ApiError, getFavorites, saveActivity, saveFavorites } from "../api.js";
 import * as hub from "../state.js";
+import { cloneJsonResource, harmonyDate } from "../wizard-model.js";
 import {
   confirmDialog,
   escapeHtml,
@@ -31,6 +32,7 @@ import {
   LOGO_SIZE,
   NUMBER_MAX,
   actionTilesSupported,
+  applyTuningDefault,
   channelDeviceId,
   favoriteErrors,
   favoritesFromReply,
@@ -40,9 +42,12 @@ import {
   fitsOneRequest,
   logoUrl,
   moveFavorite,
+  favoritesRemoteHint,
+  favoritesRole,
   newActionTile,
   newFavorite,
   sharingActivities,
+  tuningDefaultNotice,
 } from "./favorites-model.js";
 
 /* A picture file as a LOGO_SIZE square PNG data URL: scaled to fit, centred,
@@ -86,6 +91,8 @@ export function createFavoritesView(section) {
   let reply = null; // the hub's last answer for this device
   let list = []; // the list being edited
   let saved = ""; // favoritesSignature of the hub's list
+  let savedTuningDefault = false;
+  let tuningDefault = false;
   let saving = false;
   let blocked = ""; // "", "missing", "nodevice", "error", "old", "cannot"
   let blockedText = "";
@@ -95,7 +102,9 @@ export function createFavoritesView(section) {
   section.innerHTML = `<div class="wiz favorites" id="favoritesRoot"></div>`;
   const root = section.querySelector("#favoritesRoot");
 
-  const dirty = () => !blocked && reply != null && favoritesSignature(list) !== saved;
+  const listDirty = () => favoritesSignature(list) !== saved;
+  const tuningDirty = () => Boolean(favoritesRole(hub.activityById(activityId))) && tuningDefault !== savedTuningDefault;
+  const dirty = () => !blocked && reply != null && (listDirty() || tuningDirty());
   const max = () => Number(reply?.max) || 64;
   const activityName = () => hub.activityName(hub.activityById(activityId));
   const deviceName = () => hub.deviceName(deviceId) || "the channel device";
@@ -131,18 +140,28 @@ export function createFavoritesView(section) {
 
   function introMarkup() {
     const others = sharingActivities(hub.activities(), deviceId, activityId);
+    const role = favoritesRole(hub.activityById(activityId));
     const shared = others.length
       ? ` ${others.map((n) => `“${n}”`).join(", ")} ${others.length === 1 ? "changes" : "change"} channels on the same device and ${others.length === 1 ? "shows" : "show"} the same list.`
       : "";
-    // @HGBaum's finding on an Elite (#310): one grid at a time, the tuning default's.
-    const tuning = `<p class="wiz-hint">A remote shows favorites in one activity only: the one set as the hub's default for watching TV.${
-      hub.activityById(activityId)?.IsTuningDefault === false
-        ? ` “${escapeHtml(activityName())}” isn't that activity, so the remote won't list these in it.`
-        : ""}</p>`;
+    const savedDefault = hub.activityById(activityId)?.IsTuningDefault;
+    const hint = favoritesRemoteHint({
+      tuningDefault: savedDefault === true ? true : savedDefault === false ? false : null,
+      activityName: activityName(),
+      deviceName: deviceName(),
+      ipFavorites: Boolean(role && role.role !== "ChannelChangingActivityRole"),
+    });
+    const notice = role
+      ? tuningDefaultNotice({ activities: hub.activities(), activityId, deviceId, deviceName: deviceName(), enabled: tuningDefault })
+      : "";
     return `<div class="wiz-intro">
         <h2 tabindex="-1">${escapeHtml(activityName())}</h2>
-        <p>${escapeHtml(`The remote lists these channels in this activity. Choosing one sends its number to ${deviceName()}.${shared}`)}</p>
-      </div>${tuning}`;
+        <p>${escapeHtml(`Choosing one sends its number to ${deviceName()}.${shared}`)}</p>
+      </div><p class="wiz-hint">${escapeHtml(hint)}</p>
+      ${role ? `<div class="m-list"><label class="m-row ds-switch">
+          <span class="m-row-text"><span class="ds-title">Show this device's favourites in this activity</span></span>
+          <input type="checkbox" role="switch" class="m-switch" data-tuning-default${tuningDefault ? " checked" : ""}${saving ? " disabled" : ""}>
+        </label></div>${notice ? `<p class="wiz-hint" data-tuning-notice>${escapeHtml(notice)}</p>` : ""}` : ""}`;
   }
 
   function bodyMarkup() {
@@ -216,6 +235,32 @@ export function createFavoritesView(section) {
     reply = answer;
     list = favoritesFromReply(answer);
     saved = favoritesSignature(list);
+    savedTuningDefault = hub.activityById(activityId)?.IsTuningDefault === true;
+    tuningDefault = savedTuningDefault;
+  }
+
+  async function saveTuningDefault(wanted) {
+    const saveOnto = async (cfg) => {
+      const activityList = applyTuningDefault(cfg.activityList, activityId, wanted, harmonyDate());
+      return saveActivity({
+        baseRevision: cfg.revision,
+        activityList,
+        mapList: cloneJsonResource(cfg.mapList ?? { ButtonMaps: [] }),
+        functionList: cloneJsonResource(cfg.functionList ?? { FunctionMaps: [] }),
+      });
+    };
+    const before = hub.state.config;
+    try {
+      await saveOnto(before);
+    } catch (error) {
+      if (error?.status !== 409) throw error;
+      await hub.reloadConfig();
+      const fresh = hub.state.config;
+      if (!fresh || !hub.activityById(activityId)) throw error;
+      await saveOnto(fresh);
+    }
+    await hub.reloadConfig();
+    savedTuningDefault = wanted;
   }
 
   async function load(token) {
@@ -240,19 +285,28 @@ export function createFavoritesView(section) {
 
   async function save() {
     if (saving || !dirty()) return;
-    const body = favoritesSaveBody({ deviceId, etag: reply.etag, list });
-    if (!fitsOneRequest(body)) {
+    const saveList = listDirty();
+    const saveDefault = tuningDirty();
+    const wantedDefault = tuningDefault;
+    const body = saveList ? favoritesSaveBody({ deviceId, etag: reply.etag, list }) : null;
+    if (body && !fitsOneRequest(body)) {
       snackbar("That's too many new logos for one save. Save with fewer, then add the rest.", { error: true });
       return;
     }
     saving = true;
     render();
     try {
-      const answer = await saveFavorites(body);
+      if (saveList) {
+        const answer = await saveFavorites(body);
+        adopt(answer);
+        tuningDefault = wantedDefault;
+        // Tiles that showed "no logo on the hub" may have one now.
+        document.dispatchEvent(new CustomEvent("melodious:images-changed"));
+      }
+      if (saveDefault) {
+        await saveTuningDefault(wantedDefault);
+      }
       saving = false;
-      adopt(answer);
-      // Tiles that showed "no logo on the hub" may have one now.
-      document.dispatchEvent(new CustomEvent("melodious:images-changed"));
       snackbar("Saved. The remote gets the favorites when it next syncs.");
     } catch (error) {
       saving = false;
@@ -580,6 +634,13 @@ export function createFavoritesView(section) {
   }
 
   /* -- events ------------------------------------------------------------------- */
+
+  root.addEventListener("change", (event) => {
+    const toggle = event.target.closest("[data-tuning-default]");
+    if (!toggle) return;
+    tuningDefault = Boolean(toggle.checked);
+    render();
+  });
 
   root.addEventListener("click", (event) => {
     const act = event.target.closest("[data-act]")?.dataset.act;

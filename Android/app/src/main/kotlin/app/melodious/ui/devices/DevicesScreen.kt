@@ -264,9 +264,14 @@ internal fun transportBadgeLabel(device: HubDevice): String = when {
     device.isSwitch2Wake -> "BLE Wake"
     device.isBluetoothHid || device.isHubBluetooth -> "Bluetooth"
     device.isWebOsTv -> "LG webOS"
+    device.isRokuTv -> "Roku"
     device.isSamsungTv -> "Samsung TV"
     device.isFireTv -> "Fire TV"
     device.isSonyTv -> "Sony Bravia"
+    device.isEnigma2Receiver -> "Enigma2"
+    device.isDenonReceiver -> "Denon"
+    device.isDenonHeos -> "HEOS"
+    device.isXboxConsole -> "Xbox"
     device.isHomeAssistant -> "Home Assistant"
     device.isNetworkTv || device.isNetwork -> "Network"
     else -> "IR"
@@ -540,9 +545,33 @@ private fun CommandsList(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
                 )
+            } else if (device.isXboxConsole) {
+                Text(
+                    "Xbox — Power On and awake/asleep status run directly over your LAN (the console's power mode must be Sleep). There is no network Power Off: add the Xbox from the catalog as well and use its IR commands for turning off and everything else. Add or remove network Xboxes from the Web or Desktop app.",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                )
             } else if (device.isWebOsTv) {
                 Text(
                     "LG webOS TV — commands run directly over your LAN (Power On uses Wake-on-LAN when a MAC is configured). Add or re-pair LG webOS TVs from the Web or Desktop app. Experimental: known to have problems on some newer LG TVs.",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                )
+            } else if (device.isEnigma2Receiver) {
+                Text(
+                    "Enigma2 receiver — commands run directly over your LAN through the receiver's OpenWebif web interface (nothing is installed on the receiver). Add or re-test receivers from the Web or Desktop app.",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                )
+            } else if (device.isRokuTv) {
+                Text(
+                    "Roku — commands run directly over your LAN, including one command per installed app (Power On wakes a Roku TV over the network when needed). Add Rokus from the Web or Desktop app; on the Roku, \"Control by mobile apps\" must be on (Settings > System > Advanced system settings).",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

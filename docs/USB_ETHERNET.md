@@ -30,18 +30,18 @@ The service detects the attached adapter (`codex_usbeth status` →
 `usb_driver=`) and loads either the standalone `r8152` driver or `usbnet.ko`
 plus the matching minidriver. **Validation levels differ per chipset and are
 stated plainly below.** Two chipsets are tested on hub hardware: the
-Realtek RTL8153, which carries the maintainer's hub's wired connection in
-daily use, and the ASIX AX88772C (TRENDnet TU2-ET100), with `asix.ko` and
+Realtek RTL8153, and the ASIX AX88772C (TRENDnet TU2-ET100), with `asix.ko` and
 this repo's `usbnet.ko`, wired traffic counter-verified in both
-directions. Don't plug an RTL8153 into a running hub; see the note under
-the table. The other ASIX chipsets and the `ax88179_178a`,
+directions. Tested does not mean in daily use: the maintainer's hub runs on
+Wi-Fi, with no adapter plugged in. Never plug an RTL8153 into a running hub,
+and see the open problem under the table. The other ASIX chipsets and the `ax88179_178a`,
 `cdc_ether` and `cdc_ncm` drivers are built from GPL kernel source and
 fully import-audited against the hub kernel, but they have not been
 traffic-tested, and no inert load test has been run for them yet.
 
 | Driver | Chipsets / match | Validation |
 | --- | --- | --- |
-| `r8152.ko` | Realtek RTL8152B (`0bda:8152`), RTL8153 (`0bda:8153`, USB 2.0 High-Speed on the hub), Samsung (`04e8:a101`) | RTL8153: **tested** on hardware, the maintainer's hub's wired connection in daily use. Plug it in before the hub powers on (see below). RTL8152B and Samsung: built + audited only |
+| `r8152.ko` | Realtek RTL8152B (`0bda:8152`), RTL8153 (`0bda:8153`, USB 2.0 High-Speed on the hub), Samsung (`04e8:a101`) | RTL8153: **tested** on hardware by the maintainer; not in daily use. Plug it in before the hub powers on and never hot-plug it; one drop after boot is open (see below). RTL8152B and Samsung: built + audited only |
 | `asix.ko` | ASIX AX88172 / AX88772 / AX88772A / AX88772B/C (`0b95:772b`) / AX88178 + clones (see payload README for the VID:PID list; incl. `05ac:1402` Apple USB Ethernet) | AX88772C (TRENDnet TU2-ET100): **traffic-tested** on hardware with this repo's `usbnet.ko` (counter-verified both directions). Other chipsets built + audited only |
 | `ax88179_178a.ko` | ASIX AX88179 (`0b95:1790`), AX88178A (`0b95:178a`), D-Link DUB-1312, Sitecom, Samsung, Lenovo (VID:PID list in payload README) | Built + audited only; traffic test pending hardware |
 | `cdc_ether.ko` | CDC-ECM: matched by USB class (Communications 02 / subclass 06), any vendor; plus Ericsson/Toshiba/Dell IDs | Built + audited only; traffic test pending hardware |
@@ -51,13 +51,25 @@ The class-based CDC match is the broad-coverage path: a CDC-ECM/NCM
 class-compliant dongle binds even when its VID:PID is not listed anywhere.
 SMSC95xx and other chipsets remain unsupported.
 
-> **Realtek RTL8153 note.** An early automated check (2026-11-10) could
-> not prove wired traffic and the docs briefly withdrew the Realtek claim.
-> The RTL8153 has since carried the maintainer's hub's wired connection
-> in daily use, so it is listed as tested. One known issue: plugging an
-> RTL8153 into a hub that is already running has restarted the hub in
-> testing, most likely from power delivery. Connect the adapter (and its
-> power) before powering the hub on.
+> **Realtek RTL8153: status, and two things to know.** The RTL8153 is
+> tested on the maintainer's hub. It is not in daily use there: that hub
+> runs on Wi-Fi with the adapter unplugged.
+>
+> 1. **Never hot-plug the adapter.** Plugging the RTL8153 assembly into a hub
+>    that is already running restarted the hub every time in testing (three
+>    plug-ins, on two power sources and two ports). That looks like an
+>    electrical event, most likely power delivery, not a driver fault.
+>    Connect the adapter, with its power, before you power the hub on.
+> 2. **An open drop about 75 seconds after boot.** In one test the wired
+>    interface (`eth2`) logged `Tx timeout` about 75 seconds after boot, then
+>    `Tx status -131` every second, and wired traffic stopped. The USB
+>    Ethernet worker had exited, so plugging the adapter back in did nothing
+>    until the next boot; unplugging it gave the hub its Wi-Fi back without a
+>    restart. Power delivery is suspected, not the driver: a later run with
+>    the adapter attached before boot, on an AC adapter, stayed clean for
+>    10 minutes. That run changed the power source and the port at the same
+>    time, so it does not prove the cause. This is not fixed. Keep Wi-Fi
+>    configured as the fallback.
 
 ## How to enable or disable
 

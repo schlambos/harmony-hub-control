@@ -20,8 +20,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+sys.path.insert(1, os.path.dirname(os.path.dirname(HERE)))
 from fake_adb import FakeFireTV  # noqa: E402
-from worker_hub import HubError, WorkerHub  # noqa: E402
+from tools.plugins.testkit.worker_hub import HubError, WorkerHub  # noqa: E402
 
 FAILED: list[str] = []
 PASSED = 0

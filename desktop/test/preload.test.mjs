@@ -97,3 +97,63 @@ test("preload exposes seven fixed update channels and passes only the documented
     ["wizard:install-hub", { source: "local", host: "192.168.0.235", hubId: 20264150 }],
   ]);
 });
+
+// Review B5: a view that tracks its own draft (the advanced editor) marks it
+// on its section, so edits made in sheets and dialogs outside <main> count
+// as unsaved when switching hubs, and a clean draft doesn't.
+test("the hub switcher asks about unsaved edits a view reports with data-dirty", async () => {
+  let bridge;
+  const calls = [];
+  const view = { dataset: { dirty: "true" } };
+  const document = {
+    getElementById: () => null,
+    querySelector: (sel) => (sel === ".view.active[data-dirty]" ? view : null),
+  };
+  vm.runInNewContext(readFileSync(new URL("../src/preload.js", import.meta.url), "utf8"), {
+    document,
+    window: { location: { protocol: "melodious:", hash: "#editor" }, addEventListener() {} },
+    require: () => ({
+      ipcRenderer: { on() {}, async invoke(channel, args) { calls.push([channel, args]); return {}; } },
+      contextBridge: { exposeInMainWorld(_name, value) { bridge = value; } },
+    }),
+  });
+  await bridge.hub.confirmSwitch("hub");
+  assert.equal(calls.at(-1)[1].dirty, true, "no input event was seen, yet the draft is dirty");
+  view.dataset.dirty = "false";
+  await bridge.hub.confirmSwitch("hub");
+  assert.equal(calls.at(-1)[1].dirty, false, "on #editor with a clean draft there is nothing to lose");
+});
+
+test("preload removes the unreachable bar when the hub is reachable again", () => {
+  const handlers = {};
+  let removed = false;
+  const bar = {
+    remove() {
+      removed = true;
+    },
+  };
+  const document = {
+    body: null,
+    readyState: "complete",
+    getElementById: (id) => (id === "desktopUnreachableBar" ? bar : null),
+    querySelector: () => null,
+  };
+  vm.runInNewContext(readFileSync(new URL("../src/preload.js", import.meta.url), "utf8"), {
+    document,
+    window: { location: { protocol: "melodious:", hash: "#remote" }, addEventListener() {} },
+    require: () => ({
+      ipcRenderer: {
+        on(channel, fn) {
+          handlers[channel] = fn;
+        },
+        async invoke() {
+          return {};
+        },
+      },
+      contextBridge: { exposeInMainWorld() {} },
+    }),
+  });
+  assert.equal(typeof handlers["desktop:hub-reachable"], "function", "a reachable event must clear the bar");
+  handlers["desktop:hub-reachable"](null, {});
+  assert.equal(removed, true);
+});

@@ -74,7 +74,7 @@ case "$mode" in
             cp "/fixture/payload/$b" "/mnt/data/usr/sbin/$b"
             chmod 755 "/mnt/data/usr/sbin/$b"
         done
-        for b in dropbearmulti codex_webui plugin-service codex_ble; do
+        for b in dropbearmulti codex_webui plugin-service codex_ble melodious-usbd; do
             cp "/fixture/payload/$b" "/mnt/data/data/codex/bin/$b"
             chmod 755 "/mnt/data/data/codex/bin/$b"
         done
@@ -162,7 +162,7 @@ case "$mode" in
               /mnt/data/data/codex/bin/k6-insmod /mnt/data/data/codex/bin/k6-loop
         for b in codex_ble codex_bt_pair_agent codex_bthid_keyboard codex_dhcpd \
                  codex_hal_ltcp codex_hbus codex_hubd codex_portal codex_usbeth \
-                 codex_webui dropbearmulti plugin-service; do
+                 codex_webui dropbearmulti plugin-service melodious-usbd; do
             cp "/fixture/payload-bin/$b" "/mnt/data/data/codex/bin/$b"
             chmod 755 "/mnt/data/data/codex/bin/$b"
         done

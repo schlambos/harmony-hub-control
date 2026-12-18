@@ -5,7 +5,9 @@
  * app does: it asks the hub which images its activities and favorites use
  * (GET /api/remote-images), downloads the missing ones from Logitech
  * (window.melodiousDesktop.catalog.remoteImage, catalog/images.js) and hands
- * them to the hub over the LAN (POST /api/remote-images).
+ * them to the hub over the LAN (POST /api/remote-images). A Roku favorite's
+ * picture is the exception: the hub lists the Roku stick's own icon address
+ * for it, and the desktop app (on the same network) fetches it there.
  *
  * Plain browser script: scheme.js inlines it in the Settings page before
  * connect.js. Tests load it in a VM.
@@ -39,6 +41,24 @@
   function createImageSync({ fetchImpl, remoteImage }) {
     const request = (path, options) => requestJson(fetchImpl, path, options);
 
+    // The name to show for a failed image: the favorite or activity it is for.
+    const labelOf = (image) => {
+      const label = image && (image.channel || image.activityName);
+      return typeof label === "string" && label.trim() ? label : null;
+    };
+
+    // Reasons in plain words: an address the desktop app refuses is the
+    // hub's listing, not something to hand back to the user as-is.
+    const plainReason = (message) => (
+      message === "Invalid image address" || message === "Invalid image arguments"
+        ? "the hub listed an address this app can't fetch"
+        : message
+    );
+    const namedFailure = (label, message) => {
+      const reason = plainReason(message == null ? "" : String(message));
+      return label ? `${label}: ${reason}` : reason;
+    };
+
     /** {state: "ready", missing, total} | {state: "old-hub"} | {state: "error", message} */
     async function status() {
       try {
@@ -53,7 +73,7 @@
     // POST images to the hub: the names it saved, and why for the others.
     // The hub refuses a whole request when one image in it is bad, so a
     // refused batch is sent again one image at a time.
-    async function storeImages(batch) {
+    async function storeImages(batch, labels = new Map()) {
       const saved = [];
       const failed = new Map();
       try {
@@ -63,23 +83,27 @@
           body: JSON.stringify({ images: batch })
         });
         for (const name of Array.isArray(result.saved) ? result.saved : []) saved.push(name);
-        for (const item of Array.isArray(result.failed) ? result.failed : []) failed.set(item.name, item.error);
+        for (const item of Array.isArray(result.failed) ? result.failed : []) {
+          failed.set(item.name, namedFailure(labels.get(item.name), item.error));
+        }
       } catch (error) {
         const reply = error.response && error.response.reply;
         if (error.status === 400 && batch.length > 1) {
           for (const image of batch) {
-            const one = await storeImages([image]);
+            const one = await storeImages([image], labels);
             saved.push(...one.saved);
             for (const [name, reason] of one.failed) failed.set(name, reason);
           }
         } else if (reply && Array.isArray(reply.failed) && reply.failed.length) {
-          for (const item of reply.failed) failed.set(item.name, item.error);
+          for (const item of reply.failed) failed.set(item.name, namedFailure(labels.get(item.name), item.error));
         } else {
-          for (const image of batch) failed.set(image.name, error.message);
+          for (const image of batch) failed.set(image.name, namedFailure(labels.get(image.name) || labelOf(image), error.message));
         }
       }
       for (const image of batch) {
-        if (!saved.includes(image.name) && !failed.has(image.name)) failed.set(image.name, "not saved");
+        if (!saved.includes(image.name) && !failed.has(image.name)) {
+          failed.set(image.name, namedFailure(labels.get(image.name) || labelOf(image), "not saved"));
+        }
       }
       return { saved, failed };
     }
@@ -99,20 +123,27 @@
         // The hub's missing count still includes the ones that failed.
         const total = synced + (Number(list.missing) || 0);
         const batch = [];
+        const labels = new Map();
         let size = 0;
         for (const image of todo) {
+          const label = labelOf(image);
+          if (label) labels.set(image.name, label);
           try {
-            const answer = await remoteImage({ uri: image.uri, contentImageHost: list.contentImageHost || null });
+            const answer = await remoteImage({
+              uri: image.uri,
+              contentImageHost: list.contentImageHost || null,
+              rokuAddress: image.rokuAddress || null
+            });
             batch.push({ name: image.name, image: answer.image });
             size += answer.image.length;
           } catch (error) {
-            failed.set(image.name, error.message);
+            failed.set(image.name, namedFailure(label, error.message));
           }
           onProgress({ done: synced + failed.size + batch.length, total: Math.max(total, synced + failed.size + batch.length) });
           if (batch.length >= BATCH_MAX_IMAGES || size > BATCH_MAX_CHARS) break;
         }
         if (!batch.length) continue;
-        const stored = await storeImages(batch);
+        const stored = await storeImages(batch, labels);
         synced += stored.saved.length;
         for (const [name, reason] of stored.failed) failed.set(name, reason);
       }
