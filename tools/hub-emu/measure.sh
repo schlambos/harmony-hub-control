@@ -44,12 +44,12 @@ build_variant() {
     _src=$2
     (cd "$_src" && zig cc -target mips-linux-musleabi -Os -static -s \
         -Wl,-T,build/discard-mips-pdr.ld \
-        -I payload/source -I payload/source/webui \
+        -I payload/source/common -I payload/source -I payload/source/webui \
         -o "$_dir/codex_webui.mips" $(cat payload/source/webui/SOURCES))
     # The base ref predates the shared client: build codex_hbus alone there.
     if [ -f "$_src/payload/source/webui/hub_hbus.c" ]; then
         (cd "$_src" && zig cc -target mips-linux-musleabi -mcpu=mips32 -Os -static -s \
-            -Wl,-T,build/discard-mips-pdr.ld -I payload/source/webui \
+            -Wl,-T,build/discard-mips-pdr.ld -I payload/source/common -I payload/source -I payload/source/webui \
             -o "$_dir/codex_hbus.mips" payload/source/codex_hbus.c payload/source/webui/hub_hbus.c)
     else
         (cd "$_src" && zig cc -target mips-linux-musleabi -mcpu=mips32 -Os -static -s \
