@@ -380,6 +380,22 @@ local function timezoneReply(conf)
   return {timezone = zone}
 end
 
+function timeSync.updateDigestTimezone(conf)
+  local digest = require("tasks.harmonywebservices.core.statedigest"):instance()
+  local _, offset = tzStateAt(parsePosixTz(conf.posix), os.time())
+  if type(digest) == "table" and
+      (digest.tz ~= conf.posix or digest.tzOffset ~= offset) then
+    digest.tz = conf.posix
+    digest.tzOffset = offset
+    digest.stateVersion = (tonumber(digest.stateVersion) or 0) + 1
+    if type(digest.saveStateDigest) == "function" then
+      pcall(function()
+        digest:saveStateDigest()
+      end)
+    end
+  end
+end
+
 local function localTimeServerReply(url)
   local path = string.match(url, "^%a+://[^/]+(/[^?#]*)")
   if path == "/time/current" then
@@ -1130,16 +1146,7 @@ function timeSync.startTimezoneWatch()
             context.timezoneid = conf.zone
             timeMgr.updateTimezone(context, true)
             timeMgr.updateSunTimes(context)
-            local digest = require("tasks.harmonywebservices.core.statedigest"):instance()
-            if type(digest) == "table" and digest.tz ~= conf.posix then
-              digest.tz = conf.posix
-              digest.stateVersion = (tonumber(digest.stateVersion) or 0) + 1
-              if type(digest.saveStateDigest) == "function" then
-                pcall(function()
-                  digest:saveStateDigest()
-                end)
-              end
-            end
+            timeSync.updateDigestTimezone(conf)
             log.notice("codex timezone applied:", conf.zone, conf.posix)
           end)
         end
@@ -2711,6 +2718,10 @@ local function installProvisionLogging()
         if cmd == "setup.account?getprovisioninfo" then
           return observeReply(logProvisionReply, original(message, ...))
         elseif cmd == "connect.statedigest?get" then
+          local conf = cloudBlockerEnabled() and readTimezoneConf()
+          if conf then
+            timeSync.updateDigestTimezone(conf)
+          end
           local params = type(message.params) == "table" and message.params or nil
           local current = params and tonumber(params.current_version)
           local key = statedigestRemoteKey(message)
