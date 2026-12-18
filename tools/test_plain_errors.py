@@ -18,7 +18,6 @@ spec.loader.exec_module(install_webui)
 
 SURFACES = {
     "desktop catalog": ROOT / "desktop/src/plain-errors.js",
-    "wizard": ROOT / "desktop/src/wizard/flow.js",
     "Python installer": ROOT / "install_webui.py",
     "PowerShell installer": ROOT / "install_webui.ps1",
 }

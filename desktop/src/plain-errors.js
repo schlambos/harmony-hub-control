@@ -114,6 +114,12 @@ const PLAIN_ERRORS = [
     next: "Add the OpenSSH client, then try again. On Windows, add it in Settings under Optional features.",
   },
   {
+    key: "usb_staging_failed",
+    pattern: /USB staging did not finish/i,
+    what: "The USB link did not settle after your hub restarted, so the installer package could not be staged. Nothing was installed and the hub was not changed.",
+    next: "To retry over Wi-Fi: connect the hub to Wi-Fi (open Troubleshooting and use USB Wi-Fi Connect), then click LAN Root in Troubleshooting to root over Wi-Fi instead. Or click Try Again to retry over USB.",
+  },
+  {
     key: "no_usb_hid",
     pattern: /No Harmony Hub USB HID|No Harmony Hub[^\n]*USB/i,
     what: "This computer cannot see a Harmony Hub over USB.",
@@ -169,4 +175,7 @@ function plainErrorDetail(rawError) {
   return `${plain.what} ${plain.next}\n\nTechnical details: ${text}`;
 }
 
-module.exports = { PLAIN_ERRORS, explainPlainError, plainErrorDetail };
+const api = { PLAIN_ERRORS, explainPlainError, plainErrorDetail };
+
+if (typeof module === "object" && module.exports) module.exports = api;
+else globalThis.MelodiousPlainErrors = api;

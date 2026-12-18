@@ -164,10 +164,11 @@ function loadShellBundle(shellDir, connectDir = null) {
   if (connectDir && fs.existsSync(path.join(connectDir, "index.html"))) {
     const connectHtmlRaw = fs.readFileSync(path.join(connectDir, "index.html"), "utf8");
     const connectJs = fs.readFileSync(path.join(connectDir, "connect.js"), "utf8");
+    const plainErrorsPath = path.join(connectDir, "..", "plain-errors.js");
     const wizardFlowPath = path.join(connectDir, "..", "wizard", "flow.js");
     // Sync user images from Logitech (Settings), loaded before connect.js.
     const imageSyncPath = path.join(connectDir, "images.js");
-    const combinedJs = [wizardFlowPath, imageSyncPath]
+    const combinedJs = [plainErrorsPath, wizardFlowPath, imageSyncPath]
       .filter((file) => fs.existsSync(file))
       .map((file) => fs.readFileSync(file, "utf8"))
       .concat(connectJs)

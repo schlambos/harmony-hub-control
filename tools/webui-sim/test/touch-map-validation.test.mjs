@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { validateMapList } from "../public/js/views/remote-model.js";
+import { makeDevice } from "./helpers/sim-fixture.mjs";
 import {
   buildTouchControlsMapList,
   moveButton,
@@ -232,17 +233,7 @@ function logitechClashHubConfig() {
       ],
     },
     deviceList: {
-      DevicesWithFeatures: [
-        {
-          Device: { "Id-": 10, Name: "Receiver" },
-          Commands: [
-            { Name: "VolumeUp", "FunctionId-": 0 },
-            { Name: "Mute", "FunctionId-": 0 },
-            { Name: "Audio", "FunctionId-": 0 },
-            { Name: "Clear", "FunctionId-": 0 },
-          ],
-        },
-      ],
+      DevicesWithFeatures: [makeDevice(10, "Receiver", ["VolumeUp", "Mute", "Audio", "Clear"])],
     },
     functionList: {
       FunctionMaps: [
