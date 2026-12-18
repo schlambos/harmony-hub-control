@@ -255,6 +255,22 @@ def main():
     mode = "baseline build (main's codex_webui and codex_hbus)" if BASELINE else "the pull request's codex_webui"
     note("webui", "%s, listening on %d, engine pid %d, hub id %s" % (mode, PORT, ENGINE_PID, HUB_ID))
 
+    if os.environ.get("ROUTE_CHECKS") == "1":
+        client_pid = os.environ.get("ROUTE_CLIENT_PID", "")
+        try:
+            routed = subprocess.run(
+                ["nsenter", "-t", client_pid, "-n", "python3", "-I", "/src/route_checks.py"],
+                capture_output=True, text=True,
+                timeout=int(os.environ.get("READY_TIMEOUT", "90")))
+            output = (routed.stdout + routed.stderr).strip()
+            print(output, flush=True)
+            check("inbound web UI requests from LAN, public and VPN sources",
+                  routed.returncode == 0, output[-1600:])
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            check("inbound web UI requests from LAN, public and VPN sources", False, str(exc))
+        finish(proc)
+        return
+
     # ---- 1. activity state
     h = len(helper_cmds())
     status, text = http_call("GET", "/api/activity-state")

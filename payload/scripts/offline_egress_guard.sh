@@ -30,11 +30,8 @@ RESOLV=${GUARD_RESOLV:-/etc/resolv.conf}
 DNS_STATE=${GUARD_DNS_STATE:-/var/run/codex-dns-routes}
 DNS_MAX=3
 
-# While the default route is removed, the private (RFC 1918) ranges stay
-# routed through the saved gateway, so hosts on other private subnets (for
-# example another VLAN behind the same router) can still reach the hub and get
-# replies. The shared address range VPNs hand out (100.64.0.0/10) is kept too,
-# so VPN clients get replies. The internet stays unreachable.
+# Keep private and 100.64.0.0/10 routes for local clients. The default route
+# stays for VPN and public replies; Logitech names are refused in netservicestarter.lua.
 PRIVATE_ROUTES="10.0.0.0/255.0.0.0 172.16.0.0/255.240.0.0 192.168.0.0/255.255.0.0 100.64.0.0/255.192.0.0"
 
 # Keep the log at 32 KB plus one rotation, before each of our own appends.
@@ -135,8 +132,7 @@ ensure_multicast_route() {
   done
 }
 
-# Sets SAVED_GATEWAY to the gateway saved before the default route was
-# removed. Fails if there is none.
+# Sets SAVED_GATEWAY from the hub's default route, or fails if there is none.
 load_saved_gateway() {
   [ -s "$GATEWAY_STATE" ] || return 1
   SAVED_GATEWAY=$(sed -n '1p' "$GATEWAY_STATE")
@@ -238,13 +234,10 @@ host_route_words() {
   route -n 2>/dev/null | awk '$3 == "255.255.255.255" { printf "%s,%s,%s ", $1, $2, $8 }'
 }
 
-# With the default route gone, a resolver on a public address (an ISP's,
-# 8.8.8.8, a Pi-hole on a routed subnet) is unreachable, so no name resolves,
-# the NTP servers' included, and the clock never sets (#551). Each such
-# resolver gets a host route through the saved gateway on the LAN interface
-# ($1 = gateway), and nothing else is routed: the internet, Logitech's
-# addresses included, stays unreachable (the cloud DNS and HTTP guards in
-# netservicestarter.lua refuse the names too). DNS_STATE lists the routes
+# With no default route, a public resolver gets a host route through the
+# saved gateway on the LAN interface ($1 = gateway), so DNS and NTP work (#551).
+# Logitech names are refused by the cloud DNS and HTTP guards in
+# netservicestarter.lua. DNS_STATE lists the routes
 # kept here ("address gateway interface"), so the clock sync's own temporary
 # host routes are never touched. Read every tick, this follows DHCP renewals
 # (udhcpc rewrites resolv.conf), a new gateway, the USB Ethernet cable, and a
@@ -339,10 +332,8 @@ wifi_watchdog() {
 # stops passing traffic while wpa_supplicant still reports the link up
 # (wpa_state COMPLETED): every 30 s it pings the gateway and, once that has
 # answered, runs "wpa_cli reassociate" after 5 misses in a row. It finds the
-# gateway in the default route, which this guard removes while the blocker
-# is on, so it never pings and that recovery never runs (#202). This is the
-# same check against the saved gateway, for as long as the blocker keeps the
-# default route away and Wi-Fi carries local traffic. A gateway that has
+# gateway in the default route. The same check runs against the saved gateway
+# while the blocker is on and Wi-Fi carries local traffic (#202). A gateway that has
 # never answered (one that ignores ping) never triggers it, as with
 # netmonitor. Not associated at all, wpa_supplicant reconnects by itself.
 # A miss is retried on the next tick, as netmonitor retries at once; ping
@@ -386,11 +377,6 @@ enforce_once() {
   CURRENT_GATEWAY=$(default_gateway "$LAN")
   if blocker_enabled; then
     [ -n "$CURRENT_GATEWAY" ] && echo "$CURRENT_GATEWAY" > "$GATEWAY_STATE"
-    # Every default route goes, trusted or not (an adapter's own DHCP adds one).
-    if any_default_route && route del default >/dev/null 2>&1; then
-      rotate_log
-      echo "$(date) codex offline egress guard removed a default route${CURRENT_GATEWAY:+ (gateway $CURRENT_GATEWAY)}" >> "$LOG"
-    fi
     if load_saved_gateway; then
       ensure_private_routes "$SAVED_GATEWAY"
       ensure_dns_routes "$SAVED_GATEWAY"

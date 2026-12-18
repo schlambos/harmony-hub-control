@@ -90,7 +90,7 @@ done
 
 for required in \
   'cloud_blocker.conf' \
-  'route del default' \
+  'route add default' \
   '224.0.0.0' \
   '240.0.0.0' \
   '10.0.0.0/255.0.0.0 172.16.0.0/255.240.0.0 192.168.0.0/255.255.0.0' \
@@ -99,6 +99,10 @@ for required in \
 do
   rg -F "$required" "$EGRESS" >/dev/null
 done
+if rg -F 'route del default' "$EGRESS" >/dev/null; then
+  echo "offline egress guard still removes the default route" >&2
+  exit 1
+fi
 
 rg -F 'PAYLOAD / "activity" / "codexactivity.lua"' "$REPO_ROOT/install_webui.py" >/dev/null
 

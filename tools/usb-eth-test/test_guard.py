@@ -187,8 +187,8 @@ class EgressGuardLanDevice(GuardHub):
         r.append({"net": "0.0.0.0", "mask": "0.0.0.0", "gw": "192.168.1.1", "dev": "ath0", "metric": "0"})
         (self.tmp / "routes.json").write_text(json.dumps(r))
         self.guard()
-        # Default route gone, private ranges through the saved gateway on Wi-Fi.
-        self.assertEqual(self.route_metric("0.0.0.0", "ath0"), [])
+        # The default route stays; private ranges use the saved gateway on Wi-Fi.
+        self.assertEqual(self.route_metric("0.0.0.0", "ath0"), ["0"])
         self.assertEqual({d for _, _, d in self.private()}, {"ath0"})
         self.assertEqual(len(self.private()), 3)
         # The adapter takes over: the guard moves them (and multicast) to eth2.
@@ -324,8 +324,8 @@ class EgressGuardLanDevice(GuardHub):
         self.assertFalse(state.exists())
 
     def test_a_cable_on_another_network_never_becomes_the_gateway(self):
-        # The adapter's own DHCP adds a default route for its network: it goes
-        # (blocker on), and its router is never saved as the hub's gateway.
+        # The guard leaves the adapter's default route for usb_eth_service.sh
+        # to demote; its router is never saved as the hub's gateway.
         self.plug_adapter()
         r = self.routes()
         r += [{"net": "10.9.0.0", "mask": "255.255.255.0", "gw": "0.0.0.0", "dev": "eth2", "metric": "0"},
@@ -333,7 +333,7 @@ class EgressGuardLanDevice(GuardHub):
         (self.tmp / "routes.json").write_text(json.dumps(r))
         self.guard()
         self.assertEqual((self.tmp / "run/gateway").read_text().strip(), "192.168.1.1")
-        self.assertEqual(self.route_metric("0.0.0.0", "eth2"), [], "the adapter's default route stayed")
+        self.assertEqual(self.route_metric("0.0.0.0", "eth2"), ["0"], "the guard changed the adapter's default route")
         self.assertEqual({d for _, _, d in self.private()}, {"ath0"})
         # Wi-Fi's own default route is still learned.
         r = self.routes() + [{"net": "0.0.0.0", "mask": "0.0.0.0", "gw": "192.168.1.254", "dev": "ath0", "metric": "0"}]
@@ -502,12 +502,9 @@ echo recovered
 
 
 class EgressGuardDnsRoutes(GuardHub):
-    """#551: with the blocker on the guard removes the default route and keeps
-    only the private ranges, so a resolver DHCP handed out on a public address
-    (an ISP's, 8.8.8.8, a Pi-hole on a routed subnet) had no route and every
-    name lookup, the NTP servers' included, failed. The guard keeps a host
-    route to each resolver in resolv.conf through the saved gateway, nothing
-    else: the internet, Logitech's included, stays unrouted."""
+    """With no default route, public resolvers get host routes through the
+    saved gateway so DNS and NTP keep working (#551). The default route stays
+    when present, and the existing resolver-route behavior is preserved."""
 
     guard = EgressGuardLanDevice.guard
 
@@ -540,19 +537,14 @@ class EgressGuardDnsRoutes(GuardHub):
         self.assertTrue(self.routed("8.8.8.8") and self.routed("1.1.1.1"))
         self.assertIn("DNS server 8.8.8.8", (self.tmp / "guard.log").read_text())
 
-    def test_nothing_but_the_resolvers_is_routed_so_the_internet_and_logitech_stay_blocked(self):
+    def test_the_default_route_stays_and_the_resolver_route_is_kept(self):
         self.resolv("nameserver 8.8.8.8")
         r = self.routes()
         r.append({"net": "0.0.0.0", "mask": "0.0.0.0", "gw": "192.168.1.1", "dev": "ath0", "metric": "0"})
         (self.tmp / "routes.json").write_text(json.dumps(r))
         self.guard()
-        # The default route is still removed, and the only addition is the resolver's /32.
-        self.assertEqual([x for x in self.routes() if x["mask"] == "0.0.0.0"], [])
+        self.assertEqual(self.route_metric("0.0.0.0", "ath0"), ["0"])
         self.assertEqual(self.host_routes(), [("8.8.8.8", "192.168.1.1", "ath0")])
-        # An address that is not a resolver (a Logitech cloud address, any
-        # internet host, the resolver's neighbour) has no route.
-        for ip in ("8.8.8.9", "8.8.4.4", "52.4.5.6", "198.51.100.7", "3.3.3.3"):
-            self.assertFalse(self.routed(ip), ip)
 
     def test_resolvers_the_hub_already_reaches_get_no_route(self):
         # On the LAN, in another private range the guard routes, loopback, and on
@@ -669,9 +661,8 @@ class EgressGuardDnsRoutes(GuardHub):
 
 class EgressGuardVpnRange(GuardHub):
     """The shared address range router VPNs and Tailscale hand out
-    (100.64.0.0/10) is routed through the saved gateway while the blocker is
-    on, so a VPN client on it gets the hub's replies; a public address still
-    gets no route."""
+    (100.64.0.0/10) keeps its explicit route while the blocker is on. The
+    default route also stays, covering public and other VPN clients."""
 
     guard = EgressGuardLanDevice.guard
 
@@ -689,14 +680,26 @@ class EgressGuardVpnRange(GuardHub):
         self.guard()
         self.assertEqual(self.vpn_routes(), [])
 
-    def test_a_public_range_still_gets_no_route(self):
+    def test_a_public_range_uses_the_default_route(self):
+        r = self.routes()
+        r.append({"net": "0.0.0.0", "mask": "0.0.0.0", "gw": "192.168.1.1", "dev": "ath0", "metric": "0"})
+        (self.tmp / "routes.json").write_text(json.dumps(r))
         self.guard()
-        # Nothing but the LAN, multicast and the ranges the guard keeps is in
-        # the table, so a public address has no route, as before.
+        self.assertEqual(self.route_metric("0.0.0.0", "ath0"), ["0"])
         self.assertEqual(sorted((r["net"], r["mask"]) for r in self.routes()),
-                         [("10.0.0.0", "255.0.0.0"), ("100.64.0.0", "255.192.0.0"),
-                          ("172.16.0.0", "255.240.0.0"), ("192.168.0.0", "255.255.0.0"),
-                          ("192.168.1.0", "255.255.255.0"), ("224.0.0.0", "240.0.0.0")])
+                         [("0.0.0.0", "0.0.0.0"), ("10.0.0.0", "255.0.0.0"),
+                          ("100.64.0.0", "255.192.0.0"), ("172.16.0.0", "255.240.0.0"),
+                          ("192.168.0.0", "255.255.0.0"), ("192.168.1.0", "255.255.255.0"),
+                          ("224.0.0.0", "240.0.0.0")])
+
+    def test_a_vpn_range_outside_100_64_uses_the_default_route(self):
+        r = self.routes()
+        r.append({"net": "0.0.0.0", "mask": "0.0.0.0", "gw": "192.168.1.1", "dev": "ath0", "metric": "0"})
+        (self.tmp / "routes.json").write_text(json.dumps(r))
+        self.guard()
+        self.assertEqual(self.route_metric("0.0.0.0", "ath0"), ["0"])
+        self.assertFalse(any(r["net"] == "100.128.0.0" for r in self.routes()))
+        self.assertEqual(self.vpn_routes(), [("100.64.0.0", "255.192.0.0", "192.168.1.1", "ath0")])
 
 
 # wpa_cli for WifiLinkWatchdog: "status" reports the wpa_state in FAKE_WPA_STATE.
@@ -720,9 +723,8 @@ exit 1
 
 
 class WifiLinkWatchdog(GuardHub):
-    """#202: with the blocker on, the guard does the stock netmonitor's job of
-    reassociating Wi-Fi when the gateway stops answering, since netmonitor
-    finds no default route to ping through."""
+    """#202: the guard keeps its saved-gateway check while the blocker is on.
+    The default route also remains available to the stock netmonitor."""
 
     def setUp(self):
         super().setUp()
@@ -758,7 +760,7 @@ class WifiLinkWatchdog(GuardHub):
     def reassociations(self):
         return len(self.calls("wpa_cli -i ath0 reassociate"))
 
-    def test_the_blocker_leaves_netmonitor_no_gateway_to_ping(self):
+    def test_the_blocker_leaves_netmonitor_its_gateway(self):
         r = self.routes()
         r.append({"net": "0.0.0.0", "mask": "0.0.0.0", "gw": "192.168.1.1", "dev": "ath0", "metric": "0"})
         (self.tmp / "routes.json").write_text(json.dumps(r))
@@ -766,7 +768,7 @@ class WifiLinkWatchdog(GuardHub):
         # The stock /usr/bin/netmonitor's gateway lookup, on the table the guard leaves.
         table = subprocess.run([str(self.tmp / "bin/route"), "-n"], env=self.env, capture_output=True, text=True).stdout
         gateway = subprocess.run(["awk", '{if($1=="0.0.0.0") print $2}'], input=table, capture_output=True, text=True).stdout
-        self.assertEqual(gateway.strip(), "")
+        self.assertEqual(gateway.strip(), "192.168.1.1")
 
     def test_reassociates_after_five_missed_pings_once_the_gateway_answered(self):
         self.tick()

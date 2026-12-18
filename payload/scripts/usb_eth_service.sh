@@ -403,8 +403,8 @@ blocker_on() {
 }
 
 # The gateway the hub uses for the rest of the LAN: with the cloud blocker
-# on, the one the egress guard saved (it removes the default route); with
-# it off, a default route's (the saved one can be stale by then). Like the
+# on, the one the egress guard saved; with it off, a default route's (the saved
+# one can be stale by then). Like the
 # guard, only a default route through Wi-Fi or through the cable already
 # carrying local traffic counts: the adapter's own DHCP adds one for
 # whatever network it's on. Any only while Wi-Fi has no address.
@@ -602,13 +602,11 @@ apply_static() {
   log "$_sif: address $_sip/$_smask (static)"
 }
 
-# With the cloud blocker off there is a default route; while the cable
-# carries local traffic, the internet goes through it too. Wi-Fi's default
+# While the cable carries local traffic, the internet goes through it too. Wi-Fi's default
 # route moves to metric $WIFI_METRIC (put back by cleanup_net); in static
-# mode the wired one is added from the settings' gateway. (With the blocker
-# on, the egress guard removes every default route itself.)
+# mode the wired one is added from the settings' gateway. Default routes are
+# managed here in both blocker states.
 prefer_wired_default() {
-  blocker_on && return 0
   # Back from demote_wired_default.
   route -n 2>/dev/null | awk -v d="$1" '$1 == "0.0.0.0" && $8 == d && $5 == "30" { print $2 }' |
     while read _dgw; do
@@ -632,13 +630,12 @@ prefer_wired_default() {
     done
 }
 
-# With the cloud blocker off, the cable's own DHCP adds a default route
-# for whatever network it's on. While the cable doesn't carry local traffic
+# In both blocker states, the cable's own DHCP adds a default route for
+# whatever network it's on. While the cable doesn't carry local traffic
 # (another network, or its gateway not answering), that route mustn't take
 # the internet from Wi-Fi: it moves to metric 30, behind Wi-Fi's. Once the
 # cable carries local traffic, prefer_wired_default puts it back at 0.
 demote_wired_default() {
-  blocker_on && return 0
   route -n 2>/dev/null | awk -v d="$1" '$1 == "0.0.0.0" && $8 == d && $5 == "0" { print $2 }' |
     while read _dgw; do
       route del default gw "$_dgw" dev "$1" metric 0 >/dev/null 2>&1 &&
