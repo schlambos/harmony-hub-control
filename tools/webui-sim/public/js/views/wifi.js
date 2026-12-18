@@ -6,10 +6,8 @@
  * form-urlencoded to /wifi (postHubForm) with the exact legacy fields:
  * ssid, password, hidden, open, keep_password, apply — plus `security`
  * (wpa2 | transition | wpa3), absent only from pre-WPA3 callers, which the
- * hub reads as its current mode. Whether WPA3 is offered at all comes from
- * GET /api/version's wifiSaeSupported, feature-detected on the hub (the
- * 6.18 kernel + SAE supplicant); older hubs and stock-kernel hubs answer
- * false/absent and the WPA3 options stay disabled.
+ * hub reads as its current mode. 3.0 runs only on Linux 6.18, whose
+ * supplicant does SAE, so the WPA3 options are always offered.
  *
  * Two save paths:
  *   - "Save" (the single amber primary) omits `apply` — the hub stores the
@@ -22,7 +20,7 @@
  */
 
 import { el, clear, setText, notice, viewHead, dangerGuard } from "../setup-kit.js";
-import { getJson, getText, postHubForm } from "../api.js";
+import { getText, postHubForm } from "../api.js";
 import { parseWpaSupplicant } from "../setup-parsers.js";
 
 const EXPORT_PATH = "/export/wifi";
@@ -109,12 +107,8 @@ export function createWifiView(section) {
   const openInput = el("input", { attrs: { id: "wifiOpen", name: "open", type: "checkbox" } });
   const hiddenInput = el("input", { attrs: { id: "wifiHidden", name: "hidden", type: "checkbox" } });
 
-  /* Security mode. WPA3-capable hubs are feature-detected from
-   * GET /api/version (wifiSaeSupported, set hub-side only when the 6.18
-   * kernel and its SAE supplicant are actually running); until that answer
-   * arrives the WPA3 options stay disabled, so an old hub can never be
-   * offered a profile its supplicant cannot parse. */
-  let saeSupported = false;
+  /* Security mode. 3.0 is Linux 6.18 only, and its supplicant does SAE,
+   * so every option is always offered. */
   const securityOptions = {
     transition: el("option", { text: "WPA2/WPA3 transition (recommended)", attrs: { value: "transition" } }),
     wpa3: el("option", { text: "WPA3-only", attrs: { value: "wpa3" } }),
@@ -127,18 +121,9 @@ export function createWifiView(section) {
   const securityHint = el("p", { className: "setup-field-hint", attrs: { id: "wifiSecurityHint" } });
 
   function updateSecurityHint() {
-    const wpa3Options = [securityOptions.transition, securityOptions.wpa3];
-    for (const opt of wpa3Options) opt.disabled = !saeSupported;
     securitySelect.disabled = openInput.checked;
     if (openInput.checked) {
       setText(securityHint, "Open networks do not use a security mode or password.");
-      return;
-    }
-    if (!saeSupported) {
-      if (securitySelect.value === "transition" || securitySelect.value === "wpa3") {
-        securitySelect.value = "wpa2";
-      }
-      setText(securityHint, "WPA3 needs the newer hub kernel; this hub uses WPA2.");
       return;
     }
     if (securitySelect.value === "wpa3") {
@@ -186,13 +171,6 @@ export function createWifiView(section) {
   /** Mirror the C handler's checks so bad input fails before it ships. */
   function validate() {
     if (ssidInput.value.trim() === "") return "Wi-Fi SSID is required.";
-    if (
-      !openInput.checked &&
-      (securitySelect.value === "transition" || securitySelect.value === "wpa3") &&
-      !saeSupported
-    ) {
-      return "WPA3 needs the newer hub kernel. Choose WPA2 on this hub.";
-    }
     if (!openInput.checked && passwordInput.value === "" && current && !current.passwordSet) {
       return "Wi-Fi password is required unless the network is open.";
     }
@@ -209,8 +187,7 @@ export function createWifiView(section) {
       password: openInput.checked ? false : password,
       hidden: hiddenInput.checked,
       open: openInput.checked,
-      /* Open ignores the mode hub-side; send wpa2 so pre-WPA3 hubs never
-       * see a security value they would refuse. */
+      /* Open ignores the mode hub-side; send wpa2 as the inert value. */
       security: openInput.checked ? "wpa2" : securitySelect.value,
       keep_password: !openInput.checked && password === "",
     };
@@ -354,8 +331,7 @@ export function createWifiView(section) {
         hiddenInput.checked = cfg.hidden;
         openInput.checked = cfg.open;
         /* An existing config keeps its mode; a fresh one defaults to
-         * transition on a capable hub (forced back to WPA2 by
-         * updateSecurityHint when WPA3 is not detected). */
+         * transition. */
         securitySelect.value = cfg.ssid
           ? cfg.open
             ? "wpa2"
@@ -374,22 +350,6 @@ export function createWifiView(section) {
       renderCurrentError(err && err.message ? err.message : "no response");
       updatePasswordHint();
     }
-  }
-
-  /** WPA3 capability from the hub itself (GET /api/version). Any failure
-      or an older hub without the field means "not supported" — grey out,
-      never guess the other way. */
-  async function refreshCapability() {
-    try {
-      const version = await getJson("/api/version");
-      saeSupported = Boolean(version && version.wifiSaeSupported);
-    } catch (_) {
-      saeSupported = false;
-    }
-    if (!formTouched && current && !current.ssid && saeSupported) {
-      securitySelect.value = "transition";
-    }
-    updateSecurityHint();
   }
 
   /* -- Assembly --------------------------------------------------------- */
@@ -458,7 +418,6 @@ export function createWifiView(section) {
   return {
     onShow() {
       generation += 1;
-      refreshCapability();
       refreshCurrent({ quiet: current !== null });
     },
     onHide() {

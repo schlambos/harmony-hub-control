@@ -230,7 +230,7 @@ export function createSystemView(section) {
           els.authResult,
           "error",
           `Could not disable sign-in from this page (${error.message}). ` +
-            "Use SSH: delete or edit /data/codex/webui_auth.conf, then restart codex_webui.",
+            "Use SSH: delete or edit /data/codex/webui_auth.conf, then restart the hub's web service.",
         );
       } finally {
         disableNow.disabled = false;

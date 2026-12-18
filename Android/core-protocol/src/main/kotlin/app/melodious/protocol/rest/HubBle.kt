@@ -6,11 +6,12 @@ import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * USB Bluetooth LE dongle on hci1 (W7, codex_ble). The hub advertises the
- * "ble-devices" feature in `GET /api/version` only on the newer (6.18)
- * kernel when codex_ble is bound to the dongle; on stock hubs the apps
- * show the BLE settings disabled with "Needs the newer hub kernel",
- * never hidden. Bond key material never appears in any of these models:
- * codex_ble reports identities and flags only.
+ * "ble-devices" feature in `GET /api/version` when codex_ble is bound to
+ * the dongle. 3.0 is Linux 6.18 only, so the apps no longer show a
+ * kernel-gated state for this; [supported] is still parsed and reported,
+ * but the settings UI does not gate the switch on it. Bond key material
+ * never appears in any of these models: codex_ble reports identities and
+ * flags only.
  */
 data class HubBleEnable(val supported: Boolean, val enabled: Boolean, val bound: Boolean) {
     companion object {
