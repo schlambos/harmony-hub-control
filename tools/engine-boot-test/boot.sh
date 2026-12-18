@@ -12,8 +12,9 @@
 #
 # Everything the engine runs is confined to fresh user, mount, PID and network
 # namespaces: the stock engine runs rmmod/insmod/mount at startup and can call
-# reboot, none of which can reach the host from there. The MIPS binfmt_misc
-# registration lives in the same user namespace and disappears with it.
+# reboot, none of which can reach the host from there. On Linux 6.7+ the MIPS
+# binfmt_misc registration lives in the same user namespace and disappears with
+# it; on older kernels it uses an existing host F-flag registration.
 set -u
 
 READY_TIMEOUT=${READY_TIMEOUT:-90}
@@ -64,11 +65,17 @@ export READY_TIMEOUT SETTLE_SECONDS HUB WEBUI BASELINE FW203 WEDGE WEDGE_PROBE_S
 exec unshare --user --map-root-user --mount --pid --net --fork sh -c '
 fail() { echo "FAIL $*" >> /out/verdict; }
 
-mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc || { echo "cannot mount a private binfmt_misc (needs Linux 6.7 or newer)" >&2; exit 90; }
-# ELF, 32-bit, big-endian, MIPS; the OS ABI and ABI version bytes are ignored
-# (the firmware binaries and our musl ones differ there).
-printf "%s" ":qemu-mips:M::\x7fELF\x01\x02\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x08:\xff\xff\xff\xff\xff\xff\xff\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff:/usr/bin/qemu-mips-static:F" \
-  > /proc/sys/fs/binfmt_misc/register || { echo "cannot register qemu-mips" >&2; exit 91; }
+if mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null; then
+  # ELF, 32-bit, big-endian, MIPS; the OS ABI and ABI version bytes are ignored
+  # (the firmware binaries and our musl ones differ there).
+  printf "%s" ":qemu-mips:M::\x7fELF\x01\x02\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x08:\xff\xff\xff\xff\xff\xff\xff\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff:/usr/bin/qemu-mips-static:F" \
+    > /proc/sys/fs/binfmt_misc/register || { echo "cannot register qemu-mips" >&2; exit 91; }
+elif chroot "$HUB" /bin/sh -c "exit 0" >/dev/null 2>&1; then
+  : # Host binfmt_misc (F flag) handles MIPS binaries inside the chroot.
+else
+  echo "cannot mount a private binfmt_misc (needs Linux 6.7 or newer) and no working host qemu-mips binfmt_misc entry is available" >&2
+  exit 90
+fi
 
 # A network of our own: loopback and one address, nothing routed anywhere.
 # netservicestarter starts the network services on the first non-loopback

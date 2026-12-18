@@ -26,6 +26,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import app.melodious.protocol.model.HubEndpoint
+import app.melodious.protocol.model.PluginPairingModel
 import java.util.UUID
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -49,7 +51,7 @@ private fun visible(field: JsonObject, values: JsonObject): Boolean {
 private fun buildValues(schema: List<JsonObject>, values: JsonObject): JsonObject = buildJsonObject {
     schema.filter { visible(it, values) }.forEach { field ->
         val id = field.pluginText("id")
-        val current = values[id]
+        val current = values[id] ?: field["default"]
         val value = when (field.pluginText("kind")) {
             "boolean" -> JsonPrimitive((current as? JsonPrimitive)?.booleanOrNull == true)
             "number" -> (current as? JsonPrimitive)?.doubleOrNull?.takeIf { it.isFinite() }?.let(::JsonPrimitive)
@@ -65,7 +67,9 @@ private fun buildValues(schema: List<JsonObject>, values: JsonObject): JsonObjec
 
 @Composable
 internal fun PluginDeviceEditor(
+    endpoint: HubEndpoint,
     pluginId: String,
+    manifest: JsonObject,
     type: JsonObject,
     existing: JsonObject?,
     busy: Boolean,
@@ -76,13 +80,33 @@ internal fun PluginDeviceEditor(
     var values by remember { mutableStateOf((existing?.get("values") as? JsonObject) ?: JsonObject(emptyMap())) }
     val schema = type.pluginObjects("settings")
     val id = remember { existing?.pluginText("deviceId") ?: UUID.randomUUID().toString() }
+    var pairingBusy by remember { mutableStateOf(false) }
+    val pairing = type["pairing"] as? JsonObject
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedTextField(
             value = name, onValueChange = { if (it.length <= 64) name = it },
             label = { Text("Device name") }, enabled = !busy, singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
-        SettingsFields(schema, values, !busy) { values = it }
+        if (PluginPairingModel.usesRadio(manifest)) Text(PluginPairingModel.RADIO_NOTICE)
+        SettingsFields(schema, values, !busy && !pairingBusy) { values = it }
+        if (pairing != null && pairing.pluginText("mode") != "none") {
+            PluginPairing(
+                endpoint = endpoint,
+                pluginId = pluginId,
+                type = type,
+                params = {
+                    buildJsonObject {
+                        put("typeId", type.pluginText("id"))
+                        put("deviceId", id)
+                        put("name", name.trim())
+                        put("values", buildValues(schema, values))
+                    }
+                },
+                onPaired = { paired -> values = JsonObject(values + paired) },
+                onBusy = { pairingBusy = it },
+            )
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = {
                 onSave(buildJsonObject {
@@ -93,10 +117,10 @@ internal fun PluginDeviceEditor(
                     existing?.let { put("revision", it.pluginText("revision")) }
                     put("values", buildValues(schema, values))
                 })
-            }, enabled = !busy && name.isNotBlank()) {
+            }, enabled = !busy && !pairingBusy && name.isNotBlank()) {
                 Text(if (existing == null) "Add device" else "Save settings")
             }
-            TextButton(onClick = onCancel, enabled = !busy) { Text("Cancel") }
+            TextButton(onClick = onCancel, enabled = !busy && !pairingBusy) { Text("Cancel") }
         }
     }
 }
@@ -113,7 +137,7 @@ private fun SettingsFields(
             val id = field.pluginText("id")
             val label = field.pluginText("label")
             val fieldKind = field.pluginText("kind")
-            val value = values[id]
+            val value = values[id] ?: field["default"]
             fun assign(next: JsonElement) = onChange(JsonObject(values + (id to next)))
             when (fieldKind) {
                 "boolean" -> Row(

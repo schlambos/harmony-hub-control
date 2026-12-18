@@ -26,8 +26,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+sys.path.insert(1, os.path.dirname(os.path.dirname(HERE)))
 from fake_denon import FakeDenon  # noqa: E402
-from worker_hub import HubError, WorkerHub  # noqa: E402
+from tools.plugins.testkit.worker_hub import HubError, WorkerHub  # noqa: E402
 
 FAILED: list[str] = []
 PASSED = 0
@@ -151,7 +152,8 @@ def main() -> int:
         "--http-port", str(fake.http_port),
         "--heos-port", str(fake.heos_port),
     ]
-    hub = WorkerHub(worker, vault, log_path=os.path.join(tmp, "worker.log"), worker_args=worker_args)
+    hub = WorkerHub(worker, vault, log_path=os.path.join(tmp, "worker.log"), verbose=False,
+                    extra_args=worker_args, vault_key="devices.v1")
     hub.arp["127.0.0.1"] = "02:00:5e:10:20:30"
     avr_id = None
     heos_id = None

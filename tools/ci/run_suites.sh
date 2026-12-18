@@ -57,6 +57,8 @@ webui-supervision|python3 -m unittest tools/ci/test_webui_supervision.py
 busybox-applets|python3 tools/ci/check_busybox_applets.py
 flash-writers|python3 tools/ci/check_flash_writers.py
 base64-ubsan|cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -I payload/source -I payload/source/webui -o $LOGS/test_base64 tools/webui-security-test/test_base64.c payload/source/webui/auth.c payload/source/webui/http.c payload/source/webui/io.c payload/source/webui/json.c tools/fuzz/fuzz_stubs.c && $LOGS/test_base64
+usbd|python3 tools/usbd-test/test_usbd.py
+usbmgr-stub|luajit tools/usbd-test/test_usbmgr_stub.lua
 python-floor|python3 tools/ci/check_python_floor.py
 payload-budget|python3 tools/ci/check_payload_budget.py
 idle-budget|python3 tools/ci/check_idle_budget.py
@@ -162,6 +164,9 @@ plugin-vault|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $
 plugin-broker|cc -std=gnu99 -O1 -w -I payload/source -o $LOGS/plugin_broker_test tools/plugins/broker_test.c && $LOGS/plugin_broker_test
 plugin-test-switch|python3 tools/plugins/test_no_test_switch.py
 plugin-mpk-validate|sh tools/plugins/validate_mpks.sh
+plugin-wii|sh tools/wii/worker_test.sh
+plugin-row-commands|sh tools/plugins/test_row_commands.sh
+http-worker|sh tools/http-devices-test/projection_test.sh && python3 tools/http-devices-test/test_requests.py
 lua-ntp|luajit $LUA/netservicestarter-ntp-test.lua
 lua-settings-put|luajit $LUA/netservicestarter-settings-put-test.lua
 lua-mqtt|luajit $LUA/codexmqtt-test.lua

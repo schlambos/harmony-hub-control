@@ -67,6 +67,7 @@ HUB_FILES = {
     "payload/bin/codex_ble": ("/data/codex/bin/codex_ble", "755", 1),
     "payload/bin/codex_hubd": ("/data/codex/bin/codex_hubd", "755", 1),
     "payload/bin/codex_usbeth": ("/data/codex/bin/codex_usbeth", "755", 1),
+    "payload/bin/melodious-usbd": ("/data/codex/bin/melodious-usbd", "755", 1),
     "payload/bin/plugin-service": ("/data/codex/bin/plugin-service", "755", 3),
     "payload/activity/codexactivity.lua": ("/pkg/codexactivity/codexactivity.lua", "644", 2),
     "payload/mqtt/codexmqtt.lua": ("/pkg/codexmqtt/codexmqtt.lua", "644", 2),
@@ -101,6 +102,8 @@ HUB_FILES = {
     "payload/plugins/com.melodious.enigma2.stamp": ("/data/codex/plugins/bundled/com.melodious.enigma2.stamp", "644", 3),
     "payload/plugins/com.melodious.denon.stamp": ("/data/codex/plugins/bundled/com.melodious.denon.stamp", "644", 3),
     "payload/plugins/com.melodious.xbox.stamp": ("/data/codex/plugins/bundled/com.melodious.xbox.stamp", "644", 3),
+    "payload/plugins/com.melodious.wii.stamp": ("/data/codex/plugins/bundled/com.melodious.wii.stamp", "644", 3),
+    "payload/plugins/com.melodious.http.stamp": ("/data/codex/plugins/bundled/com.melodious.http.stamp", "644", 3),
     "payload/androidtv/input-presets.json": ("/data/codex/androidtv-input-presets.json", "644", 3),
     "payload/scripts/usb_eth_service.sh": ("/data/codex/usb_eth_service.sh", "755", 3),
     "payload/modules/usb-net/r8152.ko": ("/data/codex/modules/usb-net/r8152.ko", "644", 3),
@@ -126,7 +129,9 @@ HUB_PLUGIN_PACKAGES = {"payload/plugins/com.melodious.webos.mpk",
                         "payload/plugins/com.melodious.firetv.mpk",
                         "payload/plugins/com.melodious.enigma2.mpk",
                         "payload/plugins/com.melodious.denon.mpk",
-                        "payload/plugins/com.melodious.xbox.mpk"}
+                        "payload/plugins/com.melodious.xbox.mpk",
+                        "payload/plugins/com.melodious.wii.mpk",
+                        "payload/plugins/com.melodious.http.mpk"}
 # Read by install_webui.py when it starts (the hal edits for --multi-remote
 # and --two-screen); never installed. Hub zips carry them from 2.5.0.
 HUB_PATCH_INPUTS = {"payload/helpers/hal_multiremote_patch.json", "payload/helpers/hal_remotes_patch.json"}

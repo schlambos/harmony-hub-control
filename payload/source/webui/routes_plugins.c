@@ -4,6 +4,7 @@
 #include "proc.h"
 #include "routes_plugin_devices.h"
 #include "../plugins/package.h"
+#include "../plugins/proto.h"
 #include "../plugins/wire.h"
 
 #include <sys/un.h>
@@ -131,6 +132,66 @@ static void mutate(int fd, const struct request *req, int rollback)
     send_result(fd, command, 512);
 }
 
+static void plugin_pairing_request(int fd, const struct request *req)
+{
+    if (!request_same_origin_json(req)) {
+        send_cross_site_refused(fd);
+        return;
+    }
+    struct semantic_json_doc doc = {0};
+    char id[PLUGIN_ID_SIZE], action[16];
+    const char *params = "{}", *params_raw = NULL;
+    size_t params_len = 2, raw_len = 0;
+    int valid = req->body_len <= PLUGIN_FRAME_MAX - 512 && plugin_json(&doc, req->body, req->body_len);
+    if (valid) {
+        valid = plugin_json_id(&doc, plugin_field(&doc, 0, "id"), id, 1) &&
+            plugin_json_text(req->body, req->body_len, "action", action, sizeof(action)) == 0 &&
+            (!strcmp(action, "start") || !strcmp(action, "status") ||
+             !strcmp(action, "submit") || !strcmp(action, "cancel"));
+        free(doc.nodes);
+    }
+    if (!valid) {
+        failure(fd, "422 Unprocessable Entity", "invalid_pairing_request");
+        return;
+    }
+    if (plugin_json_raw_field(req->body, req->body_len, "params", &params_raw, &raw_len) == 0) {
+        params = params_raw;
+        params_len = raw_len;
+    }
+    if (params_len < 2 || params[0] != '{' || params_len > PLUGIN_FRAME_MAX - 512) {
+        failure(fd, "422 Unprocessable Entity", "invalid_pairing_params");
+        return;
+    }
+    size_t control_cap = params_len + 256;
+    char *control = malloc(control_cap);
+    char *reply = malloc(PLUGIN_FRAME_MAX);
+    if (!control || !reply) {
+        free(control);
+        free(reply);
+        failure(fd, "503 Service Unavailable", "out_of_memory");
+        return;
+    }
+    int n = snprintf(control, control_cap,
+                     "{\"op\":\"rpc\",\"plugin\":\"%s\",\"method\":\"pair.%s\",\"params\":%.*s,\"timeoutMs\":5000}",
+                     id, action, (int)params_len, params);
+    size_t reply_len = 0;
+    int rc = n > 0 && (size_t)n < control_cap ?
+        plugin_ctl_call(PLUGIN_CONTROL_SOCKET, control, (size_t)n, reply, PLUGIN_FRAME_MAX, &reply_len, 5500) : -1;
+    if (rc < 0 || !reply_len || reply_len >= PLUGIN_FRAME_MAX || reply[0] != '{') {
+        failure(fd, "503 Service Unavailable", "plugin_service_unavailable");
+    } else {
+        int ok = json_bool(reply, "ok", 0);
+        FILE *out = send_json_start(fd, ok ? "200 OK" : "409 Conflict");
+        if (out) {
+            fwrite(reply, 1, reply_len, out);
+            fputc('\n', out);
+            fclose(out);
+        }
+    }
+    free(control);
+    free(reply);
+}
+
 void render_plugins(int fd, const struct request *req)
 {
     int get = !strcmp(req->method, "GET");
@@ -141,6 +202,8 @@ void render_plugins(int fd, const struct request *req)
         health(fd);
     } else if (path_is(req->path, "/api/plugins/v1/devices")) {
         render_plugin_devices(fd, req);
+    } else if (post && !strcmp(req->path, "/api/plugins/v1/pair")) {
+        plugin_pairing_request(fd, req);
     } else if (post && !strcmp(req->path, "/api/plugins/v1/inspect")) {
         upload(fd, req, 1);
     } else if (post && !strcmp(req->path, "/api/plugins/v1/install")) {

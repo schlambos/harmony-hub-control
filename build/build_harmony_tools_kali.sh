@@ -215,6 +215,9 @@ check_zig "OFFICIAL_ZIG" "$OFFICIAL_ZIG" "$OFFICIAL_ZIG_SHA256" "$OFFICIAL_ZIG_F
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
     -o build/output/codex_usbeth \
     payload/source/codex_usbeth.c
+  "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
+    -o build/output/melodious-usbd \
+    payload/source/usbd/melodious_usbd.c
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -mcpu=mips32 -Os -static -s "$PDR_LDFLAGS" \
     -o build/output/codex_flash_free \
     payload/source/codex_flash_free.c
@@ -227,7 +230,7 @@ check_zig "OFFICIAL_ZIG" "$OFFICIAL_ZIG" "$OFFICIAL_ZIG_SHA256" "$OFFICIAL_ZIG_F
     payload/source/plugins/vault.c payload/source/plugins/broker.c payload/source/webui/semjson.c
 )
 
-for _zig_bin in codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_hubd codex_dhcpd codex_portal codex_usbeth codex_flash_free plugin-service; do
+for _zig_bin in codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_hubd codex_dhcpd codex_portal codex_usbeth melodious-usbd codex_flash_free plugin-service; do
   check_pin "$_zig_bin" "$OUT/$_zig_bin"
 done
 
@@ -272,6 +275,12 @@ check_pin webos-worker "$OUT/com.melodious.webos.mpk"
 OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
   sh "$SCRIPT_DIR/../tools/plugins/build_xbox_plugin.sh" "$BUILD/bearssl-$BEARSSL_VERSION" "$OUT/com.melodious.xbox.mpk"
 check_pin xbox-worker "$OUT/com.melodious.xbox.mpk"
+OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
+  sh "$SCRIPT_DIR/../tools/plugins/build_wii_plugin.sh" "$BUILD/bearssl-$BEARSSL_VERSION" "$OUT/com.melodious.wii.mpk"
+check_pin wii-worker "$OUT/com.melodious.wii.mpk"
+OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
+  sh "$SCRIPT_DIR/../tools/plugins/build_http_plugin.sh" "$BUILD/bearssl-$BEARSSL_VERSION" "$OUT/com.melodious.http.mpk"
+check_pin http-worker "$OUT/com.melodious.http.mpk"
 
 # codex_ble (USB Bluetooth LE) — the same pinned NimBLE build as repin.sh.
 sh "$SCRIPT_DIR/build_codex_ble.sh" "$OFFICIAL_ZIG" "$OUT/codex_ble"

@@ -39,7 +39,8 @@
 # The firmware is Logitech's, so it is never in the repository or in CI. The
 # suite looks for its root filesystem in $STOCK_ROOTFS_DIR, re/rootfs-pristine
 # and ../re/rootfs-pristine, and reports SKIP when there is none. With the
-# firmware present it needs a running Docker (Linux 6.7 or newer inside it):
+# firmware present it needs a running Docker (Linux 6.7+ for private
+# binfmt_misc, or a host qemu-mips F-flag registration on older kernels):
 # no Docker is then a failure, not a skip, so the check can't go quiet on the
 # machines that have the firmware. ENGINE_BOOT_ALLOW_NO_DOCKER=1 turns that
 # into a skip.

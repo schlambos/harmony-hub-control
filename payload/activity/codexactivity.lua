@@ -5917,27 +5917,88 @@ function HA_FAMILY.plugins.token(entry, key)
   end
 end
 
-function HA_FAMILY.plugins.keepCommandLabels(spec, old)
-  local byId, byName, renamed = {}, {}, {}
+function HA_FAMILY.plugins.keepCommandLabels(spec, old, ref)
+  local byId, finalId, finalName, projected, renames = {}, {}, {}, {}, {}
   for _, command in ipairs(type(old.Commands) == "table" and old.Commands or {}) do
     for _, param in ipairs(type(command.Parameters) == "table" and command.Parameters or {}) do
       if param.Key == "{c}" and type(command.Name) == "string" then
         byId[param.Value] = command.Name
-        byName[string.lower(command.Name)] = param.Value
       end
     end
   end
   for _, command in ipairs(spec.commands) do
-    local originalName = byId[command.value] or command.name
-    if byName[string.lower(originalName)] and byName[string.lower(originalName)] ~= command.value then
-      return false
+    local oldName = byId[command.value]
+    local final = (command.rowCommand or not oldName) and command.name or oldName
+    local lower = string.lower(final)
+    if finalName[lower] and finalName[lower] ~= command.value then
+      return nil, "an existing command label belongs to another plugin command"
     end
-    renamed[command.name] = originalName
-    command.name = originalName
+    finalName[lower], finalId[command.value] = command.value, true
+    projected[command.name] = final
+    command.name = final
+    if oldName and oldName ~= final then renames[string.lower(oldName)] = final end
   end
-  for _, input in ipairs(spec.inputs) do input.command = renamed[input.command] end
-  for _, key in ipairs({"on", "off", "toggle"}) do spec.power[key] = renamed[spec.power[key]] end
-  return true
+  for id, oldName in pairs(byId) do
+    if not finalId[id] and ref and ref.commands and ref.commands[string.lower(oldName)] then
+      return nil, spec.name .. ": an activity, button or sequence still uses command " .. oldName
+    end
+  end
+  for _, input in ipairs(spec.inputs) do input.command = projected[input.command] or input.command end
+  for _, key in ipairs({"on", "off", "toggle"}) do
+    spec.power[key] = projected[spec.power[key]] or spec.power[key]
+  end
+  return renames
+end
+
+function HA_FAMILY.plugins.renameReferences(value, deviceId, renames, apply)
+  local changed, budget = false, {n = 0}
+  local function visit(node)
+    if type(node) ~= "table" then return end
+    budget.n = budget.n + 1
+    if budget.n >= 256 then
+      budget.n = 0
+      keepAlive()
+    end
+    if normalizedId(node["DeviceId-"]) == deviceId then
+      for _, key in ipairs({"CommandName", "IRCommandName"}) do
+        if type(node[key]) == "string" then
+          local name = renames[string.lower(node[key])]
+          if name and node[key] ~= name then
+            changed = true
+            if apply ~= false then node[key] = name end
+          end
+        end
+      end
+    end
+    for _, item in pairs(node) do visit(item) end
+  end
+  visit(value)
+  return changed
+end
+
+function HA_FAMILY.plugins.renameScreen(map, renames, apply)
+  local changed = false
+  local hidden = type(map.MelodiousDeviceHiddenRows) == "table" and map.MelodiousDeviceHiddenRows or nil
+  if hidden then
+    local updated = {}
+    for name, value in pairs(hidden) do
+      local final = type(name) == "string" and renames[string.lower(name)] or nil
+      updated[final or name] = value
+      if final and final ~= name then changed = true end
+    end
+    if changed and apply ~= false then map.MelodiousDeviceHiddenRows = updated end
+  end
+  local overrides = type(map.MelodiousDeviceKeyOverrides) == "table" and map.MelodiousDeviceKeyOverrides or nil
+  for key, value in pairs(overrides or {}) do
+    if type(value) == "string" then
+      local final = renames[string.lower(value)]
+      if final and final ~= value then
+        changed = true
+        if apply ~= false then overrides[key] = final end
+      end
+    end
+  end
+  return changed
 end
 
 -- Check one device of the set; command references resolve to the spelling
@@ -6502,7 +6563,8 @@ local function haDeviceSpecFrom(raw, index, family)
       end
     end
     byName[string.lower(name)] = name
-    spec.commands[i] = {name = name, value = value, mode = family.plugin and command.mode or nil}
+    spec.commands[i] = {name = name, value = value, mode = family.plugin and command.mode or nil,
+      rowCommand = family.plugin and command.rowCommand == true or nil}
   end
   local function commandNamed(name)
     return type(name) == "string" and byName[string.lower(name)] or nil
@@ -6674,7 +6736,7 @@ end
 -- Every device and command each activity, map and function list names, so
 -- a device or command that is still in use is never dropped. A device's
 -- own Touch screen is rebuilt with it, so it doesn't count.
-local function haReferences()
+local function haReferences(family)
   local refs = {}
   for _, name in ipairs(HA_REFERENCE_RESOURCES) do
     local snapshot, readError = resourceSnapshot(name)
@@ -6695,6 +6757,9 @@ local function haReferences()
         ref.resources[name] = true
         if type(value.CommandName) == "string" then
           ref.commands[string.lower(value.CommandName)] = true
+        end
+        if family and family.plugin and type(value.IRCommandName) == "string" then
+          ref.commands[string.lower(value.IRCommandName)] = true
         end
       end
       for _, item in pairs(value) do
@@ -6875,15 +6940,22 @@ local function haDeviceEntry(spec, old, deviceId, protocolId, nextId, now, famil
     device.Tokens = {Parameters = {{Key = "{d}", Value = spec.key or spec.entity}}}
   end
   device.AutoDetectedDevice = {Id = family.tag .. deviceId}
-  local previous = {}
+  local previous, previousByValue = {}, {}
   for _, command in ipairs(type(entry.Commands) == "table" and entry.Commands or {}) do
     if type(command) == "table" and type(command.Name) == "string" then
       previous[string.lower(command.Name)] = command
+      if family.plugin then
+        for _, param in ipairs(type(command.Parameters) == "table" and command.Parameters or {}) do
+          if param.Key == "{c}" then previousByValue[param.Value] = command end
+        end
+      end
     end
   end
   entry.Commands = {}
   for i, command in ipairs(spec.commands) do
-    local before = previous[string.lower(command.name)] or {}
+    local before = previous[string.lower(command.name)]
+    if family.plugin then before = previousByValue[command.value] or before end
+    before = before or {}
     entry.Commands[i] = {
       -- Raw must be present: the engine string.subs Raw unless it is null.
       Raw = json.null,
@@ -6994,7 +7066,7 @@ local function commitHaDevices(request, family)
       type(oldProtocols.resource.Protocols) ~= "table" then
     return {ok = false, localOnly = true, error = "could not copy the local DeviceList"}
   end
-  local refs, refError = haReferences()
+  local refs, refError = haReferences(family)
   keepAlive()
   if not refs then
     return {ok = false, localOnly = true, error = refError}
@@ -7068,6 +7140,7 @@ local function commitHaDevices(request, family)
   local now = "/Date(" .. tostring(os.time() or 0) .. "000+0000)/"
   local result = {added = {}, updated = {}, removed = {}, unchanged = {}, retained = {}, devices = {}}
   local wanted, screens, gone = {}, {}, {}
+  local referenceChanged, referenceBefore = {}, {}
   for _, spec in ipairs(set.devices) do
     if otherNames[string.lower(spec.name)] then
       return {
@@ -7109,6 +7182,39 @@ local function commitHaDevices(request, family)
         end
       end
     end
+    local deviceId
+    if old and family.plugin then
+      deviceId = normalizedId(old.Device["Id-"])
+      local ref = refs[deviceId]
+      local renames, renameError = HA_FAMILY.plugins.keepCommandLabels(spec, old, ref)
+      if not renames then return {ok = false, localOnly = true, error = renameError} end
+      if next(renames) then
+        for _, name in ipairs({"ActivityList", "FunctionList"}) do
+          local snapshot = name == "ActivityList" and activities or functions
+          if HA_FAMILY.plugins.renameReferences(snapshot.resource, deviceId, renames, false) then
+            referenceBefore[name] = copyValue(snapshot.resource)
+            referenceChanged[name] = HA_FAMILY.plugins.renameReferences(
+              snapshot.resource, deviceId, renames, true)
+          end
+        end
+        local screen = deviceScreens.touchScreenOf(oldMaps.resource.ButtonMaps, deviceId)
+        local mapChanged = HA_FAMILY.plugins.renameReferences(oldMaps.resource, deviceId, renames, false)
+        local screenChanged = screen and HA_FAMILY.plugins.renameScreen(screen, renames, false) or false
+        if mapChanged or screenChanged then
+          referenceBefore.MapList = copyValue(oldMaps.resource)
+          referenceChanged.MapList = HA_FAMILY.plugins.renameReferences(
+            oldMaps.resource, deviceId, renames, true)
+          if screen and HA_FAMILY.plugins.renameScreen(screen, renames, true) then
+            referenceChanged.MapList = true
+          end
+        end
+        if ref and ref.commands then
+          local updated = {}
+          for name in pairs(ref.commands) do updated[string.lower(renames[name] or name)] = true end
+          ref.commands = updated
+        end
+      end
+    end
     if family.slotInputs then
       androidTvResolveInputs(spec, family, old)
     elseif family.webos then
@@ -7119,14 +7225,11 @@ local function commitHaDevices(request, family)
       HA_FAMILY.denonResolveInputs(spec, old)
     elseif family == HA_FAMILY.denonheos then
       HA_FAMILY.denonResolveFavourites(spec, old)
-    elseif old and family.plugin and not HA_FAMILY.plugins.keepCommandLabels(spec, old) then
-      return {ok = false, localOnly = true, error = "an existing command label belongs to another plugin command"}
     end
-    local deviceId
     if old then
       -- {d} may differ from the spec key after migration; the entry
       -- writer updates it, so match the old device by key from here on.
-      deviceId = normalizedId(old.Device["Id-"])
+      deviceId = deviceId or normalizedId(old.Device["Id-"])
       local ref = refs[deviceId]
       local oldByLower, oldByValue
       if family.retainUsedCommands then
@@ -7385,16 +7488,19 @@ local function commitHaDevices(request, family)
 
   local devicesChanged = #result.added > 0 or #result.updated > 0 or #result.removed > 0
   local protocolsChanged = not sameValue(oldProtocols.resource, protocolList)
-  local mapsChanged = not sameValue(oldMaps.resource.ButtonMaps, buttonMaps)
+  local activitiesChanged = referenceChanged.ActivityList == true
+  local functionsChanged = referenceChanged.FunctionList == true
+  local mapsChanged = referenceChanged.MapList == true or
+    not sameValue(oldMaps.resource.ButtonMaps, buttonMaps)
   result.ok = true
   result.localOnly = true
   if family == HA_FAMILY then result.webhook = set.webhook end
   result.screensChanged = mapsChanged
-  result.changed = devicesChanged or protocolsChanged or mapsChanged
-  if mapsChanged then
+  result.changed = devicesChanged or protocolsChanged or activitiesChanged or functionsChanged or mapsChanged
+  if activitiesChanged or functionsChanged or mapsChanged then
     local valid, validationError = validateGraph(
       activities.resource, mapList, functions.resource, deviceList,
-      oldMaps.resource
+      referenceBefore.MapList or oldMaps.resource
     )
     keepAlive()
     if not valid then
@@ -7415,18 +7521,31 @@ local function commitHaDevices(request, family)
     local protocolsOk = not protocolsChanged or saveResource(
       "ProtocolList", oldProtocols.resource, oldProtocols.etag, oldProtocols.hetag
     )
+    local activitiesOk = not activitiesChanged or saveResource(
+      "ActivityList", referenceBefore.ActivityList, activities.etag, activities.hetag
+    )
+    local functionsOk = not functionsChanged or saveResource(
+      "FunctionList", referenceBefore.FunctionList, functions.etag, functions.hetag
+    )
     local devicesOk = not devicesChanged or
       saveDeviceListText(oldText, oldDevices.resource, oldDevices.etag, oldDevices.hetag)
-    local mapsOk = not mapsChanged or
-      saveResource("MapList", oldMaps.resource, oldMaps.etag, oldMaps.hetag)
-    return protocolsOk and devicesOk and mapsOk
+    local mapsOk = not mapsChanged or saveResource(
+      "MapList", referenceBefore.MapList or oldMaps.resource, oldMaps.etag, oldMaps.hetag
+    )
+    return protocolsOk and activitiesOk and functionsOk and devicesOk and mapsOk
   end
   -- Save only what changed: each new etag makes the Touch pull that list.
   -- The protocol goes first, so the engine never loads a device without it,
-  -- and the screens last, after the devices they name.
+  -- and the screens last, after the devices and references they name.
   local saved, saveError = true, nil
   if protocolsChanged then
     saved, saveError = saveResource("ProtocolList", protocolList, localEtag(), localHetag())
+  end
+  if saved and activitiesChanged then
+    saved, saveError = saveResource("ActivityList", activities.resource, localEtag(), localHetag())
+  end
+  if saved and functionsChanged then
+    saved, saveError = saveResource("FunctionList", functions.resource, localEtag(), localHetag())
   end
   if saved and devicesChanged then
     tokenCounter = tokenCounter + 1
@@ -7441,6 +7560,8 @@ local function commitHaDevices(request, family)
     return {ok = false, localOnly = true, rolledBack = restored and true or false, error = saveError}
   end
   local reload = {"DeviceList", "ProtocolList"}
+  if activitiesChanged then reload[#reload + 1] = "ActivityList" end
+  if functionsChanged then reload[#reload + 1] = "FunctionList" end
   if mapsChanged then
     reload[#reload + 1] = "MapList"
   end

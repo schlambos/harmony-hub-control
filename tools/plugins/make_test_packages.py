@@ -8,6 +8,7 @@ import sys
 
 out = Path(sys.argv[1])
 manifest = json.loads((Path(__file__).parent / "fixtures/lan-dimmer.json").read_text())
+row_manifest = json.loads((Path(__file__).parent / "fixtures/row-commands.json").read_text())
 worker = (out / "fixture-worker").read_bytes()
 
 
@@ -17,6 +18,7 @@ def package(path, executable, metadata):
 
 
 package("valid.mpk", worker, manifest)
+package("row-commands.mpk", worker, row_manifest)
 package("manifest-bad.mpk", worker, {**manifest, "id": "not-namespaced"})
 package("architecture-bad.mpk", b"\x00" * len(worker), manifest)
 package("oversize.mpk", b"\x00" * (256 * 1024), manifest)
