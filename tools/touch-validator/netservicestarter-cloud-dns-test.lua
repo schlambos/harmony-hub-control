@@ -33,16 +33,10 @@
 local scriptDir = debug.getinfo(1, "S").source:match("^@(.*/)") or "./"
 local repoRoot = scriptDir .. "../.."
 
-local failures, count = 0, 0
-local function check(name, ok, detail)
-  count = count + 1
-  if ok then
-    print("PASS " .. name)
-  else
-    failures = failures + 1
-    print("FAIL " .. name .. (detail and (" (" .. tostring(detail) .. ")") or ""))
-  end
-end
+package.path = scriptDir .. "lib/?.lua;" .. package.path
+local H = require("engine_harness")
+local NULL, encodeJson, decodeJson = H.NULL, H.encodeJson, H.decodeJson
+local check, stats = H.newReporter()
 
 local function noop() return nil end
 local function anything()
@@ -50,112 +44,6 @@ local function anything()
 end
 
 -- Minimal JSON encoder/decoder for driving real stock modules in LuaJIT.
-local function encodeJson(v)
-  local t = type(v)
-  if t == "string" then
-    return '"' .. v:gsub('[%c"\\]', function(c) return string.format("\\u%04x", c:byte()) end) .. '"'
-  end
-  if t == "number" or t == "boolean" then return tostring(v) end
-  if t ~= "table" then return "null" end
-  if #v > 0 then
-    local parts = {}
-    for i = 1, #v do parts[i] = encodeJson(v[i]) end
-    return "[" .. table.concat(parts, ",") .. "]"
-  end
-  local keys = {}
-  for k in pairs(v) do keys[#keys + 1] = k end
-  table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
-  local parts = {}
-  for _, k in ipairs(keys) do
-    parts[#parts + 1] = encodeJson(tostring(k)) .. ":" .. encodeJson(v[k])
-  end
-  return "{" .. table.concat(parts, ",") .. "}"
-end
-
-local function decodeJson(str)
-  if type(str) ~= "string" then return nil end
-  local pos = 1
-  local function skip()
-    local _, e = str:find("^[ \t\r\n]*", pos)
-    pos = (e or pos - 1) + 1
-  end
-  local parseVal
-  local function parseStr()
-    pos = pos + 1
-    local out = {}
-    while pos <= #str do
-      local c = str:sub(pos, pos)
-      if c == '"' then pos = pos + 1; return table.concat(out) end
-      if c == "\\" then
-        pos = pos + 1
-        local esc = str:sub(pos, pos)
-        if esc == "u" then
-          local hex = str:sub(pos + 1, pos + 4)
-          out[#out + 1] = string.char(tonumber(hex, 16) % 256)
-          pos = pos + 5
-        else
-          local map = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', n = '\n', r = '\r', t = '\t' }
-          out[#out + 1] = map[esc] or esc
-          pos = pos + 1
-        end
-      else
-        out[#out + 1] = c
-        pos = pos + 1
-      end
-    end
-    error("unterminated string")
-  end
-  local function parseArr()
-    pos = pos + 1
-    local arr = {}
-    skip()
-    if str:sub(pos, pos) == "]" then pos = pos + 1; return arr end
-    while true do
-      skip()
-      arr[#arr + 1] = parseVal()
-      skip()
-      local c = str:sub(pos, pos)
-      if c == "]" then pos = pos + 1; return arr end
-      assert(c == ",", "expected , in array at " .. pos)
-      pos = pos + 1
-    end
-  end
-  local function parseObj()
-    pos = pos + 1
-    local obj = {}
-    skip()
-    if str:sub(pos, pos) == "}" then pos = pos + 1; return obj end
-    while true do
-      skip()
-      local k = parseStr()
-      skip()
-      assert(str:sub(pos, pos) == ":", "expected : at " .. pos)
-      pos = pos + 1
-      skip()
-      obj[k] = parseVal()
-      skip()
-      local c = str:sub(pos, pos)
-      if c == "}" then pos = pos + 1; return obj end
-      assert(c == ",", "expected , in object at " .. pos)
-      pos = pos + 1
-    end
-  end
-  parseVal = function()
-    skip()
-    local c = str:sub(pos, pos)
-    if c == '"' then return parseStr() end
-    if c == "[" then return parseArr() end
-    if c == "{" then return parseObj() end
-    if str:sub(pos, pos + 3) == "true" then pos = pos + 4; return true end
-    if str:sub(pos, pos + 4) == "false" then pos = pos + 5; return false end
-    if str:sub(pos, pos + 3) == "null" then pos = pos + 4; return nil end
-    local num, nextPos = str:match("^(-?%d+%.?%d*)()", pos)
-    assert(num, "bad json at " .. pos .. ": " .. str:sub(pos, pos + 20))
-    pos = nextPos
-    return tonumber(num)
-  end
-  return parseVal()
-end
 
 -- ============================================================================
 -- PART 1: Portable suite (runs everywhere, including CI without re/luaworks)
@@ -1265,5 +1153,5 @@ else
   realTable.log = savedTableLog
 end
 
-print(string.format("%d/%d checks passed", count - failures, count))
-os.exit(failures == 0 and 0 or 1)
+print(string.format("%d/%d checks passed", stats.count - stats.failures, stats.count))
+os.exit(stats.failures == 0 and 0 or 1)

@@ -3,6 +3,7 @@ import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { readDeviceSettings } from "../public/js/views/device-settings-model.js";
 
 const SERVER = fileURLToPath(new URL("../server.mjs", import.meta.url));
 const PORT = 18700 + Math.floor(Math.random() * 200);
@@ -103,6 +104,14 @@ describe("simulator Sonos endpoints", () => {
     assert.equal(fav.Parameters.find((p) => p.Key === "{c}")?.Value, "fav:1");
     const inputs = entry.DeviceFeatures.find((f) => f.__type === "InputFeature");
     assert.deepEqual(inputs.Inputs.map((i) => i.InputName), ["Line-In", "TV"]);
+    const power = entry.DeviceFeatures.find((f) => f.__type === "PowerFeature");
+    assert.equal(power?.PowerTypeId, 0, "Sonos has no activity power commands");
+    assert.deepEqual(power?.PowerOnActions, []);
+    assert.deepEqual(power?.PowerOffActions, []);
+    assert.deepEqual(power?.PowerToggleActions, []);
+    const settings = readDeviceSettings(entry);
+    assert.equal(settings.hasPowerFeature, true);
+    assert.equal(settings.power.type, "none");
     assert.deepEqual(entry.Device.Tokens.Parameters, [{ Key: "{d}", Value: entity }]);
   });
 

@@ -5,7 +5,9 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
+import app.melodious.MelodiousViewModel
 import app.melodious.protocol.rest.CodexHubRestClient
+import app.melodious.protocol.rest.HubApiException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -21,7 +23,7 @@ class RemoteActionReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         val app = context.applicationContext
-        val pending = goAsync()
+        val pending: PendingResult? = goAsync()
         scope.launch {
             try {
                 when (intent.action) {
@@ -30,7 +32,7 @@ class RemoteActionReceiver : BroadcastReceiver() {
                     ACTION_REFRESH -> refreshState(app)
                 }
             } finally {
-                pending.finish()
+                pending?.finish()
             }
         }
     }
@@ -47,7 +49,13 @@ class RemoteActionReceiver : BroadcastReceiver() {
                 functionId = intent.getIntExtra(EXTRA_FUNCTION_ID, 0),
                 activityId = intent.getStringExtra(EXTRA_ACTIVITY_ID),
             )
-        }.onFailure { toast(context, "Couldn't reach your hub") }
+        }.onFailure { err ->
+            if (err is HubApiException) {
+                toast(context, "Couldn't send $command — ${MelodiousViewModel.friendlyError(err)}", Toast.LENGTH_LONG)
+            } else {
+                toast(context, "Couldn't reach your hub")
+            }
+        }
     }
 
     /**
@@ -94,8 +102,8 @@ class RemoteActionReceiver : BroadcastReceiver() {
         WidgetRenderer.updateAll(context)
     }
 
-    private suspend fun toast(context: Context, text: String) = withContext(Dispatchers.Main) {
-        Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
+    private suspend fun toast(context: Context, text: String, duration: Int = Toast.LENGTH_SHORT) = withContext(Dispatchers.Main) {
+        Toast.makeText(context, text, duration).show()
     }
 
     companion object {

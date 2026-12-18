@@ -1,0 +1,3 @@
+# Melodious 3.0: nothing to load here. The stock list named the MadWifi
+# modules (asf, adf, ath_hal, ath_rate_atheros, ath_dev, umac). On 6.18 the
+# Wi-Fi drivers come from the verified module set /init loads from mtd5.

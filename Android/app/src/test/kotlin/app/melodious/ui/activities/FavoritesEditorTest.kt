@@ -54,15 +54,22 @@ class FavoritesEditorTest {
     }
 
     /** Shows the editor over a state the callbacks update, as the ViewModel would. */
-    private fun show(initial: FavoritesUiState, tuningDefault: Boolean? = true): Pair<Calls, () -> FavoritesUiState> {
+    private fun show(
+        initial: FavoritesUiState,
+        tuningDefault: Boolean? = true,
+        ipFavorites: Boolean = false,
+        activityName: String = "Watch TV",
+        deviceName: String = "Cable box",
+    ): Pair<Calls, () -> FavoritesUiState> {
         val calls = Calls()
         var current by mutableStateOf(initial)
         compose.setContent {
             MaterialTheme {
                 FavoritesContent(
                     open = current,
-                    activityName = "Watch TV",
-                    deviceName = "Cable box",
+                    activityName = activityName,
+                    deviceName = deviceName,
+                    ipFavorites = ipFavorites,
                     sharing = listOf("Guest TV"),
                     tuningDefault = tuningDefault,
                     devices = devices,
@@ -89,19 +96,47 @@ class FavoritesEditorTest {
     }
 
     @Test
-    fun `says that a remote shows favorites only in the tuning default activity`() {
+    fun `a TV activity that isn't the default is told plainly the remote won't show them there`() {
         show(loaded(listOf(kids)), tuningDefault = false)
         compose.onNodeWithText(
-            "A remote shows favorites in one activity only: the one set as the hub's default for watching TV. " +
-                "“Watch TV” isn't that activity, so the remote won't list these in it.",
+            "The remote won't show these favorites in “Watch TV” because it isn't the default activity for Cable box.",
+        ).assertIsDisplayed()
+        compose.onNodeWithText("one activity only", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun `the tuning default activity is told the remote shows them there`() {
+        show(loaded(listOf(kids)), tuningDefault = true)
+        compose.onNodeWithText(
+            "The remote shows these favorites in this activity because it is the default activity for Cable box.",
         ).assertIsDisplayed()
     }
 
     @Test
-    fun `the note is there for the tuning default activity too, without the warning`() {
-        show(loaded(listOf(kids)), tuningDefault = true)
-        compose.onNodeWithText("A remote shows favorites in one activity only: the one set as the hub's default for watching TV.")
-            .assertIsDisplayed()
+    fun `a Roku activity that is the default keeps the synced-apps sentence`() {
+        show(
+            loaded(listOf(kids)), tuningDefault = true, ipFavorites = true,
+            activityName = "Watch using Roku", deviceName = "Roku",
+        )
+        compose.onNodeWithText(
+            "The remote shows these favorites in this activity because it is the default activity for Roku. " +
+                "Their order, names and which ones are shown are saved on the hub. Apps and channels " +
+                "the device reports stay in its list, so a refresh brings back any you remove here.",
+        ).assertIsDisplayed()
+    }
+
+    @Test
+    fun `a Roku activity that isn't the default is told plainly, synced-apps sentence kept`() {
+        show(
+            loaded(listOf(kids)), tuningDefault = false, ipFavorites = true,
+            activityName = "Roku in the bedroom", deviceName = "Roku",
+        )
+        compose.onNodeWithText(
+            "The remote won't show these favorites in “Roku in the bedroom” because it isn't the default activity for Roku. " +
+                "Their order, names and which ones are shown are saved on the hub. Apps and channels " +
+                "the device reports stay in its list, so a refresh brings back any you remove here.",
+        ).assertIsDisplayed()
+        compose.onNodeWithText("because it controls Roku", substring = true).assertDoesNotExist()
     }
 
     @Test

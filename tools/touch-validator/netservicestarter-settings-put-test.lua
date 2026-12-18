@@ -31,134 +31,17 @@
 local scriptDir = debug.getinfo(1, "S").source:match("^@(.*/)") or "./"
 local repoRoot = scriptDir .. "../.."
 
-local failures, count = 0, 0
-local function check(name, ok, detail)
-  count = count + 1
-  if ok then
-    print("PASS " .. name)
-  else
-    failures = failures + 1
-    print("FAIL " .. name .. (detail and (" (" .. tostring(detail) .. ")") or ""))
-  end
-end
+package.path = scriptDir .. "lib/?.lua;" .. package.path
+local H = require("engine_harness")
+local NULL, encodeJson, decodeJson = H.NULL, H.encodeJson, H.decodeJson
+local check, stats = H.newReporter()
+local JSON_NULL = NULL
 
 local function noop() return nil end
 local function anything()
   return setmetatable({}, { __index = function() return noop end })
 end
 
-local JSON_NULL = {}
-local function encodeJson(v)
-  local t = type(v)
-  if t == "string" then
-    return '"' .. v:gsub('[%c"\\]', function(c)
-      return string.format("\\u%04x", c:byte())
-    end) .. '"'
-  end
-  if t == "number" or t == "boolean" then return tostring(v) end
-  if t ~= "table" or v == JSON_NULL then return "null" end
-  if #v > 0 or next(v) == nil then
-    local parts = {}
-    for i = 1, #v do parts[i] = encodeJson(v[i]) end
-    return "[" .. table.concat(parts, ",") .. "]"
-  end
-  local keys = {}
-  for k in pairs(v) do keys[#keys + 1] = k end
-  table.sort(keys)
-  local parts = {}
-  for _, k in ipairs(keys) do
-    parts[#parts + 1] = encodeJson(k) .. ":" .. encodeJson(v[k])
-  end
-  return "{" .. table.concat(parts, ",") .. "}"
-end
-
-local function decodeJson(text)
-  local pos, len = 1, #text
-  local parseValue
-  local function skipWs()
-    while pos <= len and text:sub(pos, pos):match("%s") do pos = pos + 1 end
-  end
-  local function parseString()
-    pos = pos + 1
-    local out = {}
-    while pos <= len do
-      local c = text:sub(pos, pos)
-      if c == '"' then
-        pos = pos + 1
-        return table.concat(out)
-      elseif c == "\\" then
-        local n = text:sub(pos + 1, pos + 1)
-        if n == "u" then
-          local code = tonumber(text:sub(pos + 2, pos + 5), 16) or 63
-          if code < 128 then
-            out[#out + 1] = string.char(code)
-          elseif code < 2048 then
-            out[#out + 1] = string.char(192 + math.floor(code / 64),
-              128 + (code % 64))
-          else
-            out[#out + 1] = string.char(224 + math.floor(code / 4096),
-              128 + (math.floor(code / 64) % 64), 128 + (code % 64))
-          end
-          pos = pos + 6
-        else
-          local escapes = { n = "\n", t = "\t", r = "\r", b = "\b", f = "\f" }
-          out[#out + 1] = escapes[n] or n
-          pos = pos + 2
-        end
-      else
-        out[#out + 1] = c
-        pos = pos + 1
-      end
-    end
-    error("unterminated JSON string")
-  end
-  local function parseObject()
-    pos = pos + 1
-    local t = {}
-    skipWs()
-    if text:sub(pos, pos) == "}" then pos = pos + 1 return t end
-    while true do
-      skipWs()
-      local key = parseString()
-      skipWs()
-      pos = pos + 1
-      t[key] = parseValue()
-      skipWs()
-      local d = text:sub(pos, pos)
-      pos = pos + 1
-      if d == "}" then return t end
-    end
-  end
-  local function parseArray()
-    pos = pos + 1
-    local t = {}
-    skipWs()
-    if text:sub(pos, pos) == "]" then pos = pos + 1 return t end
-    while true do
-      t[#t + 1] = parseValue()
-      skipWs()
-      local d = text:sub(pos, pos)
-      pos = pos + 1
-      if d == "]" then return t end
-    end
-  end
-  parseValue = function()
-    skipWs()
-    local c = text:sub(pos, pos)
-    if c == "{" then return parseObject()
-    elseif c == "[" then return parseArray()
-    elseif c == '"' then return parseString()
-    elseif text:sub(pos, pos + 3) == "true" then pos = pos + 4 return true
-    elseif text:sub(pos, pos + 4) == "false" then pos = pos + 5 return false
-    elseif text:sub(pos, pos + 3) == "null" then pos = pos + 4 return JSON_NULL
-    else
-      local s = text:match("^%-?%d+[%d%.eE%+%-]*", pos)
-      pos = pos + #s
-      return tonumber(s)
-    end
-  end
-  return parseValue()
-end
 
 local files = { ["/data/codex/cloud_blocker.conf"] = "1" }
 local fakeIo = {
@@ -623,5 +506,5 @@ check("blank-hub seed: a stored clock choice is never overwritten",
   #saves == 0 and clockOf(stored.Settings.resource) == "false",
   "saves=" .. #saves .. " " .. encodeJson(saves))
 
-print(string.format("%d/%d checks passed", count - failures, count))
-os.exit(failures == 0 and 0 or 1)
+print(string.format("%d/%d checks passed", stats.count - stats.failures, stats.count))
+os.exit(stats.failures == 0 and 0 or 1)

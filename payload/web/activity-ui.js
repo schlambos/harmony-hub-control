@@ -805,6 +805,180 @@
     return cleared;
   }
 
+  // A role (or a button's device command) that names a device missing from
+  // DeviceList can never run, so it blocks every Save (#560). But the device
+  // may only be temporarily missing — a hub re-add that pushed an empty set,
+  // a list read mid-push, an engine reload — so reconcile must NEVER delete
+  // these references on its own. Save instead lists them (see
+  // findUnavailableDeviceReferences) and only the explicit "Remove these
+  // references and save" confirmation runs removeUnavailableDeviceReferences.
+  function findUnavailableDeviceReferences() {
+    const currentDeviceIds = new Set(devices().map((device) => device.id));
+    const missing = (deviceId) => Boolean(deviceId) && !currentDeviceIds.has(deviceId);
+    const references = [];
+    const activityNameById = new Map(activities().map((activity) => [
+      objectId(activity),
+      activityName(activity)
+    ]));
+    const placeForMap = (map) => {
+      const activityId = text(map && map["ActivityId-"]);
+      const activityName = activityNameById.get(activityId);
+      const label = text(map && map.ButtonMapIdentifier) || mapId(map) || "unknown map";
+      return {
+        activityId,
+        activityName: activityName || label,
+        mapLabel: label
+      };
+    };
+    activities().forEach((activity) => {
+      if (!Array.isArray(activity.Roles)) return;
+      activity.Roles.forEach((role) => {
+        const deviceId = text(role && role["DeviceId-"]);
+        const roleType = text(role && role.__type);
+        if (!missing(deviceId)) return;
+        references.push({
+          kind: "role",
+          deviceId,
+          activityId: objectId(activity),
+          activityName: activityName(activity),
+          roleType,
+          description: `${activityName(activity)} — ${roleType || "device"} role`
+        });
+      });
+    });
+    buttonMaps().forEach((map) => {
+      if (!map || typeof map !== "object") return;
+      const place = placeForMap(map);
+      const mapDeviceId = text(map["DeviceId-"]);
+      if (missing(mapDeviceId)) {
+        // The whole map goes, so its buttons are not listed one by one.
+        references.push({
+          kind: "buttonMap",
+          deviceId: mapDeviceId,
+          ...place,
+          description: `${place.activityName} — button map ${place.mapLabel}`
+        });
+        return;
+      }
+      if (!Array.isArray(map.Buttons)) return;
+      map.Buttons.forEach((button) => {
+        ACTION_FIELDS.forEach((field) => {
+          const action = button && button[field];
+          const deviceId = text(action && action["DeviceId-"]);
+          if (!missing(deviceId)) return;
+          const buttonKey = text(button && button.ButtonKey) || "button";
+          const commandName = text(action && action.CommandName);
+          references.push({
+            kind: "buttonAction",
+            deviceId,
+            ...place,
+            buttonKey,
+            field,
+            commandName,
+            description: `${place.activityName} — ${buttonKey} button ${field}${commandName ? ` (${commandName})` : ""}`
+          });
+        });
+      });
+    });
+    functionMaps().forEach((map) => {
+      if (!map || typeof map !== "object" || Array.isArray(map)) return;
+      const place = {
+        activityId: text(map["ActivityId-"]),
+        activityName: activityNameById.get(text(map["ActivityId-"])) ||
+          text(map.UIModeName) || "control groups",
+        mapLabel: text(map.UIModeName) || text(map.__type) || "function map"
+      };
+      const mapDeviceId = text(map["DeviceId-"]);
+      if (text(map.__type).includes("DeviceFunctionMap") && missing(mapDeviceId)) {
+        // The whole map goes, so its functions are not listed one by one.
+        references.push({
+          kind: "functionMap",
+          deviceId: mapDeviceId,
+          ...place,
+          description: `${place.activityName} — device function map ${place.mapLabel}`
+        });
+        return;
+      }
+      if (!Array.isArray(map.FunctionGroups)) return;
+      map.FunctionGroups.forEach((group) => {
+        if (!group || !Array.isArray(group.Functions)) return;
+        group.Functions.forEach((action) => {
+          const deviceId = text(action && action["DeviceId-"]);
+          if (!missing(deviceId)) return;
+          const groupName = text(group.Name) || "unnamed group";
+          const functionName = text(action && (action.CommandName || action.Name));
+          references.push({
+            kind: "function",
+            deviceId,
+            ...place,
+            groupName,
+            functionName,
+            description: `${place.activityName} — ${groupName} function${functionName ? ` ${functionName}` : ""}`
+          });
+        });
+      });
+    });
+    return references;
+  }
+
+  // The confirmed counterpart of findUnavailableDeviceReferences: removes
+  // exactly the references that scan finds, across the whole config, and
+  // returns that list. Callers must only invoke this after the user confirms.
+  function removeUnavailableDeviceReferences() {
+    const references = findUnavailableDeviceReferences();
+    if (!references.length) return references;
+    const currentDeviceIds = new Set(devices().map((device) => device.id));
+    const missing = (deviceId) => Boolean(deviceId) && !currentDeviceIds.has(deviceId);
+    activities().forEach((activity) => {
+      if (!Array.isArray(activity.Roles)) return;
+      const kept = activity.Roles.filter((role) => !missing(text(role && role["DeviceId-"])));
+      if (kept.length !== activity.Roles.length) {
+        activity.Roles = kept;
+        if (Object.prototype.hasOwnProperty.call(activity, "DateModified")) {
+          activity.DateModified = harmonyDate();
+        }
+      }
+    });
+    if (state.config && state.config.mapList && Array.isArray(state.config.mapList.ButtonMaps)) {
+      state.config.mapList.ButtonMaps = state.config.mapList.ButtonMaps.filter((map) => {
+        if (!map || typeof map !== "object") return true;
+        if (missing(text(map["DeviceId-"]))) return false;
+        let mapChanged = false;
+        if (Array.isArray(map.Buttons)) {
+          map.Buttons.forEach((button) => {
+            ACTION_FIELDS.forEach((field) => {
+              const action = button && button[field];
+              if (!missing(text(action && action["DeviceId-"]))) return;
+              button[field] = null;
+              mapChanged = true;
+            });
+          });
+        }
+        if (mapChanged && Object.prototype.hasOwnProperty.call(map, "DateModified")) {
+          map.DateModified = harmonyDate();
+        }
+        return true;
+      });
+    }
+    if (state.config && state.config.functionList && Array.isArray(state.config.functionList.FunctionMaps)) {
+      state.config.functionList.FunctionMaps = state.config.functionList.FunctionMaps.filter((map) => {
+        if (!map || typeof map !== "object" || Array.isArray(map)) return true;
+        if (text(map.__type).includes("DeviceFunctionMap") && missing(text(map["DeviceId-"]))) {
+          return false;
+        }
+        if (Array.isArray(map.FunctionGroups)) {
+          map.FunctionGroups.forEach((group) => {
+            if (!group || !Array.isArray(group.Functions)) return;
+            group.Functions = group.Functions.filter((action) =>
+              !missing(text(action && action["DeviceId-"])));
+          });
+        }
+        return true;
+      });
+    }
+    return references;
+  }
+
   // A persisted map without a ButtonMapId-, or a button with ButtonId 0 or
   // ButtonState 0, stops the paired remote from transmitting.
   function repairActivityMapIdentities() {
@@ -901,7 +1075,6 @@
       };
     }
     const ids = new Set(activities().map((activity) => objectId(activity)).filter(Boolean));
-    const currentDeviceIds = new Set(devices().map((device) => device.id));
     const createdKeyboardRoles = ensureBluetoothKeyboardRoles();
     const keyboardDevicesByActivity = new Map(activities().map((activity) => [
       objectId(activity),
@@ -923,12 +1096,13 @@
       }
     });
 
+    // Maps for a device missing from DeviceList are NOT removed here: they
+    // may only be missing temporarily, and deleting them without the user
+    // saying so would lose them for good. Save lists them instead (#560).
     const removed = originalMaps.filter((map) => {
       const activityId = text(map && map["ActivityId-"]);
-      const deviceId = text(map && map["DeviceId-"]);
       return (
         (activityId && activityId !== "-1" && !ids.has(activityId)) ||
-        (deviceId && !currentDeviceIds.has(deviceId)) ||
         (isKeyboardHidActivityMap(map) &&
           !(keyboardDevicesByActivity.get(activityId)?.size > 0))
       );
@@ -999,9 +1173,9 @@
         const activityId = text(map && map["ActivityId-"]);
         if (!ids.has(activityId) || seenActivityFunctions.has(activityId)) return true;
         seenActivityFunctions.add(activityId);
-      } else if (mapType.includes("DeviceFunctionMap")) {
-        if (!currentDeviceIds.has(text(map && map["DeviceId-"]))) return true;
       }
+      // DeviceFunctionMaps for a missing device stay put for the same reason
+      // as device button maps above; Save offers their removal explicitly.
       return false;
     });
     state.config.functionList.FunctionMaps = originalFunctions.filter(
@@ -1185,6 +1359,7 @@
       }
       state.selectedMap = 0;
       setDirty(repair.changed);
+      hideMissingDeviceRemoveButton();
       renderAll();
       await refreshCurrentState(true);
       if (repair.changed) {
@@ -1202,6 +1377,10 @@
         const allocatedButtonIds = repair.allocatedButtonIds;
         const correctedButtonStates = repair.correctedButtonStates;
         const prunedActionlessButtons = repair.prunedActionlessButtons;
+        const missingReferences = findUnavailableDeviceReferences();
+        const missingNote = missingReferences.length
+          ? ` ${missingReferences.length} reference${missingReferences.length === 1 ? "" : "s"} name${missingReferences.length === 1 ? "s" : ""} devices the Hub no longer has; they are kept exactly as loaded, and Save will list them before anything is removed.`
+          : "";
         const clearedSequences = repair.clearedSequenceActions.map((entry) =>
           `${entry.button || "a button"} on ${entry.map} (sequence ${entry.sequenceId})`
         );
@@ -1209,7 +1388,7 @@
           ? ` Cleared ${clearedSequences.length} press${clearedSequences.length === 1 ? "" : "es"} that ran a sequence the Hub doesn't have, so the button did nothing: ${clearedSequences.join(", ")}.`
           : "";
         markNotice(
-          `Recovered an inconsistent Harmony graph: removed ${removed} stale button map${removed === 1 ? "" : "s"}, cleared ${clearedActions} stale activity shortcut${clearedActions === 1 ? "" : "s"}, corrected ${repairedIdentifiers} remote menu identifier${repairedIdentifiers === 1 ? "" : "s"}, added ${createdKeyboardRoles} Bluetooth keyboard role${createdKeyboardRoles === 1 ? "" : "s"}, routed ${routedButtonActions} missing remote action${routedButtonActions === 1 ? "" : "s"}, created ${createdKeyboardHidMaps} keyboard HID map${createdKeyboardHidMaps === 1 ? "" : "s"}, removed ${removedKeyboardHidMaps} stale keyboard HID map${removedKeyboardHidMaps === 1 ? "" : "s"}, created ${created} missing remote-surface map${created === 1 ? "" : "s"}, removed ${removedFunctions} stale control map${removedFunctions === 1 ? "" : "s"}, created ${createdFunctions} missing activity control map${createdFunctions === 1 ? "" : "s"}, issued ${allocatedMapIds} activity button map ID${allocatedMapIds === 1 ? "" : "s"} and ${allocatedButtonIds} physical button ID${allocatedButtonIds === 1 ? "" : "s"}, enabled ${correctedButtonStates} remote button${correctedButtonStates === 1 ? "" : "s"}, and dropped ${prunedActionlessButtons} action-less activity button${prunedActionlessButtons === 1 ? "" : "s"} that would leave the paired remote unresponsive.${clearedSequenceNote} Review and save this repair.`,
+          `Recovered an inconsistent Harmony graph: removed ${removed} stale button map${removed === 1 ? "" : "s"}, cleared ${clearedActions} stale activity shortcut${clearedActions === 1 ? "" : "s"}, corrected ${repairedIdentifiers} remote menu identifier${repairedIdentifiers === 1 ? "" : "s"}, added ${createdKeyboardRoles} Bluetooth keyboard role${createdKeyboardRoles === 1 ? "" : "s"}, routed ${routedButtonActions} missing remote action${routedButtonActions === 1 ? "" : "s"}, created ${createdKeyboardHidMaps} keyboard HID map${createdKeyboardHidMaps === 1 ? "" : "s"}, removed ${removedKeyboardHidMaps} stale keyboard HID map${removedKeyboardHidMaps === 1 ? "" : "s"}, created ${created} missing remote-surface map${created === 1 ? "" : "s"}, removed ${removedFunctions} stale control map${removedFunctions === 1 ? "" : "s"}, created ${createdFunctions} missing activity control map${createdFunctions === 1 ? "" : "s"}, issued ${allocatedMapIds} activity button map ID${allocatedMapIds === 1 ? "" : "s"} and ${allocatedButtonIds} physical button ID${allocatedButtonIds === 1 ? "" : "s"}, enabled ${correctedButtonStates} remote button${correctedButtonStates === 1 ? "" : "s"}, and dropped ${prunedActionlessButtons} action-less activity button${prunedActionlessButtons === 1 ? "" : "s"} that would leave the paired remote unresponsive.${missingNote}${clearedSequenceNote} Review and save this repair.`,
           "warn"
         );
       } else if (options.afterSave) {
@@ -1217,9 +1396,13 @@
           ? "The Hub persisted all three activity resources, refreshed its paired-remote configuration revision locally, and reloaded the canonical result."
           : "The Hub persisted all three activity resources, reloaded its activity engine, and made the new local configuration available to paired remotes.");
       } else {
+        const missingReferences = findUnavailableDeviceReferences();
+        const missingNote = missingReferences.length
+          ? ` ${missingReferences.length} reference${missingReferences.length === 1 ? "" : "s"} name${missingReferences.length === 1 ? "s" : ""} devices the Hub no longer has; they are kept exactly as loaded, and Save will list them before anything is removed.`
+          : "";
         markNotice(options.afterSync
           ? "The Hub refreshed its paired-remote configuration revision locally. The editor reloaded the resulting resources."
-          : `Loaded ${available.length} activities, ${buttonMaps().length} button maps, and ${functionMaps().filter((map) => text(map && map.__type).includes("ActivityFunctionMap")).length} activity control maps.`);
+          : `Loaded ${available.length} activities, ${buttonMaps().length} button maps, and ${functionMaps().filter((map) => text(map && map.__type).includes("ActivityFunctionMap")).length} activity control maps.${missingNote}`);
       }
     } catch (error) {
       state.config = null;
@@ -1374,18 +1557,72 @@
     return `${command.deviceName} — ${command.name}`;
   }
 
-  function actionValue(action) {
+  // A press, long press or double press can run a sequence as well as send a
+  // command (#547). The sequence is saved in its own map's Sequences and the
+  // field names it, never as an unavailable device.
+  const SEQUENCE_PREFIX = "Sequence — ";
+  const UNASSIGNED_LABEL = "— Unassigned —";
+
+  function sequenceName(sequence) {
+    return text(sequence && sequence.Name).trim() || `Sequence ${text(sequence && sequence.SequenceId)}`;
+  }
+
+  // What a map's actions can run: its own sequences first, then the ones only
+  // a sibling map of the same activity holds (choosing one copies it into this
+  // map, #201). Two sequences with one name keep the ids apart.
+  function sequenceChoices(map) {
+    const choices = [];
+    const seen = new Set();
+    const labels = new Map();
+    const add = (source, sequence) => {
+      if (!sequence || sequence.SequenceId == null) return;
+      const id = text(sequence.SequenceId);
+      if (seen.has(id)) return;
+      seen.add(id);
+      const name = sequenceName(sequence);
+      labels.set(name, (labels.get(name) || 0) + 1);
+      choices.push({ source, sequence, id, name });
+    };
+    const own = map && Array.isArray(map.Sequences) ? map.Sequences : [];
+    own.forEach((sequence) => add(map, sequence));
+    const activityId = map && map["ActivityId-"];
+    if (activityId != null) {
+      activityMaps(activityId).filter((sibling) => sibling !== map).forEach((sibling) => {
+        (Array.isArray(sibling.Sequences) ? sibling.Sequences : []).forEach((sequence) => add(sibling, sequence));
+      });
+    }
+    return choices.map((choice) => ({
+      ...choice,
+      label: `${SEQUENCE_PREFIX}${choice.name}${labels.get(choice.name) > 1 ? ` (${choice.id})` : ""}`
+    }));
+  }
+
+  function actionValue(action, map) {
     if (!action || typeof action !== "object") return "";
+    if (isSequenceAction(action)) {
+      const id = text(action.SequenceId);
+      const choice = sequenceChoices(map).find((item) => item.id === id);
+      return choice ? choice.label : `${SEQUENCE_PREFIX}${id} (not saved on this remote)`;
+    }
     const selected = actionCatalogIndex(action);
     if (selected >= 0) return commandLabel(state.commandCatalog[selected]);
     return `Unavailable device ${text(action["DeviceId-"] ?? action.DeviceId)} — ${text(action.CommandName || "saved command")}`;
   }
 
-  function renderCommandCatalog() {
+  // Everything a field offers, in the order the list shows it.
+  function actionChoiceLabels(map) {
+    return [
+      UNASSIGNED_LABEL,
+      ...sequenceChoices(map).map((choice) => choice.label),
+      ...state.commandCatalog.map(commandLabel)
+    ];
+  }
+
+  function renderCommandCatalog(map) {
     const list = byId("activityCommandCatalog");
     if (!list) return;
-    list.innerHTML = state.commandCatalog.map((command) =>
-      `<option value="${esc(commandLabel(command))}"></option>`
+    list.innerHTML = actionChoiceLabels(map).map((label) =>
+      `<option value="${esc(label)}"></option>`
     ).join("");
   }
 
@@ -1417,8 +1654,8 @@
     const summary = byId("activityMapSummary");
     const clear = byId("activityClearMap");
     if (!selector || !list || !summary) return;
-    renderCommandCatalog();
     if (state.selectedMap >= maps.length) state.selectedMap = 0;
+    renderCommandCatalog(maps[state.selectedMap] || null);
     selector.innerHTML = maps.length
       ? maps.map((map, index) =>
         `<option value="${index}"${index === state.selectedMap ? " selected" : ""}>${esc(mapLabel(map, index))}</option>`
@@ -1443,19 +1680,28 @@
           <strong>${esc(buttonLabel(button, index))}</strong>
           <span>ID ${esc(button.ButtonId ?? "—")}</span>
         </div>
-        <div class="activity-action-field">
-          <label>Press</label>
-          <input list="activityCommandCatalog" data-action-field="ButtonAction" value="${esc(actionValue(button.ButtonAction))}" placeholder="Unassigned">
-        </div>
-        <div class="activity-action-field">
-          <label>Long press</label>
-          <input list="activityCommandCatalog" data-action-field="ButtonLongPressAction" value="${esc(actionValue(button.ButtonLongPressAction))}" placeholder="Unassigned">
-        </div>
-        <div class="activity-action-field">
-          <label>Double press</label>
-          <input list="activityCommandCatalog" data-action-field="ButtonDoublePressAction" value="${esc(actionValue(button.ButtonDoublePressAction))}" placeholder="Unassigned">
-        </div>
+        ${actionFieldMarkup("Press", "ButtonAction", button.ButtonAction, map)}
+        ${actionFieldMarkup("Long press", "ButtonLongPressAction", button.ButtonLongPressAction, map)}
+        ${actionFieldMarkup("Double press", "ButtonDoublePressAction", button.ButtonDoublePressAction, map)}
       </div>`).join("");
+  }
+
+  // A field is as wide as its column, so a long assignment is also written out
+  // under it in full: nothing is only readable by scrolling the field or
+  // hovering over it (#546).
+  const ACTION_FIELD_ROOM = 22;
+
+  function actionFieldMarkup(label, field, action, map) {
+    const value = actionValue(action, map);
+    const full = value.length > ACTION_FIELD_ROOM
+      ? `<span class="activity-action-full" aria-hidden="true">${esc(value)}</span>`
+      : "";
+    return `
+        <div class="activity-action-field">
+          <label>${esc(label)}</label>
+          <input list="activityCommandCatalog" data-action-field="${field}" value="${esc(value)}" placeholder="Unassigned" autocomplete="off">
+          ${full}
+        </div>`;
   }
 
   function renderRaw(activity) {
@@ -1849,7 +2095,8 @@
     const command = state.commandCatalog[index];
     if (!command) return previous || null;
     return Object.assign(
-      previous && typeof previous === "object" ? clone(previous) : {},
+      // A sequence press leaves its SequenceId behind when a command replaces it.
+      previous && typeof previous === "object" && !isSequenceAction(previous) ? clone(previous) : {},
       {
         "DeviceId-": command.deviceIdValue,
         __type: "ButtonCommandAction",
@@ -1917,18 +2164,28 @@
     if (Object.prototype.hasOwnProperty.call(touchMap, "DateModified")) touchMap.DateModified = harmonyDate();
   }
 
-  function setButtonAction(buttonIndex, field, value) {
+  // `untouched`: the field was emptied by focusing it (to show the whole list)
+  // and nothing was typed, so leaving it again changes nothing.
+  function setButtonAction(buttonIndex, field, value, { untouched = false } = {}) {
     const activity = selectedActivity();
     if (!activity) return;
     const maps = activityMaps(objectId(activity));
     const map = maps[state.selectedMap];
     const button = map && Array.isArray(map.Buttons) ? map.Buttons[buttonIndex] : null;
     if (!button) return;
-    if (value === "") button[field] = null;
+    if (untouched && value === "") {
+      renderMappings(activity);
+      return;
+    }
+    if (value === actionValue(button[field], map) && value !== "") return;
+    if (value === "" || value === UNASSIGNED_LABEL) button[field] = null;
     else {
-      const commandIndex = state.commandCatalog.findIndex((command) => commandLabel(command) === value);
-      if (commandIndex < 0) {
-        markNotice("Choose a device command from the suggestion list, or clear the field to remove the action.", "warn");
+      const sequenceChoice = sequenceChoices(map).find((choice) => choice.label === value);
+      const commandIndex = sequenceChoice
+        ? -1
+        : state.commandCatalog.findIndex((command) => commandLabel(command) === value);
+      if (!sequenceChoice && commandIndex < 0) {
+        markNotice("Choose a device command or a sequence from the suggestion list, or clear the field to remove the action.", "warn");
         const activityNow = selectedActivity();
         if (activityNow) renderMappings(activityNow);
         return;
@@ -1939,7 +2196,20 @@
         && field === "ButtonAction";
       const eventType = field === "ButtonLongPressAction" ? 2 :
         field === "ButtonDoublePressAction" ? 3 : (isTouchSoft ? 0 : 1);
-      button[field] = createAction(commandIndex, button[field], eventType);
+      if (sequenceChoice) {
+        const action = {
+          __type: "ButtonSequenceAction",
+          Order: 0,
+          Id: 0,
+          EventType: eventType,
+          SequenceId: numericValue(sequenceChoice.sequence.SequenceId)
+        };
+        // A sequence another map of the activity holds comes along (#201).
+        if (!carrySequence(sequenceChoice.source, map, action)) return;
+        button[field] = action;
+      } else {
+        button[field] = createAction(commandIndex, button[field], eventType);
+      }
     }
     // P06 #1: mirror 16414 hard-key edits to the Touch map.
     if (text(map && map.ButtonMapIdentifier).startsWith("16414Activity")
@@ -1947,6 +2217,11 @@
       mirrorHardKeyToTouch(objectId(activity), text(button.ButtonKey), button, map);
     }
     touch(activity);
+    // The field shows the action's own label (and the sequence's, in full).
+    const list = byId("activityButtonList");
+    const scrolled = list ? list.scrollTop : 0;
+    renderMappings(activity);
+    if (list) list.scrollTop = scrolled;
   }
 
   function clearSelectedMap() {
@@ -2421,22 +2696,114 @@
     normalizeOrders();
   }
 
-  async function saveActivities(syncRemote) {
-    if (!state.config) return;
-    const repair = reconcileActivityMaps();
-    if (repair.changed) {
-      resetIdPool();
-      setDirty(true);
-      renderAll();
-    }
-    try {
-      validateGraph();
-    } catch (error) {
-      markNotice(error.message, "error");
-      return;
-    }
+  // The save bar button that offers to remove missing-device references is
+  // only shown while a Save is blocked on them; pendingMissingDeviceSaveSync
+  // remembers whether that Save was a plain save or a save-and-refresh.
+  let pendingMissingDeviceSaveSync = false;
+
+  function missingDeviceReferencesMessage(references) {
+    const list = references
+      .map((reference) => `device ${reference.deviceId}: ${reference.description}`)
+      .join("; ");
+    return `Save blocked: these references name devices the Hub no longer has, so they can be removed or kept as-is — ${list}. Pressing “Remove these references and save” removes exactly these references and saves; cancelling leaves everything untouched, because nothing is removed until you press it.`;
+  }
+
+  function blockSaveForMissingDevices(references, syncRemote) {
+    pendingMissingDeviceSaveSync = !!syncRemote;
+    const message = missingDeviceReferencesMessage(references);
+    markNotice(message, "error");
+    setSaveState(message);
     const save = byId("activitySave");
     const saveSync = byId("activitySaveSync");
+    if (save) save.disabled = false;
+    if (saveSync) saveSync.disabled = false;
+    const remove = byId("activityRemoveMissingSave");
+    if (remove) {
+      remove.hidden = false;
+      remove.disabled = false;
+    }
+  }
+
+  function hideMissingDeviceRemoveButton() {
+    const remove = byId("activityRemoveMissingSave");
+    if (remove) {
+      remove.hidden = true;
+      remove.disabled = false;
+    }
+  }
+
+  // Only the user's click on "Remove these references and save" reaches here:
+  // strip exactly the listed references, then run the normal save.
+  async function removeMissingDeviceReferencesAndSave() {
+    if (!state.config) return;
+    const references = removeUnavailableDeviceReferences();
+    if (!references.length) {
+      hideMissingDeviceRemoveButton();
+      return;
+    }
+    hideMissingDeviceRemoveButton();
+    resetIdPool();
+    setDirty(true);
+    renderAll();
+    await performSave(pendingMissingDeviceSaveSync);
+  }
+
+  async function saveActivities(syncRemote) {
+    // A Save that cannot proceed must say why where the user is looking —
+    // the notice at the top of the page is easy to miss from the save bar,
+    // and a throw before the fetch used to vanish entirely (#560).
+    const save = byId("activitySave");
+    const saveSync = byId("activitySaveSync");
+    const failSave = (message) => {
+      markNotice(message, "error");
+      setSaveState(message);
+      if (save) save.disabled = false;
+      if (saveSync) saveSync.disabled = false;
+    };
+    if (!state.config) {
+      failSave("Save failed: activity resources are not loaded yet. Reload from the hub, then save again.");
+      return;
+    }
+    // Blocked on missing devices BEFORE reconcile touches anything, so a
+    // cancelled save leaves the config byte-identical (#560).
+    const missingReferences = findUnavailableDeviceReferences();
+    if (missingReferences.length) {
+      blockSaveForMissingDevices(missingReferences, syncRemote);
+      return;
+    }
+    hideMissingDeviceRemoveButton();
+    await performSave(syncRemote);
+  }
+
+  async function performSave(syncRemote) {
+    const save = byId("activitySave");
+    const saveSync = byId("activitySaveSync");
+    const failSave = (message) => {
+      markNotice(message, "error");
+      setSaveState(message);
+      if (save) save.disabled = false;
+      if (saveSync) saveSync.disabled = false;
+    };
+    try {
+      const repair = reconcileActivityMaps();
+      if (repair.changed) {
+        resetIdPool();
+        setDirty(true);
+        renderAll();
+      }
+      validateGraph();
+    } catch (error) {
+      // Reconcile may have surfaced missing-device references the pre-check
+      // could not see (e.g. in maps it just created); block with the same
+      // list-and-confirm offer instead of a bare failure.
+      const missingReferences = findUnavailableDeviceReferences();
+      if (missingReferences.length) {
+        blockSaveForMissingDevices(missingReferences, syncRemote);
+        return;
+      }
+      failSave(`Save failed: ${error && error.message ? error.message : String(error)}`);
+      return;
+    }
     if (save) save.disabled = true;
     if (saveSync) saveSync.disabled = true;
     markNotice(syncRemote
@@ -2474,9 +2841,9 @@
       await loadActivities({ afterSave: true, afterSync: !!syncRemote });
     } catch (error) {
       if (error.status === 409 || (error.response && error.response.revision)) {
-        markNotice("The Hub’s resources changed while this page was open. Reload before making another save.", "warn");
+        failSave("The Hub’s resources changed while this page was open. Reload before making another save.");
       } else {
-        markNotice(`Save failed: ${error.message}`, "error");
+        failSave(`Save failed: ${error && error.message ? error.message : String(error)}`);
       }
     } finally {
       if (save) save.disabled = false;
@@ -2621,6 +2988,7 @@
     byId("activityApplyRaw")?.addEventListener("click", applyRawJson);
     byId("activitySave")?.addEventListener("click", () => saveActivities(false));
     byId("activitySaveSync")?.addEventListener("click", () => saveActivities(true));
+    byId("activityRemoveMissingSave")?.addEventListener("click", () => removeMissingDeviceReferencesAndSave());
     byId("activityDuplicate")?.addEventListener("click", () => createActivity(true));
     byId("activityDelete")?.addEventListener("click", deleteActivity);
     byId("activityRunSelected")?.addEventListener("click", () => {
@@ -2685,10 +3053,35 @@
       const activity = selectedActivity();
       if (activity) renderMappings(activity);
     });
-    byId("activityButtonList")?.addEventListener("change", (event) => {
+    // A field with an assignment in it only suggests what contains that text,
+    // so the list would show one entry (or none). Focusing a field empties it
+    // (the assignment stays readable as its placeholder and under the field)
+    // so the whole list shows; leaving it untouched puts the text back.
+    const buttonList = byId("activityButtonList");
+    buttonList?.addEventListener("focusin", (event) => {
+      const input = event.target;
+      if (!input.dataset || !input.dataset.actionField || input.dataset.emptied) return;
+      input.dataset.emptied = "1";
+      input.dataset.assigned = input.value;
+      if (input.value) input.placeholder = input.value;
+      input.value = "";
+    });
+    buttonList?.addEventListener("input", (event) => {
+      if (event.target.dataset) delete event.target.dataset.emptied;
+    });
+    buttonList?.addEventListener("focusout", (event) => {
+      const input = event.target;
+      if (!input.dataset || !input.dataset.actionField || !input.dataset.emptied) return;
+      if (input.value === "") input.value = input.dataset.assigned || "";
+      delete input.dataset.emptied;
+      delete input.dataset.assigned;
+    });
+    buttonList?.addEventListener("change", (event) => {
       const field = event.target.dataset.actionField;
       const row = event.target.closest("[data-button-index]");
-      if (field && row) setButtonAction(Number(row.dataset.buttonIndex), field, event.target.value);
+      if (!field || !row) return;
+      const untouched = Boolean(event.target.dataset.emptied);
+      setButtonAction(Number(row.dataset.buttonIndex), field, event.target.value, { untouched });
     });
 
     window.addEventListener("beforeunload", (event) => {
@@ -2707,6 +3100,9 @@
       composeActivityFunctionMap,
       reconcileActivityMaps,
       clearOrphanedActivityActions,
+      findUnavailableDeviceReferences,
+      removeUnavailableDeviceReferences,
+      removeMissingDeviceReferencesAndSave,
       removeActivityFromGraph,
       pruneActionlessButtons,
       validateGraph,
@@ -2718,7 +3114,12 @@
       ICON_GLYPHS,
       ICON_BASE_URI,
       imageStatus,
-      imageStatusHtml
+      imageStatusHtml,
+      actionValue,
+      actionChoiceLabels,
+      buildCommandCatalog,
+      sequenceChoices,
+      setButtonAction
     };
     return;
   }

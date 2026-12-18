@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import { SHELL_FILES, SRC_FILES } from "./packaged-files.mjs";
 
 /* Checks the built Windows app in dist/win-unpacked (run `npm run dist:win`
    first): its contents, then launches it against the webui-sim. It never
@@ -22,7 +23,6 @@ const SHELL_DIR = path.join(DESKTOP_DIR, "build", "shell");
 const APP_DIR = path.join(DESKTOP_DIR, "dist", "win-unpacked");
 const EXE = path.join(APP_DIR, "Melodious.exe");
 const SIM_PORT = Number(process.env.SIM_PORT || 8798);
-const SHELL_FILES = ["index.html", "harmony-shell.js", "harmony-shell.css", "activity-ui.js", "activity-ui.css"];
 
 async function waitForHttp(url, timeoutMs = 10000) {
   const deadline = Date.now() + timeoutMs;
@@ -39,13 +39,15 @@ const skip = process.platform !== "win32" ? "Windows only" : !fs.existsSync(EXE)
 
 test("packaged Melodious for Windows: contents, launch against webui-sim, catalog bridge", { timeout: 120_000, skip }, async () => {
   const resources = path.join(APP_DIR, "resources");
+  // Dropbear is never bundled (antivirus quarantines it in downloads): the
+  // app bundles dropbear_source.py and fetches the pinned build in memory.
   for (const file of [
     "wizard-python/python.exe", "wizard-python/python312.zip", "wizard-python/LICENSE.txt",
-    "hub-root/wizard_bridge.py", "hub-root/dropbearmulti", "installer/install_webui.py",
+    "hub-root/wizard_bridge.py", "hub-root/dropbear_source.py", "installer/install_webui.py", "installer/dropbear_source.py",
     "installer/payload/helpers/codex_flash_free", "installer/payload/helpers/hal_multiremote_patch.json",
     "installer/payload/helpers/hal_remotes_patch.json",
   ]) assert.ok(fs.existsSync(path.join(resources, file)), `bundled ${file}`);
-  for (const file of ["hub-root/.venv", "hub-root/tests", "hub-root/.github", "hub-root/__pycache__", "hub-root/harmony_hub_id.json"]) {
+  for (const file of ["hub-root/.venv", "hub-root/tests", "hub-root/.github", "hub-root/__pycache__", "hub-root/harmony_hub_id.json", "hub-root/dropbearmulti"]) {
     assert.equal(fs.existsSync(path.join(resources, file)), false, `excluded ${file}`);
   }
   const cleanEnv = { ...process.env };
@@ -57,7 +59,17 @@ test("packaged Melodious for Windows: contents, launch against webui-sim, catalo
   execFileSync(python, ["-B", path.join(resources, "installer/install_webui.py"), "--help"], { env: cleanEnv });
   assert.equal(fs.existsSync(path.join(resources, "app-update.yml")), false, "no auto-update config");
   const archive = path.join(resources, "app.asar");
-  const files = asar.listPackage(archive).map((f) => f.split(path.sep).join("/").replace(/^\//, ""));
+  // Stat the raw listed entries (platform separators, no leading one):
+  // on Windows asar looks files up by their backslash path, not the
+  // normalized form below.
+  const listed = asar.listPackage(archive);
+  const files = listed.map((f) => f.split(path.sep).join("/").replace(/^\//, ""));
+  const actualFiles = listed
+    .filter((f) => !asar.statFile(archive, f.replace(/^[\\/]/, "")).files)
+    .map((f) => f.split(path.sep).join("/").replace(/^\//, ""))
+    .sort();
+  const expected = ["package.json", ...SRC_FILES, ...SHELL_FILES.map((f) => `build/shell/${f}`)].sort();
+  assert.deepEqual(actualFiles, expected);
   assert.ok(files.includes("src/hub-update/hub_update.sh"));
   assert.ok(!asar.extractFile(archive, path.join("src", "hub-update", "hub_update.sh")).includes("\r\n"), "the hub's script keeps LF line endings");
   for (const f of SHELL_FILES) {

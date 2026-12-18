@@ -3,7 +3,7 @@
 # On stock 2.6.31 this exits at once: USB Ethernet there keeps its own service.
 #
 # Port policy (/data/codex/usb_port.conf, MODE=auto|device|host, default auto):
-#   - every boot starts as gadget: stock usbhid owns the port as 046d:c129, so the
+#   - every boot starts as gadget: melodious-usbd owns the port as 046d:c129, so the
 #     Setup Wizard's USB steps work; the recovery serial gadget is never bound here.
 #   - auto: if a PC configures the gadget within 15 s, stay gadget for the boot.
 #     Otherwise, when a host feature is enabled (USB Ethernet, the 5 GHz dongle or
@@ -77,10 +77,25 @@ log() { echo "$(date) usb-port: $*" >> "$LOG" 2>/dev/null || true; }
 is_k6() { case "$(uname -r 2>/dev/null)" in 6.*) return 0 ;; *) return 1 ;; esac; }
 role() { cat "$ROLE_FILE" 2>/dev/null || echo unknown; }
 
+# melodious-usbd owns the gadget side: stop it before the role leaves gadget (it
+# exits 0 on SIGINT), start it once the role is back.
+USBD=${USBPORT_USBD:-/data/codex/bin/melodious-usbd}
+usbd_stop() {
+  pidof melodious-usbd >/dev/null 2>&1 || return 0
+  killall -INT melodious-usbd 2>/dev/null
+  _t=0
+  while [ "$_t" -lt 5 ] && pidof melodious-usbd >/dev/null 2>&1; do sleep 1; _t=$((_t + 1)); done
+  pidof melodious-usbd >/dev/null 2>&1 && killall -KILL melodious-usbd 2>/dev/null
+  return 0
+}
+
 set_role() {
   [ -w "$ROLE_FILE" ] || { log "role file not writable; cannot switch to $1"; return 1; }
+  [ "$1" = host ] && usbd_stop
   echo "$1" > "$ROLE_FILE" 2>>"$LOG" || { log "role write to $1 failed"; return 1; }
   log "role -> $1"
+  [ "$1" = gadget ] && [ -x "$USBD" ] && ! pidof melodious-usbd >/dev/null 2>&1 && "$USBD" -s >/dev/null 2>&1 &
+  return 0
 }
 
 host_feature_enabled() {

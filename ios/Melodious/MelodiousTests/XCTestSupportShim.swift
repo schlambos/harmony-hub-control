@@ -154,6 +154,10 @@ struct MelodiousCLTSuiteRunner {
         try HubJsonParsingTests().testParseActivityConfigSnapshot()
     }
 
+    @Test func testActivityImageName() {
+        HubJsonParsingTests().testActivityImageName()
+    }
+
     @Test func testExtractCurrentActivityIdAndStateDigest() {
         HubJsonParsingTests().testExtractCurrentActivityIdAndStateDigest()
     }

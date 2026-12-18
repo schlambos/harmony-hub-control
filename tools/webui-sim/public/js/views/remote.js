@@ -328,6 +328,11 @@ export function createRemoteView(section) {
 
   function pressKey(entry, which, el) {
     const action = which === "hold" ? entry.hold : entry.press;
+    if (!action) {
+      // A key that only does something when held (#542).
+      setStatus(`${entry.label}: hold the key to ${entry.hold?.kind === "sequence" ? "run its sequence" : "send its command"}`, "preview");
+      return;
+    }
     sendAction(action, which === "hold" ? `${entry.label} (held)` : entry.label, el);
   }
 
@@ -591,7 +596,7 @@ export function createRemoteView(section) {
     onPress: pressKey,
     onRepeat: repeatKey,
     onPreview: (entry) => {
-      if (entry) setStatus(describe(entry.label, entry.press), "preview");
+      if (entry) setStatus(entry.press ? describe(entry.label, entry.press) : describe(`${entry.label} (held)`, entry.hold), "preview");
     },
   });
 

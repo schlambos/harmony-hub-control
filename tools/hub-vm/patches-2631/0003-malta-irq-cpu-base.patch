@@ -1,0 +1,33 @@
+hub-vm 2.6.31: restore upstream MIPS_CPU_IRQ_BASE and set Malta PCI io_map_base.
+
+1. Logitech's Atheros LSDK tree commented out `irq_base = MIPS_CPU_IRQ_BASE`
+   and hardcoded `irq_base = 0` for AR7240. On Malta, i8259 occupies IRQs
+   0..15 and MIPS_CPU_IRQ_BASE is 16, so timer IRQ 23 (16 + 7) had no
+   irq_chip or handler and jiffies never ticked.
+2. Malta's malta-pci.c leaves controller->io_map_base unset, which panics
+   in arch/mips/lib/iomap-pci.c when PCI_DOMAINS is enabled. Set it to
+   mips_io_port_base before register_pci_controller().
+
+--- a/arch/mips/kernel/irq_cpu.c
++++ b/arch/mips/kernel/irq_cpu.c
+@@ -97,8 +97,7 @@ static struct irq_chip mips_mt_cpu_irq_controller = {
+ 
+ void __init mips_cpu_irq_init(void)
+ {
+-	//int irq_base = MIPS_CPU_IRQ_BASE;
+-	int irq_base = 0;
++	int irq_base = MIPS_CPU_IRQ_BASE;
+ 	int i;
+ 
+ 	/* Mask interrupts. */
+--- a/arch/mips/mti-malta/malta-pci.c
++++ b/arch/mips/mti-malta/malta-pci.c
+@@ -267,5 +267,8 @@ void __init mips_pcibios_init(void)
+ 	iomem_resource.end &= 0xfffffffffULL;			/* 64 GB */
+ 	ioport_resource.end = controller->io_resource->end;
+ 
++	if (!controller->io_map_base)
++		controller->io_map_base = mips_io_port_base;
++
+ 	register_pci_controller(controller);
+ }

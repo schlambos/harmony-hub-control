@@ -21,13 +21,14 @@
  *   - no alternate automatic network primitives (sendBeacon/XHR/EventSource/
  *     WebSocket/external dynamic import) in production shell JS
  *   - no routable /sim/ URL in the production bundle (sim-only API)
- *   - vendor editor is NOT copied into the shell bundle or its header;
- *     it stays lazy-loaded from the existing /assets/activity-ui.* routes
+ *   - the advanced editor is bundled in; the old vendor editor is neither
+ *     bundled nor loaded (its /assets/activity-ui.* routes serve the legacy
+ *     form-result page only)
  *   - the shell carries no remote photo: no JPEG bytes, no base64 seam, no
  *     REMOTE_SKIN_SRC; codex_webui.c serves harmony_index whole and only the
  *     legacy page still embeds REMOTE_SKIN_JPG_B64
  *   - generated C arrays exist and are non-empty
- *   - tools/webui-sim/public/vendor/* stay byte-identical to payload/web/*
+ *   - payload/web/activity-ui.* stay for the legacy page; public/vendor/ is gone
  *   - packaging is deterministic (two runs produce identical bytes)
  *
  * Run:  node tools/harmony_shell_smoke.mjs
@@ -37,6 +38,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import zlib from "node:zlib";
 
 const REPO = new URL("..", import.meta.url).pathname;
 const at = (rel) => new URL(rel, import.meta.url).pathname;
@@ -1296,18 +1298,17 @@ check("IR lab: lab danger guard remains in factory scope for route teardown",
   !labView.includes("const labGuard = dangerGuard(labClearBtn, {") &&
   /hide\(\)\s*\{[^}]*labGuard\?\.disarm\(\)/.test(labView));
 
-/* -- vendor editor dedup --------------------------------------------------- */
+/* -- advanced editor: in the bundle, no vendor editor --------------------- */
 
-check("shell.js: lazy-loads vendor editor from absolute /assets/activity-ui.js",
-  shellJs.includes("/assets/activity-ui.js"));
-check("shell.js: lazy-loads vendor stylesheet from absolute /assets/activity-ui.css",
-  shellJs.includes("/assets/activity-ui.css"));
-check("shell.js: vendor source NOT bundled in",
+check("shell.js: the advanced editor is bundled in (one IIFE, no second asset)",
+  shellJs.includes("Fix and save") && shellJs.includes("Fix the JSON on the Expert tab first"));
+check("shell.js: the old vendor editor is gone and nothing loads it",
+  !shellJs.includes("/assets/activity-ui.js") && !shellJs.includes("/assets/activity-ui.css") &&
   !shellJs.includes("__HARMONY_ACTIVITY_TEST__") && !shellJs.includes("pruneActionlessButtons"));
-check("harmony_shell_assets.h: no duplicate vendor arrays",
+check("harmony_shell_assets.h: no vendor arrays",
   !header.includes("activity_ui_js") && !header.includes("activity_ui_css"));
 const vendorRoutes = webuiC.match(/strcmp\(req\.path, "\/assets\/activity-ui\.(?:js|css)"\)/g) ?? [];
-check("codex_webui.c: exactly one route each for /assets/activity-ui.js and .css",
+check("codex_webui.c: /assets/activity-ui.js and .css stay, for the legacy form-result page only",
   vendorRoutes.length === 2, `found ${vendorRoutes.length}`);
 
 /* -- one whole page, no JPEG anywhere ------------------------------------- */
@@ -1335,36 +1336,42 @@ check("harmony_shell_assets.h: exactly the page, script and stylesheet arrays (n
   Object.keys(arrays).sort().join() === [...SHELL_ARRAYS].sort().join(),
   `found ${Object.keys(arrays).join(", ")}`);
 
+// The arrays are gzip-9 streams, served with Content-Encoding: gzip.
+const isGzip = (bytes) => bytes.length > 1 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+const inflate = (bytes) => zlib.gunzipSync(Buffer.from(bytes));
 {
-  // Arrays are NUL-terminated for fputs(); drop the terminator before comparing.
   const bytes = arrays.harmony_index ?? [];
-  check("harmony_index is NUL-terminated", bytes.at(-1) === 0);
-  check("harmony_index is the production index.html byte for byte",
-    Buffer.from(bytes.slice(0, -1)).toString("utf8") === html);
+  check("harmony_index is the production index.html, gzip-9, byte for byte after inflating",
+    isGzip(bytes) && inflate(bytes).toString("utf8") === html);
+  const js = arrays.harmony_shell_js ?? [];
+  check("harmony_shell_js is the production harmony-shell.js, gzip-9, byte for byte after inflating",
+    isGzip(js) && inflate(js).toString("utf8") === shellJs);
+  const css = arrays.harmony_shell_css ?? [];
+  check("harmony_shell_css is the production harmony-shell.css, gzip-9, byte for byte after inflating",
+    isGzip(css) && inflate(css).toString("utf8") === shellCss);
 }
 
 /* The r.jina.ai reader fallback is legacy form-response UI only. The
  * redesigned shell must carry none of it — and the header stores its payload
- * as hex bytes, so the arrays are decoded before scanning rather than grepped
- * as source text (which would pass vacuously). */
+ * as hex bytes, so the arrays are inflated before scanning rather than
+ * grepped as source text (which would pass vacuously). */
 {
-  const decoded = Object.entries(arrays).map(
-    ([name, bytes]) => [name, Buffer.from(bytes.filter((b) => b !== 0)).toString("utf8")]
-  );
+  const decoded = Object.entries(arrays).map(([name, bytes]) => [name, inflate(bytes).toString("utf8")]);
   // match the host, not bare "jina" (the tz table has America/Ojinaga)
   const jinaArrays = decoded.filter(([, text]) => /jina\.ai/i.test(text)).map(([name]) => name);
   const jinaInShellJs = /jina\.ai/i.test(shellJs);
   check(
-    "no r.jina.ai reader fallback in the redesigned shell (shell.js + decoded header arrays)",
+    "no r.jina.ai reader fallback in the redesigned shell (shell.js + inflated header arrays)",
     !jinaInShellJs && jinaArrays.length === 0,
     `shell.js=${jinaInShellJs ? "present" : "clean"} headerArrays=${jinaArrays.join(", ") || "clean"}`
   );
 }
 
 for (const [name, bytes] of Object.entries(arrays)) {
+  const plain = inflate(bytes);
   let jpeg = false;
-  for (let i = 0; i + 2 < bytes.length; i += 1) {
-    if (bytes[i] === 0xff && bytes[i + 1] === 0xd8 && bytes[i + 2] === 0xff) {
+  for (let i = 0; i + 2 < plain.length; i += 1) {
+    if (plain[i] === 0xff && plain[i + 1] === 0xd8 && plain[i + 2] === 0xff) {
       jpeg = true;
       break;
     }
@@ -1374,24 +1381,24 @@ for (const [name, bytes] of Object.entries(arrays)) {
 
 for (const name of SHELL_ARRAYS) {
   const lenMatch = header.match(new RegExp(`static const unsigned int ${name}_len = (\\d+);`));
-  check(`harmony_shell_assets.h: ${name}_len declared and > 0`,
-    Boolean(lenMatch) && Number(lenMatch?.[1]) > 0);
+  check(`harmony_shell_assets.h: ${name}_len is the array's byte count`,
+    Boolean(lenMatch) && Number(lenMatch?.[1]) > 0 && Number(lenMatch?.[1]) === arrays[name]?.length);
 }
 
 /* -- C wiring contract ------------------------------------------------------ */
 
 check('webui/assets.c: includes harmony_shell_assets.h', assetsC.includes('#include "harmony_shell_assets.h"'));
-check("webui/assets.c: defines render_harmony_shell", /void render_harmony_shell\(int fd\)/.test(assetsC));
+check("webui/assets.c: defines render_harmony_shell", /void render_harmony_shell\(int fd, const struct request \*req\)/.test(assetsC));
 check("webui/main.c: routes / and /index.html to the shell",
-  /render_harmony_shell\(client\)/.test(webuiC));
+  /render_harmony_shell\(client, &req\)/.test(webuiC));
 check("webui/main.c: routes /assets/harmony-shell.css",
   webuiC.includes('strcmp(req.path, "/assets/harmony-shell.css")'));
 check("webui/main.c: routes /assets/harmony-shell.js",
   webuiC.includes('strcmp(req.path, "/assets/harmony-shell.js")'));
 {
-  const shellFn = assetsC.match(/void render_harmony_shell\(int fd\) \{([\s\S]*?)\n\}/)?.[1] ?? "";
-  check("webui/assets.c: render_harmony_shell streams harmony_index whole",
-    /fputs\(\(const char \*\)harmony_index, f\);\s*fclose\(f\);/.test(shellFn));
+  const shellFn = assetsC.match(/void render_harmony_shell\(int fd, const struct request \*req\) \{([\s\S]*?)\n\}/)?.[1] ?? "";
+  check("webui/assets.c: render_harmony_shell sends harmony_index whole through send_embedded_asset",
+    /send_embedded_asset\(fd, req, harmony_index, harmony_index_len,/.test(shellFn));
   check("webui/assets.c: render_harmony_shell injects no remote photo",
     shellFn !== "" && !shellFn.includes("REMOTE_SKIN_JPG_B64"));
   check("webui: the legacy page keeps its embedded remote photo",
@@ -1405,16 +1412,28 @@ check("webui/main.c: routes /assets/harmony-shell.js",
 check("shell.css: design tokens present", shellCss.includes("--canvas") && shellCss.includes("--primary"));
 check("shell.css: no photo remote styles", !shellCss.includes(".ir-remote-skin") && !shellCss.includes(".remote-hotspot"));
 check("shell.css: wizard styles present", shellCss.includes(".wiz-progress"));
-check("shell.css: activity-overrides baked in", shellCss.includes("#view-activities .activity-hero"));
+check("shell.css: advanced-editor.css baked in", shellCss.includes(".ae-bar"));
+check("shell.css: no vendor-editor overrides left", !shellCss.includes(".activity-hero"));
 
-/* -- vendor sources untouched and still identical --------------------------- */
+/* -- the legacy page keeps its own copy of the old editor ------------------- */
 
-check("vendor activity-ui.js identical between webui-sim and payload/web",
-  sha256("./webui-sim/public/vendor/activity-ui.js") === sha256("../payload/web/activity-ui.js"));
-check("vendor activity-ui.css identical between webui-sim and payload/web",
-  sha256("./webui-sim/public/vendor/activity-ui.css") === sha256("../payload/web/activity-ui.css"));
-check("payload/source/activity_ui_assets.h still carries the vendor arrays",
+check("payload/web/activity-ui.* stay for the legacy form-result page (html_legacy.c)",
+  fs.existsSync(at("../payload/web/activity-ui.js")) && fs.existsSync(at("../payload/web/activity-ui.css")) &&
+  read("../payload/source/webui/html_legacy.c").includes("/assets/activity-ui.js"));
+check("payload/source/activity_ui_assets.h still carries the legacy page's arrays",
   read("../payload/source/activity_ui_assets.h").includes("activity_ui_js"));
+{
+  // embed_activity_ui.sh's output: the legacy page's two files, gzip-9.
+  const activity = arraysFromHeader(read("../payload/source/activity_ui_assets.h"));
+  const source = { activity_ui_js: "../payload/web/activity-ui.js", activity_ui_css: "../payload/web/activity-ui.css" };
+  check("activity_ui_assets.h: the legacy page's arrays are its source files, gzip-9, byte for byte after inflating",
+    Object.entries(source).every(([name, rel]) => {
+      const bytes = activity[name] ?? [];
+      return isGzip(bytes) && inflate(bytes).equals(fs.readFileSync(at(rel)));
+    }));
+}
+check("tools/webui-sim/public/vendor/ is gone: the shell has no vendor editor",
+  !fs.existsSync(at("./webui-sim/public/vendor/activity-ui.js")));
 
 /* --------------------------------------------------------------------------- */
 

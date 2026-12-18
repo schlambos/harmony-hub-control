@@ -1,0 +1,4 @@
+# Melodious 3.0: nothing to load here. The stock list named 2.6.31 modules
+# (athrs_gmac, ath_i2s, cc2544, ath_udc, gadgetfs). On 6.18 /init loads the
+# verified module set from mtd5 before rcS runs, and rcS's load_modules
+# insmods from /lib/modules/$(uname -r), which does not exist.

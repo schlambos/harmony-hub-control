@@ -41,6 +41,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     rdiag_prefs_parse(half, &s);
     rdiag_digest_parse(half, &s);
     rdiag_context_parse(half, &s);
+    (void)rdiag_doctor_rules(&s);
     (void)rdiag_index_has_context(buf);
     (void)rdiag_rfinfo_screen_remotes(buf);
     (void)rdiag_rfinfo_screen_remotes(half);
@@ -55,6 +56,31 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     action = restart = 0;
     (void)rdiag_parse_request(buf, &action, &restart);
     (void)rdiag_parse_request(half, &action, &restart);
+
+    /* #278: the mode 2 to 3 rewrite of a preferences file anyone can shape
+       (a restored backup, a hand edit). It succeeds only for the number 2,
+       changes exactly that one byte, and never leaves a 2 to repair again. */
+    {
+        char *rewritten = (char *)malloc(size + 1);
+        if (rewritten) {
+            struct rdiag_static after;
+            if (rdiag_prefs_set_mode3(buf, rewritten, size + 1) == 0) {
+                size_t i, differing = 0;
+                if (strlen(rewritten) != strlen(buf)) abort();
+                for (i = 0; i < strlen(buf); i++) if (rewritten[i] != buf[i]) differing++;
+                if (differing != 1) abort();
+                rdiag_static_init(&after);
+                rdiag_prefs_parse(rewritten, &after);
+                if (after.mode != RDIAG_MODE_NUMERIC_3) abort();
+                if (rdiag_prefs_set_mode3(rewritten, small, sizeof(small)) == 0) abort();
+            } else if (rewritten[0] != 0) {
+                abort();
+            }
+            /* Too small a buffer is a refusal with an empty output, never an overrun. */
+            if (size > 4 && rdiag_prefs_set_mode3(buf, small, sizeof(small)) == 0 && strlen(buf) >= sizeof(small)) abort();
+            free(rewritten);
+        }
+    }
 
     free(buf);
     return 0;

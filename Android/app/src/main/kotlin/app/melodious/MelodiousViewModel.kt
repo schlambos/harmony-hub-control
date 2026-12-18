@@ -450,6 +450,7 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private val discovery = HubDiscovery()
+    private var hubRediscoveryJob: Job? = null
     private val hbusClient = HBusWebSocketClient(viewModelScope)
     private val sshProvisioner = HubSshProvisioner()
     /* Debug builds may point update checks at a test server (HubPrefs.updateTestBase); release
@@ -749,7 +750,30 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.clearedForHubSwitch() }
     }
 
-    private suspend fun tryConnect(endpoint: HubEndpoint): Boolean {
+    /**
+     * #563: the saved address stopped answering (Wi-Fi off once Ethernet
+     * works, a new DHCP lease). Rediscover the same hub by Hub ID, update
+     * its remembered address in place, and reconnect — one line to the
+     * user. No Hub ID, no match: the hub is simply offline and is never
+     * replaced by another hub.
+     */
+    private fun rediscoverActiveHub(saved: HubEndpoint) {
+        if (hubRediscoveryJob?.isActive == true) return
+        if (saved.hubId.isBlank() || saved.isSimulated) return
+        hubRediscoveryJob = viewModelScope.launch {
+            val moved = runCatching {
+                discovery.rediscoverMovedHub(saved, prefs.savedHubs().map { it.endpoint }) { candidate ->
+                    hbusClient.fetchHubId(candidate)
+                }
+            }.getOrNull() ?: return@launch
+            prefs.rememberHub(moved, activate = true)
+            refreshSavedHubs()
+            showMessage("Hub moved to ${moved.host}")
+            tryConnect(moved, allowRediscovery = false)
+        }
+    }
+
+    private suspend fun tryConnect(endpoint: HubEndpoint, allowRediscovery: Boolean = true): Boolean {
         val current = _uiState.value.activeEndpoint
         if (current != null && !endpoint.isSameHubAs(current)) teardownForHubSwitch()
         _uiState.update {
@@ -794,6 +818,7 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
                     connectionError = friendlyError(e),
                 )
             }
+            if (allowRediscovery) rediscoverActiveHub(endpoint)
             false
         }
     }
@@ -827,16 +852,25 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         statePollJob?.cancel()
         lastStateVersion = null
         statePollJob = viewModelScope.launch {
+            var consecutiveFailures = 0
             while (isActive) {
                 // Poll faster while a start/stop is in flight so the busy screen clears promptly.
                 delay(if (_uiState.value.pendingActivityId != null) 1500 else 4000)
-                runCatching {
+                val polled = runCatching {
                     val poll = restClient.pollStateDigest(endpoint, lastStateVersion)
                     lastStateVersion = poll.version
                     if (poll.changed) {
                         val actId = poll.activityId ?: restClient.getActivityState(endpoint)
                         applyHubState(actId, poll.activityStatus, poll.sleepTimer)
                     }
+                }
+                if (polled.isSuccess) {
+                    consecutiveFailures = 0
+                } else if (++consecutiveFailures >= 3) {
+                    // The hub may have moved address (#563); rediscovery
+                    // reconnects by Hub ID, or leaves things as they are.
+                    consecutiveFailures = 0
+                    rediscoverActiveHub(endpoint)
                 }
             }
         }
@@ -912,6 +946,7 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
                     _uiState.update { s ->
                         s.copy(connection = HubConnection.UNREACHABLE, connectionError = friendlyError(it))
                     }
+                    rediscoverActiveHub(endpoint)
                     return@launch
                 }
             hbusClient.connect(endpoint)
@@ -1448,7 +1483,7 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
     /** The "Night mode for the hub light" switch. The switch follows what the hub answers. */
     fun setNightMode(enabled: Boolean) {
         val endpoint = _uiState.value.activeEndpoint ?: return
-        if (_uiState.value.hubNightMode?.supported != true || _uiState.value.nightModeSaving) return
+        if (_uiState.value.hubNightMode == null || _uiState.value.nightModeSaving) return
         viewModelScope.launch {
             _uiState.update { it.copy(nightModeSaving = true) }
             runCatching { restClient.setHubNightMode(endpoint, enabled) }
@@ -1487,7 +1522,7 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
     /** The USB BLE dongle switch in Settings > Bluetooth. Follows the hub's answer. */
     fun setBleEnabled(enabled: Boolean) {
         val endpoint = _uiState.value.activeEndpoint ?: return
-        if (_uiState.value.hubBle?.supported != true || _uiState.value.bleSaving) return
+        if (_uiState.value.hubBle == null || _uiState.value.bleSaving) return
         viewModelScope.launch {
             _uiState.update { it.copy(bleSaving = true) }
             runCatching { restClient.setHubBleEnabled(endpoint, enabled) }
@@ -3043,6 +3078,9 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         fun friendlyError(err: Throwable): String {
             val msg = err.message.orEmpty()
             return when {
+                // HTTP 200 rejections (e.g. sent:false) already authenticated with the hub; don't
+                // let a hub/device ID like "401" in raw reply text trigger the sign-in message.
+                err is HubApiException && err.statusCode == 200 -> msg.ifBlank { err::class.java.simpleName }
                 err is java.net.SocketTimeoutException -> "the hub didn't answer in time"
                 err is java.net.ConnectException || msg.contains("ECONNREFUSED") -> "the hub refused the connection"
                 err is java.net.UnknownHostException || err is java.net.NoRouteToHostException ->

@@ -120,7 +120,7 @@ fi
 
 echo "== built file against committed file"
 BUILT="codex_webui codex_hubd codex_hbus codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp
-  codex_dhcpd codex_portal codex_usbeth codex_ble plugin-service busybox
+  codex_dhcpd codex_portal codex_usbeth codex_ble melodious-usbd plugin-service busybox
   dropbearmulti"
 #: a payload/bin binary the build doesn't write would otherwise go unchecked
 for path in payload/bin/*; do
@@ -149,7 +149,7 @@ for name in $BUILT codex_flash_free; do
   fi
 done
 # The first-party device plugins are MPK1 packages, built from their worker and manifest.
-for _plugin in webos androidtv samsung firetv sonos; do
+for _plugin in webos androidtv roku samsung firetv sonos sony denon xbox http; do
   _mpk="com.melodious.$_plugin.mpk"
   if [ -f "$OUT/$_mpk" ] && cmp -s "$OUT/$_mpk" "payload/plugins/$_mpk"; then
     note ok "payload/plugins/$_mpk  $(sha256_of "payload/plugins/$_mpk")"

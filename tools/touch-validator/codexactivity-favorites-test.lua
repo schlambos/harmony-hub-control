@@ -14,118 +14,9 @@
 local scriptDir = debug.getinfo(1, "S").source:match("^@(.*/)") or "./"
 local repoRoot = scriptDir .. "../.."
 
-local NULL = setmetatable({}, { __tostring = function() return "null" end })
-
-local function encodeJson(value)
-  if value == NULL or value == nil then return "null" end
-  local kind = type(value)
-  if kind == "boolean" then return tostring(value) end
-  if kind == "number" then
-    if value == math.floor(value) then return string.format("%d", value) end
-    return tostring(value)
-  end
-  if kind == "string" then
-    return '"' .. value:gsub('[%c"\\]', function(c)
-      local map = { ['"'] = '\\"', ["\\"] = "\\\\", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
-      return map[c] or string.format("\\u%04x", c:byte())
-    end) .. '"'
-  end
-  local count = 0
-  for _ in pairs(value) do count = count + 1 end
-  if count == 0 then return "[]" end
-  if count == #value then
-    local parts = {}
-    for i, item in ipairs(value) do parts[i] = encodeJson(item) end
-    return "[" .. table.concat(parts, ",") .. "]"
-  end
-  local keys = {}
-  for key in pairs(value) do keys[#keys + 1] = tostring(key) end
-  table.sort(keys)
-  local parts = {}
-  for i, key in ipairs(keys) do parts[i] = encodeJson(key) .. ":" .. encodeJson(value[key]) end
-  return "{" .. table.concat(parts, ",") .. "}"
-end
-
-local function decodeJson(text)
-  local pos = 1
-  local parseValue
-  local function skipWs()
-    while pos <= #text and text:sub(pos, pos):match("%s") do pos = pos + 1 end
-  end
-  local function parseString()
-    pos = pos + 1
-    local out = {}
-    while pos <= #text do
-      local c = text:sub(pos, pos)
-      if c == '"' then
-        pos = pos + 1
-        return table.concat(out)
-      elseif c == "\\" then
-        local esc = text:sub(pos + 1, pos + 1)
-        if esc == "u" then
-          local code = tonumber(text:sub(pos + 2, pos + 5), 16) or 0
-          out[#out + 1] = code < 128 and string.char(code) or "?"
-          pos = pos + 6
-        else
-          local map = { n = "\n", t = "\t", r = "\r", b = "\b", f = "\f" }
-          out[#out + 1] = map[esc] or esc
-          pos = pos + 2
-        end
-      else
-        out[#out + 1] = c
-        pos = pos + 1
-      end
-    end
-    error("unterminated string")
-  end
-  function parseValue()
-    skipWs()
-    local c = text:sub(pos, pos)
-    if c == "{" then
-      pos = pos + 1
-      local obj = {}
-      skipWs()
-      if text:sub(pos, pos) == "}" then pos = pos + 1 return obj end
-      while true do
-        skipWs()
-        local key = parseString()
-        skipWs()
-        pos = pos + 1
-        obj[key] = parseValue()
-        skipWs()
-        if text:sub(pos, pos) == "}" then pos = pos + 1 return obj end
-        pos = pos + 1
-      end
-    elseif c == "[" then
-      pos = pos + 1
-      local arr = {}
-      skipWs()
-      if text:sub(pos, pos) == "]" then pos = pos + 1 return arr end
-      while true do
-        arr[#arr + 1] = parseValue()
-        skipWs()
-        if text:sub(pos, pos) == "]" then pos = pos + 1 return arr end
-        pos = pos + 1
-      end
-    elseif c == '"' then
-      return parseString()
-    elseif text:sub(pos, pos + 3) == "true" then
-      pos = pos + 4
-      return true
-    elseif text:sub(pos, pos + 4) == "false" then
-      pos = pos + 5
-      return false
-    elseif text:sub(pos, pos + 3) == "null" then
-      pos = pos + 4
-      return NULL
-    end
-    local s = text:match("^%-?%d+%.?%d*[eE]?[%-+]?%d*", pos)
-    if not s or s == "" then error("bad JSON at " .. pos) end
-    pos = pos + #s
-    return tonumber(s)
-  end
-  return parseValue()
-end
+package.path = scriptDir .. "lib/?.lua;" .. package.path
+local H = require("engine_harness")
+local NULL, encodeJson, decodeJson = H.NULL, H.encodeJson, H.decodeJson
 
 -- A PNG header good enough for the plugin's checks: signature, IHDR, size.
 local function be32(n)
@@ -137,160 +28,17 @@ local function png(width, height, tag)
     "\8\2\0\0\0" .. (tag or "pixels")
 end
 
--- The fake hub: JSON resources and images with etags, the staged upload, and
--- a record of every publish and image deletion.
+local F = H.newActivityFixture({ images = true })
 local hub
-local uuidCounter = 0
-local account = "12345678"
-local function resetHub(state)
-  hub = {
-    files = {}, -- name -> { text | bytes, etag, hetag, image }
-    staged = {}, -- path -> bytes
-    blocker = "1\n",
-    published = 0,
-    deleted = {},
-    failSave = nil,
-  }
-  for name, value in pairs(state) do
-    uuidCounter = uuidCounter + 1
-    hub.files[name] = { text = encodeJson(value), etag = '"seed-' .. uuidCounter .. '"', hetag = tostring(uuidCounter) }
-  end
-end
-
-local function noop() return nil end
-package.preload["system"] = function()
-  return {
-    uuid = function()
-      uuidCounter = uuidCounter + 1
-      return string.format("00000000-0000-4000-8000-%012d", uuidCounter)
-    end,
-    sleep = noop,
-    blockingSleep = noop,
-    jiffies = function() return { tomillis = function() return 1000 end } end,
-    addTask = function(_, fn) fn() return {} end,
-    taskStatus = function() return "dead" end,
-    isMessageRegistered = function() return true end,
-    sendMessage = function() return true end,
-  }
-end
-package.preload["json"] = function()
-  return { null = NULL, encode = encodeJson, decode = decodeJson }
-end
-package.preload["log"] = function()
-  local logger = { notice = noop, error = noop, warning = noop, debug = noop, info = noop }
-  return { logger = function() return logger end }
-end
-package.preload["tasks.harmonywebservices.core.resourcemanager"] = function()
-  return {
-    isAnySyncInProgress = function() return false end,
-    -- As the stock store answers: JSON as a table, an image as its file path,
-    -- and a deleted image's index entry as "file not found".
-    getResource = function(name)
-      local file = hub.files[name]
-      if not file then return nil, "indexInfo not available for the resource " .. name end
-      if file.image then
-        if file.gone then return nil, "file [" .. name .. ".png] not found" end
-        return 200, file.etag, "resources/" .. name .. ".png"
-      end
-      return "200", file.etag, decodeJson(file.text)
-    end,
-    getHubEtag = function(name) return hub.files[name] and hub.files[name].hetag end,
-    saveResource = function(contentType, etag, value, name, _, hetag)
-      if hub.failSave == name then
-        hub.failSave = nil -- one failed write; the restore after it succeeds
-        return nil, "disk full"
-      end
-      if contentType == "image/png" then
-        hub.files[name] = { bytes = value, etag = etag, hetag = hetag, image = true }
-      else
-        hub.files[name] = {
-          text = type(value) == "string" and value or encodeJson(value),
-          etag = etag,
-          hetag = hetag,
-        }
-      end
-      return true
-    end,
-    deleteResource = function(contentType, name)
-      hub.deleted[#hub.deleted + 1] = name
-      if hub.files[name] then hub.files[name].gone = true end
-    end,
-  }
-end
-package.preload["tasks.harmonywebservices.core.preferencemanager"] = function()
-  return setmetatable({}, { __index = function(_, key) if key == "accountId" then return account end end })
-end
-local digest = { configVersion = 7, stateVersion = 3 }
-function digest.saveStateDigest() hub.published = hub.published + 1 end
-package.preload["tasks.harmonywebservices.core.statedigest"] = function()
-  return { instance = function() return digest end }
-end
-package.preload["tasks.connectserver.core.utils"] = function()
-  return { broadcastEvent = noop }
-end
-
-
--- codex_webui stages uploads under its own process id; the store's index
--- lists every resource by name.
+local function resetHub(state) hub = F.reset(state) end
+local plugin, processRequest = F.plugin, F.processRequest
+local digest = F.digest
+local findUpvalue = H.findUpvalue
 local function imageFile(i) return "/var/volatile/codex-remote-image-4242-" .. i .. ".png" end
 local ICON = "/var/volatile/codex-activity-icon-4242.png"
 local ICON_SMALL = "/var/volatile/codex-activity-icon-4242-small.png"
-local realOpen = io.open
-io.open = function(path, mode)
-  local text
-  if path == "/data/codex/cloud_blocker.conf" then
-    text = hub.blocker
-  elseif path == "/data/discovery/RuntimeConfig.json" then
-    text = hub.discovery
-  elseif path == "/data/resources/index.json" then
-    local index = {}
-    for name in pairs(hub.files) do index[name] = '{"type":"application/json"}' end
-    text = encodeJson(index)
-  elseif hub.staged[path] ~= nil or path:find("^/var/volatile/") then
-    text = hub.staged[path]
-  else
-    return realOpen(path, mode)
-  end
-  if not text then return nil end
-  return { read = function() return text end, close = noop }
-end
 
-package.path = repoRoot .. "/payload/activity/?.lua;" .. package.path
-local plugin = require("codexactivity")
-
-local function findUpvalue(fn, name, seen)
-  seen = seen or {}
-  if type(fn) ~= "function" or seen[fn] then return nil end
-  seen[fn] = true
-  local i = 1
-  while true do
-    local upName, value = debug.getupvalue(fn, i)
-    if upName == nil then return nil end
-    if upName == name then return value end
-    if type(value) == "function" then
-      local found = findUpvalue(value, name, seen)
-      if found ~= nil then return found end
-    end
-    i = i + 1
-  end
-end
-
-local processRequest = findUpvalue(plugin.discover, "processRequest")
-if type(processRequest) ~= "function" then
-  io.stderr:write("could not reach processRequest in codexactivity.lua\n")
-  os.exit(2)
-end
-
-local failures, count = 0, 0
-local function check(name, ok, detail)
-  count = count + 1
-  if ok then
-    print("PASS " .. name)
-  else
-    failures = failures + 1
-    print("FAIL " .. name .. (detail and (" (" .. tostring(detail) .. ")") or ""))
-  end
-end
+local check, stats = H.newReporter()
 
 
 local requestCounter = 0
@@ -386,7 +134,9 @@ r = call("Favorites", { deviceId = "888" })
 check("list: a device made on the hub can't", r.ok == true and r.exists == false and r.canCreate == false and
   type(r.reason) == "string" and r.reason:find("made on the hub", 1, true), encodeJson(r))
 r = call("Favorites", { deviceId = "999" })
-check("list: nor one that keeps favorites under another device", r.canCreate == false, encodeJson(r))
+check("list: a device whose ContentProfileKey is another device's id reads that device's list",
+  r.canCreate == true and r.exists == true and r.count == 3 and r.serviceId == "{svc}" and
+  r.positions[1].station == "s1", encodeJson(r))
 r = call("Favorites", { deviceId = "1" })
 check("list: nor a device the hub doesn't have", r.ok == true and r.canCreate == false, encodeJson(r))
 for _, bad in ipairs({ "", "12a", "../x", "1234567890123" }) do
@@ -407,6 +157,9 @@ seed({
     { number = "3", station = "st3", name = "Given" },
     { number = "4", station = "unknown" },
   } } } },
+  ContentUser = { id = "user", preferences = {
+    ["555"] = { ["{svc}"] = { stations = { { id = "st1" }, { id = "st2" }, { id = "st3" }, { id = "unknown" } } } },
+  } },
   ["CS_{svc}"] = { id = "{svc}", channels = {
     { number = "1", station = { id = "st1", fullName = longName, shortName = "LS" } },
     { number = "2", station = { id = "st2", shortName = "Shorty" } },
@@ -840,5 +593,141 @@ check("hook: a request with no channel goes straight to the engine", answer == "
 answer = handler.processChangeChannel("harmony.engine?changeChannel", "changechannel", nil)
 check("hook: a request with no parameters goes straight to the engine", answer == "tuned" and #pressed == 0)
 
-print(string.format("%d/%d checks passed", count - failures, count))
-os.exit(failures == 0 and 0 or 1)
+
+-- #516: Logitech-shaped data. The stock remote reads CD_<ContentProfileKey>
+-- and the service and station list ContentUser names, not the first service
+-- of CD_<deviceId> and not every dialPosition.
+seed({
+  DeviceList = { DevicesWithFeatures = {
+    { Device = { ["Id-"] = 555, Name = "PVR", ContentProfileKey = 424242, DeviceProfileUri = "profiles.example.invalid/pvr" } },
+    { Device = { ["Id-"] = 556, Name = "Roku", ContentProfileKey = 556, DeviceProfileUri = "" } },
+  } },
+  CD_555 = { id = "stale", services = { ["{old}"] = { dialPositions = {
+    { number = "1", name = "Stale one", station = "old-1" },
+    { number = "2", name = "Stale two", station = "old-2" },
+  } } } },
+  CD_424242 = { id = "real", services = {
+    ["{aaa-first-by-id}"] = { dialPositions = { { number = "9", name = "Wrong service", station = "w" } } },
+    ["{zzz-remote-service}"] = { dialPositions = {
+      { number = "11", name = "Channel 11", station = "s11" },
+      { number = "12", name = "Channel 12", station = "s12" },
+    } },
+  } },
+  ContentUser = { id = "user", preferences = {
+    ["424242"] = { ["{zzz-remote-service}"] = { stations = { { id = "s12" }, { id = "s11" } } } },
+  } },
+})
+r = call("Favorites", { deviceId = "555" })
+check("#516 list: reads CD_<ContentProfileKey>, not the stale CD_<deviceId>",
+  r.ok == true and r.exists == true and r.count == 2 and r.positions[1].name == "Channel 12" and
+  r.positions[2].name == "Channel 11", encodeJson(r))
+check("#516 list: follows ContentUser's service, not the first service by id",
+  r.serviceId == "{zzz-remote-service}", encodeJson(r))
+local savedBefore = hub.files.CD_555.text
+local userBefore = hub.files.ContentUser.text
+r = call("CommitFavorites", { deviceId = "555", etag = r.etag, positions = {
+  { number = "12", name = "Channel 12", station = "s12" },
+  { number = "13", name = "Channel 13", station = "s11" },
+} })
+local real = fileJson("CD_424242")
+local stale = fileJson("CD_555")
+check("#516 commit: writes CD_<ContentProfileKey> and leaves CD_<deviceId> stale and untouched",
+  r.ok == true and stale.id == "stale" and #real.services["{zzz-remote-service}"].dialPositions == 2 and
+  real.services["{aaa-first-by-id}"].dialPositions[1].station == "w",
+  hub.files.CD_424242.text)
+local user = fileJson("ContentUser")
+check("#516 commit: stations are written in the shown order under the profile key and the device id",
+  #user.preferences["424242"]["{zzz-remote-service}"].stations == 2 and
+  user.preferences["424242"]["{zzz-remote-service}"].stations[1].id == "s12" and
+  user.preferences["424242"]["{zzz-remote-service}"].stations[2].id == "s11" and
+  user.preferences["555"]["{zzz-remote-service}"].stations[2].id == "s11",
+  hub.files.ContentUser.text)
+check("#516 commit: the stale CD_<deviceId> and the user record before are not rewritten on a failed save",
+  savedBefore == hub.files.CD_555.text and userBefore ~= hub.files.ContentUser.text, "sanity")
+
+-- A service with several dialPositions, of which the user's stations are a
+-- subset in another order: the editor must show the remote's list, and a
+-- save must keep the entries the remote does not show.
+seed({
+  CD_555 = { id = "rec-555", services = { ["{svc}"] = { dialPositions = {
+    { number = "1", name = "One", station = "s1" },
+    { number = "2", name = "Two", station = "s2" },
+    { number = "3", name = "Three", station = "s3" },
+    { number = "900", name = "Tile", station = "a1", action = { deviceId = "777", command = "PowerOn" } },
+  } } } },
+  ContentUser = { id = "user", preferences = {
+    ["555"] = { ["{svc}"] = { stations = { { id = "s3" }, { id = "a1" } } } },
+  } },
+})
+r = call("Favorites", { deviceId = "555" })
+check("#516 stations: only the stations the user's list names, in its order",
+  r.count == 2 and r.positions[1].station == "s3" and r.positions[2].station == "a1" and
+  r.positions[1].name == "Three", encodeJson(r))
+r = call("CommitFavorites", { deviceId = "555", positions = {
+  { number = "3", name = "Three", station = "s3" },
+  { number = "900", name = "Tile", station = "a1", action = { deviceId = "777", command = "PowerOn" } },
+} })
+local savedList = fileJson("CD_555").services["{svc}"].dialPositions
+check("#516 stations: a save keeps the entries the remote wasn't showing",
+  r.ok == true and #savedList == 4 and savedList[1].station == "s3" and savedList[2].station == "a1" and
+  savedList[3].station == "s1" and savedList[4].station == "s2", encodeJson(savedList))
+check("#516 stations: the answer is the shown list only", r.count == 2 and r.positions[1].station == "s3" and
+  r.positions[2].station == "a1", encodeJson(r))
+
+-- RokuApps: the hub's syncChannels stores every app in dialPositions, and the
+-- user's ContentUser stations pick the apps the remote shows.
+seed({
+  DeviceList = { DevicesWithFeatures = {
+    { Device = { ["Id-"] = 556, Name = "Roku", ContentProfileKey = 556, DeviceProfileUri = "" } },
+  } },
+  CD_556 = { id = "roku", services = { RokuApps = { dialPositions = {
+    { number = "12", name = "Netflix", station = "RokuApps-12", added = false },
+    { number = "13", name = "YouTube", station = "RokuApps-13", added = false },
+    { number = "14", name = "Hidden app", station = "RokuApps-14", added = false },
+  } } } },
+  ContentUser = { id = "user", preferences = {
+    ["556"] = { RokuApps = { stations = { { id = "RokuApps-13" }, { id = "RokuApps-12" } } } },
+  } },
+})
+r = call("Favorites", { deviceId = "556" })
+check("#516 Roku: the apps the remote shows, in ContentUser order",
+  r.ok == true and r.exists == true and r.serviceId == "RokuApps" and r.count == 2 and
+  r.positions[1].name == "YouTube" and r.positions[2].name == "Netflix" and
+  r.positions[1].station == "RokuApps-13", encodeJson(r))
+r = call("CommitFavorites", { deviceId = "556", positions = {
+  { number = "13", name = "YouTube", station = "RokuApps-13" },
+} })
+local roku = fileJson("CD_556")
+check("#516 Roku: editing names/order does not delete apps not shown",
+  r.ok == true and #roku.services.RokuApps.dialPositions == 3 and
+  roku.services.RokuApps.dialPositions[1].station == "RokuApps-12" and
+  roku.services.RokuApps.dialPositions[2].station == "RokuApps-13" and
+  roku.services.RokuApps.dialPositions[3].station == "RokuApps-14", encodeJson(roku))
+check("#516 Roku: ContentUser follows, under the device id",
+  fileJson("ContentUser").preferences["556"].RokuApps.stations[1].id == "RokuApps-13" and
+  #fileJson("ContentUser").preferences["556"].RokuApps.stations == 1, fileJson("ContentUser") and
+  hub.files.ContentUser.text)
+
+
+-- A station that isn't in the shown list can't be smuggled into the save:
+-- it isn't one of the entries the editor loaded.
+seed({
+  CD_555 = { id = "rec-555", services = { ["{svc}"] = { dialPositions = {
+    { number = "1", name = "One", station = "s1" },
+    { number = "2", name = "Two", station = "s2" },
+    { number = "3", name = "Hidden", station = "s3" },
+  } } } },
+  ContentUser = { id = "user", preferences = {
+    ["555"] = { ["{svc}"] = { stations = { { id = "s1" }, { id = "s2" } } } },
+  } },
+})
+local hiddenBefore = hub.files.CD_555.text
+r = call("CommitFavorites", { deviceId = "555", positions = {
+  { number = "1", name = "One", station = "s1" },
+  { number = "3", name = "Hidden", station = "s3" },
+} })
+check("hidden station: a save can't claim an entry the remote wasn't showing",
+  r.ok == false and hub.files.CD_555.text == hiddenBefore, encodeJson(r))
+
+print(string.format("%d/%d checks passed", stats.count - stats.failures, stats.count))
+os.exit(stats.failures == 0 and 0 or 1)

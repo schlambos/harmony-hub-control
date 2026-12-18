@@ -1,9 +1,8 @@
-// Activity image tiles (ui/shell.js imageTile) and the icon picker's
-// glyphs (vendor/activity-ui.js), which must stay the shell's own icons.
+// Activity image tiles (ui/shell.js imageTile) and the advanced editor's icon
+// picker glyphs (views/advanced-editor.js), which must stay the shell's own icons.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import vm from "node:vm";
 
 describe("image tiles", () => {
   it("stop asking for an image the hub didn't have, until images change", async () => {
@@ -41,18 +40,13 @@ describe("image tiles", () => {
 });
 
 describe("icon picker glyphs", () => {
-  it("are the shell's own icon paths", () => {
-    const context = { __HARMONY_ACTIVITY_TEST__: {} };
-    vm.createContext(context);
-    vm.runInContext(readFileSync(new URL("../public/vendor/activity-ui.js", import.meta.url), "utf8"), context);
-    const { ICON_GLYPHS } = context.__HARMONY_ACTIVITY_TEST__.api;
+  it("are the shell's own icons", () => {
+    const view = readFileSync(new URL("../public/js/views/advanced-editor.js", import.meta.url), "utf8");
+    const glyphs = JSON.parse(view.match(/const ICON_GLYPHS = (\[[^\]]*\]);/)[1]);
     const icons = readFileSync(new URL("../public/js/ui/icons.js", import.meta.url), "utf8");
-    assert.ok(ICON_GLYPHS.length >= 10);
-    for (const glyph of ICON_GLYPHS) {
-      const body = new RegExp(`\\n  ${glyph.key}: '([^']*)'`).exec(icons)?.[1];
-      assert.ok(body, `${glyph.key} is in icons.js`);
-      const paths = [...body.matchAll(/ d="([^"]*)"/g)].map((m) => m[1]).join(" ");
-      assert.equal(glyph.d, paths, `${glyph.key} matches icons.js`);
-    }
+    assert.ok(glyphs.length >= 10);
+    for (const glyph of glyphs) assert.match(icons, new RegExp(`\\n  ${glyph}: '`), `${glyph} is in icons.js`);
+    // The tile is drawn from the icon's own path data, not a copy of it.
+    assert.match(view, /icon\(icon\$\.glyph\)\.matchAll/);
   });
 });

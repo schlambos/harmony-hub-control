@@ -48,9 +48,10 @@ speakers share one transport.
 
 ## Power and holds
 
-Sonos speakers have no power switch: **Power On resumes playback (Play)
-and Power Off stops it (Stop)** in activities. A speaker that is asleep
-still answers on the network, so no wake step is needed.
+Sonos speakers have no power switch, so activities do not send power commands
+to them. To start music with an activity, add **Play** or a **Favourite** as a
+start step. A speaker that is asleep still answers on the network, so no wake
+step is needed.
 
 UPnP has no press/release pair. A tap sends one command; holding Volume
 Up or Down repeats the relative-volume step (+3/−3) for as long as the

@@ -37,9 +37,7 @@
      { "id": "tv", "label": "TV", "commandId": "inputtv" }
     ],
     "power": {
-     "mode": "discrete",
-     "on": "play",
-     "off": "stop"
+     "mode": "none"
     },
     "state": [
      { "id": "power", "label": "Power", "kind": "readOnly" },

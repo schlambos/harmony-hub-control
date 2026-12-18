@@ -22,7 +22,10 @@ import {
   diagnosticsChecks,
   diagnosticsPollDelay,
   diagnosticsReportFilename,
+  diagnosticsRepair,
+  diagnosticsDoctorLog,
   diagnosticsVerdict,
+  CRADLE_SEQUENCE,
   maskLine,
   keyComparison,
   pairOutcome,
@@ -528,6 +531,24 @@ describe("first sync guidance", () => {
     assert.match(ACCOUNT_CONFLICT_STEP, /pair it again/);
   });
 
+  it("tries the cradle before a factory reset for an account conflict (#380)", () => {
+    assert.ok(ACCOUNT_CONFLICT_STEP.indexOf("lift it off") < ACCOUNT_CONFLICT_STEP.indexOf("factory-reset"));
+  });
+
+  it("the cradle order is the same in the web app, the desktop app and Android (#422, #402)", () => {
+    assert.equal(CRADLE_SEQUENCE.length, 4);
+    assert.match(CRADLE_SEQUENCE[0], /Menu and Mute/);
+    assert.match(CRADLE_SEQUENCE[1], /Lift the remote off/);
+    assert.match(CRADLE_SEQUENCE[2], /Set it back on the cradle/);
+    const root = new URL("../../../", import.meta.url);
+    const android = readFileSync(new URL("Android/app/src/main/kotlin/app/melodious/ScreenRemotePairingHelp.kt", root), "utf8");
+    const desktop = readFileSync(new URL("desktop/src/wizard/flow.js", root), "utf8");
+    for (const step of CRADLE_SEQUENCE) {
+      assert.ok(android.includes(JSON.stringify(step).slice(1, -1)), `Android lacks: ${step}`);
+      assert.ok(desktop.includes(step.replace(/"/g, "&quot;")) || desktop.includes(step), `desktop lacks: ${step}`);
+    }
+  });
+
   it("gives the next step and the firmware note when the remote never asks", () => {
     for (const code of ["never_asked", "stopped_before_sync", "sync_unfinished"]) {
       const guidance = firstSyncGuidance(screenOutcome(), snap(code));
@@ -595,6 +616,7 @@ describe("diagnosticsVerdict", () => {
     completed: "ok",
     never_asked: "warn",
     stopped_before_sync: "warn",
+    unchanged_no_sync: "warn",
     sync_unfinished: "warn",
     no_screen_remote: "warn",
     account_conflict: "error",
@@ -607,7 +629,7 @@ describe("diagnosticsVerdict", () => {
   for (const [code, tone] of Object.entries(tones)) {
     it(`shows ${code} as ${tone} with the hub's own words`, () => {
       const v = diagnosticsVerdict(diagSnapshot({ verdict: { code, title: `Title for ${code}`, detail: `Detail for ${code}.` } }));
-      assert.deepEqual(v, { code, tone, title: `Title for ${code}`, detail: `Detail for ${code}.`, pending: tone === "pending" });
+      assert.deepEqual(v, { code, tone, title: `Title for ${code}`, detail: `Detail for ${code}.`, pending: tone === "pending", repair: null });
     });
   }
   it("shows a verdict from a newer hub neutrally, and nothing when there is none", () => {
@@ -618,6 +640,65 @@ describe("diagnosticsVerdict", () => {
     assert.equal(diagnosticsVerdict(diagSnapshot({ verdict: { title: "No code" } })), null);
     assert.equal(diagnosticsVerdict(null), null);
     assert.equal(diagnosticsVerdict(diagSnapshot({ verdict: { code: "ready" } })).title, "Result");
+  });
+});
+
+describe("Repair hub setup (#278)", () => {
+  const screenOutcome = () => pairOutcome({ before: rfInfo([SMART]), after: rfInfo([SMART, TOUCH]), pair: pairReply(2, "16417") });
+  const offer = { kind: "mode2", available: true, backup: "preferences.mode2.bak", steps: ["Save a copy.", "Change 2 to 3.", "Restart the hub once."], keeps: "Nothing else changes." };
+  const mode2Snapshot = (repair) => diagSnapshot({
+    checks: { ...diagSnapshot().checks, preferences: { read: true, mode: "number2", accountId: "present", discoveryServer: "stock" } },
+    verdict: { code: "hub_state_invalid", title: "The hub's saved setup is not valid", detail: "Mode 2.", repair },
+  });
+
+  it("carries the hub's offer and its own steps", () => {
+    assert.deepEqual(diagnosticsRepair(offer), { kind: "mode2", available: true, backup: "preferences.mode2.bak", steps: offer.steps, keeps: "Nothing else changes." });
+    assert.deepEqual(diagnosticsVerdict(mode2Snapshot(offer)).repair, diagnosticsRepair(offer));
+  });
+
+  it("says it is not offered while the cloud blocker is off, with no steps to press", () => {
+    assert.deepEqual(diagnosticsRepair({ kind: "mode2", available: false, reason: "cloud_blocker_off" }), { kind: "mode2", available: false, reason: "cloud_blocker_off" });
+  });
+
+  it("carries the hub doctor's offer (Sprint 3) the same way", () => {
+    const doctor = { kind: "doctor", available: true, rules: ["mode"], steps: ["Set the setup mode to the number 3.", "Restart the hub once."], keeps: "Your remotes are not changed." };
+    assert.deepEqual(diagnosticsRepair(doctor), { kind: "doctor", available: true, backup: "", steps: doctor.steps, keeps: doctor.keeps });
+    assert.deepEqual(diagnosticsRepair({ kind: "doctor", available: false, reason: "cloud_blocker_off" }), { kind: "doctor", available: false, reason: "cloud_blocker_off" });
+  });
+
+  it("lists what the hub doctor changed, as the hub wrote it, newest last", () => {
+    const lines = Array.from({ length: 12 }, (_, i) => `2026-12-13T21:0${i % 10}:00Z mode change ${i}`);
+    assert.deepEqual(diagnosticsDoctorLog({ doctor: lines }), lines.slice(-10));
+    assert.deepEqual(diagnosticsDoctorLog({}), []);
+    assert.deepEqual(diagnosticsDoctorLog({ doctor: "x" }), []);
+  });
+
+  it("offers nothing for what it does not know, or an offer with no steps", () => {
+    for (const bad of [undefined, null, "mode2", 3, {}, { kind: "other", available: true, steps: ["x"] }, { kind: "mode2", available: true }, { kind: "mode2", available: true, steps: [] }]) {
+      assert.equal(diagnosticsRepair(bad), null, JSON.stringify(bad));
+    }
+  });
+
+  it("shows mode 2 as a problem in the checks, in plain words", () => {
+    const mode = row(mode2Snapshot(offer), "mode");
+    assert.equal(mode.tone, "error");
+    assert.match(mode.value, /^2, the mode of a hub set up as an Extender/);
+    assert.match(mode.value, /needs the number 3/);
+  });
+
+  it("points the first-sync card at the repair only when it is on offer", () => {
+    const withOffer = firstSyncGuidance(screenOutcome(), mode2Snapshot(offer));
+    assert.equal(withOffer.kind, "error");
+    assert.match(withOffer.text, /^Mode 2\. Open Remote setup diagnostics below and press Repair hub setup\.$/);
+    const blocked = firstSyncGuidance(screenOutcome(), mode2Snapshot({ kind: "mode2", available: false, reason: "cloud_blocker_off" }));
+    assert.equal(blocked.text, "Mode 2.");
+    const none = firstSyncGuidance(screenOutcome(), mode2Snapshot(undefined));
+    assert.equal(none.text, "Mode 2.");
+  });
+
+  it("never points other errors at it", () => {
+    const other = diagSnapshot({ verdict: { code: "fetch_failed", title: "T", detail: "D.", repair: offer } });
+    assert.equal(firstSyncGuidance(screenOutcome(), other).text, "D.");
   });
 });
 
@@ -772,6 +853,23 @@ describe("buildDiagnosticsReport", () => {
     const { text } = buildDiagnosticsReport({}, { now });
     assert.match(text, /Melodious on the hub: unknown/);
     assert.match(text, /No capture/);
+  });
+  it("shows the hub uptime and free memory, flagging a recent restart (#525)", () => {
+    const recent = diagSnapshot({
+      hub: { uptimeSeconds: 253, memTotalKb: 32768, memFreeKb: 9216, memAvailableKb: 12288, restartedRecently: true },
+    });
+    assert.match(buildDiagnosticsReport(recent, { now }).text,
+      /Hub uptime: 4 minutes \(the hub restarted about 4 minutes ago\)\nHub memory free: 12 MB of 32 MB\n/);
+    const settled = diagSnapshot({
+      hub: { uptimeSeconds: 90061, memTotalKb: 32768, memFreeKb: 9216, memAvailableKb: -1, restartedRecently: false },
+    });
+    assert.match(buildDiagnosticsReport(settled, { now }).text,
+      /Hub uptime: 1 day 1 hour\nHub memory free: 9 MB of 32 MB\n/);
+    assert.doesNotMatch(buildDiagnosticsReport(diagSnapshot(), { now }).text, /Hub uptime:/);
+    const unknown = diagSnapshot({
+      hub: { uptimeSeconds: -1, memTotalKb: -1, memFreeKb: -1, memAvailableKb: -1, restartedRecently: false },
+    });
+    assert.doesNotMatch(buildDiagnosticsReport(unknown, { now }).text, /Hub (uptime|memory)/);
   });
   it("names the file for the UTC time it was made", () => {
     assert.equal(diagnosticsReportFilename(new Date(Date.UTC(2027, 0, 2, 3, 4, 5))), "melodious-remote-setup-20270102-030405.txt");

@@ -4,7 +4,7 @@
 #include "wire.h"
 
 #define PLUGIN_WORKERS 8
-#define PLUGIN_SETTINGS_MAX 2048
+#define PLUGIN_SETTINGS_MAX 8192
 #define PLUGIN_INSTALL_LOCK "/var/volatile/melodious-plugin-install.lock"
 
 int plugin_runtime_dir(const char *path);

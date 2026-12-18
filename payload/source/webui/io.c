@@ -21,6 +21,32 @@ int read_text(const char *path, char *out, size_t outlen) {
     return (int)n;
 }
 
+/* Does the file contain needle? Read in 4 KB blocks, carrying the last
+   strlen(needle)-1 bytes over, so the file's size never matters: the setup
+   checks below run on DeviceList.json, which is one line of up to a megabyte,
+   at start-up on a 32 MB hub. 0 for a missing file or a needle over 63 bytes. */
+int file_has_text(const char *path, const char *needle) {
+    char buf[4096 + 64];
+    size_t need = needle ? strlen(needle) : 0, keep = 0, got;
+    int found = 0;
+    FILE *f;
+    if (need == 0 || need >= 64) return 0;
+    f = fopen(path, "rb");
+    if (!f) return 0;
+    while (!found && (got = fread(buf + keep, 1, 4096, f)) > 0) {
+        size_t total = keep + got, i;
+        /* A NUL in the file would end strstr early: it cannot be part of a
+           match, so it becomes a byte that isn't either. */
+        for (i = keep; i < total; i++) if (buf[i] == 0) buf[i] = '\n';
+        buf[total] = 0;
+        found = strstr(buf, needle) != NULL;
+        keep = total < need - 1 ? total : need - 1;
+        memmove(buf, buf + total - keep, keep);
+    }
+    fclose(f);
+    return found;
+}
+
 char *read_file_alloc(const char *path, size_t maxlen, size_t *outlen) {
     FILE *f = fopen(path, "rb");
     char *buf;
@@ -206,6 +232,79 @@ unsigned int resource_hash(const char *data, size_t len) {
         hash *= 16777619u;
     }
     return hash;
+}
+
+int resource_hash_file(const char *path, size_t maxlen, unsigned int *hash_out, size_t *len_out) {
+    FILE *f;
+    unsigned char buf[4096];
+    unsigned int hash = 2166136261u;
+    size_t total = 0, n, i;
+    if (hash_out) *hash_out = 0;
+    if (len_out) *len_out = 0;
+    if (!path) return -1;
+    f = fopen(path, "rb");
+    if (!f) return -1;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        if (n > maxlen - total) {
+            fclose(f);
+            return -1;
+        }
+        for (i = 0; i < n; i++) {
+            hash ^= buf[i];
+            hash *= 16777619u;
+        }
+        total += n;
+    }
+    if (ferror(f)) {
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    if (hash_out) *hash_out = hash;
+    if (len_out) *len_out = total;
+    return 0;
+}
+
+static int io_meminfo_kb_line(const char *line, const char *key, long *out) {
+    size_t klen = strlen(key);
+    char *end = NULL;
+    long val;
+    if (strncmp(line, key, klen) != 0 || line[klen] != ':') return 0;
+    errno = 0;
+    val = strtol(line + klen + 1, &end, 10);
+    if (errno != 0 || !end || end == line + klen + 1 || val < 0) return 0;
+    *out = val;
+    return 1;
+}
+
+int sys_memory_kb_from(const char *path, long *total_kb, long *usable_kb) {
+    FILE *f;
+    char line[128];
+    long total = -1, free_kb = 0, inact_file = 0, sreclaim = 0, avail = 0;
+    int has_avail = 0;
+    if (total_kb) *total_kb = 0;
+    if (usable_kb) *usable_kb = 0;
+    if (!path) return -1;
+    f = fopen(path, "r");
+    if (!f) return -1;
+    while (fgets(line, sizeof(line), f)) {
+        if (io_meminfo_kb_line(line, "MemTotal", &total)) continue;
+        if (io_meminfo_kb_line(line, "MemAvailable", &avail)) { has_avail = 1; continue; }
+        if (io_meminfo_kb_line(line, "MemFree", &free_kb)) continue;
+        if (io_meminfo_kb_line(line, "Inactive(file)", &inact_file)) continue;
+        if (io_meminfo_kb_line(line, "SReclaimable", &sreclaim)) continue;
+    }
+    fclose(f);
+    if (total <= 0) return -1;
+    if (total_kb) *total_kb = total;
+    if (usable_kb) {
+        *usable_kb = has_avail ? avail : (free_kb + inact_file + sreclaim);
+    }
+    return 0;
+}
+
+int sys_memory_kb(long *total_kb, long *usable_kb) {
+    return sys_memory_kb_from(PROC_MEMINFO_PATH, total_kb, usable_kb);
 }
 
 int safe_device_id(const char *value) {

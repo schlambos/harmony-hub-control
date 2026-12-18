@@ -202,8 +202,8 @@ export function textHelperRemedy(status) {
   const err = String(s.error ?? "");
   if (/stale/i.test(state) || /stale|restart bthid/i.test(err)) {
     return (
-      "The typing helper left a stale status file. Reboot the hub so init.sh " +
-      "restarts codex_bthid_keyboard (or reinstall if that binary is missing under /data/codex/bin)."
+      "The typing helper left a stale status file. Reboot the hub so it " +
+      "restarts the Bluetooth typing helper (or reinstall if that helper is missing under /data/codex/bin)."
     );
   }
   if (/no_target|waiting for a paired target/i.test(state) || /no live Bluetooth HID|paired target/i.test(err)) {
@@ -213,8 +213,8 @@ export function textHelperRemedy(status) {
     );
   }
   return (
-    "Exact typing needs the codex_bthid_keyboard runtime on the hub. " +
-    "Reboot so init.sh starts it, or re-run the host installer if /data/codex/bin/codex_bthid_keyboard is missing."
+    "Exact typing needs the Bluetooth typing helper on the hub. " +
+    "Reboot so the hub starts it, or re-run the host installer if /data/codex/bin/codex_bthid_keyboard is missing."
   );
 }
 

@@ -1,6 +1,7 @@
 // W7: the USB BLE dongle panel's pure helpers (ble-model.js) and the sim's
-// /api/ble/* routes. The panel must say "Needs the newer hub kernel" and
-// disable its controls on a stock hub, never hide.
+// /api/ble/* routes. 3.0 is Linux 6.18 only, so the helpers no longer gate
+// on the kernel/feature flags; a dongle that is off or not answering yet
+// still gets its own wording.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -21,14 +22,14 @@ test("bleSupported reads the /api/version feature list", () => {
   assert.equal(bleSupported("ble-devices"), false);
 });
 
-test("a stock hub gets the disabled wording, never a hidden panel", () => {
+test("the kernel/feature flags no longer gate the panel", () => {
   assert.equal(
     bleStatusText({ features: [], enable: { supported: false, enabled: false }, status: null }),
-    "Needs the newer hub kernel",
+    "Turned off. The dongle stays unused until this is on and the hub restarts.",
   );
   assert.equal(
     bleControlsEnabled({ features: [], enable: { supported: false, enabled: true } }),
-    false,
+    true,
   );
 });
 

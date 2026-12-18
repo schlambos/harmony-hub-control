@@ -1,0 +1,184 @@
+/* Nintendo Wii Remote protocol tables for the Melodious plugin.
+ *
+ * Credit: mohnen, harmony-hub-control PR #608 (head bab2211d), whose
+ * payload/source/codex_wii.c is the behavioural source for this plugin. The
+ * SDP request/response and HID tables below are ported from
+ * nickbits1024/esp32-wii-controller (captured from a genuine RVL-CNT-01).
+ * The 463-byte service record is from rnconrad/WiimoteEmulator's sdp.c.
+ * See docs/WII_POWER.md for the complete credits and hardware limits.
+ */
+#include "wii_radio.h"
+#include "wii_tables.h"
+
+#include <string.h>
+
+/* Complete SDP requests match a response followed by its continuation
+ * fragments (request == NULL). These are the tables used by PR #608. */
+const struct wii_request_response wii_sdp_requests[] = {
+    { "\x02\x00\x00\x00\x08\x35\x03\x19\x11\x24\x00\x15\x00", 13, "\x03\x00\x00\x00\x09\x00\x01\x00\x01\x00\x01\x00\x00\x00", 14 },
+    { "\x04\x00\x01\x00\x0e\x00\x01\x00\x00\x00\xf0\x35\x05\x0a\x00\x00\xff\xff\x00", 19, "\x05\x00\x01\x00\x7b\x00\x76\x36\x01\xcc\x09\x00\x00\x0a\x00\x01\x00\x00\x09\x00\x01\x35\x03", 23 },
+    { NULL, 0, "\x19\x11\x24\x09\x00\x04\x35\x0d\x35\x06\x19\x01\x00\x09\x00\x11\x35\x03\x19\x00\x11\x09\x00\x05\x35\x03\x19", 27 },
+    { NULL, 0, "\x10\x02\x09\x00\x06\x35\x09\x09\x65\x6e\x09\x00\x6a\x09\x01\x00\x09\x00\x09\x35\x08\x35\x06\x19\x11\x24\x09", 27 },
+    { NULL, 0, "\x01\x00\x09\x00\x0d\x35\x0f\x35\x0d\x35\x06\x19\x01\x00\x09\x00\x13\x35\x03\x19\x00\x11\x09\x01\x00\x25\x13", 27 },
+    { NULL, 0, "\x4e\x69\x6e\x74\x65\x6e\x64\x6f\x20\x52\x56\x4c\x2d\x43\x4e\x54\x2d\x30\x31\x09\x01\x02\x00\x76", 24 },
+    { "\x04\x00\x02\x00\x10\x00\x01\x00\x00\x00\xf0\x35\x05\x0a\x00\x00\xff\xff\x02\x00\x76", 21, "\x05\x00\x02\x00\x7b\x00\x76\x01\x25\x13\x4e\x69\x6e\x74\x65\x6e\x64\x6f\x20\x52\x56\x4c\x2d", 23 },
+    { NULL, 0, "\x43\x4e\x54\x2d\x30\x31\x09\x01\x02\x25\x08\x4e\x69\x6e\x74\x65\x6e\x64\x6f\x09\x02\x00\x09\x01\x00\x09\x02", 27 },
+    { NULL, 0, "\x01\x09\x01\x11\x09\x02\x02\x08\x04\x09\x02\x03\x08\x33\x09\x02\x04\x28\x00\x09\x02\x05\x28\x01\x09\x02\x06", 27 },
+    { NULL, 0, "\x35\xdf\x35\xdd\x08\x22\x25\xd9\x05\x01\x09\x05\xa1\x01\x85\x10\x15\x00\x26\xff\x00\x75\x08\x95\x01\x06\x00", 27 },
+    { NULL, 0, "\xff\x09\x01\x91\x00\x85\x11\x95\x01\x09\x01\x91\x00\x85\x12\x95\x02\x09\x01\x91\x00\x02\x00\xec", 24 },
+    { "\x04\x00\x03\x00\x10\x00\x01\x00\x00\x00\xf0\x35\x05\x0a\x00\x00\xff\xff\x02\x00\xec", 21, "\x05\x00\x03\x00\x7b\x00\x76\x85\x13\x95\x01\x09\x01\x91\x00\x85\x14\x95\x01\x09\x01\x91\x00", 23 },
+    { NULL, 0, "\x85\x15\x95\x01\x09\x01\x91\x00\x85\x16\x95\x15\x09\x01\x91\x00\x85\x17\x95\x06\x09\x01\x91\x00\x85\x18\x95", 27 },
+    { NULL, 0, "\x15\x09\x01\x91\x00\x85\x19\x95\x01\x09\x01\x91\x00\x85\x1a\x95\x01\x09\x01\x91\x00\x85\x20\x95\x06\x09\x01", 27 },
+    { NULL, 0, "\x81\x00\x85\x21\x95\x15\x09\x01\x81\x00\x85\x22\x95\x04\x09\x01\x81\x00\x85", 27 },
+    { NULL, 0, "\x31\x95\x05\x09\x01\x81\x00\x85\x32\x95\x0a\x09\x01\x81\x00\x85\x33\x95\x11\x09\x01\x02\x01\x62", 24 },
+    { "\x04\x00\x04\x00\x10\x00\x01\x00\x00\x00\xf0\x35\x05\x0a\x00\x00\xff\xff\x02\x01\x62", 21, "\x05\x00\x04\x00\x70\x00\x6d\x81\x00\x85\x34\x95\x15\x09\x01\x81\x00\x85\x35\x95\x15\x09\x01", 23 },
+    { NULL, 0, "\x81\x00\x85\x36\x95\x15\x09\x01\x81\x00\x85\x37\x95\x15\x09\x01\x81\x00\x85\x3d\x95\x15\x09\x01\x81\x00\x85", 27 },
+    { NULL, 0, "\x3e\x95\x15\x09\x01\x81\x00\x85\x3f\x95\x15\x09\x01\x81\x00\xc0\x09\x02\x07\x35\x08\x35\x06\x09\x04\x09\x09", 27 },
+    { NULL, 0, "\x01\x00\x09\x02\x08\x28\x00\x09\x02\x09\x28\x01\x09\x02\x0a\x28\x01\x09\x02\x0b\x09\x01\x00\x09\x02\x0c\x09", 27 },
+    { NULL, 0, "\x0c\x80\x09\x02\x0d\x28\x00\x09\x02\x0e\x28\x00\x00", 13 }
+};
+const size_t wii_sdp_request_count = sizeof(wii_sdp_requests) / sizeof(wii_sdp_requests[0]);
+
+const struct wii_request_response wii_hid_requests[] = {
+    { "\xa2\x17\x00\x00\x17\x70\x00\x01", 8, "\xa1\x21\x00\x00\xf8\x17\x70\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", 23 },
+    { "\xa2\x12\x06\x30", 4, "\xa1\x22\x00\x00\x12\x00", 6 },
+    { NULL, 0, "\xa1\x30\x00\x00", 4 },
+    { "\xa2\x1a\x02", 3, "\xa1\x22\x00\x00\x1a\x00", 6 },
+    { "\xa2\x11\x12", 3, "\xa1\x22\x00\x00\x11\x00", 6 },
+    { "\xa2\x17\x00\x00\x00\x2a\x00\x38", 8, "\xa1\x21\x00\x00\xf0\x00\x2a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", 23 },
+    { NULL, 0, "\xa1\x21\x00\x00\xf0\x00\x3a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", 23 },
+    { NULL, 0, "\xa1\x21\x00\x00\xf0\x00\x4a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", 23 },
+    { NULL, 0, "\xa1\x21\x00\x00\xf0\x00\x5a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", 23 },
+    { NULL, 0, "\xa1\x30\x00\x00", 4 },
+    { "\xa2\x17\x00\x00\x00\x62\x00\x38", 8, "\xa1\x21\x00\x00\xf0\x00\x62\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", 23 },
+    { NULL, 0, "\xa1\x21\x00\x00\xf0\x00\x72\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", 23 },
+    { NULL, 0, "\xa1\x21\x00\x00\xf0\x00\x82\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", 23 },
+    { NULL, 0, "\xa1\x21\x00\x00\x70\x00\x92\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", 23 },
+    { NULL, 0, "\xa1\x30\x00\x00", 4 },
+    { "\xa2\x17\x00\x00\x00\x00\x00\x2a", 8, "\xa1\x21\x00\x00\xf0\x00\x00\x64\xd2\x8b\x68\xd7\x6c\x89\x03\x6c\x91\x4a\x64\xd2\x8b\x68\xd7", 23 },
+    { NULL, 0, "\xa1\x21\x00\x00\xf0\x00\x10\x6c\x89\x03\x6c\x91\x4a\x7f\x81\x83\x19\x99\x9b\x9c\x0a\x40\x0b", 23 },
+    { NULL, 0, "\xa1\x21\x00\x00\x90\x00\x20\x7f\x81\x83\x19\x99\x9b\x9c\x0a\x40\x0b\x00\x00\x00\x00\x00\x00", 23 },
+    { NULL, 0, "\xa1\x30\x00\x00", 4 },
+    { "\xa2\x15\x00", 3, "\xa1\x20\x00\x00\x80\x00\x00\x7d", 8 },
+    { "\xa2\x13\x06", 3, "\xa1\x22\x00\x00\x13\x00", 6 },
+    { "\xa2\x1a\x06", 3, "\xa1\x22\x00\x00\x1a\x00", 6 },
+    { "\xa2\x16\x04\xb0\x00\x30\x01\x01\x00\x15\x00\x14\xbc\xc4\x00\x00\x00\x07\x00\x00\x00\x02\x81", 23, "\xa1\x22\x00\x00\x16\x00", 6 },
+    { NULL, 0, "\xa1\x30\x00\x00", 4 },
+    { "\xa2\x16\x04\xb0\x00\x00\x09\x02\x00\x00\x71\x01\x00\xaa\x00\x64\x13\xcc\x90\x00\xaa\x84\x81", 23, "\xa1\x22\x00\x00\x16\x00", 6 },
+    { NULL, 0, "\xa1\x30\x00\x00", 4 },
+    { "\xa2\x16\x04\xb0\x00\x30\x01\x01\x00\x15\x00\x59\x0d\x78\x81\x14\x2c\xbc\x81\x5a\x97\x28\x81", 23, "\xa1\x22\x00\x00\x16\x00", 6 },
+    { NULL, 0, "\xa1\x30\x00\x00", 4 },
+    { "\xa2\x16\x04\xb0\x00\x1a\x02\x63\x03\xe0\x00\x11\xc2\x6c\x00\x00\x00\x06\x81\x14\x3b\x04\x81", 23, "\xa1\x22\x00\x00\x16\x00", 6 },
+    { NULL, 0, "\xa1\x30\x00\x00", 4 },
+    { "\xa2\x16\x04\xb0\x00\x00\x09\x02\x00\x00\x71\x01\x00\xaa\x00\x64\x13\xcc\x90\x00\x95\x48\x81", 23, "\xa1\x22\x00\x00\x16\x00", 6 },
+    { NULL, 0, "\xa1\x30\x00\x00", 4 },
+    { "\xa2\x16\x04\xb0\x00\x33\x01\x03\x00\x00\x81\x14\x3b\x0c\x90\x00\x68\x5c\x90\x00\x68\x80\x81", 23, "\xa1\x22\x00\x00\x16\x00", 6 },
+    { NULL, 0, "\xa1\x30\x00\x00", 4 },
+    { "\xa2\x16\x04\xb0\x00\x30\x01\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", 23, "\xa1\x22\x00\x00\x16\x00", 6 },
+    { NULL, 0, "\xa1\x30\x00\x00", 4 },
+    { "\xa2\x12\x06\x33", 4, "\xa1\x33\x40\x00\x7f\x81\x9c\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff", 19 },
+    { NULL, 0, NULL, 0 }
+};
+const size_t wii_hid_request_count = sizeof(wii_hid_requests) / sizeof(wii_hid_requests[0]);
+
+/* A real Wiimote's HID service record, from rnconrad/WiimoteEmulator sdp.c,
+ * as used by mohnen's PR #608. */
+const unsigned char wii_sdp_record[WII_SDP_RECORD_SIZE] = {
+    0x36, 0x01, 0xCC, 0x09, 0x00, 0x00, 0x0A, 0x00, 0x01, 0x00, 0x00, 0x09,
+    0x00, 0x01, 0x35, 0x03, 0x19, 0x11, 0x24, 0x09, 0x00, 0x04, 0x35, 0x0D,
+    0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00, 0x11, 0x35, 0x03, 0x19, 0x00,
+    0x11, 0x09, 0x00, 0x05, 0x35, 0x03, 0x19, 0x10, 0x02, 0x09, 0x00, 0x06,
+    0x35, 0x09, 0x09, 0x65, 0x6E, 0x09, 0x00, 0x6A, 0x09, 0x01, 0x00, 0x09,
+    0x00, 0x09, 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x24, 0x09, 0x01, 0x00,
+    0x09, 0x00, 0x0D, 0x35, 0x0F, 0x35, 0x0D, 0x35, 0x06, 0x19, 0x01, 0x00,
+    0x09, 0x00, 0x13, 0x35, 0x03, 0x19, 0x00, 0x11, 0x09, 0x01, 0x00, 0x25,
+    0x13, 0x4E, 0x69, 0x6E, 0x74, 0x65, 0x6E, 0x64, 0x6F, 0x20, 0x52, 0x56,
+    0x4C, 0x2D, 0x43, 0x4E, 0x54, 0x2D, 0x30, 0x31, 0x09, 0x01, 0x01, 0x25,
+    0x13, 0x4E, 0x69, 0x6E, 0x74, 0x65, 0x6E, 0x64, 0x6F, 0x20, 0x52, 0x56,
+    0x4C, 0x2D, 0x43, 0x4E, 0x54, 0x2D, 0x30, 0x31, 0x09, 0x01, 0x02, 0x25,
+    0x08, 0x4E, 0x69, 0x6E, 0x74, 0x65, 0x6E, 0x64, 0x6F, 0x09, 0x02, 0x00,
+    0x09, 0x01, 0x00, 0x09, 0x02, 0x01, 0x09, 0x01, 0x11, 0x09, 0x02, 0x02,
+    0x08, 0x04, 0x09, 0x02, 0x03, 0x08, 0x33, 0x09, 0x02, 0x04, 0x28, 0x00,
+    0x09, 0x02, 0x05, 0x28, 0x01, 0x09, 0x02, 0x06, 0x35, 0xDF, 0x35, 0xDD,
+    0x08, 0x22, 0x25, 0xD9, 0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, 0x85, 0x10,
+    0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x01, 0x06, 0x00, 0xFF,
+    0x09, 0x01, 0x91, 0x00, 0x85, 0x11, 0x95, 0x01, 0x09, 0x01, 0x91, 0x00,
+    0x85, 0x12, 0x95, 0x02, 0x09, 0x01, 0x91, 0x00, 0x85, 0x13, 0x95, 0x01,
+    0x09, 0x01, 0x91, 0x00, 0x85, 0x14, 0x95, 0x01, 0x09, 0x01, 0x91, 0x00,
+    0x85, 0x15, 0x95, 0x01, 0x09, 0x01, 0x91, 0x00, 0x85, 0x16, 0x95, 0x15,
+    0x09, 0x01, 0x91, 0x00, 0x85, 0x17, 0x95, 0x06, 0x09, 0x01, 0x91, 0x00,
+    0x85, 0x18, 0x95, 0x15, 0x09, 0x01, 0x91, 0x00, 0x85, 0x19, 0x95, 0x01,
+    0x09, 0x01, 0x91, 0x00, 0x85, 0x1A, 0x95, 0x01, 0x09, 0x01, 0x91, 0x00,
+    0x85, 0x20, 0x95, 0x06, 0x09, 0x01, 0x81, 0x00, 0x85, 0x21, 0x95, 0x15,
+    0x09, 0x01, 0x81, 0x00, 0x85, 0x22, 0x95, 0x04, 0x09, 0x01, 0x81, 0x00,
+    0x85, 0x30, 0x95, 0x02, 0x09, 0x01, 0x81, 0x00, 0x85, 0x31, 0x95, 0x05,
+    0x09, 0x01, 0x81, 0x00, 0x85, 0x32, 0x95, 0x0A, 0x09, 0x01, 0x81, 0x00,
+    0x85, 0x33, 0x95, 0x11, 0x09, 0x01, 0x81, 0x00, 0x85, 0x34, 0x95, 0x15,
+    0x09, 0x01, 0x81, 0x00, 0x85, 0x35, 0x95, 0x15, 0x09, 0x01, 0x81, 0x00,
+    0x85, 0x36, 0x95, 0x15, 0x09, 0x01, 0x81, 0x00, 0x85, 0x37, 0x95, 0x15,
+    0x09, 0x01, 0x81, 0x00, 0x85, 0x3D, 0x95, 0x15, 0x09, 0x01, 0x81, 0x00,
+    0x85, 0x3E, 0x95, 0x15, 0x09, 0x01, 0x81, 0x00, 0x85, 0x3F, 0x95, 0x15,
+    0x09, 0x01, 0x81, 0x00, 0xC0, 0x09, 0x02, 0x07, 0x35, 0x08, 0x35, 0x06,
+    0x09, 0x04, 0x09, 0x09, 0x01, 0x00, 0x09, 0x02, 0x08, 0x28, 0x00, 0x09,
+    0x02, 0x09, 0x28, 0x01, 0x09, 0x02, 0x0A, 0x28, 0x01, 0x09, 0x02, 0x0B,
+    0x09, 0x01, 0x00, 0x09, 0x02, 0x0C, 0x09, 0x0C, 0x80, 0x09, 0x02, 0x0D,
+    0x28, 0x00, 0x09, 0x02, 0x0E, 0x28, 0x00,
+};
+
+const unsigned char *wii_hid_descriptor(size_t *len)
+{
+    /* 0x08 0x22 0x25 0xd9 introduces the 217-byte report descriptor. */
+    if (len) *len = WII_HID_DESCRIPTOR_SIZE;
+    return wii_sdp_record + 196;
+}
+
+size_t wii_eir_build(unsigned char out[WII_EIR_SIZE])
+{
+    static const char name[] = "Nintendo RVL-CNT-01";
+    memset(out, 0, WII_EIR_SIZE);
+    out[0] = sizeof(name) - 1 + 1; /* AD length includes the type byte. */
+    out[1] = 0x09;                 /* Complete Local Name. */
+    memcpy(out + 2, name, sizeof(name) - 1);
+    return WII_EIR_SIZE;
+}
+
+size_t wii_sdp_registration_build(unsigned char out[WII_SDP_REGISTRATION_SIZE])
+{
+    out[0] = 0; /* Non-persistent service record: collected when the fd closes. */
+    memcpy(out + 1, wii_sdp_record, WII_SDP_RECORD_SIZE);
+    return WII_SDP_REGISTRATION_SIZE;
+}
+
+static int hex_value(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+int wii_address_parse(const char *text, unsigned char address[6])
+{
+    if (!text || strlen(text) != 17) return -1;
+    for (size_t i = 0; i < 17; i++) {
+        if (i % 3 == 2) {
+            if (text[i] != ':') return -1;
+        } else if (hex_value(text[i]) < 0) return -1;
+    }
+    for (size_t i = 0; i < 6; i++) {
+        int high = hex_value(text[i * 3]), low = hex_value(text[i * 3 + 1]);
+        address[5 - i] = (unsigned char)((high << 4) | low);
+    }
+    return 0;
+}
+
+void wii_address_format(const unsigned char address[6], char out[WII_ADDRESS_TEXT_SIZE])
+{
+    static const char hex[] = "0123456789ABCDEF";
+    for (size_t i = 0; i < 6; i++) {
+        unsigned char value = address[5 - i];
+        out[i * 3] = hex[value >> 4];
+        out[i * 3 + 1] = hex[value & 15];
+        out[i * 3 + 2] = i == 5 ? '\0' : ':';
+    }
+}

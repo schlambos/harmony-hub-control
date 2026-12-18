@@ -32,6 +32,8 @@ import app.melodious.MelodiousViewModel
 import app.melodious.ScreenRemotePairingHelp
 import app.melodious.ui.components.GroupDivider
 import app.melodious.ui.components.IconTile
+import app.melodious.ui.components.StatusDot
+import app.melodious.ui.theme.MelodiousColors
 import app.melodious.ui.components.ListGroup
 import app.melodious.ui.components.ListRow
 import app.melodious.ui.components.ScreenTitle
@@ -190,6 +192,12 @@ fun SettingsTab(
                     ListRow(
                         title = "Plugins",
                         subtitle = "Install and manage LAN device plugins",
+                        // Marketplace hook (filled in by WP5): a dot here when the plugin
+                        // index offers a newer version than an installed plugin.
+                        trailing = {
+                            val pluginsUpdateAvailable = false
+                            if (pluginsUpdateAvailable) StatusDot(MelodiousColors.Live)
+                        },
                         showChevron = true,
                         enabled = state.isConnected,
                         onClick = onOpenPlugins,
@@ -200,21 +208,6 @@ fun SettingsTab(
                         subtitle = "Blink the hub's light",
                         enabled = state.isConnected,
                         onClick = viewModel::flashLocateHubLed,
-                    )
-                    GroupDivider()
-                    // Not hidden on a hub without the newer kernel's light driver: disabled, saying why.
-                    val nightMode = state.hubNightMode
-                    val nightModeAvailable = state.isConnected && nightMode?.supported == true && !state.nightModeSaving
-                    SwitchRow(
-                        title = "Night mode for the hub light",
-                        subtitle = when {
-                            nightMode == null -> if (state.isConnected) "Checking…" else "Connect to your hub to change this"
-                            nightMode?.supported == true -> "Keeps the light dark. Errors still show red."
-                            else -> "Needs the newer hub kernel"
-                        },
-                        checked = nightMode?.supported == true && nightMode.enabled,
-                        enabled = nightModeAvailable,
-                        onCheckedChange = viewModel::setNightMode,
                     )
                     GroupDivider()
                     ListRow(
@@ -230,6 +223,21 @@ fun SettingsTab(
                         subtitle = "Hub status, recent commands, IR sweep, SSH recovery",
                         showChevron = true,
                         onClick = onOpenAdvanced,
+                    )
+                    GroupDivider()
+                    // 3.0 is Linux 6.18 only: no kernel-gated state. Disabled only
+                    // while the hub hasn't answered or a change is saving.
+                    val nightMode = state.hubNightMode
+                    val nightModeAvailable = state.isConnected && nightMode != null && !state.nightModeSaving
+                    SwitchRow(
+                        title = "Night mode for the hub light",
+                        subtitle = when {
+                            nightMode == null -> if (state.isConnected) "Checking…" else "Connect to your hub to change this"
+                            else -> "Keeps the light dark. Errors still show red."
+                        },
+                        checked = nightMode?.enabled == true,
+                        enabled = nightModeAvailable,
+                        onCheckedChange = viewModel::setNightMode,
                     )
                 }
             }

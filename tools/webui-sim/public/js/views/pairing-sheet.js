@@ -50,6 +50,7 @@ import {
 import { openHubPairingSheet } from "./pairing-hub-sheet.js";
 import { openWebOsSheet } from "./webos-sheet.js";
 import { openSonosSheet } from "./sonos-sheet.js";
+import { openRokuSheet } from "./roku-sheet.js";
 
 const DISCOVER_FOR_MS = 7000;
 const POLL_MS = 600;
@@ -60,6 +61,7 @@ export function openPairingSheet({ device, onDone } = {}) {
   const kind = pairingKindOf(device?.entry);
   if (kind === "webos") return openWebOsSheet({ device, onDone });
   if (kind === "sonos") return openSonosSheet({ device, onDone });
+  if (kind === "roku") return openRokuSheet({ device, onDone });
   if (kind === "androidtv") return openAndroidTvRepair({ device, onDone });
   if (kind === "ip-register" || kind === "bluetooth") return openHubPairingSheet({ device, kind, onDone });
   return null;

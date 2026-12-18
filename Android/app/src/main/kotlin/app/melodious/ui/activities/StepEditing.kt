@@ -139,6 +139,16 @@ internal fun filterPickerCommands(
 }
 
 
+/**
+ * The devices a start or end step can use (#584): every device on the hub, the activity's own
+ * first in their order, then the rest by name. The hub looks a step's device up in its whole
+ * device list and never turns it on or off.
+ */
+internal fun stepPickerDevices(all: List<HubDevice>, activityDeviceIds: List<String>): List<HubDevice> {
+    val own = activityDeviceIds.distinct().mapNotNull { id -> all.firstOrNull { it.id == id } }
+    return own + all.filter { it.id !in activityDeviceIds }.sortedBy { it.name.lowercase() }
+}
+
 // ---------------------------------------------------------------------------
 // Shared pickers
 // ---------------------------------------------------------------------------
@@ -150,14 +160,18 @@ internal fun CommandPicker(
     modifier: Modifier = Modifier,
     /** Commands to hide, e.g. power and input in start/end steps, which the hub handles itself. */
     exclude: (String) -> Boolean = { false },
+    /** Index of the first device that isn't the activity's own: an "Other devices" heading goes before it. */
+    othersFrom: Int = -1,
     onPick: (SequenceStep.Command) -> Unit,
 ) {
     var deviceId by rememberSaveable { mutableStateOf(selected?.deviceId ?: devices.firstOrNull()?.id) }
     var query by rememberSaveable { mutableStateOf("") }
     val chipRowState = rememberLazyListState()
+    val headingAt = othersFrom.takeIf { it in 1 until devices.size } ?: -1
     LaunchedEffect(deviceId, devices) {
         val idx = devices.indexOfFirst { it.id == deviceId }
-        if (idx >= 0) chipRowState.scrollToItem(idx)
+        // The heading is one more item in the row.
+        if (idx >= 0) chipRowState.scrollToItem(if (headingAt in 1..idx) idx + 1 else idx)
     }
     val matches = filterPickerCommands(devices, deviceId, query, exclude)
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -165,17 +179,25 @@ internal fun CommandPicker(
             state = chipRowState,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             contentPadding = PaddingValues(horizontal = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            items(devices, key = { it.id }) { d ->
-                FilterChip(
-                    selected = d.id == deviceId,
-                    onClick = {
-                        deviceId = d.id
-                        if (query.isNotEmpty()) query = ""
-                    },
-                    label = { Text(d.name) },
-                    modifier = Modifier.heightIn(min = 40.dp),
-                )
+            devices.forEachIndexed { i, d ->
+                if (i == headingAt) {
+                    item(key = "other-devices-heading") {
+                        Text("Other devices", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                item(key = d.id) {
+                    FilterChip(
+                        selected = d.id == deviceId,
+                        onClick = {
+                            deviceId = d.id
+                            if (query.isNotEmpty()) query = ""
+                        },
+                        label = { Text(d.name) },
+                        modifier = Modifier.heightIn(min = 40.dp),
+                    )
+                }
             }
         }
         OutlinedTextField(

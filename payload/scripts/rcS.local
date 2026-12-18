@@ -39,10 +39,17 @@ else
 		fi
 	fi
 	# start ethernet dhcp for development boards
-	ifup eth1 &
+	# 6.18 brings Wi-Fi up itself (the 3.0 services): the stock 2.6.31 module
+	# list, the MadWifi wlanconfig and eth1 have nothing to do there.
+	case "$(uname -r)" in
+	6.*) ;;
+	*)
+		ifup eth1 &
 
-	load_modules /etc/modules.wlan
-	/sbin/wlanconfig ath0 create wlandev wifi0 wlanmode sta
+		load_modules /etc/modules.wlan
+		/sbin/wlanconfig ath0 create wlandev wifi0 wlanmode sta
+		;;
+	esac
 	/usr/sbin/wpa_supplicant -s -iath0 -c /etc/wpa_supplicant.conf &
 	/usr/bin/netmonitor &
 fi

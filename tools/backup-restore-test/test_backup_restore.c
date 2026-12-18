@@ -10,6 +10,10 @@
  *     remote settings and backgrounds, and the Logitech account files
  *   - same hub restores everything; another hub skips Bluetooth and Wi-Fi,
  *     keeps its own id, and takes the account files only when asked
+ *   - the Bluetooth keyboard target, wired Ethernet settings and paired
+ *     network TVs ride along same-hub only; another hub skips and lists
+ *     them, an old bundle leaves them alone, web sign-in and key-only SSH
+ *     settings are never in a bundle
  *   - v1 and v2 bundles restore as before
  *   - a devices-only restore brings the protocols its commands need (#310)
  */
@@ -118,6 +122,12 @@ static char *cm_strdup(const char *s) {
 #define NTP_SERVERS_CONFIG TEST_DIR "/ntp_servers.conf"
 #define BACKUP_TWO_SCREEN_CONF TEST_DIR "/two_screen.conf"
 #define BACKUP_MULTI_REMOTE_CONF TEST_DIR "/multi_remote.conf"
+#define BT_TARGET_FILE TEST_DIR "/bthid_target"
+#define BT_PROFILE_FILE TEST_DIR "/bthid_profile"
+#define BACKUP_USB_ETH_CONF TEST_DIR "/usb_eth.conf"
+#define BACKUP_ANDROIDTV_DIR TEST_DIR "/androidtv"
+#define BACKUP_WEBOS_DIR TEST_DIR "/webos"
+#define SSH_KEY_ONLY_CONF TEST_DIR "/ssh_key_only.conf"
 #define ACCOUNT_PREFERENCES_FILE TEST_DIR "/luaworks/provision/preferences"
 #define ACCOUNT_STATEDIGEST_FILE TEST_DIR "/luaworks/statedigest"
 #define ACCOUNT_POLICYMGR_FILE TEST_DIR "/luaworks/policymgr.json"
@@ -179,6 +189,18 @@ static char *slurp(const char *path) {
 static int same_file(const char *path, const char *want) {
     char *got = slurp(path);
     int ok = got && strcmp(got, want) == 0;
+    free(got);
+    return ok;
+}
+
+/* Byte-for-byte, embedded NULs included (the .der TV files). */
+static int same_bytes(const char *path, const unsigned char *want, size_t n) {
+    struct stat st;
+    char *got;
+    int ok;
+    if (stat(path, &st) != 0 || (size_t)st.st_size != n) return 0;
+    got = slurp(path);
+    ok = got && memcmp(got, want, n) == 0;
     free(got);
     return ok;
 }
@@ -263,6 +285,21 @@ static void set_uptime_ready(void) {
 
 static const char *PNG_BYTES = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00";
 #define PNG_LEN 29
+/* Stand-in network-TV files: binary DER bytes (embedded NULs, so only the
+   base64 member shape can carry them byte for byte). */
+static const unsigned char ATV_KEY[] = {0x30, 0x82, 0x01, 0x00, 0x02, 0x01, 0x00, 0xfa, 0xfb, 0x00, 0xff, 'F', 'A', 'K', 'E', 'K', 'E', 'Y'};
+static const unsigned char ATV_CRT[] = {0x30, 0x82, 0x02, 0x00, 0x03, 0x01, 0x00, 0xfa, 'C', 'E', 'R', 'T', 0x00, 0xfe};
+#define SRC_BTHID_TARGET "type=btkeyboard\nbdaddr=AA:BB:CC:DD:EE:01\n"
+#define SRC_BTHID_PROFILE "type=btkeyboard\n"
+#define SRC_USB_ETH "ENABLED=1\nWIFI_OFF=0\nIP_MODE=dhcp\n"
+#define SRC_ATV_TVS "androidtv1a2b3c4d\t192.0.2.50\tAA:BB:CC:DD:EE:09\t\tSource TV\n"
+#define SRC_ATV_INPUTS "input\thdmi1\n"
+#define SRC_WEBOS_TVS "webos1a2b3c4d\t192.0.2.51\tAA:BB:CC:DD:EE:10\tsimulated\tSource TV\tsource-client-key\n"
+#define TGT_BTHID_TARGET "type=ps3\nbdaddr=AA:BB:CC:DD:EE:99\n"
+#define TGT_BTHID_PROFILE "type=ps3\n"
+#define TGT_USB_ETH "ENABLED=0\nWIFI_OFF=1\nIP_MODE=static\n"
+#define TGT_ATV_TVS "androidtv99999999\t192.0.2.99\t-\t-\tTarget TV\n"
+#define TGT_WEBOS_TVS "webos99999999\t192.0.2.98\t-\tsimulated\tTarget TV\t-\n"
 #define BG_NAME "13279029_5f0dd788-ba13-46ee-87ea-012d9018be0d.png"
 #define PREFS_SRC \
     "{\"mode\":3,\"remoteId\":15390924,\"accountId\":\"13279029\",\"authToken\":\"tok-MASKED\"," \
@@ -315,6 +352,19 @@ static void make_source_hub(const char *hub_id) {
     put(ACCOUNT_PREFERENCES_FILE, PREFS_SRC);
     put(ACCOUNT_STATEDIGEST_FILE, DIGEST_SRC);
     put(ACCOUNT_POLICYMGR_FILE, POLICY);
+    /* The same-hub-only settings. The empty .tsv and the symlink next to them
+       must never become members (the symlink is named in exportSkipped). */
+    put(BT_TARGET_FILE, SRC_BTHID_TARGET);
+    put(BT_PROFILE_FILE, SRC_BTHID_PROFILE);
+    put(BACKUP_USB_ETH_CONF, SRC_USB_ETH);
+    put_bytes(BACKUP_ANDROIDTV_DIR "/client.key.der", (const char *)ATV_KEY, sizeof(ATV_KEY));
+    put_bytes(BACKUP_ANDROIDTV_DIR "/tv-androidtv1a2b3c4d.crt.der", (const char *)ATV_CRT, sizeof(ATV_CRT));
+    put(BACKUP_ANDROIDTV_DIR "/tvs.tsv", SRC_ATV_TVS);
+    put(BACKUP_ANDROIDTV_DIR "/inputs-androidtv1a2b3c4d.tsv", SRC_ATV_INPUTS);
+    put(BACKUP_ANDROIDTV_DIR "/empty.tsv", "");
+    if (symlink("tvs.tsv", BACKUP_ANDROIDTV_DIR "/link.tsv") != 0) { /* already there */ }
+    put(BACKUP_WEBOS_DIR "/tvs.tsv", SRC_WEBOS_TVS);
+    put(SSH_KEY_ONLY_CONF, "1\n");
 }
 
 /* A hub that has been restored onto: its own identity, files, network. */
@@ -335,6 +385,15 @@ static void make_target_hub(const char *hub_id) {
     unlink(BACKUP_TWO_SCREEN_CONF);
     unlink(BACKUP_MULTI_REMOTE_CONF);
     unlink(RESOURCE_RELOAD_FLAG);
+    /* The target hub's own same-hub-only settings: a same-hub restore
+       replaces them, another hub's (or an old bundle's) leaves them be. */
+    wipe(BACKUP_ANDROIDTV_DIR);
+    wipe(BACKUP_WEBOS_DIR);
+    put(BT_TARGET_FILE, TGT_BTHID_TARGET);
+    put(BT_PROFILE_FILE, TGT_BTHID_PROFILE);
+    put(BACKUP_USB_ETH_CONF, TGT_USB_ETH);
+    put(BACKUP_ANDROIDTV_DIR "/tvs.tsv", TGT_ATV_TVS);
+    put(BACKUP_WEBOS_DIR "/tvs.tsv", TGT_WEBOS_TVS);
     put(ACCOUNT_PREFERENCES_FILE, PREFS_DST);
     unlink(ACCOUNT_STATEDIGEST_FILE);
     unlink(ACCOUNT_POLICYMGR_FILE);
@@ -403,6 +462,51 @@ static char *build_bundle(int version, const char *hub_id, const char *devices, 
         MEMBER("two_screen.conf", "1\n");
     }
     fputs(version >= 2 ? "}}" : "}", f);
+#undef MEMBER
+    fclose(f);
+    return own_buffer(buf, size);
+}
+
+/* A v3 bundle carrying the same-hub-only settings, assembled by hand so the
+   bad-shape and path-traversal members below can be built (an exported
+   bundle never contains them). bad != 0 corrupts the profile and the .der. */
+static char *build_bundle_new_settings(const char *hub_id, int bad, int traversal) {
+    char *buf = NULL;
+    size_t size = 0;
+    FILE *f = open_memstream(&buf, &size);
+    struct bundle_out out;
+    out.f = f;
+    out.count = 0;
+    fprintf(f, "{\"format\":\"harmony-owner-bundle-v3\",\"formatVersion\":3,\"source\":{\"hubId\":\"%s\"},\"files\":{", hub_id);
+#define MEMBER(key, text) do { \
+        if (out.count++) fputc(',', f); \
+        json_write_string_strict(f, key, strlen(key)); fputc(':', f); \
+        json_write_string_strict(f, text, strlen(text)); } while (0)
+    MEMBER("DeviceList.json", DEVICES_HA);
+    MEMBER("FunctionList.json", "{\"FunctionMaps\":[]}");
+    MEMBER("ProtocolList.json", PROTOCOLS_HA);
+    MEMBER("ActivityList.json", "{\"Activities\":[]}");
+    MEMBER("MapList.json", "{\"ButtonMaps\":[]}");
+    MEMBER("AutomationConfig.json", "{}");
+    MEMBER("mqtt-config.json", "{\"broker\":{},\"baseTopic\":\"harmony\"}");
+    MEMBER("wpa_supplicant.conf", "network={\n  ssid=\"BundleNet\"\n  psk=\"bundle-psk\"\n}\n");
+    MEMBER("bthid_target", SRC_BTHID_TARGET);
+    MEMBER("bthid_profile", bad ? "type=bogus\n" : SRC_BTHID_PROFILE);
+    MEMBER("usb_eth.conf", SRC_USB_ETH);
+    MEMBER("androidtv/tvs.tsv", SRC_ATV_TVS);
+    if (bad) {
+        MEMBER("androidtv/client.key.der", "!!not-base64!!");
+    } else {
+        if (out.count++) fputc(',', f);
+        json_write_string_strict(f, "androidtv/client.key.der", strlen("androidtv/client.key.der"));
+        fputs(":", f);
+        fputc('"', f);
+        bundle_write_base64(f, ATV_KEY, sizeof(ATV_KEY));
+        fputc('"', f);
+    }
+    MEMBER("webos/tvs.tsv", SRC_WEBOS_TVS);
+    if (traversal) MEMBER("androidtv/../evil.tsv", "evil\n");
+    fputs("}}", f);
 #undef MEMBER
     fclose(f);
     return own_buffer(buf, size);
@@ -540,6 +644,29 @@ static void test_full_backup_contents(void) {
         strstr(bundle, "\"account/Context.json\"") && strstr(bundle, "\"account/preferences\"") &&
         strstr(bundle, "\"account/statedigest\"") && strstr(bundle, "\"account/policymgr.json\""), "");
     check("backup: the patched hal_remotes binary is not in it", !strstr(bundle, "hal_remotes"), "");
+    check("backup: the Bluetooth keyboard target and profile",
+        strstr(bundle, "\"bthid_target\":\"type=btkeyboard\\nbdaddr=AA:BB:CC:DD:EE:01\\n\"") &&
+        strstr(bundle, "\"bthid_profile\":\"type=btkeyboard\\n\""), "");
+    check("backup: the wired Ethernet settings",
+        strstr(bundle, "\"usb_eth.conf\":\"ENABLED=1\\nWIFI_OFF=0\\nIP_MODE=dhcp\\n\"") != NULL, "");
+    check("backup: the paired network TVs (text members)",
+        strstr(bundle, "\"androidtv/tvs.tsv\":\"androidtv1a2b3c4d\\t192.0.2.50") &&
+        strstr(bundle, "\"androidtv/inputs-androidtv1a2b3c4d.tsv\":\"") &&
+        strstr(bundle, "\"webos/tvs.tsv\":\"webos1a2b3c4d\\t192.0.2.51"), "");
+    /* ATV_KEY base64-encodes to MIIBAAIBAPr7AP9GQUtFS0VZ...: the member is
+       present and the raw bytes are not (only base64 can carry them). */
+    check("backup: the TV .der files are carried as base64",
+        strstr(bundle, "\"androidtv/client.key.der\":\"MIIBAAIBAPr7AP9GQUtFS0VZ\"") &&
+        strstr(bundle, "\"androidtv/tv-androidtv1a2b3c4d.crt.der\":\"") &&
+        !strstr(bundle, "FAKEKEY"), "");
+    check("backup: an empty TV file is omitted, never an empty member", !strstr(bundle, "empty.tsv"), "");
+    check("backup: a symlinked TV file is not carried as a member but named in exportSkipped",
+        !strstr(bundle, "\"androidtv/link.tsv\":\"") && strstr(bundle, "\"exportSkipped\":[") &&
+        strstr(bundle, "\"androidtv/link.tsv\""), "");
+    /* Never backed up, whatever sign-in does (the fixture hub has both). */
+    check("backup: web sign-in settings are never in a bundle",
+        !strstr(bundle, "webui_auth.conf") && !strstr(bundle, "password=pw"), "");
+    check("backup: key-only SSH settings are never in a bundle", !strstr(bundle, "ssh_key_only.conf"), "");
     free(bundle);
 }
 
@@ -714,6 +841,197 @@ static void test_other_hub_round_trip(void) {
     }
 }
 
+/* The four same-hub-only settings: carried by a backup, restored byte for
+   byte on the same hub (0600), skipped and listed on another hub (and on a
+   bundle that does not say its hub), left alone by old bundles and by
+   devices-only restores, refused per member when malformed, and still bound
+   by the 2 MiB raw-body limit. */
+static void test_same_hub_only_settings(void) {
+    char *bundle, *resp;
+    int status;
+
+    /* Same hub: all four come back, byte for byte, and are listed. */
+    make_source_hub("15390924");
+    bundle = export_bundle();
+    make_target_hub("15390924");
+    set_uptime_ready();
+    status = post_raw("?target=bundle", bundle, &resp);
+    check("same-hub-only: the same-hub restore succeeds", status == 200 && json_has(resp, "\"ok\":true"), resp ? body_of(resp) : "");
+    check("same-hub-only: the restored list names all four",
+        json_has(resp, "Bluetooth keyboard target") && json_has(resp, "Wired Ethernet settings") &&
+        json_has(resp, "Android TV pairings") && json_has(resp, "webOS TV pairings"), resp ? body_of(resp) : "");
+    check("same-hub-only: the keyboard target and profile are back byte for byte",
+        same_file(BT_TARGET_FILE, SRC_BTHID_TARGET) && same_file(BT_PROFILE_FILE, SRC_BTHID_PROFILE), "");
+    check("same-hub-only: the wired Ethernet settings are back byte for byte",
+        same_file(BACKUP_USB_ETH_CONF, SRC_USB_ETH), "");
+    check("same-hub-only: the Android TV files are back byte for byte (binary .der included)",
+        same_file(BACKUP_ANDROIDTV_DIR "/tvs.tsv", SRC_ATV_TVS) &&
+        same_file(BACKUP_ANDROIDTV_DIR "/inputs-androidtv1a2b3c4d.tsv", SRC_ATV_INPUTS) &&
+        same_bytes(BACKUP_ANDROIDTV_DIR "/client.key.der", ATV_KEY, sizeof(ATV_KEY)) &&
+        same_bytes(BACKUP_ANDROIDTV_DIR "/tv-androidtv1a2b3c4d.crt.der", ATV_CRT, sizeof(ATV_CRT)), "");
+    check("same-hub-only: the webOS TV list is back byte for byte",
+        same_file(BACKUP_WEBOS_DIR "/tvs.tsv", SRC_WEBOS_TVS), "");
+    check("same-hub-only: all four are written owner-only (0600), TV folders 0700",
+        mode_of(BT_TARGET_FILE) == 0600 && mode_of(BT_PROFILE_FILE) == 0600 &&
+        mode_of(BACKUP_USB_ETH_CONF) == 0600 && mode_of(BACKUP_ANDROIDTV_DIR "/tvs.tsv") == 0600 &&
+        mode_of(BACKUP_ANDROIDTV_DIR "/client.key.der") == 0600 && mode_of(BACKUP_WEBOS_DIR "/tvs.tsv") == 0600 &&
+        mode_of(BACKUP_ANDROIDTV_DIR) == 0700 && mode_of(BACKUP_WEBOS_DIR) == 0700, "");
+    check("same-hub-only: the left-out symlink is named as skipped, not created",
+        json_has(resp, "androidtv/link.tsv (left out of the backup when it was taken)") &&
+        !exists(BACKUP_ANDROIDTV_DIR "/link.tsv"), resp ? body_of(resp) : "");
+    free(resp);
+
+    /* Another hub: all four skipped and listed, the target's own untouched. */
+    make_target_hub("20263244");
+    set_uptime_ready();
+    status = post_raw("?target=bundle", bundle, &resp);
+    check("same-hub-only: the other-hub restore succeeds", status == 200 && json_has(resp, "\"ok\":true"), resp ? body_of(resp) : "");
+    check("same-hub-only: the skipped list names all four with why",
+        json_has(resp, "Bluetooth keyboard target belongs to the other hub") &&
+        json_has(resp, "Wired Ethernet settings belong to the other hub") &&
+        json_has(resp, "Android TV pairings belong to the other hub") &&
+        json_has(resp, "webOS TV pairings belong to the other hub"), resp ? body_of(resp) : "");
+    check("same-hub-only: the other hub's own four settings are unchanged",
+        same_file(BT_TARGET_FILE, TGT_BTHID_TARGET) && same_file(BT_PROFILE_FILE, TGT_BTHID_PROFILE) &&
+        same_file(BACKUP_USB_ETH_CONF, TGT_USB_ETH) &&
+        same_file(BACKUP_ANDROIDTV_DIR "/tvs.tsv", TGT_ATV_TVS) &&
+        same_file(BACKUP_WEBOS_DIR "/tvs.tsv", TGT_WEBOS_TVS) &&
+        !exists(BACKUP_ANDROIDTV_DIR "/client.key.der"), "");
+    free(resp);
+
+    /* Devices only: none of the four is touched. */
+    make_target_hub("15390924");
+    status = post_raw("?target=bundle&only=devices", bundle, &resp);
+    check("same-hub-only: a devices-only restore leaves all four alone",
+        status == 200 && same_file(BT_TARGET_FILE, TGT_BTHID_TARGET) &&
+        same_file(BACKUP_ANDROIDTV_DIR "/tvs.tsv", TGT_ATV_TVS) &&
+        same_file(BACKUP_WEBOS_DIR "/tvs.tsv", TGT_WEBOS_TVS), resp ? body_of(resp) : "");
+    free(resp);
+    free(bundle);
+
+    /* An old bundle without the members restores as today: own settings kept. */
+    {
+        char *old = build_bundle(2, "", DEVICES_HA, PROTOCOLS_HA, 0);
+        make_target_hub("20263244");
+        set_uptime_ready();
+        status = post_raw("?target=bundle", old, &resp);
+        check("same-hub-only: an old bundle without them restores and leaves all four alone",
+            status == 200 && same_file(BT_TARGET_FILE, TGT_BTHID_TARGET) &&
+            same_file(BACKUP_ANDROIDTV_DIR "/tvs.tsv", TGT_ATV_TVS), resp ? body_of(resp) : "");
+        free(resp);
+        free(old);
+    }
+
+    /* A bundle that does not say its hub, yet carries the members: skipped. */
+    {
+        char *unknown = build_bundle_new_settings("", 0, 0);
+        make_target_hub("20263244");
+        set_uptime_ready();
+        status = post_raw("?target=bundle", unknown, &resp);
+        check("same-hub-only: an unknown-source bundle carrying them skips all four, listed",
+            status == 200 && json_has(resp, "Bluetooth keyboard target (only restored on the hub it was taken from)") &&
+            json_has(resp, "Android TV pairings (only restored on the hub it was taken from)") &&
+            same_file(BT_TARGET_FILE, TGT_BTHID_TARGET) &&
+            same_file(BACKUP_ANDROIDTV_DIR "/tvs.tsv", TGT_ATV_TVS), resp ? body_of(resp) : "");
+        free(resp);
+        free(unknown);
+    }
+
+    /* Bad shapes: refused for that member and named, the rest restores. */
+    {
+        char *bad = build_bundle_new_settings("15390924", 1, 1);
+        make_target_hub("15390924");
+        unlink(BACKUP_ANDROIDTV_DIR "/client.key.der");
+        set_uptime_ready();
+        status = post_raw("?target=bundle", bad, &resp);
+        check("same-hub-only: bad members are refused and named without stopping the restore",
+            status == 200 && json_has(resp, "bthid_profile (not restored") &&
+            json_has(resp, "androidtv/client.key.der (not restored") &&
+            json_has(resp, "androidtv/../evil.tsv (not restored") &&
+            json_has(resp, "Bluetooth keyboard target") && json_has(resp, "Android TV pairings"), resp ? body_of(resp) : "");
+        check("same-hub-only: the good members of a damaged bundle still restore byte for byte",
+            same_file(BT_TARGET_FILE, SRC_BTHID_TARGET) && same_file(BACKUP_ANDROIDTV_DIR "/tvs.tsv", SRC_ATV_TVS) &&
+            same_file(BACKUP_WEBOS_DIR "/tvs.tsv", SRC_WEBOS_TVS), "");
+        check("same-hub-only: the refused members keep the target's own files (no traversal write)",
+            same_file(BT_PROFILE_FILE, TGT_BTHID_PROFILE) &&
+            !exists(BACKUP_ANDROIDTV_DIR "/client.key.der") && !exists(TEST_DIR "/evil.tsv"), "");
+        free(resp);
+        free(bad);
+    }
+
+    /* The 2 MiB raw-body limit still holds with the new members in: refused
+       over the limit, nothing written. */
+    {
+        struct sbuf padded = {NULL, 0, 0};
+        char chunk[4096];
+        const char *at;
+        size_t i;
+        make_source_hub("15390924");
+        bundle = export_bundle();
+        at = strstr(bundle, "\"webos/tvs.tsv\":\"");
+        check("same-hub-only: setup found the webOS member to pad", at != NULL, "");
+        if (at) {
+            size_t head = (size_t)(at - bundle) + strlen("\"webos/tvs.tsv\":\"");
+            sbuf_append(&padded, bundle, head);
+            memset(chunk, 'x', sizeof(chunk) - 1);
+            chunk[sizeof(chunk) - 1] = 0;
+            for (i = 0; i < (MAX_IMPORT_BODY / (sizeof(chunk) - 1)) + 2; i++) {
+                sbuf_append(&padded, chunk, sizeof(chunk) - 1);
+            }
+            sbuf_append(&padded, at + strlen("\"webos/tvs.tsv\":\""), strlen(at + strlen("\"webos/tvs.tsv\":\"")));
+        } else {
+            sbuf_append(&padded, "{}", 2); /* no member to pad: the check above already failed */
+        }
+        make_target_hub("15390924");
+        set_uptime_ready();
+        status = post_raw("?target=bundle", padded.buf, &resp);
+        check("same-hub-only: a bundle over the 2 MiB limit is refused (413)",
+            status == 413, resp ? body_of(resp) : "");
+        check("same-hub-only: over the limit, nothing was written",
+            same_file(DEVICE_LIST, "{\"DevicesWithFeatures\":[]}") &&
+            same_file(BT_TARGET_FILE, TGT_BTHID_TARGET) &&
+            same_file(BACKUP_WEBOS_DIR "/tvs.tsv", TGT_WEBOS_TVS) &&
+            !exists(BACKUP_ANDROIDTV_DIR "/client.key.der"), "");
+        free(resp);
+        cm_free(padded.buf); /* grown by the hub's sbuf_append, so counted */
+        free(bundle);
+        bundle = NULL;
+    }
+
+    /* The shared 128-extra-file cap: past it, TV files are left out of the
+       export and named, on both sides. */
+    {
+        int i;
+        make_source_hub("15390924");
+        for (i = 0; i < 130; i++) {
+            char path[256];
+            snprintf(path, sizeof(path), "%s/CD_20%06d.json", RESOURCES_DIR, i);
+            put(path, "{\"id\":\"cap\"}");
+        }
+        bundle = export_bundle();
+        check("same-hub-only: past the 128 cap the TV files are not members but are named in exportSkipped",
+            !strstr(bundle, "\"androidtv/tvs.tsv\":\"") && !strstr(bundle, "\"webos/tvs.tsv\":\"") &&
+            strstr(bundle, "\"androidtv/tvs.tsv\"") && strstr(bundle, "\"webos/tvs.tsv\"") &&
+            strstr(bundle, "\"exportSkipped\":["), "");
+        make_target_hub("15390924");
+        set_uptime_ready();
+        status = post_raw("?target=bundle", bundle, &resp);
+        check("same-hub-only: restoring names the capped-out TV files as skipped",
+            status == 200 && json_has(resp, "androidtv/tvs.tsv (left out of the backup when it was taken)") &&
+            json_has(resp, "webos/tvs.tsv (left out of the backup when it was taken)") &&
+            same_file(BACKUP_ANDROIDTV_DIR "/tvs.tsv", TGT_ATV_TVS) &&
+            !exists(BACKUP_ANDROIDTV_DIR "/client.key.der"), resp ? body_of(resp) : "");
+        free(resp);
+        free(bundle);
+        bundle = NULL;
+        for (i = 0; i < 130; i++) {
+            char path[256];
+            snprintf(path, sizeof(path), "%s/CD_20%06d.json", RESOURCES_DIR, i);
+            unlink(path);
+        }
+    }
+}
+
 static void test_old_bundles(void) {
     char *resp;
     int status;
@@ -868,6 +1186,7 @@ int main(void) {
     test_signin_gate();
     test_same_hub_round_trip();
     test_other_hub_round_trip();
+    test_same_hub_only_settings();
     test_old_bundles();
     test_devices_only_issue_310();
     printf("%d checks, %d failed\n", checks, failures);

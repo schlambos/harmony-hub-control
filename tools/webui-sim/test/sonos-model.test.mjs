@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   SONOS_TAG,
   isSonosDevice,
@@ -41,6 +42,19 @@ function sampleEntry({ id = 39000060, entity = "sonos1a2b3c4d", name = "Kitchen 
 }
 
 describe("sonos-model", () => {
+  it("declares no power control and keeps Play and Stop as ordinary commands", () => {
+    const manifest = JSON.parse(readFileSync(
+      new URL("../../../payload/plugins/com.melodious.sonos/manifest.json", import.meta.url),
+      "utf8",
+    ));
+    const speaker = manifest.types.find((type) => type.id === "speaker");
+    assert.deepEqual(speaker.power, { mode: "none" });
+    const commands = speaker.commands.map((command) => command.id);
+    assert.ok(commands.includes("play") && commands.includes("stop"));
+    assert.equal(speaker.power.on, undefined);
+    assert.equal(speaker.power.off, undefined);
+  });
+
   it("recognizes Melodious Sonos entries and keeps them distinct from HA devices", () => {
     const entry = sampleEntry();
     const device = { id: "39000060", name: "Kitchen Sonos", transport: 64, entry };

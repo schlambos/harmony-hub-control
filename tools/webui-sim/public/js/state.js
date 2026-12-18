@@ -2,6 +2,7 @@ import * as api from "./api.js";
 import { notePairingProblem } from "./pairing-problems.js";
 import { TRANSPORT_BLUETOOTH, TRANSPORT_IP, TRANSPORT_IR, hasTransport, inputNames } from "./views/device-settings-model.js";
 import { describeHaDeviceState, haDeviceKey } from "./views/remote-model.js";
+import { pluginIdentity } from "./views/plugin-device-model.js";
 
 export const state = {
   config: null,
@@ -408,13 +409,14 @@ export function devices() {
   return raw.map((entry) => {
     const device = entry.Device ?? {};
     const autoId = String(device.AutoDetectedDevice?.Id ?? "");
+    const plugin = pluginIdentity(device);
     // A saved Bluetooth target published by the hub (codexactivity
     // CommitBtDevices): an IP device whose keys the hub sends over Bluetooth.
     const melodiousBt = autoId.startsWith("melodious-bt-");
     // The hub's other own IP devices, each with its own badge.
     const melodiousIp = melodiousBt || autoId.startsWith("melodious-androidtv-") ||
       autoId.startsWith("melodious-switch2-") || autoId.startsWith("melodious-webos-") ||
-      autoId.startsWith("melodious-sonos-") || autoId.startsWith("melodious-plugin-com.melodious.samsung:");
+      autoId.startsWith("melodious-sonos-") || autoId.startsWith("melodious-plugin-") || autoId.startsWith("melodious-sony-");
     // Home Assistant devices carry the hub's tag (codexactivity HA_DEVICE_TAG);
     // Transport says nothing about it, since every IP device has 64.
     const isHa = autoId.startsWith("melodious-ha-") ||
@@ -456,7 +458,13 @@ export function devices() {
       isSwitch2: autoId.startsWith("melodious-switch2-"),
       isWebOs: autoId.startsWith("melodious-webos-"),
       isSonosSpeaker: autoId.startsWith("melodious-sonos-"),
+      isRoku: autoId.startsWith("melodious-roku-"),
       isSamsungTv: autoId.startsWith("melodious-plugin-com.melodious.samsung:"),
+      isSony: autoId.startsWith("melodious-sony-"),
+      isPlugin: Boolean(plugin),
+      pluginId: plugin?.pluginId ?? "",
+      pluginDeviceId: plugin?.deviceId ?? "",
+      pluginRevision: plugin?.revision ?? "",
       isHa,
       // Any other IP device: stock network control (a Sony TV, a Roku …).
       isNetwork: !isHa && !melodiousIp &&

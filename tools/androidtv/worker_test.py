@@ -25,7 +25,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from worker_hub import HubError, WorkerHub  # noqa: E402
+sys.path.insert(1, str(HERE.parent.parent))
+from tools.plugins.testkit.worker_hub import HubError, WorkerHub  # noqa: E402
 
 FAILED: list[str] = []
 PASSED = 0

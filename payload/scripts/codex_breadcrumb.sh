@@ -11,7 +11,14 @@
 #                                 the first boot after an update, then flush
 #   codex_breadcrumb.sh flush     append the error-level Melodious lines that
 #                                 are not in the breadcrumb yet, trim to 32 KB
-#   codex_breadcrumb.sh loop      flush every BREADCRUMB_INTERVAL seconds
+#   codex_breadcrumb.sh loop      flush every BREADCRUMB_INTERVAL seconds: the
+#                                 fallback only. The five-minute flush is
+#                                 normally called by recovery_ap.sh's monitor
+#                                 loop, which is awake anyway, so the hub
+#                                 idles with one shell fewer (init.sh)
+#   codex_breadcrumb.sh enforce   cut an oversized log down to the cap and say
+#                                 what was freed; the first thing init.sh and
+#                                 every installer do on the hub (#575)
 #
 # Writes are rare by construction: one line per boot, and a flush only touches
 # the file when it has a line to add (or the file is over its cap). Nothing on
@@ -19,6 +26,16 @@
 #
 # 3.0 has the complete BusyBox 1.37 (wc, head, tail, sort, stat, mktemp,
 # grep -E); sizes now come from wc -c, and the line ordering still uses awk.
+#
+# #575: the cap must hold whatever the file's size is, and it must fail
+# closed. rc1's trim could not size the file (no wc on the stock BusyBox
+# 1.13), so logs grew until /data filled and the hub rebooted in a loop. A hub
+# updating from rc1 therefore arrives with a multi-megabyte log, and no code
+# path here may assume the file is at most 32 KB: memory is bounded by the
+# cap, never by the file; a size that cannot be read, or a trim that fails,
+# refuses every append; and a file that cannot be trimmed at all is cut down in
+# place rather than left to hold the hub hostage. No path leaves the log
+# growing.
 
 # Melodious off: init.sh exits before it ever starts this, and a manual call
 # must not write flash either.
@@ -27,6 +44,12 @@
 PATH=${BREADCRUMB_PATH:-/data/codex/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
 BREADCRUMB=${BREADCRUMB:-/data/codex/last-boot.log}
 MAX_BYTES=${BREADCRUMB_MAX_BYTES:-32768}
+# Beyond this the file is not a breadcrumb any more, it is junk a broken trim
+# left behind: when it cannot be trimmed, it is dropped (its kept tail is
+# written back) rather than allowed to keep the hub's flash hostage. A healthy
+# flush can never reach it: one flush appends at most the RAM logs' caps
+# (4 x 32 KB + 64 KB) plus the syslog ring (~16 KB) before it trims.
+HARD_MAX_BYTES=${BREADCRUMB_HARD_MAX_BYTES:-$((MAX_BYTES * 8))}
 VOLATILE=${BREADCRUMB_VOLATILE:-/var/volatile}
 VERSION_FILE=${BREADCRUMB_VERSION_FILE:-$VOLATILE/codex-melodious-version}
 INTERVAL=${BREADCRUMB_INTERVAL:-300}
@@ -56,19 +79,24 @@ MEL_RE='codex|melodious|mqtt'
 # The override exists for tools/ci/test_breadcrumb.py only.
 OLD_FLASH_LOGS=${BREADCRUMB_OLD_FLASH_LOGS:-"/cache/codex-init.log /cache/codex-bthid-keyboard.log.1 /cache/codex-bthid-keyboard.log /cache/codex-recovery.log /data/codex/ir-events.log.1 /data/codex/ir-events.log"}
 
-# Keep the newest lines of $1 that fit in $2 bytes (line-aware, so a trim never
-# leaves half a line behind).
+# Keep the newest lines of $1 that fit in $2 bytes (line-aware, so a trim
+# never leaves half a line behind), in two counting passes with no arrays at
+# all: pass 1 totals the file, pass 2 starts printing at the first line whose
+# preceding bytes reach total - max — the longest whole-line tail that fits.
+# Memory is bounded by the cap, never by the file: even a sliding-window
+# array grows its hash with the line count on the hub's BusyBox awk, and the
+# rc2/rc3 version read the whole file into lines[NR] (on the #575 hub a
+# 12.3 MB log became a 9-10 MB awk peak and an OOM-killed engine on a 32 MB
+# hub). A line on its own longer than the cap is dropped, exactly as the
+# old line-aware trim dropped it.
 keep_newest() {
   awk -v max="$2" '
-    { lines[NR] = $0; bytes[NR] = length($0) + 1 }
-    END {
-      total = 0; start = NR + 1
-      for (i = NR; i >= 1; i--) {
-        if (total + bytes[i] > max) break
-        total += bytes[i]; start = i
-      }
-      for (i = start; i <= NR; i++) print lines[i]
-    }' "$1"
+    FNR == NR { total += length($0) + 1; next }
+    { bytes = length($0) + 1; cum += bytes
+      if (!started && cum - bytes >= total - max) started = 1
+      if (started) print
+    }
+  ' "$1" "$1"
 }
 
 file_bytes() {
@@ -79,15 +107,50 @@ file_bytes() {
   echo "$_n"
 }
 
-# Rewrite the breadcrumb in place only when it is over the cap: an idle hub
-# must not write flash at all.
+# Bring the breadcrumb down to at most the cap. Succeeds only when the file
+# is then at most the cap (or gone); fails otherwise, so callers can refuse
+# to append. An idle hub under the cap writes nothing at all.
+#
+# A rewrite that fails on a full /data leaves the file untouched; a file
+# over HARD_MAX_BYTES is then cut down in place: its kept tail is already in
+# RAM, the oversized original is removed (freeing the flash jffs2 would not
+# give the rewrite), and the tail is written back fresh. That recovers the
+# hub even when /data is completely full.
 trim() {
   [ -f "$BREADCRUMB" ] || return 0
-  _size=$(file_bytes "$BREADCRUMB") || return 0
-  [ "$_size" -gt "$MAX_BYTES" ] || return 0
-  keep_newest "$BREADCRUMB" "$MAX_BYTES" > "$TMP_KEEP" || return 0
-  cat "$TMP_KEEP" > "$BREADCRUMB" || return 0
+  _size=$(file_bytes "$BREADCRUMB") || return 1
+  [ "$_size" -le "$MAX_BYTES" ] && return 0
+  keep_newest "$BREADCRUMB" "$MAX_BYTES" > "$TMP_KEEP" || { rm -f "$TMP_KEEP"; return 1; }
+  if cat "$TMP_KEEP" > "$BREADCRUMB" 2>/dev/null; then
+    rm -f "$TMP_KEEP"
+    _size=$(file_bytes "$BREADCRUMB") || return 1
+    [ "$_size" -le "$MAX_BYTES" ] && return 0
+    return 1
+  fi
+  # The /data rewrite did not fit. Under the hard limit the file stays as it
+  # is (appends are refused instead, below); over it, the log is junk that
+  # a filled hub cannot afford to keep: the kept tail is already in RAM, the
+  # oversized original is removed (freeing the flash jffs2 would not give
+  # the rewrite), and the tail is written back fresh.
+  _size=$(file_bytes "$BREADCRUMB") || _size=0
+  if [ "$_size" -le "$HARD_MAX_BYTES" ]; then
+    rm -f "$TMP_KEEP"
+    return 1
+  fi
+  rm -f "$BREADCRUMB" || { rm -f "$TMP_KEEP"; return 1; }
+  cat "$TMP_KEEP" > "$BREADCRUMB" 2>/dev/null || rm -f "$TMP_KEEP" "$BREADCRUMB"
   rm -f "$TMP_KEEP"
+  return 0
+}
+
+# The fail-closed rule (#575): nothing is appended before the file's size is
+# known to be at most the cap. An unreadable size, or a trim that fails,
+# refuses the append. Returns non-zero only when the caller must not write.
+under_cap() {
+  [ -f "$BREADCRUMB" ] || return 0
+  _size=$(file_bytes "$BREADCRUMB") || return 1
+  [ "$_size" -le "$MAX_BYTES" ] && return 0
+  trim
 }
 
 # Candidate error lines from the RAM logs and the hub's syslog ring, written to
@@ -135,9 +198,11 @@ gather() {
       }' >> "$TMP_NEW"
 }
 
-# The lines in $TMP_NEW that the breadcrumb does not already hold. The file is
-# at most 32 KB, so comparing against all of it is cheap and stops a quiet
-# hub's unchanging syslog ring from being appended every flush.
+# The lines in $TMP_NEW that the breadcrumb does not already hold. The file
+# is at most 32 KB here (under_cap ran first and refused the flush otherwise),
+# so comparing against all of it is cheap and its memory is bounded by the
+# cap; it also stops a quiet hub's unchanging syslog ring from being appended
+# every flush.
 unseen() {
   _seen=$BREADCRUMB
   [ -f "$_seen" ] || _seen=/dev/null
@@ -149,12 +214,20 @@ unseen() {
 
 flush() {
   gather
+  # Fail closed: no append before the size is known to be under the cap.
+  if ! under_cap; then
+    rm -f "$TMP_NEW"
+    return 1
+  fi
   _new=$(unseen)
   rm -f "$TMP_NEW"
   if [ -n "$_new" ]; then
     printf '%s\n' "$_new" >> "$BREADCRUMB"
   fi
-  trim
+  # The append may have crossed the cap: trim it back. A failed trim leaves
+  # the file over the cap but never growing (the next flush is refused at
+  # under_cap until it succeeds).
+  trim || return 1
 }
 
 # Fold the old flash logs into the breadcrumb and delete them. Oldest first, so
@@ -180,7 +253,9 @@ migrate() {
   done
   [ "$_count" -gt 0 ] || { rm -f "$TMP_NEW"; return 0; }
 
-  keep_newest "$TMP_NEW" "$MAX_BYTES" > "$TMP_KEEP" || { rm -f "$TMP_NEW"; return 0; }
+  keep_newest "$TMP_NEW" "$MAX_BYTES" > "$TMP_KEEP" || { rm -f "$TMP_NEW" "$TMP_KEEP"; return 0; }
+  # Fail closed here too: the fold appends to the flash file.
+  under_cap || { rm -f "$TMP_NEW" "$TMP_KEEP"; return 1; }
   printf '=== %s migrated %s flash log(s) from before this update ===\n' \
     "$(date '+%Y-%m-%d %H:%M:%S')" "$_count" >> "$BREADCRUMB"
   cat "$TMP_KEEP" >> "$BREADCRUMB"
@@ -188,7 +263,7 @@ migrate() {
   for _f in $OLD_FLASH_LOGS; do
     rm -f "$_f"
   done
-  trim
+  trim || return 1
 }
 
 # The Melodious version is compiled into codex_webui, which publishes it into
@@ -211,8 +286,34 @@ read_version() {
   echo unknown
 }
 
+# The recovery entry point (#575): cut an oversized log to the cap, whatever
+# its size, and say what was freed. init.sh runs this before anything else
+# writes to flash; the installers run it as their first command on the hub.
+# It fails (non-zero) when the file is still over the cap, so init.sh can say
+# so in its RAM log, and reports even then (trimmed_kb/bytes are facts).
+enforce() {
+  _before=0
+  if [ -f "$BREADCRUMB" ]; then
+    _before=$(file_bytes "$BREADCRUMB") || _before=0
+  fi
+  [ "$_before" -gt "$MAX_BYTES" ] || return 0
+  if ! trim; then
+    _after=$(file_bytes "$BREADCRUMB" 2>/dev/null) || _after=$_before
+    echo "trim_failed bytes_before=$_before bytes_after=$_after"
+    return 1
+  fi
+  _after=0
+  [ -f "$BREADCRUMB" ] && { _after=$(file_bytes "$BREADCRUMB") || _after=0; }
+  [ "$_before" -gt "$_after" ] &&
+    echo "freed $(( (_before - _after + 1023) / 1024 )) KB from an oversized last-boot.log"
+  return 0
+}
+
 boot() {
-  migrate
+  # The cap first (#575): an rc1-grown log is cut down before any line is
+  # appended, and a boot that cannot guarantee the cap writes nothing.
+  trim || return 1
+  migrate || return 1
   printf '=== %s boot melodious=%s kernel=%s ===\n' \
     "$(date '+%Y-%m-%d %H:%M:%S')" "$(read_version)" "$(uname -r 2>/dev/null || echo unknown)" >> "$BREADCRUMB"
   flush
@@ -230,5 +331,6 @@ case "$1" in
   flush) flush ;;
   loop) loop ;;
   migrate) migrate ;;
-  *) echo "usage: $0 [boot|flush|loop|migrate]" >&2; exit 2 ;;
+  enforce) enforce ;;
+  *) echo "usage: $0 [boot|flush|loop|migrate|enforce]" >&2; exit 2 ;;
 esac

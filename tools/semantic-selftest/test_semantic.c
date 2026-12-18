@@ -1,6 +1,7 @@
 #include "config_paths.h"
 #include "engine.h"
 #include "http.h"
+#include "io.h"
 #include "json.h"
 #include "routes_bt.h"
 #include "routes_remotes.h"
@@ -146,6 +147,157 @@ static int favorites_cases(void) {
     return failures;
 }
 
+static int large_semantic_and_meminfo_cases(void) {
+    char dir[] = "/tmp/codex-sem32-XXXXXX", path[128], mem_path[128];
+    struct semantic_json_hash h1, h2, h3;
+    char *big_a = NULL, *big_b = NULL, *big_diff = NULL;
+    size_t cap = 160000, pos_a = 0, pos_b = 0, pos_d = 0;
+    const char *span = NULL;
+    size_t span_len = 0;
+    char msg[256];
+    int failures = 0, i;
+    FILE *f;
+
+    {
+        const char *ca = "{\"b\":-0,\"a\":\"\\u0041\"}";
+        const char *cb = "{\"a\":\"A\",\"b\":0.0}";
+        const char *bad1 = "{\"a\":1} trailing";
+        const char *bad2 = "{\"a\":";
+        if (semantic_json_hash_mem(ca, strlen(ca), &h1) != 0 ||
+            semantic_json_hash_mem(cb, strlen(cb), &h2) != 0 ||
+            !semantic_json_hash_equal(&h1, &h2)) {
+            fputs("FAIL semantic_json_hash_mem canonical equivalence\n", stderr);
+            failures++;
+        }
+        if (semantic_json_hash_mem(bad1, strlen(bad1), &h3) == 0 ||
+            semantic_json_hash_mem(bad2, strlen(bad2), &h3) == 0) {
+            fputs("FAIL semantic_json_hash_mem rejects invalid JSON\n", stderr);
+            failures++;
+        }
+    }
+
+    big_a = (char *)malloc(cap);
+    big_b = (char *)malloc(cap);
+    big_diff = (char *)malloc(cap);
+    if (!big_a || !big_b || !big_diff) {
+        free(big_a); free(big_b); free(big_diff);
+        return failures + 1;
+    }
+    pos_a += (size_t)snprintf(big_a + pos_a, cap - pos_a, "{\"Activities\":[");
+    pos_b += (size_t)snprintf(big_b + pos_b, cap - pos_b, "{\"Activities\":[");
+    pos_d += (size_t)snprintf(big_diff + pos_d, cap - pos_d, "{\"Activities\":[");
+    for (i = 0; i < 2200; i++) {
+        pos_a += (size_t)snprintf(big_a + pos_a, cap - pos_a,
+            "%s{\"Id-\":%d,\"Name\":\"Act-%d\",\"Order\":%d}",
+            i ? "," : "", i + 1, i, i * 2);
+        pos_b += (size_t)snprintf(big_b + pos_b, cap - pos_b,
+            "%s{ \"Order\": %d.0 , \"Name\": \"Act-%d\", \"Id-\": %d }",
+            i ? "," : "", i * 2, i, i + 1);
+        pos_d += (size_t)snprintf(big_diff + pos_d, cap - pos_d,
+            "%s{\"Id-\":%d,\"Name\":\"Act-%s\",\"Order\":%d}",
+            i ? "," : "", i + 1, i == 850 ? "CHANGED" : "item", i * 2);
+    }
+    pos_a += (size_t)snprintf(big_a + pos_a, cap - pos_a, "]}");
+    pos_b += (size_t)snprintf(big_b + pos_b, cap - pos_b, "]}");
+    pos_d += (size_t)snprintf(big_diff + pos_d, cap - pos_d, "]}");
+    if (pos_a <= 65536 || pos_b <= 65536 || pos_d <= 65536) {
+        fputs("FAIL large semantic test buffers did not exceed streaming threshold\n", stderr);
+        failures++;
+    }
+    if (!json_semantically_matches(big_a, pos_a, big_b, pos_b) ||
+        json_semantically_matches(big_a, pos_a, big_diff, pos_d)) {
+        fputs("FAIL large >65KB json_semantically_matches\n", stderr);
+        failures++;
+    }
+
+    if (!mkdtemp(dir)) {
+        free(big_a); free(big_b); free(big_diff);
+        return failures + 1;
+    }
+    snprintf(path, sizeof(path), "%s/act.json", dir);
+    f = fopen(path, "wb");
+    if (f) {
+        fwrite(big_b, 1, pos_b, f);
+        fclose(f);
+    }
+    {
+        unsigned int hf = 0;
+        size_t lf = 0;
+        if (resource_hash_file(path, MAX_RESOURCE_FILE, &hf, &lf) != 0 ||
+            lf != pos_b || hf != resource_hash(big_b, pos_b)) {
+            fputs("FAIL resource_hash_file matches resource_hash\n", stderr);
+            failures++;
+        }
+    }
+    if (semantic_json_hash_file(path, MAX_RESOURCE_FILE, &h1) != 0 ||
+        semantic_json_hash_mem(big_a, pos_a, &h2) != 0 ||
+        !semantic_json_hash_equal(&h1, &h2) ||
+        !written_resource_matches(path, big_a, pos_a) ||
+        written_resource_matches(path, big_diff, pos_d)) {
+        fputs("FAIL semantic_json_hash_file / written_resource_matches >65KB\n", stderr);
+        failures++;
+    }
+    unlink(path);
+
+    /* Non-NUL-terminated span inside a larger outer request buffer */
+    {
+        const char *outer = "{\"activityList\":{\"Activities\":[]},\"extra\":\"IGNORED\"}";
+        msg[0] = 0;
+        if (json_object_value_span(outer, "activityList", &span, &span_len) != 0 ||
+            span_len != 17 ||
+            validate_resource_json(span, span_len, "Activities", msg, sizeof(msg)) != 0 ||
+            validate_resource_json(span, span_len + 1, "Activities", msg, sizeof(msg)) == 0) {
+            fputs("FAIL bounded validate_resource_json / json_object_value_span\n", stderr);
+            failures++;
+        }
+    }
+
+    /* sys_memory_kb_from on Linux 2.6.31 (no MemAvailable) and modern Linux */
+    snprintf(mem_path, sizeof(mem_path), "%s/mem2631", dir);
+    f = fopen(mem_path, "w");
+    if (f) {
+        fputs("MemTotal:          30036 kB\n"
+              "MemFree:            4000 kB\n"
+              "Buffers:               0 kB\n"
+              "Inactive(file):     3000 kB\n"
+              "SReclaimable:        500 kB\n", f);
+        fclose(f);
+    }
+    {
+        long tot = 0, usable = 0;
+        if (sys_memory_kb_from(mem_path, &tot, &usable) != 0 ||
+            tot != 30036 || usable != 7500) {
+            fputs("FAIL sys_memory_kb_from 2.6.31 meminfo\n", stderr);
+            failures++;
+        }
+    }
+    unlink(mem_path);
+    snprintf(mem_path, sizeof(mem_path), "%s/memmodern", dir);
+    f = fopen(mem_path, "w");
+    if (f) {
+        fputs("MemTotal:          65536 kB\n"
+              "MemFree:            4000 kB\n"
+              "MemAvailable:      12345 kB\n"
+              "Inactive(file):     3000 kB\n"
+              "SReclaimable:        500 kB\n", f);
+        fclose(f);
+    }
+    {
+        long tot = 0, usable = 0;
+        if (sys_memory_kb_from(mem_path, &tot, &usable) != 0 ||
+            tot != 65536 || usable != 12345) {
+            fputs("FAIL sys_memory_kb_from MemAvailable\n", stderr);
+            failures++;
+        }
+    }
+    unlink(mem_path);
+    rmdir(dir);
+    free(big_a);
+    free(big_b);
+    free(big_diff);
+    return failures;
+}
+
 int main(void) {
     const char *ordered =
         "{\"b\":[1,{\"path\":\"a\\/b\",\"face\":\"\\uD83D\\uDE00\"}],"
@@ -222,6 +374,7 @@ int main(void) {
         fputs("FAIL remote images: route matching\n", stderr);
         failures++;
     }
+    failures += large_semantic_and_meminfo_cases();
     if (failures) return 1;
     puts("PASS semantic JSON, resource backup, Bluetooth native response, Touch sync probe hosts, remote images, favorites and route matching validation");
     return 0;

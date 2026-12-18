@@ -406,7 +406,7 @@ def build_hub_zip(repo: pathlib.Path, dest: pathlib.Path) -> pathlib.Path:
     top = f"melodious-hub-{version}"
     names = [
         "Install_Harmony_Control.cmd", "install_webui.py", "install_webui.ps1",
-        "LICENSE",
+        "dropbear_source.py", "LICENSE",
     ]
     dirs = ["payload/bin", "payload/helpers", "payload/activity", "payload/mqtt",
             "payload/scripts", "payload/androidtv", "payload/modules"]
@@ -415,7 +415,8 @@ def build_hub_zip(repo: pathlib.Path, dest: pathlib.Path) -> pathlib.Path:
             zf.write(repo / name, f"{top}/{name}")
         for directory in dirs:
             for path in sorted((repo / directory).rglob("*")):
-                if path.is_file():
+                # Dropbear is the release's separate asset, never inside a zip.
+                if path.is_file() and path.name != "dropbearmulti":
                     zf.write(path, f"{top}/{path.relative_to(repo)}")
     return dest
 

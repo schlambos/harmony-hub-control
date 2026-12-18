@@ -47,130 +47,11 @@ package.path = reRoot .. "/?.lua;" .. package.path
 local bit = require("bit")
 package.preload["bit"] = function() return bit end
 
-local failures, count = 0, 0
-local function check(name, ok, detail)
-  count = count + 1
-  if ok then
-    print("PASS " .. name)
-  else
-    failures = failures + 1
-    print("FAIL " .. name .. (detail and (" (" .. tostring(detail) .. ")") or ""))
-  end
-end
+package.path = scriptDir .. "lib/?.lua;" .. package.path
+local H = require("engine_harness")
+local NULL, encodeJson, decodeJson = H.NULL, H.encodeJson, H.decodeJson
+local check, stats = H.newReporter()
 
-local NULL = setmetatable({}, { __tostring = function() return "null" end })
-local noop = function() end
-
-local function encodeJson(value)
-  if value == NULL or value == nil then return "null" end
-  local kind = type(value)
-  if kind == "boolean" then return tostring(value) end
-  if kind == "number" then
-    if value == math.floor(value) then return string.format("%d", value) end
-    return tostring(value)
-  end
-  if kind == "string" then
-    return '"' .. value:gsub('[%c"\\]', function(c)
-      local map = { ['"'] = '\\"', ["\\"] = "\\\\", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
-      return map[c] or string.format("\\u%04x", c:byte())
-    end) .. '"'
-  end
-  local count = 0
-  for _ in pairs(value) do count = count + 1 end
-  if count == 0 then return "[]" end
-  if count == #value then
-    local parts = {}
-    for i, item in ipairs(value) do parts[i] = encodeJson(item) end
-    return "[" .. table.concat(parts, ",") .. "]"
-  end
-  local keys = {}
-  for key in pairs(value) do keys[#keys + 1] = tostring(key) end
-  table.sort(keys)
-  local parts = {}
-  for i, key in ipairs(keys) do parts[i] = encodeJson(key) .. ":" .. encodeJson(value[key]) end
-  return "{" .. table.concat(parts, ",") .. "}"
-end
-
-local function decodeJson(text)
-  local pos = 1
-  local parseValue
-  local function skipWs()
-    while pos <= #text and text:sub(pos, pos):match("%s") do pos = pos + 1 end
-  end
-  local function parseString()
-    pos = pos + 1
-    local out = {}
-    while pos <= #text do
-      local c = text:sub(pos, pos)
-      if c == '"' then
-        pos = pos + 1
-        return table.concat(out)
-      elseif c == "\\" then
-        local esc = text:sub(pos + 1, pos + 1)
-        if esc == "u" then
-          local code = tonumber(text:sub(pos + 2, pos + 5), 16) or 0
-          out[#out + 1] = code < 128 and string.char(code) or "?"
-          pos = pos + 6
-        else
-          local map = { n = "\n", t = "\t", r = "\r", b = "\b", f = "\f" }
-          out[#out + 1] = map[esc] or esc
-          pos = pos + 2
-        end
-      else
-        out[#out + 1] = c
-        pos = pos + 1
-      end
-    end
-    error("unterminated string")
-  end
-  function parseValue()
-    skipWs()
-    local c = text:sub(pos, pos)
-    if c == "{" then
-      pos = pos + 1
-      local obj = {}
-      skipWs()
-      if text:sub(pos, pos) == "}" then pos = pos + 1 return obj end
-      while true do
-        skipWs()
-        local key = parseString()
-        skipWs()
-        pos = pos + 1
-        obj[key] = parseValue()
-        skipWs()
-        if text:sub(pos, pos) == "}" then pos = pos + 1 return obj end
-        pos = pos + 1
-      end
-    elseif c == "[" then
-      pos = pos + 1
-      local arr = {}
-      skipWs()
-      if text:sub(pos, pos) == "]" then pos = pos + 1 return arr end
-      while true do
-        arr[#arr + 1] = parseValue()
-        skipWs()
-        if text:sub(pos, pos) == "]" then pos = pos + 1 return arr end
-        pos = pos + 1
-      end
-    elseif c == '"' then
-      return parseString()
-    elseif text:sub(pos, pos + 3) == "true" then
-      pos = pos + 4
-      return true
-    elseif text:sub(pos, pos + 4) == "false" then
-      pos = pos + 5
-      return false
-    elseif text:sub(pos, pos + 3) == "null" then
-      pos = pos + 4
-      return NULL
-    end
-    local s = text:match("^%-?%d+%.?%d*[eE]?[%-+]?%d*", pos)
-    if not s or s == "" then error("bad JSON at " .. pos) end
-    pos = pos + #s
-    return tonumber(s)
-  end
-  return parseValue()
-end
 
 local nowMs = 1000
 local function makeJiffies(ms)
@@ -439,5 +320,5 @@ answer, queued = favorite("901")
 check("with the stock hold action back, the tile runs again", #sent >= 1 and sent[1].command == "input 2" and
   #tunedTo == 0, encodeJson(sent))
 
-print(string.format("%d/%d stock engine favorite-action proofs passed", count - failures, count))
-os.exit(failures == 0 and 0 or 1)
+print(string.format("%d/%d stock engine favorite-action proofs passed", stats.count - stats.failures, stats.count))
+os.exit(stats.failures == 0 and 0 or 1)

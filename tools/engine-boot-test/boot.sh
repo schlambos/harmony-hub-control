@@ -12,8 +12,9 @@
 #
 # Everything the engine runs is confined to fresh user, mount, PID and network
 # namespaces: the stock engine runs rmmod/insmod/mount at startup and can call
-# reboot, none of which can reach the host from there. The MIPS binfmt_misc
-# registration lives in the same user namespace and disappears with it.
+# reboot, none of which can reach the host from there. On Linux 6.7+ the MIPS
+# binfmt_misc registration lives in the same user namespace and disappears with
+# it; on older kernels it uses an existing host F-flag registration.
 set -u
 
 READY_TIMEOUT=${READY_TIMEOUT:-90}
@@ -51,15 +52,30 @@ if [ "${WEBUI:-0}" = 1 ]; then
   chmod 755 "$HUB"/data/codex/bin/codex_hbus.real
 fi
 
-export READY_TIMEOUT SETTLE_SECONDS HUB WEBUI BASELINE FW203 WEDGE WEDGE_PROBE_SECONDS CLOUD REMOTE_IMAGE
+if [ "${MODE2:-0}" = 1 ]; then
+  # The repair asks the hub to restart. The restart is a script that notes the
+  # call, so the run can count it and the engine is not taken down by it.
+  mkdir -p "$HUB"/sbin
+  rm -f "$HUB"/sbin/reboot
+  printf '#!/bin/sh\necho restart >> /data/codex/reboot-called\n' > "$HUB"/sbin/reboot
+  chmod 755 "$HUB"/sbin/reboot
+fi
+
+export READY_TIMEOUT SETTLE_SECONDS HUB WEBUI BASELINE FW203 WEDGE WEDGE_PROBE_SECONDS CLOUD REMOTE_IMAGE MODE2
 exec unshare --user --map-root-user --mount --pid --net --fork sh -c '
 fail() { echo "FAIL $*" >> /out/verdict; }
 
-mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc || { echo "cannot mount a private binfmt_misc (needs Linux 6.7 or newer)" >&2; exit 90; }
-# ELF, 32-bit, big-endian, MIPS; the OS ABI and ABI version bytes are ignored
-# (the firmware binaries and our musl ones differ there).
-printf "%s" ":qemu-mips:M::\x7fELF\x01\x02\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x08:\xff\xff\xff\xff\xff\xff\xff\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff:/usr/bin/qemu-mips-static:F" \
-  > /proc/sys/fs/binfmt_misc/register || { echo "cannot register qemu-mips" >&2; exit 91; }
+if mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null; then
+  # ELF, 32-bit, big-endian, MIPS; the OS ABI and ABI version bytes are ignored
+  # (the firmware binaries and our musl ones differ there).
+  printf "%s" ":qemu-mips:M::\x7fELF\x01\x02\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x08:\xff\xff\xff\xff\xff\xff\xff\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff:/usr/bin/qemu-mips-static:F" \
+    > /proc/sys/fs/binfmt_misc/register || { echo "cannot register qemu-mips" >&2; exit 91; }
+elif chroot "$HUB" /bin/sh -c "exit 0" >/dev/null 2>&1; then
+  : # Host binfmt_misc (F flag) handles MIPS binaries inside the chroot.
+else
+  echo "cannot mount a private binfmt_misc (needs Linux 6.7 or newer) and no working host qemu-mips binfmt_misc entry is available" >&2
+  exit 90
+fi
 
 # A network of our own: loopback and one address, nothing routed anywhere.
 # netservicestarter starts the network services on the first non-loopback
@@ -252,6 +268,78 @@ fi
 if [ "$ready" -eq 1 ] && [ -n "${CLOUD:-}" ]; then
   ENGINE_PID=$ENGINE CLOUD="$CLOUD" python3 -I /src/cloud_checks.py \
     || fail "the engine stalled against a '$CLOUD' cloud (see the report below)"
+fi
+
+# --mode2 (#278): a hub left in mode 2. The first boot must move it to mode 3
+# with a copy kept, seed Context, Settings and CapabilityList and the setup
+# flag, and ask for one restart; the second boot (the restart, played by
+# stopping the engine and starting it again over the same /data) must find mode
+# 3, change nothing, ask for nothing, and report mode 3 to a remote.
+if [ "$ready" -eq 1 ] && [ "${MODE2:-0}" = 1 ]; then
+  PROV="$HUB"/data/luaworks/provision
+  : > /out/mode2-report.txt
+  m2() { echo "$*" >> /out/mode2-report.txt; }
+  grep -q -F "codex hub setup: mode 2 changed to 3" /out/engine.log || fail "mode2: the engine log does not say the mode was changed"
+  grep -q "\"mode\":3" "$PROV"/preferences && ! grep -q "\"mode\":2" "$PROV"/preferences || fail "mode2: the preferences file does not hold mode 3"
+  m2 "first boot: preferences now hold $(grep -o "\"mode\":[0-9]*" "$PROV"/preferences)"
+  cmp -s "$PROV"/preferences.mode2.bak /seed/codex/mode2-original.txt || fail "mode2: preferences.mode2.bak is not the original file, byte for byte"
+  m2 "first boot: preferences.mode2.bak is the original, byte for byte"
+  for name in Context Settings CapabilityList; do
+    [ -s "$HUB"/data/resources/$name.json ] || fail "mode2: $name was not seeded"
+    grep -q -F "codex blank hub; seeded minimal $name" /out/engine.log || fail "mode2: the engine log does not say $name was seeded"
+  done
+  grep -q "\"isSetupComplete\":true" "$HUB"/data/luaworks/tasks/harmonywebservices/core/statedigest || fail "mode2: statedigest isSetupComplete is not true"
+  m2 "first boot: Context, Settings and CapabilityList seeded; statedigest isSetupComplete true"
+  # The restart waits 15 s after the change.
+  i=0
+  while [ $i -lt 45 ] && [ ! -f "$HUB"/data/codex/reboot-called ]; do sleep 1; i=$((i + 1)); done
+  [ -f "$HUB"/data/codex/reboot-called ] || fail "mode2: no restart was asked for within 45 s"
+  [ "$(grep -c restart "$HUB"/data/codex/reboot-called 2>/dev/null)" = 1 ] || fail "mode2: the restart was not asked for exactly once"
+  m2 "first boot: the restart was asked for once (/sbin/reboot, played by a stand-in script)"
+  cp /out/engine.log /out/engine-boot1.log
+
+  # The restart: stop the engine, start it again over the same /data.
+  kill -9 "$ENGINE" 2>/dev/null
+  for pid in $(pidof luaworks 2>/dev/null); do kill -9 "$pid" 2>/dev/null; done
+  sleep 2
+  chroot "$HUB" /bin/sh -c "cd /opt/luaworks && exec ./luaworks --datadir=/data" > /out/engine2.log 2>&1 &
+  ENGINE=$!
+  ready2=0
+  i=0
+  while [ $i -lt "$READY_TIMEOUT" ]; do
+    grep -q "hbushttpserverconnector.*server started .*8088" /out/engine2.log && { ready2=1; break; }
+    kill -0 "$ENGINE" 2>/dev/null || break
+    sleep 1
+    i=$((i + 1))
+  done
+  [ "$ready2" = 1 ] || fail "mode2: the engine did not come up the second time"
+  if [ "$ready2" = 1 ]; then
+    grep -q -F "codex hub setup: mode 2 changed to 3" /out/engine2.log && fail "mode2: the second boot changed the mode again"
+    grep -q -F "codex hub setup" /out/engine2.log && m2 "second boot: $(grep -F "codex hub setup" /out/engine2.log | head -1 | cut -c1-160)"
+    cmp -s "$PROV"/preferences.mode2.bak /seed/codex/mode2-original.txt || fail "mode2: the second boot touched preferences.mode2.bak"
+    [ ! -f "$PROV"/preferences.mode2.bak.1 ] || fail "mode2: the second boot rotated the copy"
+    reply=$(chroot "$HUB" /data/codex/bin/codex_hbus "$HUB_ID" "setup.account?getProvisionInfo" "{}" 2>&1)
+    echo "== getProvisionInfo (second boot)" >> /out/hbus.log
+    echo "$reply" >> /out/hbus.log
+    case $reply in
+      *\"mode\":3*) m2 "second boot: getProvisionInfo answers mode 3 (what a remote compares)" ;;
+      *) fail "mode2: getProvisionInfo on the second boot does not answer mode 3: $(echo "$reply" | tr -d "\r" | cut -c1-200)" ;;
+    esac
+    sleep 20
+    [ "$(grep -c restart "$HUB"/data/codex/reboot-called 2>/dev/null)" = 1 ] || fail "mode2: the second boot asked for a restart"
+    grep -q -F "codex blank hub; seeded minimal" /out/engine2.log && fail "mode2: the second boot seeded again"
+    m2 "second boot: nothing changed, no second restart, nothing seeded again"
+    cp /out/engine2.log /out/engine.log.second
+    if grep -q -E "^[A-Z][a-z]{2} [0-9]{2} [0-9:]{8}[[:space:]]+ERROR[[:space:]]|stack traceback:|attempt to |^/usr/bin/lua: " /out/engine2.log; then
+      fail "mode2: the engine log of the second boot has Lua errors"
+    fi
+  fi
+  # The shipped codex_webui, against the same hub put back in mode 2.
+  if [ "$ready2" = 1 ] && [ "${WEBUI:-0}" = 1 ]; then
+    HUB="$HUB" python3 -I /src/mode2_route_check.py >> /out/mode2-report.txt 2>&1 || fail "mode2: the repair route on the shipped codex_webui failed (see mode2-report.txt)"
+  fi
+  # The hooks below are checked on the log of the first boot.
+  cp /out/engine-boot1.log /out/engine.log
 fi
 
 # Any Lua error at load or in a task. The engine logs a dead task as

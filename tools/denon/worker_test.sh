@@ -1,0 +1,40 @@
+#!/bin/sh
+# Builds the Denon plugin worker for this host and runs its behaviour
+# suite (tools/denon/worker_test.py, against tools/denon/fake_denon.py).
+# No hub, no receiver and no network traffic beyond loopback: the fake
+# binds ephemeral loopback ports and the worker is told them with
+# --telnet-port/--http-port/--heos-port (production never passes args).
+#
+# When the pinned Zig and a MIPS QEMU are around, the same suite also
+# runs against the cross-built static MIPS worker under qemu-mips-static.
+# The full supervisor end-to-end is tools/denon/supervisor_test.sh.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT INT TERM
+${CC:-cc} -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-format-truncation \
+  -o "$out/denon_worker" "$root/payload/source/denon_worker.c"
+python3 -I "$here/worker_test.py" --worker "$out/denon_worker"
+
+zig=${OFFICIAL_ZIG:-$(command -v zig || true)}
+qemu=$(command -v qemu-mips-static || command -v qemu-mips || true)
+if [ -n "$zig" ] && [ -n "$qemu" ]; then
+  echo "denon_worker_test: running the suite again on the MIPS worker under $qemu"
+  "$zig" cc -target mips-linux-musleabi -Os -static -s \
+    -Wl,-T,"$root/build/discard-mips-pdr.ld" -ffunction-sections -fdata-sections \
+    -Wl,--gc-sections -o "$out/denon_worker_mips" "$root/payload/source/denon_worker.c"
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$qemu" > "$out/denon_worker_mips_run"
+  chmod +x "$out/denon_worker_mips"
+  python3 - "$out/denon_worker_mips" "$qemu" "$out/denon_worker_mips_shim" <<'PY'
+import sys
+from pathlib import Path
+
+mips, qemu, shim = sys.argv[1:4]
+Path(shim).write_text(f'#!/bin/sh\nexec "{qemu}" "{mips}" "$@"\n')
+PY
+  chmod +x "$out/denon_worker_mips_shim"
+  python3 -I "$here/worker_test.py" --worker "$out/denon_worker_mips_shim"
+else
+  echo "denon_worker_test: MIPS/QEMU rerun skipped (zig or qemu-mips not found)"
+fi

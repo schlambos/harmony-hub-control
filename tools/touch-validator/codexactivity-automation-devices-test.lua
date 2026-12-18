@@ -22,132 +22,11 @@
 local scriptDir = debug.getinfo(1, "S").source:match("^@(.*/)") or "./"
 local repoRoot = scriptDir .. "../.."
 
-local NULL = setmetatable({}, { __tostring = function() return "null" end })
+package.path = scriptDir .. "lib/?.lua;" .. package.path
+local H = require("engine_harness")
+local NULL, encodeJson, decodeJson = H.NULL, H.encodeJson, H.decodeJson
 
-local function encodeJson(value)
-  if value == NULL or value == nil then return "null" end
-  local kind = type(value)
-  if kind == "boolean" then return tostring(value) end
-  if kind == "number" then
-    if value == math.floor(value) then return string.format("%.0f", value) end
-    return tostring(value)
-  end
-  if kind == "string" then
-    return '"' .. value:gsub('[%c"\\]', function(c)
-      local map = { ['"'] = '\\"', ["\\"] = "\\\\", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
-      return map[c] or string.format("\\u%04x", c:byte())
-    end) .. '"'
-  end
-  local count = 0
-  for _ in pairs(value) do count = count + 1 end
-  if count == 0 then return "[]" end
-  local allInt = true
-  for key in pairs(value) do if type(key) ~= "number" then allInt = false break end end
-  if count == #value and allInt then
-    local parts = {}
-    for i, item in ipairs(value) do parts[i] = encodeJson(item) end
-    return "[" .. table.concat(parts, ",") .. "]"
-  end
-  local keys = {}
-  for key in pairs(value) do keys[#keys + 1] = tostring(key) end
-  table.sort(keys)
-  local parts = {}
-  for i, key in ipairs(keys) do parts[i] = encodeJson(key) .. ":" .. encodeJson(value[key]) end
-  return "{" .. table.concat(parts, ",") .. "}"
-end
-
-local function decodeJson(text)
-  local pos = 1
-  local parseValue
-  local function skipWs()
-    while pos <= #text and text:sub(pos, pos):match("%s") do pos = pos + 1 end
-  end
-  local function parseString()
-    pos = pos + 1
-    local out = {}
-    while pos <= #text do
-      local c = text:sub(pos, pos)
-      if c == '"' then
-        pos = pos + 1
-        return table.concat(out)
-      elseif c == "\\" then
-        local esc = text:sub(pos + 1, pos + 1)
-        if esc == "u" then
-          local code = tonumber(text:sub(pos + 2, pos + 5), 16) or 0
-          out[#out + 1] = code < 128 and string.char(code) or "?"
-          pos = pos + 6
-        else
-          local map = { n = "\n", t = "\t", r = "\r", b = "\b", f = "\f" }
-          out[#out + 1] = map[esc] or esc
-          pos = pos + 2
-        end
-      else
-        out[#out + 1] = c
-        pos = pos + 1
-      end
-    end
-    error("unterminated string")
-  end
-  function parseValue()
-    skipWs()
-    local c = text:sub(pos, pos)
-    if c == "{" then
-      pos = pos + 1
-      local obj = {}
-      skipWs()
-      if text:sub(pos, pos) == "}" then pos = pos + 1 return obj end
-      while true do
-        skipWs()
-        local key = parseString()
-        skipWs()
-        pos = pos + 1
-        obj[key] = parseValue()
-        skipWs()
-        if text:sub(pos, pos) == "}" then pos = pos + 1 return obj end
-        pos = pos + 1
-      end
-    elseif c == "[" then
-      pos = pos + 1
-      local arr = {}
-      skipWs()
-      if text:sub(pos, pos) == "]" then pos = pos + 1 return arr end
-      while true do
-        arr[#arr + 1] = parseValue()
-        skipWs()
-        if text:sub(pos, pos) == "]" then pos = pos + 1 return arr end
-        pos = pos + 1
-      end
-    elseif c == '"' then
-      return parseString()
-    elseif text:sub(pos, pos + 3) == "true" then
-      pos = pos + 4
-      return true
-    elseif text:sub(pos, pos + 4) == "false" then
-      pos = pos + 5
-      return false
-    elseif text:sub(pos, pos + 3) == "null" then
-      pos = pos + 4
-      return NULL
-    else
-      local num = text:match("^%-?%d+%.?%d*[eE]?[%+%-]?%d*", pos)
-      assert(num and #num > 0, "bad json at " .. pos)
-      pos = pos + #num
-      return tonumber(num)
-    end
-  end
-  return parseValue()
-end
-
-local failures, count = 0, 0
-local function check(name, ok, detail)
-  count = count + 1
-  if ok then
-    print("PASS " .. name)
-  else
-    failures = failures + 1
-    print("FAIL " .. name .. (detail and (" (" .. tostring(detail) .. ")") or ""))
-  end
-end
+local check, stats = H.newReporter()
 
 local realIoOpen = io.open
 local realOsRemove = os.remove
@@ -515,7 +394,9 @@ local function makeHarness(opts)
       blockingSleep = function() end,
       sleep = function() end,
       addTask = function(name, fn)
-        if name == "codexactivity" then workerFn = fn end
+        -- The worker is stepped by the test; a helper task (the bounded
+        -- engine reload) runs to its end, as the hub's scheduler would.
+        if name == "codexactivity" then workerFn = fn else fn() end
         return {}
       end,
       taskStatus = function() return "dead" end,
@@ -585,22 +466,7 @@ local function makeHarness(opts)
   local plugin = require("codexactivity")
   plugin:pair("gateway", {})
 
-  local function findUpvalue(fn, name, seen)
-    seen = seen or {}
-    if type(fn) ~= "function" or seen[fn] then return nil end
-    seen[fn] = true
-    local i = 1
-    while true do
-      local upName, value = debug.getupvalue(fn, i)
-      if upName == nil then return nil end
-      if upName == name then return value end
-      if type(value) == "function" then
-        local found = findUpvalue(value, name, seen)
-        if found ~= nil then return found end
-      end
-      i = i + 1
-    end
-  end
+  local findUpvalue = H.findUpvalue
 
   local repair = workerFn and findUpvalue(workerFn, "remoteMapRepair")
   if not repair or not repair.automationDevices then
@@ -674,9 +540,10 @@ do
     countOf(after.scenes2) == countOf(before.scenes2))
   check("Hub 1: the bridge stays while other devices are on it",
     after.gateways[HUB1_BRIDGE] ~= nil and res.gatewayRemoved == nil)
-  check("Hub 1: only AutomationConfig is saved, then both reload",
+  check("Hub 1: only AutomationConfig is saved, then each resource reloads",
     #state.saves == 1 and state.saves[1] == "AutomationConfig" and
-    #state.reloads == 1 and state.reloads[1] == "AutomationConfig,MapList",
+    #state.reloads == 2 and state.reloads[1] == "MapList" and
+    state.reloads[2] == "AutomationConfig",
     table.concat(state.saves, ",") .. " / " .. table.concat(state.reloads, ","))
   check("Hub 1: a new config revision is published",
     state.digest.configVersion == 2 and #state.broadcasts >= 1)
@@ -1229,6 +1096,51 @@ do
 end
 
 do
+  -- #549: the sweep must not starve the writer requests the worker loop
+  -- exists to answer. A queued request goes first, and a successful sweep
+  -- cools down so a bridge that re-adds the device on every refresh cannot
+  -- chain backup + saves + engine reloads pass after pass.
+  local state, harness = makeHarness({
+    config = fullConfigText(),
+    mapList = fullMapListText(),
+    activityList = activityListText(),
+  })
+  if type(harness.checkIgnored) == "function" and type(harness.restore) == "function" then
+    local res = harness.remove({deviceId = "hue-lamp"})
+    check("549 setup: the lamp removal recorded the ignore entry", res.ok == true)
+    simulateHueRediscovery(state.fs, fullConfigText(), "hue-lamp")
+
+    state.fs["/var/volatile/codex-activity-request.json"] =
+      '{"id":"probe","op":"ListAutomationDevices"}'
+    local savesBefore = #state.saves
+    check("549: the sweep waits behind a queued writer request",
+      harness.checkIgnored() == nil and #state.saves == savesBefore and
+      configOf(state.fs).devices["hue-lamp"] ~= nil)
+    state.fs["/var/volatile/codex-activity-request.json"] = nil
+
+    local swept = harness.checkIgnored()
+    check("549: the sweep runs once the request queue is clear",
+      swept ~= nil and swept.ok == true and
+      configOf(state.fs).devices["hue-lamp"] == nil,
+      tostring(swept and swept.error))
+
+    simulateHueRediscovery(state.fs, fullConfigText(), "hue-lamp")
+    savesBefore = #state.saves
+    check("549: a successful sweep cools down instead of repeating next pass",
+      harness.checkIgnored() == nil and #state.saves == savesBefore)
+    harness.sweepCooldownTicks = 0
+    local again = harness.checkIgnored()
+    check("549: the sweep runs again once the cooldown expires",
+      again ~= nil and again.ok == true and
+      configOf(state.fs).devices["hue-lamp"] == nil,
+      tostring(again and again.error))
+  else
+    check("549: the ignore sweep op exists (synthetic)", false)
+  end
+  state._cleanup()
+end
+
+do
   local state, harness = makeHarness({
     config = fullConfigText(),
     mapList = fullMapListText(),
@@ -1514,8 +1426,11 @@ do
     ignoredOf(state.fs)["hue-lamp"].name == "Living Room Lamp")
   check("506 rollback: AutomationConfig is unchanged",
     state.fs["/data/resources/AutomationConfig.json"] == beforeConfig)
-  check("506 rollback: the rollback reload is the only one",
-    #state.reloads == beforeReloads + 1)
+  check("506 rollback: the rollback reloads each resource once",
+    #state.reloads == beforeReloads + 2 and
+    state.reloads[beforeReloads + 1] == "MapList" and
+    state.reloads[beforeReloads + 2] == "AutomationConfig",
+    table.concat(state.reloads, ","))
   check("506 rollback: the device is still listed as ignored",
     (function()
       for _, device in ipairs(harness.list().devices or {}) do
@@ -1550,5 +1465,5 @@ do
 end
 
 io.open, os.remove, os.rename = realIoOpen, realOsRemove, realOsRename
-print(string.format("%d/%d checks passed", count - failures, count))
-os.exit(failures == 0 and 0 or 1)
+print(string.format("%d/%d checks passed", stats.count - stats.failures, stats.count))
+os.exit(stats.failures == 0 and 0 or 1)

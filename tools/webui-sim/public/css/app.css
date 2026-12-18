@@ -493,22 +493,19 @@ button.m-row:focus-visible {
   min-width: 0;
 }
 
+/* A list row's words wrap: a long name or a key with a press, a hold and a
+   double press is read in full, never ended with an ellipsis (#546). */
 .m-row-title {
-  overflow: hidden;
   font-size: var(--fs-body-lg);
   line-height: 22px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .m-row-sub {
-  display: -webkit-box;
-  overflow: hidden;
   color: var(--on-surface-variant);
   font-size: var(--fs-body-sm);
   line-height: 18px;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
 }
 
 .m-row-chevron {
@@ -1295,6 +1292,19 @@ dialog::backdrop {
   animation: snack-in var(--dur-medium) var(--ease-emphasized);
 }
 
+/* A save that reloads the hub's engine: busy until it answers (#310). */
+.snackbar.is-busy {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.snackbar.is-busy .m-spinner {
+  flex: none;
+  width: 18px;
+  height: 18px;
+}
+
 @keyframes snack-in {
   from {
     transform: translateY(12px);
@@ -1726,9 +1736,7 @@ select option {
 .run-card-meta,
 .act-row-name,
 .act-row-meta {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .run-card-name {
@@ -2048,6 +2056,12 @@ details > summary {
   font-weight: 500;
 }
 
+/* "Repair hub setup" (#278): what it will do, then the button. */
+.remotes-diag-repair {
+  display: grid;
+  gap: var(--space-2);
+}
+
 .remotes-window {
   display: flex;
   align-items: center;
@@ -2156,7 +2170,7 @@ canvas.remotes-bg-screen {
 }
 
 /* ============================================================
-   Host classes expected by the vendored activity-ui markup/CSS
+   Shared host classes (section heads, actions, callouts, rows)
    ============================================================ */
 
 .section-head {
@@ -2212,9 +2226,8 @@ canvas.remotes-bg-screen {
   }
 }
 
-/* Generic button (bare <button> and .button anchors inside the editor) */
-.button,
-#view-activities button:not(.activity-tab):not(.btn) {
+/* Generic .button anchors */
+.button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2232,36 +2245,20 @@ canvas.remotes-bg-screen {
   cursor: pointer;
 }
 
-.button:hover,
-#view-activities button:not(.activity-tab):not(.btn):hover {
+.button:hover {
   background: rgba(157, 184, 255, 0.08);
 }
 
-.button.secondary,
-#view-activities button.secondary {
+.button.secondary {
   border-color: transparent;
   background: var(--secondary-container);
   color: var(--on-secondary-container);
 }
 
-.button.danger,
-#view-activities button.danger {
+.button.danger {
   border-color: transparent;
   background: var(--power-container);
   color: var(--on-power-container);
-}
-
-/* Save buttons inside the editor get the filled primary */
-#view-activities .activity-savebar button:not(.secondary):not(.danger):not(.ghost) {
-  border-color: transparent;
-  background: var(--primary);
-  color: var(--on-primary);
-}
-
-#view-activities .activity-hero-actions button {
-  border-color: rgba(255, 255, 255, 0.28);
-  background: rgba(14, 16, 20, 0.55);
-  color: var(--on-surface);
 }
 
 /* -- Reduced motion ------------------------------------------------------- */

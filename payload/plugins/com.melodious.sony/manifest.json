@@ -1,0 +1,486 @@
+{
+ "id": "com.melodious.sony",
+ "name": "Sony Bravia TV",
+ "publisher": "Melodious",
+ "version": "1.0.0",
+ "target": "mips-linux-musleabi",
+ "protocol": {
+  "major": 1,
+  "minMinor": 1,
+  "maxMinor": 1
+ },
+ "capabilities": [
+  "lan",
+  "discovery",
+  "pairing",
+  "wol",
+  "vault",
+  "state"
+ ],
+ "types": [
+  {
+   "id": "tv",
+   "label": "Sony Bravia TV",
+   "commands": [
+    {
+     "id": "poweron",
+     "label": "Power On",
+     "mode": "once"
+    },
+    {
+     "id": "poweroff",
+     "label": "Power Off",
+     "mode": "once"
+    },
+    {
+     "id": "powertoggle",
+     "label": "Power Toggle",
+     "mode": "once"
+    },
+    {
+     "id": "volumeup",
+     "label": "Volume Up",
+     "mode": "repeatStep"
+    },
+    {
+     "id": "volumedown",
+     "label": "Volume Down",
+     "mode": "repeatStep"
+    },
+    {
+     "id": "mute",
+     "label": "Mute",
+     "mode": "once"
+    },
+    {
+     "id": "directionup",
+     "label": "Direction Up",
+     "mode": "repeatStep"
+    },
+    {
+     "id": "directiondown",
+     "label": "Direction Down",
+     "mode": "repeatStep"
+    },
+    {
+     "id": "directionleft",
+     "label": "Direction Left",
+     "mode": "repeatStep"
+    },
+    {
+     "id": "directionright",
+     "label": "Direction Right",
+     "mode": "repeatStep"
+    },
+    {
+     "id": "select",
+     "label": "Select",
+     "mode": "once"
+    },
+    {
+     "id": "back",
+     "label": "Back",
+     "mode": "once"
+    },
+    {
+     "id": "home",
+     "label": "Home",
+     "mode": "once"
+    },
+    {
+     "id": "exit",
+     "label": "Exit",
+     "mode": "once"
+    },
+    {
+     "id": "menu",
+     "label": "Menu",
+     "mode": "once"
+    },
+    {
+     "id": "display",
+     "label": "Display",
+     "mode": "once"
+    },
+    {
+     "id": "guide",
+     "label": "Guide",
+     "mode": "once"
+    },
+    {
+     "id": "source",
+     "label": "Source",
+     "mode": "once"
+    },
+    {
+     "id": "number0",
+     "label": "Number 0",
+     "mode": "once"
+    },
+    {
+     "id": "number1",
+     "label": "Number 1",
+     "mode": "once"
+    },
+    {
+     "id": "number2",
+     "label": "Number 2",
+     "mode": "once"
+    },
+    {
+     "id": "number3",
+     "label": "Number 3",
+     "mode": "once"
+    },
+    {
+     "id": "number4",
+     "label": "Number 4",
+     "mode": "once"
+    },
+    {
+     "id": "number5",
+     "label": "Number 5",
+     "mode": "once"
+    },
+    {
+     "id": "number6",
+     "label": "Number 6",
+     "mode": "once"
+    },
+    {
+     "id": "number7",
+     "label": "Number 7",
+     "mode": "once"
+    },
+    {
+     "id": "number8",
+     "label": "Number 8",
+     "mode": "once"
+    },
+    {
+     "id": "number9",
+     "label": "Number 9",
+     "mode": "once"
+    },
+    {
+     "id": "enter",
+     "label": "Enter",
+     "mode": "once"
+    },
+    {
+     "id": "channelup",
+     "label": "Channel Up",
+     "mode": "repeatStep"
+    },
+    {
+     "id": "channeldown",
+     "label": "Channel Down",
+     "mode": "repeatStep"
+    },
+    {
+     "id": "previouschannel",
+     "label": "Previous Channel",
+     "mode": "once"
+    },
+    {
+     "id": "play",
+     "label": "Play",
+     "mode": "once"
+    },
+    {
+     "id": "pause",
+     "label": "Pause",
+     "mode": "once"
+    },
+    {
+     "id": "stop",
+     "label": "Stop",
+     "mode": "once"
+    },
+    {
+     "id": "fastforward",
+     "label": "Fast Forward",
+     "mode": "once"
+    },
+    {
+     "id": "rewind",
+     "label": "Rewind",
+     "mode": "once"
+    },
+    {
+     "id": "next",
+     "label": "Next",
+     "mode": "once"
+    },
+    {
+     "id": "previous",
+     "label": "Previous",
+     "mode": "once"
+    },
+    {
+     "id": "record",
+     "label": "Record",
+     "mode": "once"
+    },
+    {
+     "id": "red",
+     "label": "Red",
+     "mode": "once"
+    },
+    {
+     "id": "green",
+     "label": "Green",
+     "mode": "once"
+    },
+    {
+     "id": "yellow",
+     "label": "Yellow",
+     "mode": "once"
+    },
+    {
+     "id": "blue",
+     "label": "Blue",
+     "mode": "once"
+    },
+    {
+     "id": "subtitles",
+     "label": "Subtitles",
+     "mode": "once"
+    },
+    {
+     "id": "closedcaptions",
+     "label": "Closed Captions",
+     "mode": "once"
+    },
+    {
+     "id": "audiotrack",
+     "label": "Audio Track",
+     "mode": "once"
+    },
+    {
+     "id": "dot",
+     "label": "Dot",
+     "mode": "once"
+    },
+    {
+     "id": "help",
+     "label": "Help",
+     "mode": "once"
+    },
+    {
+     "id": "netflix",
+     "label": "Netflix",
+     "mode": "once"
+    },
+    {
+     "id": "youtube",
+     "label": "YouTube",
+     "mode": "once"
+    },
+    {
+     "id": "pictureoff",
+     "label": "Picture Off",
+     "mode": "once"
+    },
+    {
+     "id": "wide",
+     "label": "Wide Mode",
+     "mode": "once"
+    },
+    {
+     "id": "tenkey",
+     "label": "Ten Key",
+     "mode": "once"
+    },
+    {
+     "id": "apps",
+     "label": "Apps",
+     "mode": "once"
+    },
+    {
+     "id": "topmenu",
+     "label": "Top Menu",
+     "mode": "once"
+    },
+    {
+     "id": "sleeptimer",
+     "label": "Sleep Timer",
+     "mode": "once"
+    },
+    {
+     "id": "assistant",
+     "label": "Assistant",
+     "mode": "once"
+    },
+    {
+     "id": "inputhdmi1",
+     "label": "Input HDMI 1",
+     "mode": "once"
+    },
+    {
+     "id": "inputhdmi2",
+     "label": "Input HDMI 2",
+     "mode": "once"
+    },
+    {
+     "id": "inputhdmi3",
+     "label": "Input HDMI 3",
+     "mode": "once"
+    },
+    {
+     "id": "inputhdmi4",
+     "label": "Input HDMI 4",
+     "mode": "once"
+    },
+    {
+     "id": "inputtuner",
+     "label": "Input Tuner",
+     "mode": "once"
+    }
+   ],
+   "inputs": [
+    {
+     "id": "tuner",
+     "label": "TV (tuner)",
+     "commandId": "inputtuner"
+    },
+    {
+     "id": "hdmi1",
+     "label": "HDMI 1",
+     "commandId": "inputhdmi1"
+    },
+    {
+     "id": "hdmi2",
+     "label": "HDMI 2",
+     "commandId": "inputhdmi2"
+    },
+    {
+     "id": "hdmi3",
+     "label": "HDMI 3",
+     "commandId": "inputhdmi3"
+    },
+    {
+     "id": "hdmi4",
+     "label": "HDMI 4",
+     "commandId": "inputhdmi4"
+    }
+   ],
+   "power": {
+    "mode": "discrete",
+    "on": "poweron",
+    "off": "poweroff"
+   },
+   "state": [
+    {
+     "id": "power",
+     "label": "Power",
+     "kind": "readOnly"
+    },
+    {
+     "id": "input",
+     "label": "Input",
+     "kind": "readOnly"
+    },
+    {
+     "id": "volume",
+     "label": "Volume",
+     "kind": "number",
+     "min": 0,
+     "max": 100
+    },
+    {
+     "id": "muted",
+     "label": "Muted",
+     "kind": "boolean"
+    },
+    {
+     "id": "paired",
+     "label": "Paired",
+     "kind": "boolean"
+    },
+    {
+     "id": "connected",
+     "label": "Connected",
+     "kind": "boolean"
+    },
+    {
+     "id": "keys_sent",
+     "label": "Keys sent",
+     "kind": "number",
+     "min": 0,
+     "max": 999999
+    },
+    {
+     "id": "vendor",
+     "label": "Manufacturer",
+     "kind": "readOnly"
+    },
+    {
+     "id": "model",
+     "label": "Model",
+     "kind": "readOnly"
+    },
+    {
+     "id": "host",
+     "label": "Address",
+     "kind": "readOnly"
+    },
+    {
+     "id": "mac",
+     "label": "MAC address",
+     "kind": "readOnly"
+    },
+    {
+     "id": "name",
+     "label": "Name",
+     "kind": "readOnly"
+    },
+    {
+     "id": "error",
+     "label": "Last error",
+     "kind": "readOnly"
+    }
+   ],
+   "settings": [
+    {
+     "id": "host",
+     "label": "TV IPv4 address",
+     "kind": "ip",
+     "required": true,
+     "maxLength": 15
+    },
+    {
+     "id": "psk",
+     "label": "Pre-shared key (set on the TV)",
+     "kind": "secret",
+     "required": true,
+     "maxLength": 64
+    },
+    {
+     "id": "mac",
+     "label": "MAC address (for Wake-on-LAN)",
+     "kind": "mac",
+     "maxLength": 17
+    },
+    {
+     "id": "name",
+     "label": "Name",
+     "kind": "text",
+     "maxLength": 64
+    }
+   ],
+   "actions": [
+    {
+     "id": "refresh_choices",
+     "label": "Refresh buttons and inputs"
+    }
+   ],
+   "discovery": {
+    "mode": "ssdp"
+   },
+   "pairing": {
+    "mode": "prompt"
+   }
+  }
+ ]
+}

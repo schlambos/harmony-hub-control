@@ -1,0 +1,723 @@
+{
+ "id": "com.melodious.enigma2",
+ "name": "Enigma2 receiver",
+ "publisher": "Melodious",
+ "version": "1.0.0",
+ "target": "mips-linux-musleabi",
+ "protocol": {
+  "major": 1,
+  "minMinor": 1,
+  "maxMinor": 1
+ },
+ "capabilities": [
+  "lan",
+  "discovery",
+  "pairing",
+  "vault",
+  "state"
+ ],
+ "types": [
+  {
+   "id": "receiver",
+   "label": "Enigma2 receiver",
+   "commands": [
+    {
+     "id": "poweron",
+     "label": "Power On",
+     "mode": "once"
+    },
+    {
+     "id": "poweroff",
+     "label": "Power Off",
+     "mode": "once"
+    },
+    {
+     "id": "powertoggle",
+     "label": "Power Toggle",
+     "mode": "once"
+    },
+    {
+     "id": "mute",
+     "label": "Mute",
+     "mode": "once"
+    },
+    {
+     "id": "volumeup",
+     "label": "Volume Up",
+     "mode": "phased",
+     "fireFallback": true
+    },
+    {
+     "id": "volumedown",
+     "label": "Volume Down",
+     "mode": "phased",
+     "fireFallback": true
+    },
+    {
+     "id": "directionup",
+     "label": "Direction Up",
+     "mode": "phased",
+     "fireFallback": true
+    },
+    {
+     "id": "directiondown",
+     "label": "Direction Down",
+     "mode": "phased",
+     "fireFallback": true
+    },
+    {
+     "id": "directionleft",
+     "label": "Direction Left",
+     "mode": "phased",
+     "fireFallback": true
+    },
+    {
+     "id": "directionright",
+     "label": "Direction Right",
+     "mode": "phased",
+     "fireFallback": true
+    },
+    {
+     "id": "select",
+     "label": "Select",
+     "mode": "phased",
+     "fireFallback": true
+    },
+    {
+     "id": "menu",
+     "label": "Menu",
+     "mode": "once"
+    },
+    {
+     "id": "exit",
+     "label": "Exit",
+     "mode": "once"
+    },
+    {
+     "id": "back",
+     "label": "Back",
+     "mode": "once"
+    },
+    {
+     "id": "home",
+     "label": "Home",
+     "mode": "once"
+    },
+    {
+     "id": "red",
+     "label": "Red",
+     "mode": "once"
+    },
+    {
+     "id": "green",
+     "label": "Green",
+     "mode": "once"
+    },
+    {
+     "id": "yellow",
+     "label": "Yellow",
+     "mode": "once"
+    },
+    {
+     "id": "blue",
+     "label": "Blue",
+     "mode": "once"
+    },
+    {
+     "id": "channelup",
+     "label": "Channel Up",
+     "mode": "phased",
+     "fireFallback": true
+    },
+    {
+     "id": "channeldown",
+     "label": "Channel Down",
+     "mode": "phased",
+     "fireFallback": true
+    },
+    {
+     "id": "play",
+     "label": "Play",
+     "mode": "phased",
+     "fireFallback": true
+    },
+    {
+     "id": "pause",
+     "label": "Pause",
+     "mode": "phased",
+     "fireFallback": true
+    },
+    {
+     "id": "stop",
+     "label": "Stop",
+     "mode": "once"
+    },
+    {
+     "id": "record",
+     "label": "Record",
+     "mode": "once"
+    },
+    {
+     "id": "rewind",
+     "label": "Rewind",
+     "mode": "phased",
+     "fireFallback": true
+    },
+    {
+     "id": "fastforward",
+     "label": "Fast Forward",
+     "mode": "phased",
+     "fireFallback": true
+    },
+    {
+     "id": "previous",
+     "label": "Previous",
+     "mode": "once"
+    },
+    {
+     "id": "next",
+     "label": "Next",
+     "mode": "once"
+    },
+    {
+     "id": "skipback",
+     "label": "Skip Back",
+     "mode": "once"
+    },
+    {
+     "id": "skipforward",
+     "label": "Skip Forward",
+     "mode": "once"
+    },
+    {
+     "id": "info",
+     "label": "Info",
+     "mode": "once"
+    },
+    {
+     "id": "guide",
+     "label": "Guide",
+     "mode": "once"
+    },
+    {
+     "id": "pvr",
+     "label": "PVR",
+     "mode": "once"
+    },
+    {
+     "id": "timer",
+     "label": "Timer",
+     "mode": "once"
+    },
+    {
+     "id": "subtitle",
+     "label": "Subtitle",
+     "mode": "once"
+    },
+    {
+     "id": "audio",
+     "label": "Audio",
+     "mode": "once"
+    },
+    {
+     "id": "teletext",
+     "label": "Teletext",
+     "mode": "once"
+    },
+    {
+     "id": "aspect",
+     "label": "Aspect",
+     "mode": "once"
+    },
+    {
+     "id": "tv",
+     "label": "TV",
+     "mode": "once"
+    },
+    {
+     "id": "radio",
+     "label": "Radio",
+     "mode": "once"
+    },
+    {
+     "id": "list",
+     "label": "List",
+     "mode": "once"
+    },
+    {
+     "id": "favorites",
+     "label": "Favorites",
+     "mode": "once"
+    },
+    {
+     "id": "pip",
+     "label": "PiP",
+     "mode": "once"
+    },
+    {
+     "id": "help",
+     "label": "Help",
+     "mode": "once"
+    },
+    {
+     "id": "settings",
+     "label": "Settings",
+     "mode": "once"
+    },
+    {
+     "id": "portal",
+     "label": "Portal",
+     "mode": "once"
+    },
+    {
+     "id": "sleep",
+     "label": "Sleep",
+     "mode": "once"
+    },
+    {
+     "id": "options",
+     "label": "Options",
+     "mode": "once"
+    },
+    {
+     "id": "contextmenu",
+     "label": "Context Menu",
+     "mode": "once"
+    },
+    {
+     "id": "f1",
+     "label": "F1",
+     "mode": "once"
+    },
+    {
+     "id": "f2",
+     "label": "F2",
+     "mode": "once"
+    },
+    {
+     "id": "vod",
+     "label": "VOD",
+     "mode": "once"
+    },
+    {
+     "id": "enter",
+     "label": "Enter",
+     "mode": "once"
+    },
+    {
+     "id": "number0",
+     "label": "Number 0",
+     "mode": "once"
+    },
+    {
+     "id": "number1",
+     "label": "Number 1",
+     "mode": "once"
+    },
+    {
+     "id": "number2",
+     "label": "Number 2",
+     "mode": "once"
+    },
+    {
+     "id": "number3",
+     "label": "Number 3",
+     "mode": "once"
+    },
+    {
+     "id": "number4",
+     "label": "Number 4",
+     "mode": "once"
+    },
+    {
+     "id": "number5",
+     "label": "Number 5",
+     "mode": "once"
+    },
+    {
+     "id": "number6",
+     "label": "Number 6",
+     "mode": "once"
+    },
+    {
+     "id": "number7",
+     "label": "Number 7",
+     "mode": "once"
+    },
+    {
+     "id": "number8",
+     "label": "Number 8",
+     "mode": "once"
+    },
+    {
+     "id": "number9",
+     "label": "Number 9",
+     "mode": "once"
+    }
+   ],
+   "inputs": [],
+   "power": {
+    "mode": "discrete",
+    "on": "poweron",
+    "off": "poweroff"
+   },
+   "state": [
+    {
+     "id": "power",
+     "label": "Power",
+     "kind": "readOnly"
+    },
+    {
+     "id": "paired",
+     "label": "Paired",
+     "kind": "boolean"
+    },
+    {
+     "id": "connected",
+     "label": "Connected",
+     "kind": "boolean"
+    },
+    {
+     "id": "keys_sent",
+     "label": "Keys sent",
+     "kind": "number",
+     "min": 0,
+     "max": 999999
+    },
+    {
+     "id": "connects",
+     "label": "Connections",
+     "kind": "number",
+     "min": 0,
+     "max": 999999
+    },
+    {
+     "id": "host",
+     "label": "Address",
+     "kind": "readOnly"
+    },
+    {
+     "id": "name",
+     "label": "Name",
+     "kind": "readOnly"
+    },
+    {
+     "id": "error",
+     "label": "Last error",
+     "kind": "readOnly"
+    }
+   ],
+   "settings": [
+    {
+     "id": "host",
+     "label": "Receiver address or hostname",
+     "kind": "text",
+     "required": true,
+     "maxLength": 253
+    },
+    {
+     "id": "port",
+     "label": "Port",
+     "kind": "number",
+     "min": 1,
+     "max": 65535
+    },
+    {
+     "id": "https",
+     "label": "Use HTTPS",
+     "kind": "boolean"
+    },
+    {
+     "id": "username",
+     "label": "Username (if the receiver asks for one)",
+     "kind": "text",
+     "maxLength": 64
+    },
+    {
+     "id": "password",
+     "label": "Password",
+     "kind": "secret",
+     "maxLength": 128
+    },
+    {
+     "id": "name",
+     "label": "Name",
+     "kind": "text",
+     "maxLength": 64
+    }
+   ],
+   "discovery": {
+    "mode": "lan"
+   },
+   "pairing": {
+    "mode": "none"
+   }
+  },
+  {
+   "id": "keyboard",
+   "label": "Enigma2 keyboard",
+   "commands": [
+    {
+     "id": "lettera",
+     "label": "A",
+     "mode": "once"
+    },
+    {
+     "id": "letterb",
+     "label": "B",
+     "mode": "once"
+    },
+    {
+     "id": "letterc",
+     "label": "C",
+     "mode": "once"
+    },
+    {
+     "id": "letterd",
+     "label": "D",
+     "mode": "once"
+    },
+    {
+     "id": "lettere",
+     "label": "E",
+     "mode": "once"
+    },
+    {
+     "id": "letterf",
+     "label": "F",
+     "mode": "once"
+    },
+    {
+     "id": "letterg",
+     "label": "G",
+     "mode": "once"
+    },
+    {
+     "id": "letterh",
+     "label": "H",
+     "mode": "once"
+    },
+    {
+     "id": "letteri",
+     "label": "I",
+     "mode": "once"
+    },
+    {
+     "id": "letterj",
+     "label": "J",
+     "mode": "once"
+    },
+    {
+     "id": "letterk",
+     "label": "K",
+     "mode": "once"
+    },
+    {
+     "id": "letterl",
+     "label": "L",
+     "mode": "once"
+    },
+    {
+     "id": "letterm",
+     "label": "M",
+     "mode": "once"
+    },
+    {
+     "id": "lettern",
+     "label": "N",
+     "mode": "once"
+    },
+    {
+     "id": "lettero",
+     "label": "O",
+     "mode": "once"
+    },
+    {
+     "id": "letterp",
+     "label": "P",
+     "mode": "once"
+    },
+    {
+     "id": "letterq",
+     "label": "Q",
+     "mode": "once"
+    },
+    {
+     "id": "letterr",
+     "label": "R",
+     "mode": "once"
+    },
+    {
+     "id": "letters",
+     "label": "S",
+     "mode": "once"
+    },
+    {
+     "id": "lettert",
+     "label": "T",
+     "mode": "once"
+    },
+    {
+     "id": "letteru",
+     "label": "U",
+     "mode": "once"
+    },
+    {
+     "id": "letterv",
+     "label": "V",
+     "mode": "once"
+    },
+    {
+     "id": "letterw",
+     "label": "W",
+     "mode": "once"
+    },
+    {
+     "id": "letterx",
+     "label": "X",
+     "mode": "once"
+    },
+    {
+     "id": "lettery",
+     "label": "Y",
+     "mode": "once"
+    },
+    {
+     "id": "letterz",
+     "label": "Z",
+     "mode": "once"
+    },
+    {
+     "id": "space",
+     "label": "Space",
+     "mode": "once"
+    },
+    {
+     "id": "backspace",
+     "label": "Backspace",
+     "mode": "once"
+    },
+    {
+     "id": "enter",
+     "label": "Enter",
+     "mode": "once"
+    },
+    {
+     "id": "shift",
+     "label": "Shift",
+     "mode": "once"
+    },
+    {
+     "id": "dot",
+     "label": "Dot",
+     "mode": "once"
+    },
+    {
+     "id": "comma",
+     "label": "Comma",
+     "mode": "once"
+    },
+    {
+     "id": "minus",
+     "label": "Minus",
+     "mode": "once"
+    }
+   ],
+   "inputs": [],
+   "power": {
+    "mode": "none"
+   },
+   "state": [
+    {
+     "id": "power",
+     "label": "Power",
+     "kind": "readOnly"
+    },
+    {
+     "id": "paired",
+     "label": "Paired",
+     "kind": "boolean"
+    },
+    {
+     "id": "connected",
+     "label": "Connected",
+     "kind": "boolean"
+    },
+    {
+     "id": "keys_sent",
+     "label": "Keys sent",
+     "kind": "number",
+     "min": 0,
+     "max": 999999
+    },
+    {
+     "id": "connects",
+     "label": "Connections",
+     "kind": "number",
+     "min": 0,
+     "max": 999999
+    },
+    {
+     "id": "host",
+     "label": "Address",
+     "kind": "readOnly"
+    },
+    {
+     "id": "name",
+     "label": "Name",
+     "kind": "readOnly"
+    },
+    {
+     "id": "error",
+     "label": "Last error",
+     "kind": "readOnly"
+    }
+   ],
+   "settings": [
+    {
+     "id": "host",
+     "label": "Receiver address or hostname",
+     "kind": "text",
+     "required": true,
+     "maxLength": 253
+    },
+    {
+     "id": "port",
+     "label": "Port",
+     "kind": "number",
+     "min": 1,
+     "max": 65535
+    },
+    {
+     "id": "https",
+     "label": "Use HTTPS",
+     "kind": "boolean"
+    },
+    {
+     "id": "username",
+     "label": "Username (if the receiver asks for one)",
+     "kind": "text",
+     "maxLength": 64
+    },
+    {
+     "id": "password",
+     "label": "Password",
+     "kind": "secret",
+     "maxLength": 128
+    },
+    {
+     "id": "name",
+     "label": "Name",
+     "kind": "text",
+     "maxLength": 64
+    }
+   ],
+   "discovery": {
+    "mode": "lan"
+   },
+   "pairing": {
+    "mode": "none"
+   }
+  }
+ ]
+}

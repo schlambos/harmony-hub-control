@@ -59,6 +59,36 @@ class TransportBadgeTest {
             ),
         )
         assertEquals(
+            "Sony Bravia",
+            transportBadgeLabel(
+                HubDevice(id = "15", name = "Sony Bravia TV", manufacturer = "Sony", transport = 64, autoDetectedId = "melodious-sony-15"),
+            ),
+        )
+        assertEquals(
+            "Enigma2",
+            transportBadgeLabel(
+                HubDevice(id = "15", name = "Living room", manufacturer = "Enigma2", transport = 64, autoDetectedId = "melodious-enigma2-15"),
+            ),
+        )
+        assertEquals(
+            "Denon",
+            transportBadgeLabel(
+                HubDevice(id = "15", name = "Cinema", manufacturer = "Denon", transport = 64, autoDetectedId = "melodious-denonavr-15"),
+            ),
+        )
+        assertEquals(
+            "HEOS",
+            transportBadgeLabel(
+                HubDevice(id = "16", name = "Living Room", manufacturer = "HEOS", transport = 64, autoDetectedId = "melodious-heos-16"),
+            ),
+        )
+        assertEquals(
+            "Xbox",
+            transportBadgeLabel(
+                HubDevice(id = "11", name = "Cinema Xbox", transport = 64, autoDetectedId = "melodious-xbox-11"),
+            ),
+        )
+        assertEquals(
             "Home Assistant",
             transportBadgeLabel(
                 HubDevice(id = "5", name = "Lamp", transport = 64, autoDetectedId = "melodious-ha-5"),

@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import vm from "node:vm";
+import { checkGraph, composeFunctionMap } from "../public/js/views/advanced-editor-rules.js";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import {
@@ -1310,12 +1310,11 @@ describe("power-only job (#292)", () => {
   });
 
   it("advanced editor accepts it and ignores it in function maps", () => {
-    const editorSrc = readFileSync(join(ROOT, "../../../payload/web/activity-ui.js"), "utf8");
-    assert.ok(editorSrc.includes('["PowerOnlyActivityRole", "Also turn on with this activity"]'));
-    const context = { __HARMONY_ACTIVITY_TEST__: {} };
-    vm.createContext(context);
-    vm.runInContext(editorSrc, context, { filename: "activity-ui.js" });
-    const api = context.__HARMONY_ACTIVITY_TEST__.api;
+    // The advanced editor offers the wizard's job list (ROLE_TYPES) and composes
+    // control groups with js/views/advanced-editor-rules.js.
+    const editorSrc = readFileSync(join(ROOT, "../public/js/views/advanced-editor.js"), "utf8");
+    assert.match(editorSrc, /ROLE_TYPES\.map\(/);
+    assert.ok(ROLE_TYPES.some((r) => r.type === POWER_ONLY_ROLE_TYPE));
     const activity = {
       "Id-": 900001,
       Name: "Ambilight test",
@@ -1335,7 +1334,7 @@ describe("power-only job (#292)", () => {
       "DeviceId-": deviceId,
       FunctionGroups: [{ Name: groupName, Functions: [{ "DeviceId-": deviceId, Name: "Probe" }] }],
     });
-    api.state.config = {
+    const graph = {
       deviceList: FIXTURE.deviceList,
       activityList: { Activities: [activity] },
       mapList: { ButtonMaps: [{
@@ -1360,11 +1359,10 @@ describe("power-only job (#292)", () => {
         deviceMap(81897247, "Volume"),
       ] },
     };
-    api.resetIdPool();
-    assert.doesNotThrow(() => api.validateGraph());
+    assert.deepEqual(checkGraph(graph).filter((i) => i.hub), []);
     // The power-only device's Volume group must not leak into the activity map.
-    const withPower = api.composeActivityFunctionMap(activity);
-    const withoutPower = api.composeActivityFunctionMap({ ...activity, Roles: [activity.Roles[0]] });
+    const withPower = composeFunctionMap(graph, activity);
+    const withoutPower = composeFunctionMap(graph, { ...activity, Roles: [activity.Roles[0]] });
     assert.deepEqual(withPower.FunctionGroups, withoutPower.FunctionGroups);
     assert.ok(withPower.FunctionGroups.some((g) => g.Name === "DisplayMode"), "display groups still route");
     assert.ok(!withPower.FunctionGroups.some((g) => g.Name === "Volume"), "power-only groups never route");
@@ -1392,5 +1390,40 @@ describe("power-only job (#292)", () => {
     assert.deepEqual(powerOn.map((p) => p.deviceId), [TV, SHIELD, ANDROID_TV]);
     assert.deepEqual(powerOff.map((p) => p.deviceId), [TV, SHIELD, ANDROID_TV]);
     assert.deepEqual(powerOn.map((p) => p.delay), [2500, 1000, 1000]);
+  });
+
+  it("auto-sets IsTuningDefault only when the new activity is its favourite device's sole activity", () => {
+    const first = buildActivityGraph({
+      config: FIXTURE,
+      draft: {
+        name: "First tuner activity",
+        type: 1,
+        roles: [
+          { deviceId: TV, roleType: "DisplayActivityRole", input: "HDMI 1", powerDelay: "" },
+          { deviceId: SHIELD, roleType: "ChannelChangingActivityRole", input: "", powerDelay: "" },
+        ],
+        buttons: {},
+      },
+      editId: null,
+    });
+    const createdFirst = first.activityList.Activities.find((a) => String(a["Id-"]) === String(first.activityId));
+    assert.equal(createdFirst.IsTuningDefault, true);
+
+    const nextConfig = { ...FIXTURE, activityList: first.activityList, mapList: first.mapList, functionList: first.functionList };
+    const second = buildActivityGraph({
+      config: nextConfig,
+      draft: {
+        name: "Second tuner activity",
+        type: 1,
+        roles: [
+          { deviceId: TV, roleType: "DisplayActivityRole", input: "HDMI 1", powerDelay: "" },
+          { deviceId: SHIELD, roleType: "ChannelChangingActivityRole", input: "", powerDelay: "" },
+        ],
+        buttons: {},
+      },
+      editId: null,
+    });
+    const createdSecond = second.activityList.Activities.find((a) => String(a["Id-"]) === String(second.activityId));
+    assert.notEqual(createdSecond.IsTuningDefault, true);
   });
 });

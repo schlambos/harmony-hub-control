@@ -148,7 +148,7 @@ fi
 
 # Identify binaries whose source inputs or binaries changed on the branch
 # (MERGE_BASE..HEAD) and on main (MERGE_BASE..MAIN_REF).
-ZIG_BINS="codex_webui codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free webos-worker androidtv-worker samsung-worker firetv-worker sonos-worker plugin-service"
+ZIG_BINS="codex_webui codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free webos-worker androidtv-worker roku-worker samsung-worker firetv-worker sonos-worker sony-worker enigma2-worker denon-worker xbox-worker wii-worker http-worker plugin-service"
 
 SRC_BINS=""
 BIN_TOUCHED=""
@@ -200,9 +200,16 @@ scan_inputs() {
       payload/source/codex_androidtv.c) add_src_bin codex_androidtv ;;
       payload/source/webos_worker.c|payload/plugins/com.melodious.webos/*) add_src_bin webos-worker ;;
       payload/source/androidtv_worker.c|payload/plugins/com.melodious.androidtv/*) add_src_bin androidtv-worker ;;
+      payload/source/roku_worker.c|payload/plugins/com.melodious.roku/*) add_src_bin roku-worker ;;
       payload/source/samsung_worker.c|payload/plugins/com.melodious.samsung/*) add_src_bin samsung-worker ;;
       payload/source/firetv_worker.c|payload/plugins/com.melodious.firetv/*) add_src_bin firetv-worker ;;
       payload/source/sonos_worker.c|payload/plugins/com.melodious.sonos/*) add_src_bin sonos-worker ;;
+      payload/source/sony_worker.c|payload/plugins/com.melodious.sony/*) add_src_bin sony-worker ;;
+      payload/source/enigma2_worker.c|payload/plugins/com.melodious.enigma2/*) add_src_bin enigma2-worker ;;
+      payload/source/denon_worker.c|payload/plugins/com.melodious.denon/*) add_src_bin denon-worker ;;
+      payload/source/xbox_worker.c|payload/plugins/com.melodious.xbox/*) add_src_bin xbox-worker ;;
+      payload/source/wii_worker.c|payload/source/wii_radio.c|payload/source/wii_radio.h|payload/source/wii_radio_internal.h|payload/source/wii_linux.c|payload/source/wii_tables.c|payload/source/wii_tables.h|payload/source/wii_store.c|payload/source/wii_store.h|payload/plugins/com.melodious.wii/*) add_src_bin wii-worker ;;
+      payload/source/http_worker.c|payload/plugins/com.melodious.http/*) add_src_bin http-worker ;;
       payload/source/plugins/*) add_src_bin plugin-service ;;
       build/discard-mips-pdr.ld)
         for _zb in $ZIG_BINS; do add_src_bin "$_zb"; done

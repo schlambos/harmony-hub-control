@@ -118,6 +118,47 @@ int main(int argc, char **argv) {
         printf("rc %d %s\n", rc, msg);
         return 0;
     }
+    if (argc > 1 && strcmp(argv[1], "bt-report") == 0 && argc >= 3) {
+        /* One /api/bt-call report through the real route, against the stub
+           hal the smoke runs on 127.0.0.1:16716 (and the fake hcitool it
+           puts on PATH). Prints the status line and the JSON body so the
+           smoke can assert on both. */
+        int sv[2];
+        char buf[8192];
+        ssize_t got;
+        struct request req;
+        char *split;
+        memset(&req, 0, sizeof(req));
+        snprintf(req.method, sizeof(req.method), "POST");
+        snprintf(req.path, sizeof(req.path), "/api/bt-call");
+        req.body = strdup(argv[2]);
+        req.body_len = strlen(argv[2]);
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+            printf("bt-report-status setup-failed\n");
+            free(req.body);
+            return 0;
+        }
+        render_bluetooth_call_json(sv[0], &req);
+        close(sv[0]);
+        got = read(sv[1], buf, sizeof(buf) - 1);
+        close(sv[1]);
+        buf[got > 0 ? got : 0] = 0;
+        free(req.body);
+        split = strstr(buf, "\r\n\r\n");
+        if (split) {
+            char *nl;
+            *split = 0;
+            nl = strchr(buf, '\r');
+            if (nl) *nl = 0;
+            printf("bt-report-status %s\n", buf);
+            printf("bt-report-body %s", split + 4);
+            if (got > 0 && buf[got - 1] != '\n') printf("\n");
+            fflush(stdout);
+        } else {
+            printf("bt-report-status no-response\n");
+        }
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "save-rename-check") == 0) {
         char msg[512];
         int rc1, rc2;

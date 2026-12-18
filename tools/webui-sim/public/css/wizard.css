@@ -198,11 +198,9 @@
 }
 
 .wiz-job-device {
-  overflow: hidden;
   font-size: var(--fs-title-sm);
   font-weight: 500;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .wiz-job-device.is-missing {
@@ -301,8 +299,18 @@
 }
 
 .wiz-key-name {
+  align-items: center;
+  display: inline-flex;
   flex: none;
   font-size: var(--fs-body-lg);
+  gap: var(--space-2);
+}
+
+/* A home button's silkscreen icon (the Elite's light and plug buttons),
+   beside its text label. */
+.wiz-key-icon {
+  display: inline-flex;
+  flex: none;
 }
 
 .wiz-key-value {
@@ -319,9 +327,7 @@
 .wiz-key-device,
 .wiz-key-cmd {
   max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 /* The command matters more than the device: the name gives way first. */
@@ -420,9 +426,7 @@
 }
 
 .pick-top.is-fixed .pick-now {
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 
 .pick-chips {
@@ -452,6 +456,15 @@
 .pick-chips.is-row .chip {
   flex: none;
   white-space: nowrap;
+}
+
+/* A plain heading between two groups of chips ("Other devices"). */
+.pick-chips-label {
+  flex: none;
+  align-self: center;
+  white-space: nowrap;
+  color: var(--on-surface-variant);
+  font-size: var(--fs-body-sm);
 }
 
 .pick-chips.is-row.has-before {
