@@ -15,7 +15,12 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT INT TERM
 # shellcheck disable=SC2046,SC2086
 ${CC:-cc} -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-format-truncation \
-  -I"$bearssl/inc" -I"$bearssl/src" -o "$out/webos_worker" "$root/payload/source/webos_worker.c" \
+  -I"$root/payload/source" -I"$bearssl/inc" -I"$bearssl/src" -o "$out/webos_worker" "$root/payload/source/webos_worker.c" \
+  "$root/payload/source/plugins/sdk/worker_util.c" \
+  "$root/payload/source/plugins/sdk/worker_json.c" \
+  "$root/payload/source/plugins/sdk/worker_runtime.c" \
+  "$root/payload/source/plugins/sdk/worker_tls.c" \
+  "$root/payload/source/plugins/sdk/worker_ws.c" \
   $(find "$bearssl/src" -name '*.c' | LC_ALL=C sort)
 python3 -I "$here/webos_spike_test.py" --webos-worker "$out/webos_worker"
 python3 -I "$here/webos_smoke.py" --webos-worker "$out/webos_worker"

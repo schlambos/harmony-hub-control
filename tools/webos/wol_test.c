@@ -21,44 +21,26 @@ static int fails;
 
 /* The frames the worker queued for the hub, as text, oldest first. */
 static int frame_count(void) {
-	int n = 0;
-	size_t off = out_off;
-	while (off + 4 <= out_n) {
-		uint32_t len = ((uint32_t)out_buf[off] << 24) | ((uint32_t)out_buf[off + 1] << 16) |
-		               ((uint32_t)out_buf[off + 2] << 8) | out_buf[off + 3];
-		off += 4 + len;
-		n++;
-	}
-	return n;
+	return worker_test_queued_count(g_ctx);
 }
 
 static int queued_contains(const char *needle) {
-	size_t off = out_off;
-	while (off + 4 <= out_n) {
-		uint32_t len = ((uint32_t)out_buf[off] << 24) | ((uint32_t)out_buf[off + 1] << 16) |
-		               ((uint32_t)out_buf[off + 2] << 8) | out_buf[off + 3];
-		char *frame = malloc(len + 1);
-		memcpy(frame, out_buf + off + 4, len);
-		frame[len] = 0;
-		int hit = strstr(frame, needle) != NULL;
-		free(frame);
-		if (hit) return 1;
-		off += 4 + len;
-	}
-	return 0;
+	return worker_test_queued_contains(g_ctx, needle);
 }
 
 int main(void) {
+	g_ctx = worker_test_ctx_new();
+
 	/* 1. MAC normalization & validation */
 	char norm[18];
-	CHECK(normalize_mac("aa:bb:cc:11:22:33", norm) == 0 && !strcmp(norm, "AA:BB:CC:11:22:33"), "colon MAC");
-	CHECK(normalize_mac("aa-bb-cc-11-22-33", norm) == 0 && !strcmp(norm, "AA:BB:CC:11:22:33"), "dash MAC");
-	CHECK(normalize_mac("aabbcc112233", norm) == 0 && !strcmp(norm, "AA:BB:CC:11:22:33"), "bare hex MAC");
-	CHECK(normalize_mac("", norm) == 0 && norm[0] == 0, "empty MAC allowed (optional)");
-	CHECK(normalize_mac("00:00:00:00:00:00", norm) < 0, "all-zero MAC rejected");
-	CHECK(normalize_mac("FF:FF:FF:FF:FF:FF", norm) < 0, "broadcast MAC rejected");
-	CHECK(normalize_mac("AA:BB-CC:11:22:33", norm) < 0, "mixed separators rejected");
-	CHECK(normalize_mac("GG:BB:CC:11:22:33", norm) < 0, "non-hex MAC rejected");
+	CHECK(w_normalize_mac("aa:bb:cc:11:22:33", norm) == 0 && !strcmp(norm, "AA:BB:CC:11:22:33"), "colon MAC");
+	CHECK(w_normalize_mac("aa-bb-cc-11-22-33", norm) == 0 && !strcmp(norm, "AA:BB:CC:11:22:33"), "dash MAC");
+	CHECK(w_normalize_mac("aabbcc112233", norm) == 0 && !strcmp(norm, "AA:BB:CC:11:22:33"), "bare hex MAC");
+	CHECK(w_normalize_mac("", norm) == 0 && norm[0] == 0, "empty MAC allowed (optional)");
+	CHECK(w_normalize_mac("00:00:00:00:00:00", norm) < 0, "all-zero MAC rejected");
+	CHECK(w_normalize_mac("FF:FF:FF:FF:FF:FF", norm) < 0, "broadcast MAC rejected");
+	CHECK(w_normalize_mac("AA:BB-CC:11:22:33", norm) < 0, "mixed separators rejected");
+	CHECK(w_normalize_mac("GG:BB:CC:11:22:33", norm) < 0, "non-hex MAC rejected");
 
 	/* 2. Pointer socketPath SSRF guard */
 	int use_tls = 0, port = 0;
@@ -83,18 +65,17 @@ int main(void) {
 
 	/* 3. Wake-on-LAN is a request to the hub, with the normalized MAC of the
 	 * configured TV and nothing else. */
-	minor_ver = 1;
+	worker_test_set_state(g_ctx, 1, 0);
 	CHECK(send_wol("aa-bb-cc-11-22-33") == 1, "send_wol accepts a valid MAC");
 	CHECK(frame_count() == 1 && queued_contains("\"method\":\"system.wol\"") &&
 	      queued_contains("\"mac\":\"AA:BB:CC:11:22:33\""), "one system.wol request, MAC normalized");
 	CHECK(send_wol("not-a-mac") == 0 && frame_count() == 1, "an invalid MAC queues nothing");
 	CHECK(send_wol("") == 0 && frame_count() == 1, "an empty MAC queues nothing");
-	out_n = out_off = 0;
-	memset(calls, 0, sizeof calls);
-	minor_ver = 0;
+	worker_test_clear_out(g_ctx);
+	worker_test_set_state(g_ctx, 0, 0);
 	CHECK(send_wol("AA:BB:CC:11:22:33") == 1 && frame_count() == 0,
 	      "a minor-0 hub has no broker: nothing is queued, and nothing is sent by the worker");
-	minor_ver = 1;
+	worker_test_set_state(g_ctx, 1, 0);
 
 	/* 4. Discrete PowerOn honesty: refuses without MAC, requests WoL with MAC */
 	struct tv t;
@@ -116,12 +97,13 @@ int main(void) {
 	 * state event carries no client-key. */
 	snprintf(t.client_key, sizeof t.client_key, "super-secret-client-key");
 	memcpy(&tvs[0], &t, sizeof t);
-	out_n = out_off = 0;
-	ready_sent = 1;
-	emit_states(now_ms() + 1000);
+	worker_test_clear_out(g_ctx);
+	worker_test_set_state(g_ctx, 1, 1);
+	emit_states(g_ctx);
 	CHECK(frame_count() == 1 && queued_contains("\"event\":\"state.changed\""), "a state.changed event is emitted");
 	CHECK(!queued_contains("super-secret-client-key"), "the event carries no client-key");
 
+	worker_test_ctx_free(g_ctx);
 	if (fails) {
 		fprintf(stderr, "webos wol_test: %d failure(s)\n", fails);
 		return 1;

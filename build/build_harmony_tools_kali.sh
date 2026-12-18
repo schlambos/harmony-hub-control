@@ -276,10 +276,11 @@ OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
   sh "$SCRIPT_DIR/../tools/plugins/build_denon_plugin.sh" "$BUILD/bearssl-$BEARSSL_VERSION" "$OUT/com.melodious.denon.mpk"
 check_pin denon-worker "$OUT/com.melodious.denon.mpk"
 OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
-  sh "$SCRIPT_DIR/../tools/plugins/build_webos_plugin.sh" "$BUILD/bearssl-$BEARSSL_VERSION" "$OUT/com.melodious.webos.mpk"
+  BEARSSL_DIR="$BUILD/bearssl-$BEARSSL_VERSION" \
+  sh "$SCRIPT_DIR/../tools/plugins/build_plugin.sh" com.melodious.webos payload/source/webos_worker.c --bearssl "$OUT/com.melodious.webos.mpk"
 check_pin webos-worker "$OUT/com.melodious.webos.mpk"
 OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
-  sh "$SCRIPT_DIR/../tools/plugins/build_xbox_plugin.sh" "$BUILD/bearssl-$BEARSSL_VERSION" "$OUT/com.melodious.xbox.mpk"
+  sh "$SCRIPT_DIR/../tools/plugins/build_plugin.sh" com.melodious.xbox payload/source/xbox_worker.c "$OUT/com.melodious.xbox.mpk"
 check_pin xbox-worker "$OUT/com.melodious.xbox.mpk"
 OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
   sh "$SCRIPT_DIR/../tools/plugins/build_wii_plugin.sh" "$BUILD/bearssl-$BEARSSL_VERSION" "$OUT/com.melodious.wii.mpk"

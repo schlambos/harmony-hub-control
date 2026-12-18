@@ -13,7 +13,10 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT INT TERM
 # shellcheck disable=SC2046,SC2086
 ${CC:-cc} -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-format-truncation \
-  -o "$out/xbox_worker" "$root/payload/source/xbox_worker.c"
+  -I"$root/payload/source" -o "$out/xbox_worker" "$root/payload/source/xbox_worker.c" \
+  "$root/payload/source/plugins/sdk/worker_util.c" \
+  "$root/payload/source/plugins/sdk/worker_json.c" \
+  "$root/payload/source/plugins/sdk/worker_runtime.c"
 python3 -I "$here/worker_test.py" --worker "$out/xbox_worker"
 if [ -n "${QEMU_MIPS:-}" ]; then
   : "${OFFICIAL_ZIG:?OFFICIAL_ZIG must name the pinned Zig}"
