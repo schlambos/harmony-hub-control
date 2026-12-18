@@ -400,16 +400,22 @@ bundle copy, catalog package or token is ever committed.
   window (App Settings… in the Melodious menu on macOS or the File menu on
   Windows/Linux), under Updates.
 - **Update hub…** (in that App Settings window, when a newer hub release is out)
-  downloads `melodious-hub-<v>.zip` and `SHA256SUMS.txt` from that release.
-  It then talks to your hub over SSH with `~/.ssh/harmony_owner_*`, the
-  installer's key, using your `~/.ssh/known_hosts`. Nothing about the update
-  goes anywhere but GitHub and your hub.
+  downloads `melodious-hub-<v>.zip` and `SHA256SUMS.txt` from that release, or
+  lets you pick a `melodious-hub-<v>.zip` already on this computer with
+  **Choose a Hub Zip…**. It then talks to your hub over SSH with
+  `~/.ssh/harmony_owner_*`, the installer's key, using your
+  `~/.ssh/known_hosts`. On a second computer without that key, Melodious asks
+  for it when the update starts and offers **Choose SSH Key…** to copy the
+  private key from the computer that rooted the hub into `~/.ssh/`. Nothing
+  about the update goes anywhere but GitHub and your hub.
 - **Reinstall / Repair Hub Software…** (in that App Settings window and in the
   Melodious menu on macOS or the File menu on Windows/Linux, whatever
   version the hub runs) does the same from a source you pick: the
   latest GitHub release, downloaded and checked the same way, or a
   `melodious-hub-<v>.zip` on this computer, which is read locally and
-  downloads nothing.
+  downloads nothing. You can choose the source and compare versions first;
+  if this computer does not have `~/.ssh/harmony_owner_*` yet, Melodious
+  offers **Choose SSH Key…** before the update runs.
 - Otherwise the app makes no network request on its own except the SSDP
   search when the connect screen opens, and `/api/system-status` checks of
   hubs that answer it.

@@ -156,6 +156,55 @@ function findHubKey(home = os.homedir()) {
   return keys[0] || null;
 }
 
+const PRIVATE_KEY_RE =
+  /^-----BEGIN (?:OPENSSH |RSA |EC |DSA |ENCRYPTED )?PRIVATE KEY-----\r?\n[\s\S]+?\r?\n-----END (?:OPENSSH |RSA |EC |DSA |ENCRYPTED )?PRIVATE KEY-----$/;
+
+/**
+ * Validate a user-selected owner SSH private key and copy it into ~/.ssh/ with
+ * the permissions the SSH client requires. Never puts key bytes in errors.
+ */
+async function importHubKey(sourcePath, { home = os.homedir(), platform = process.platform, env = process.env, runCmd = run } = {}) {
+  const base = path.basename(String(sourcePath || ""));
+  if (base.toLowerCase().endsWith(".pub")) {
+    throw new HubUpdateError("That's the public key (.pub). Choose the private key file (harmony_owner_ed25519, without .pub) from the PC that rooted the hub.");
+  }
+  let stat;
+  try {
+    stat = fs.statSync(sourcePath);
+  } catch {
+    throw new HubUpdateError("Couldn't read that file. Choose the private key file (harmony_owner_ed25519) from the PC that rooted the hub.");
+  }
+  if (!stat.isFile()) {
+    throw new HubUpdateError("Couldn't read that file. Choose the private key file (harmony_owner_ed25519) from the PC that rooted the hub.");
+  }
+  if (stat.size === 0 || stat.size > 65536) {
+    throw new HubUpdateError("That file isn't an SSH private key. Choose the harmony_owner_ed25519 file (without .pub) from the PC that rooted the hub.");
+  }
+  const raw = fs.readFileSync(sourcePath);
+  if (!PRIVATE_KEY_RE.test(raw.toString("utf8").trim())) {
+    throw new HubUpdateError("That file isn't an SSH private key. Choose the harmony_owner_ed25519 file (without .pub) from the PC that rooted the hub.");
+  }
+  const destName = /^harmony_owner_[A-Za-z0-9._-]+$/.test(base) ? base : "harmony_owner_imported";
+  const sshDir = path.join(home, ".ssh");
+  fs.mkdirSync(sshDir, { recursive: true, mode: 0o700 });
+  const dest = path.join(sshDir, destName);
+  const tmpDest = path.join(sshDir, `.${destName}.${process.pid}.${Date.now()}.tmp`);
+  try {
+    fs.writeFileSync(tmpDest, raw, { mode: 0o600 });
+    if (platform !== "win32") fs.chmodSync(tmpDest, 0o600);
+    fs.renameSync(tmpDest, dest);
+  } catch (err) {
+    try { fs.rmSync(tmpDest, { force: true }); } catch {}
+    throw err;
+  }
+  if (platform === "win32") {
+    const user = env.USERNAME || os.userInfo().username;
+    const icacls = path.win32.join(env.SystemRoot || "C:\\Windows", "System32", "icacls.exe");
+    await runCmd(icacls, [dest, "/inheritance:r", "/grant:r", `${user}:(R,W)`]);
+  }
+  return dest;
+}
+
 function run(cmd, args) {
   return new Promise((resolve, reject) => {
     execFile(cmd, args, { maxBuffer: 1 << 20 }, (err, stdout, stderr) =>
@@ -853,4 +902,4 @@ async function updateHub({
   }
 }
 
-module.exports = { DROPBEAR_BUILDS, DROPBEAR_DEST, DROPBEAR_SHA256, DROPBEAR_SIZE, FLASH_PROBE, FLASH_STAGE_RAM_MARGIN_BYTES, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HubUpdateError, changedFiles, defaultSshPath, fetchDropbear, flashEstimate, findHubKey, capacityPlacement, planBatches, readHubPayload, readLocalHubZip, readZipDropbear, unzipCommand, updateHub };
+module.exports = { DROPBEAR_BUILDS, DROPBEAR_DEST, DROPBEAR_SHA256, DROPBEAR_SIZE, FLASH_PROBE, FLASH_STAGE_RAM_MARGIN_BYTES, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HubUpdateError, changedFiles, defaultSshPath, fetchDropbear, flashEstimate, findHubKey, importHubKey, capacityPlacement, planBatches, readHubPayload, readLocalHubZip, readZipDropbear, unzipCommand, updateHub };
