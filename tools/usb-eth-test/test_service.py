@@ -267,6 +267,22 @@ if "fire_command" in " ".join(sys.argv[2:3]) and hang.exists():
     hang.unlink()
     time.sleep(60)
 print('{"id":1,"code":500}' if s.get("hal_fail") else '{"id":1,"code":200}')
+if not s.get("hal_fail"):
+    led_file = D.parent / "led_sysfs"
+    if led_file.exists():
+        arg = " ".join(sys.argv[2:3])
+        if "non_extender_mode" in arg:
+            s["hal_ext"] = False
+            tmp = D / "fake.json.tmp"
+            tmp.write_text(json.dumps(s))
+            os.replace(tmp, D / "fake.json")
+        elif "extender_mode" in arg:
+            s["hal_ext"] = True
+            tmp = D / "fake.json.tmp"
+            tmp.write_text(json.dumps(s))
+            os.replace(tmp, D / "fake.json")
+        elif "fire_command" in arg:
+            led_file.write_text("4\n" if s.get("hal_ext") else "1\n")
 '''
 
 # The commands a 4.15.600 hub has (BusyBox 1.13.4 and the rest of its
@@ -504,6 +520,7 @@ class Sandbox:
             "USBETH_GUARD_PID": str(self.dir / "guard.pid"),
             "USBETH_GUARD_CAPS": str(self.dir / "guard.caps"),
             "USBETH_HAL_LTCP": str(self.bin / "codex_hal_ltcp"),
+            "USBETH_LED_SYSFS": str(self.dir / "led_sysfs"),
             "USBETH_RESOLV": str(self.dir / "resolv.conf"),
             "USBETH_SYS_NET": str(self.dir / "sysnet"),
         })
@@ -1087,13 +1104,46 @@ class CableTests(SandboxCleanup):
         self.assertTrue(self.wait(lambda: self.led()[-2:] == [self.EXT, self.FIRE]), self.led())
         n = len(self.led())
         self.clock(1332)
-        self.assertTrue(self.wait(lambda: self.led()[n:] == [self.EXT]), self.led())
+        self.assertTrue(self.wait(lambda: self.led()[n:] == [self.EXT, self.FIRE]), self.led())
 
     def test_stop_takes_the_led_out_of_extender_mode(self):
         self.start()
         self.assertTrue(self.wait(lambda: self.led() == [self.EXT, self.FIRE]))
         self.sb.run("stop", **self.path())
         self.assertTrue(self.wait(lambda: self.led()[-2:] == [self.NONEXT, self.FIRE]), self.led())
+
+    def test_the_led_recovers_after_a_config_save_turns_it_red(self):
+        led_sysfs = self.sb.dir / "led_sysfs"
+        led_sysfs.write_text("4\n")
+        self.conf("WIFI_OFF=1\n")
+        self.guard_with_watchdog()
+        self.start()
+        self.assertTrue(self.wait(self.cable_settled), self.led())
+        self.clock(1061)
+        self.assertTrue(self.wait(self.suspended))
+        self.clock(1064)
+        self.assertTrue(self.wait(lambda: self.led()[2:] == [self.EXT, self.FIRE]), self.led())
+        self.assertEqual(led_sysfs.read_text().strip(), "4")
+        # Simulate MSG_CONFIG_NEW: harmonyengine sends non_extender_mode +
+        # config_success while Wi-Fi is off, so hal writes 1 (red) to the LED
+        # while codex-usb-eth-led still caches 1.
+        n = len(self.led())
+        self.sb.patch_fake(hal_ext=False)
+        self.write_atomic(led_sysfs, "1\n")
+        self.assertTrue(self.wait(lambda: self.led()[n:] == [self.EXT, self.FIRE]), self.led())
+        self.assertEqual(led_sysfs.read_text().strip(), "4")
+        # No spam once green is restored.
+        m = len(self.led())
+        time.sleep(0.5)
+        self.assertEqual(len(self.led()), m, "spammed hal after green was restored")
+        # A genuine red condition (Ethernet down) still shows and stays red.
+        self.sb.patch_fake(carrier=0)
+        self.assertTrue(self.wait(lambda: self.led()[-2:] == [self.NONEXT, self.FIRE]), self.led())
+        self.assertEqual(led_sysfs.read_text().strip(), "1")
+        k = len(self.led())
+        time.sleep(0.5)
+        self.assertEqual(len(self.led()), k, "overrode genuine red with Ethernet down")
+        self.assertEqual(led_sysfs.read_text().strip(), "1")
 
     # --- static address ---
 
