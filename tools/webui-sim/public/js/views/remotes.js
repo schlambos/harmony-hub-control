@@ -113,12 +113,12 @@ export function sendHubAccountConfirmation(remote) {
   return `${name} (slot ${Number(remote?.slot)}). ${SEND_HUB_ACCOUNT_CONFIRM}`;
 }
 
-export function diagnosticsAccountCard(snapshot, state, selectedSlot, status) {
+export function diagnosticsAccountCard(snapshot, state, selectedSlot) {
   const remotes = diagnosticsScreenRemotes(snapshot);
   if (!remotes.length) return "";
   const selected = remotes.some((r) => r.slot === Number(selectedSlot)) ? Number(selectedSlot) : remotes[0].slot;
   const working = Boolean(state?.busy) && state.busy !== "loading";
-  const disabled = working || status?.running ? " disabled" : "";
+  const disabled = working ? " disabled" : "";
   const result = state?.accountResult;
   const chooser = remotes.length > 1
     ? `<label class="remotes-window">Remote <select data-diag="account-slot" data-diag-account-slot${disabled}>${remotes.map((r) =>
@@ -128,7 +128,6 @@ export function diagnosticsAccountCard(snapshot, state, selectedSlot, status) {
       <p class="list-note">Send the hub's live account to one paired screen remote. No cradle is needed.</p>
       ${chooser}
       <div class="actions"><button type="button" class="btn btn-filled" data-diag="send-account" data-slot="${selected}"${disabled}>${state?.busy === "sending-account" ? "Sending hub account…" : "Send hub account to remote"}</button></div>
-      ${status?.running ? `<p class="list-note">Stop the check before sending the hub account.</p>` : ""}
       ${result ? `<div class="notice ${result.ok ? "notice-ok" : "notice-error"}" role="${result.ok ? "status" : "alert"}" data-diag-account-result="${result.ok ? "ok" : "error"}">${escapeHtml(result.message)}</div>` : ""}
     </div>`;
 }
@@ -654,7 +653,7 @@ export function createRemotesView(section) {
         <ul class="remotes-diag-steps" data-diag-doctor>${doctorLog.map((l) => `<li>${escapeHtml(l)}</li>`).join("")}</ul>
         <p class="list-note">Each repair kept a copy of the file it changed on the hub.</p>`
       : "";
-    return `${verdictBox}${repairCard(verdict, status, working)}${diagnosticsAccountCard(snap, diag.state, accountSlot, status)}
+    return `${verdictBox}${repairCard(verdict, status, working)}${diagnosticsAccountCard(snap, diag.state, accountSlot)}
       <ul class="remotes-diag-rows" aria-label="Hub checks">${rows}</ul>
       ${doctorBox}
       <p class="remotes-diag-lead">To run the check</p>
@@ -747,7 +746,7 @@ export function createRemotesView(section) {
 
   async function confirmHubAccount(slot) {
     const remote = diagnosticsScreenRemotes(diag.state.snapshot).find((r) => r.slot === Number(slot));
-    if (!remote || diag.running()) return false;
+    if (!remote) return false;
     return confirmDialog({
       title: "Send hub account to remote?",
       text: sendHubAccountConfirmation(remote),

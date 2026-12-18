@@ -28,6 +28,9 @@ struct send_stub {
     char hbus_command[CALLS][64], hal_command[CALLS][64];
     char hbus_params[CALLS][32], hal_params[CALLS][8192];
     char hbus_reply[8192], hal_reply[8192];
+    /* The statedigest follow-up's own answer, so a test can fail it alone. */
+    int follow_rc;
+    char follow_reply[256];
 };
 
 static struct send_stub *stub;
@@ -64,6 +67,8 @@ static void reset_stub(void) {
     snprintf(stub->hbus_reply, sizeof(stub->hbus_reply), "%s", GOOD_REPLY);
     snprintf(stub->hal_reply, sizeof(stub->hal_reply), "%s",
         "{\"id\":1,\"code\":200,\"data\":{\"errorCode\":\"200\"}}");
+    snprintf(stub->follow_reply, sizeof(stub->follow_reply), "%s",
+        "{\"id\":\"codex-1\",\"cmd\":\"connect.statedigest?update\",\"msg\":\"OK\",\"code\":200}");
     stub_rf_rc = 0;
     stub_rf_reply = DEFAULT_RF;
 }
@@ -89,6 +94,10 @@ int harmony_hbus_call(const char *command, const char *params, char *reply, size
         stub->hbus_seq[i] = ++stub->sequence;
         snprintf(stub->hbus_command[i], sizeof(stub->hbus_command[i]), "%s", command);
         snprintf(stub->hbus_params[i], sizeof(stub->hbus_params[i]), "%s", params);
+    }
+    if (strcmp(command, "connect.statedigest?update") == 0) {
+        snprintf(reply, reply_len, "%s", stub->follow_reply);
+        return stub->follow_rc;
     }
     snprintf(reply, reply_len, "%s", stub->hbus_reply);
     return stub->hbus_rc;
@@ -226,12 +235,15 @@ static void test_radio_and_capture_refusals(void) {
     free(body);
     free(hdr);
 
+    /* A running capture is no reason to refuse: the send goes out, and the
+       hub asks the remote to sync again. */
     reset_stub();
     lock = open(REMOTE_DIAG_LOCK, O_RDWR | O_CREAT, 0600);
     CHECK(lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) == 0, "hold the capture lock");
     body = http_call("{\"action\":\"send_hub_account\",\"slot\":2,\"confirm\":true}", &hdr);
-    CHECK(strstr(hdr, "409 Conflict") && strstr(body, "capture") &&
-        stub->hbus_calls == 0 && stub->hal_calls == 0,
+    CHECK(strstr(hdr, "200 OK") && strstr(body, "\"sent\":true") &&
+        strcmp(stub->hal_command[0], "hot.12.setup.account?provision") == 0 &&
+        stub->hbus_calls == 2 && stub->hal_calls == 1,
         "running capture: %s %s calls %d %d", hdr, body, stub->hbus_calls, stub->hal_calls);
     private_free(body, "running capture");
     free(body);
@@ -312,9 +324,10 @@ static void test_success_and_exact_send(void) {
     CHECK(strstr(hdr, "200 OK") && strstr(body, "\"ok\":true") &&
         strstr(body, "\"action\":\"send_hub_account\"") && strstr(body, "\"slot\":4") &&
         strstr(body, "\"sent\":true"), "success: %s %s", hdr, body);
-    CHECK(stub->hbus_calls == 1 && stub->hal_calls == 1 && stub->hbus_seq[0] == 1 && stub->hal_seq[0] == 2,
-        "call order: get %d send %d sequences %d %d", stub->hbus_calls, stub->hal_calls,
-        stub->hbus_seq[0], stub->hal_seq[0]);
+    CHECK(stub->hbus_calls == 2 && stub->hal_calls == 1 && stub->hbus_seq[0] == 1 &&
+        stub->hal_seq[0] == 2 && stub->hbus_seq[1] == 3,
+        "call order: get %d send %d sequences %d %d %d", stub->hbus_calls, stub->hal_calls,
+        stub->hbus_seq[0], stub->hal_seq[0], stub->hbus_seq[1]);
     CHECK(strcmp(stub->hbus_command[0], "setup.account?getProvisionInfo") == 0 &&
         strcmp(stub->hbus_params[0], "{}") == 0, "live get: %s %s",
         stub->hbus_command[0], stub->hbus_params[0]);
@@ -322,8 +335,14 @@ static void test_success_and_exact_send(void) {
         "chosen slot only: %s", stub->hal_command[0]);
     CHECK(strcmp(stub->hal_params[0], GOOD_PARAMS) == 0, "provision params:\n%s\nwant:\n%s",
         stub->hal_params[0], GOOD_PARAMS);
-    CHECK(strstr(body, "restart") && strstr(body, "Conflict"),
-        "success tells the user what to do if the conflict remains: %s", body);
+    /* Only after the remote confirmed the account: the hub's own statedigest
+       notify, which is what makes the remote resync without a cradle. */
+    CHECK(strcmp(stub->hbus_command[1], "connect.statedigest?update") == 0 &&
+        strcmp(stub->hbus_params[1], "{\"digest\":{}}") == 0, "follow-up: %s %s",
+        stub->hbus_command[1], stub->hbus_params[1]);
+    CHECK(strstr(body, "asked it to sync again") && strstr(body, "restart") &&
+        strstr(body, "Conflict"),
+        "success tells the user what happens next: %s", body);
     private_free(body, "success");
     free(body);
     free(hdr);
@@ -343,6 +362,37 @@ static void test_success_and_exact_send(void) {
     free(hdr);
 }
 
+/* The account went out and the remote confirmed it; only the hub's ask to
+   sync again failed. That is said plainly, and the send is still a send. */
+static void test_follow_up_failure(void) {
+    static const struct {
+        const char *name, *reply;
+        int rc;
+    } cases[] = {
+        {"transport", "", -1},
+        {"engine code", "{\"id\":\"codex-1\",\"cmd\":\"connect.statedigest?update\","
+            "\"msg\":\"Statedigest Update Insufficient Arguments\",\"code\":504}", 0},
+        {"malformed", "not json", 0},
+    };
+    size_t i;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char *body, *hdr;
+        reset_stub();
+        stub->follow_rc = cases[i].rc;
+        snprintf(stub->follow_reply, sizeof(stub->follow_reply), "%s", cases[i].reply);
+        body = http_call("{\"action\":\"send_hub_account\",\"slot\":2,\"confirm\":true}", &hdr);
+        CHECK(strstr(hdr, "200 OK") && strstr(body, "\"sent\":true") &&
+            strstr(body, "could not ask it to sync again") && strstr(body, "restart") &&
+            !strstr(body, "and the hub asked it to sync again") &&
+            stub->hbus_calls == 2 && stub->hal_calls == 1,
+            "follow-up %s: %s %s calls %d %d", cases[i].name, hdr, body,
+            stub->hbus_calls, stub->hal_calls);
+        private_free(body, cases[i].name);
+        free(body);
+        free(hdr);
+    }
+}
+
 int main(void) {
     stub = mmap(NULL, sizeof(*stub), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     if (stub == MAP_FAILED) return 2;
@@ -351,6 +401,7 @@ int main(void) {
     test_live_answer_refusals();
     test_send_failures();
     test_success_and_exact_send();
+    test_follow_up_failure();
     printf("remote diagnostics account send: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import * as api from "../public/js/api.js";
 import * as model from "../public/js/views/remotes-model.js";
 import * as view from "../public/js/views/remotes.js";
@@ -74,7 +75,7 @@ describe("Send hub account to remote", () => {
     const html = view.diagnosticsAccountCard(snapshot(), {
       busy: "",
       accountResult: { ok: true, message: "Sent to slot 4. Restart if the conflict remains." },
-    }, 4, { running: false });
+    }, 4);
     assert.match(html, /Send hub account to remote/);
     assert.match(html, /data-diag-account-slot/);
     assert.match(html, /value="2"/);
@@ -84,12 +85,25 @@ describe("Send hub account to remote", () => {
     assert.match(html, /Sent to slot 4\. Restart if the conflict remains\./);
     assert.equal(view.diagnosticsAccountCard(snapshot([{ slot: 1, equadId: "16414", skinId: "0" }]), {
       busy: "", accountResult: null,
-    }, 0, { running: false }), "");
+    }, 0), "");
     const single = view.diagnosticsAccountCard(snapshot([{ slot: 2, equadId: "16417", skinId: "100" }]), {
       busy: "", accountResult: null,
-    }, 2, { running: false });
+    }, 2);
     assert.match(single, /Send hub account to remote/);
     assert.doesNotMatch(single, /data-diag-account-slot/);
+  });
+
+  it("keeps the button usable while the 5-minute check runs", () => {
+    const html = view.diagnosticsAccountCard(snapshot(undefined, "running"), { busy: "", accountResult: null }, 4);
+    assert.match(html, /data-diag="send-account"/);
+    assert.doesNotMatch(html, /disabled/);
+    assert.doesNotMatch(html, /Stop the check before sending/);
+    /* The confirmation is the view's own gate: it must not turn the press away
+       either (views/remotes.js has no DOM harness in these tests). */
+    const source = readFileSync(new URL("../public/js/views/remotes.js", import.meta.url), "utf8");
+    const confirm = source.slice(source.indexOf("async function confirmHubAccount"), source.indexOf("diagHost.addEventListener(\"change\""));
+    assert.notEqual(confirm.length, 0);
+    assert.doesNotMatch(confirm, /diag\.running\(\)/);
   });
 
   it("asks once, sends the chosen slot with confirmation, and shows the result", async () => {
@@ -116,20 +130,24 @@ describe("Send hub account to remote", () => {
     assert.equal(r.controller.state.busy, "");
   });
 
-  it("shows a refusal beside the button and sends nothing while a capture runs", async () => {
+  it("shows a refusal beside the button, and sends while a capture runs", async () => {
     const refused = rig({ error: new Error("The hub refused the send.") });
     await refused.controller.load();
     await refused.controller.sendHubAccount(2);
     assert.equal(refused.controller.state.accountResult.ok, false);
     assert.equal(refused.controller.state.accountResult.message, "The hub refused the send.");
 
+    /* The check flow leaves the person in a capture: the send must still go. */
     const running = rig({ captureState: "running" });
     await running.controller.load();
     running.log.length = 0;
     await running.controller.sendHubAccount(2);
-    assert.deepEqual(running.log, []);
-    assert.equal(running.controller.state.accountResult.ok, false);
-    assert.match(running.controller.state.accountResult.message, /capture|check/i);
+    assert.deepEqual(running.log, [
+      { kind: "confirm", slot: 2 },
+      { kind: "send", body: { slot: 2, confirm: true } },
+    ]);
+    assert.equal(running.controller.state.accountResult.ok, true);
+    assert.equal(running.controller.state.busy, "");
   });
 
   it("posts the action, numeric slot and explicit confirmation", async () => {
