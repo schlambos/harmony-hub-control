@@ -17,6 +17,7 @@ function makeButton(label, click) {
 }
 
 function scalar(field, value) {
+  const current = value ?? field.default;
   const label = element("label", field.label);
   label.className = "m-field";
   const input = element(field.kind === "enum" ? "select" : "input");
@@ -44,9 +45,9 @@ function scalar(field, value) {
     input.autocomplete = "new-password";
     if (value?.configured) input.placeholder = "Configured";
   } else if (field.kind === "boolean") {
-    input.checked = value === true;
-  } else if (value != null) {
-    input.value = value;
+    input.checked = current === true;
+  } else if (current != null) {
+    input.value = current;
   }
   label.append(input);
   return {
@@ -67,7 +68,14 @@ function repeatable(field, values) {
   const add = makeButton("Add row", () => append({}));
   function append(value) {
     if (entries.length >= field.maxRows) return;
-    const entry = fields(field.fields, value);
+    const control = fields(field.fields, value);
+    const node = element("details");
+    node.className = "m-field";
+    node.append(element("summary", `Row ${entries.length + 1}`), control.node);
+    // Saved rows start collapsed so a 30-row command table stays navigable;
+    // a newly added empty row opens ready for editing.
+    node.open = !value || Object.keys(value).length === 0;
+    const entry = { node, read: control.read };
     entries.push(entry);
     entry.node.append(makeButton("Remove row", () => {
       entries.splice(entries.indexOf(entry), 1);

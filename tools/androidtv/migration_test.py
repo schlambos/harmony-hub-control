@@ -24,7 +24,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from worker_hub import WorkerHub  # noqa: E402
+sys.path.insert(1, str(HERE.parent.parent))
+from tools.plugins.testkit.worker_hub import WorkerHub  # noqa: E402
 from worker_test import TV, check, free_port, FAILED, PASSED  # noqa: E402
 
 import worker_test as wt  # noqa: E402

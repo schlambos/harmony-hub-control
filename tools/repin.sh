@@ -28,7 +28,7 @@ BEARSSL_VERSION=0.6
 BEARSSL_SHA256=6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14
 BUN_VERSION=1.3.14
 
-ZIG_BINS="codex_webui codex_hubd codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free webos-worker androidtv-worker roku-worker samsung-worker firetv-worker denon-worker xbox-worker wii-worker codex_ble plugin-service"
+ZIG_BINS="codex_webui codex_hubd codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free webos-worker androidtv-worker roku-worker samsung-worker firetv-worker denon-worker xbox-worker wii-worker http-worker codex_ble plugin-service"
 ALL_BINS="$ZIG_BINS busybox dropbearmulti"
 
 usage() {
@@ -203,6 +203,7 @@ binary_path() {
     denon-worker) echo "payload/plugins/com.melodious.denon.mpk" ;;
     xbox-worker) echo "payload/plugins/com.melodious.xbox.mpk" ;;
     wii-worker) echo "payload/plugins/com.melodious.wii.mpk" ;;
+    http-worker) echo "payload/plugins/com.melodious.http.mpk" ;;
     *) echo "payload/bin/$1" ;;
   esac
 }
@@ -412,6 +413,15 @@ build_one() {
       OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
         sh "$REPO_ROOT/tools/plugins/build_wii_plugin.sh" "$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION" \
         "$REPO_ROOT/payload/plugins/com.melodious.wii.mpk"
+      ;;
+    http-worker)
+      # Generic private-LAN HTTP devices; plaintext TCP only, no TLS library.
+      resolve_zig
+      ensure_bearssl
+      echo "repin: building http-worker..."
+      OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
+        sh "$REPO_ROOT/tools/plugins/build_http_plugin.sh" "$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION" \
+        "$REPO_ROOT/payload/plugins/com.melodious.http.mpk"
       ;;
     webos-worker)
       # The LG webOS TV device plugin: the worker executable packed with its
@@ -666,6 +676,7 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
       payload/source/denon_worker.c|payload/plugins/com.melodious.denon/*|tools/plugins/build_denon_plugin.sh) add_build denon-worker ;;
       payload/source/xbox_worker.c|payload/plugins/com.melodious.xbox/*|tools/plugins/build_xbox_plugin.sh) add_build xbox-worker ;;
       payload/source/wii_worker.c|payload/source/wii_radio.c|payload/source/wii_radio.h|payload/source/wii_radio_internal.h|payload/source/wii_linux.c|payload/source/wii_tables.c|payload/source/wii_tables.h|payload/source/wii_store.c|payload/source/wii_store.h|payload/plugins/com.melodious.wii/*|tools/plugins/build_wii_plugin.sh) add_build wii-worker ;;
+      payload/source/http_worker.c|payload/plugins/com.melodious.http/*|tools/plugins/build_http_plugin.sh) add_build http-worker ;;
       payload/source/codex_ble/*|build/build_codex_ble.sh) add_build codex_ble ;;
       build/discard-mips-pdr.ld)
         for _zb in $ZIG_BINS; do add_build "$_zb"; done

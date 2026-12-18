@@ -19,6 +19,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.double
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -69,6 +70,14 @@ class PluginDeviceEditorTest {
                     })
                 })
             })
+            add(buildJsonObject {
+                put("id", "port")
+                put("label", "Port")
+                put("kind", "number")
+                put("default", 80)
+                put("min", 1)
+                put("max", 65535)
+            })
         })
     }
 
@@ -118,8 +127,10 @@ class PluginDeviceEditorTest {
         compose.onNodeWithText("Save settings").performScrollTo().performClick()
 
         compose.runOnIdle {
-            val commands = saved!!["values"]!!.jsonObject["commands"]!!.jsonArray
+            val values = saved!!["values"]!!.jsonObject
+            val commands = values["commands"]!!.jsonArray
             assertEquals(32, commands.size)
+            assertEquals(80.0, values["port"]!!.jsonPrimitive.double, 0.0)
             assertEquals(limit, commands[0].jsonObject["value"]!!.jsonPrimitive.content)
         }
     }

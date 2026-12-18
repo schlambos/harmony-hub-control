@@ -40,6 +40,7 @@
     "js/views/pairing-hub-sheet.js",
     "js/views/pairing-model.js",
     "js/views/pairing-sheet.js",
+    "js/views/plugin-device-model.js",
     "js/views/plugin-device-sheet.js",
     "js/views/plugin-form.js",
     "js/views/plugin-pairing-model.js",
