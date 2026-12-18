@@ -28,7 +28,7 @@ BEARSSL_VERSION=0.6
 BEARSSL_SHA256=6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14
 BUN_VERSION=1.3.14
 
-ZIG_BINS="codex_webui codex_hubd codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free webos-worker androidtv-worker roku-worker samsung-worker firetv-worker denon-worker xbox-worker http-worker codex_ble plugin-service"
+ZIG_BINS="codex_webui codex_hubd codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free webos-worker androidtv-worker roku-worker samsung-worker firetv-worker denon-worker xbox-worker http-worker codex_ble plugin-service melodious-usbd"
 ALL_BINS="$ZIG_BINS busybox dropbearmulti"
 
 usage() {
@@ -289,6 +289,13 @@ build_one() {
       "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$_pdr" \
         -o "payload/bin/$_name" \
         "payload/source/$_name.c"
+      ;;
+    melodious-usbd)
+      resolve_zig
+      echo "repin: building melodious-usbd..."
+      "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$_pdr" \
+        -o payload/bin/melodious-usbd \
+        payload/source/usbd/melodious_usbd.c
       ;;
     codex_hal_ltcp)
       resolve_zig
@@ -667,6 +674,7 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
       payload/source/xbox_worker.c|payload/plugins/com.melodious.xbox/*|tools/plugins/build_xbox_plugin.sh) add_build xbox-worker ;;
       payload/source/http_worker.c|payload/plugins/com.melodious.http/*|tools/plugins/build_http_plugin.sh) add_build http-worker ;;
       payload/source/codex_ble/*|build/build_codex_ble.sh) add_build codex_ble ;;
+      payload/source/usbd/*) add_build melodious-usbd ;;
       build/discard-mips-pdr.ld)
         for _zb in $ZIG_BINS; do add_build "$_zb"; done
         ;;

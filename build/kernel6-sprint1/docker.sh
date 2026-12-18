@@ -35,7 +35,7 @@ if [ -d "$REPO_ROOT/payload/scripts" ]; then
     done
     for b in codex_ble dropbearmulti codex_webui plugin-service codex_dhcpd codex_portal \
              codex_hbus codex_hal_ltcp codex_bthid_keyboard codex_bt_pair_agent \
-             codex_hubd codex_usbeth; do
+             codex_hubd codex_usbeth melodious-usbd; do
         [ -f "$REPO_ROOT/payload/bin/$b" ] || { echo "docker.sh: missing staged input $REPO_ROOT/payload/bin/$b" >&2; exit 1; }
         cp "$REPO_ROOT/payload/bin/$b" "$HERE/out/$b"
     done

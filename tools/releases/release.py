@@ -67,6 +67,7 @@ HUB_FILES = {
     "payload/bin/codex_ble": ("/data/codex/bin/codex_ble", "755", 1),
     "payload/bin/codex_hubd": ("/data/codex/bin/codex_hubd", "755", 1),
     "payload/bin/codex_usbeth": ("/data/codex/bin/codex_usbeth", "755", 1),
+    "payload/bin/melodious-usbd": ("/data/codex/bin/melodious-usbd", "755", 1),
     "payload/bin/plugin-service": ("/data/codex/bin/plugin-service", "755", 3),
     "payload/activity/codexactivity.lua": ("/pkg/codexactivity/codexactivity.lua", "644", 2),
     "payload/mqtt/codexmqtt.lua": ("/pkg/codexmqtt/codexmqtt.lua", "644", 2),

@@ -26,7 +26,8 @@ static const char *UPDATE_FILES[] = {
     "codex_hbus",
     "codex_hubd",
     "codex_portal",
-    "codex_dhcpd"
+    "codex_dhcpd",
+    "melodious-usbd"
 };
 
 int cloud_value_enabled(const char *raw) {
