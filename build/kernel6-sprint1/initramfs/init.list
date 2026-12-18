@@ -8,6 +8,7 @@ dir /ram 0755 0 0
 dir /newroot 0755 0 0
 dir /bin 0755 0 0
 dir /lib 0755 0 0
+dir /lib/firmware 0755 0 0
 dir /sbin 0755 0 0
 dir /usr 0755 0 0
 dir /etc 0755 0 0
@@ -22,3 +23,4 @@ dir /var 0755 0 0
 dir /var/run 0755 0 0
 file /init sprint1c-init 0755 0 0
 file /recovery.sh sprint1f-recovery.sh 0755 0 0
+file /lib/firmware/regulatory.db regulatory.db 0644 0 0

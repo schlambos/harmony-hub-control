@@ -275,10 +275,10 @@ records each pack's ID: **the SHA-256 of the pack file itself**
 | --- | --- |
 | `k6s2-core.sqfs` | `1,667,072 B` (`1,628.0 KiB`) |
 | `k6s2-dongle.sqfs` | `954,368 B` (`932.0 KiB`) |
-| `harmony-hub-k6s2-layout-r.uImage` (stage-2 norescue, as staged on `mtd5`) | `1,389,275 B` (`1,357 KiB`) |
+| `harmony-hub-k6s2-layout-r.uImage` (stage-2 norescue, as staged on `mtd5`) | `1,391,484 B` (`1,359 KiB`) |
 | `harmony-hub-loader.uImage` | `672,226 B` (the loader needs none of this) |
 | `mtd5` clean | `4,480 KiB` free |
-| `mtd5` after stage-2 | `3,088 KiB` free |
+| `mtd5` after stage-2 | `3,084 KiB` free |
 | `mtd5` after `core.sqfs` | `1,420 KiB` free |
 | `mtd5` with `dongle.sqfs` as well | `468 KiB` free — fits under the **448 KiB floor (D18)**, so every dongle family fits on the store |
 | Hub 1 `mtd4` as flashed (2026-12-07) | `3,848 KiB` used, `1,272 KiB` free on the stock 5,120 KiB data partition |
@@ -304,6 +304,19 @@ Clean `mtd5` leaves `4,480 KiB`; stage-2 + `core.sqfs` leave `1,420 KiB`;
 adding `dongle.sqfs` leaves **`468 KiB` free**, still above the 448 KiB
 reserve. Hub 1 `mtd4` measured ~1,320 KiB free again — the gate still
 fails closed on that pre-existing floor only.
+
+Measured again for the `regulatory.db` fix (2026-12-18, same Proof 6): the
+stage-2 initramfs carries the pinned `regulatory.db` (`6,348 B`, the pinned
+file; the review's 4,896 B was never its size) at `/lib/firmware`, which
+grows the Layout R stage-2 `harmony-hub-k6s2-layout-r.uImage` from
+`1,389,275 B` to `1,391,484 B` (`+2,209 B`) and the two-slot
+`harmony-hub-k6s2.uImage` from `1,930,351 B` to `1,933,443 B` (`+3,092 B`);
+the initramfs is uncompressed in the kernel and the uImage is LZMA. Clean
+`mtd5` leaves `4,480 KiB`; stage-2 + `core.sqfs` leave `1,420 KiB`; adding
+`dongle.sqfs` leaves **`468 KiB` free**, still above the 448 KiB reserve
+(D18). Hub 1 `mtd4` measured `1,124 KiB` free payload-only and `584 KiB` with
+the bundled plugins; the gate still fails closed on that pre-existing floor
+only.
 
 ## Updating the store when the new pack does not fit beside the old one
 
