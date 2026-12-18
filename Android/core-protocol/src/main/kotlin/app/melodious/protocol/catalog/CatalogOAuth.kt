@@ -15,8 +15,18 @@ class CatalogError(message: String, val accessDenied: Boolean = false) : Excepti
 const val DEFAULT_CLIENT_ID = "9d88df5e-7edf-4288-8634-26721cbe7add"
 const val OAUTH_AUTHORIZE_URL = "https://accounts.logi.com/identity/oauth2/authorize"
 const val OAUTH_TOKEN_URL = "https://accounts.logi.com/identity/oauth2/token"
+const val USERINFO_URL = "https://accounts.logi.com/identity/userinfo"
+const val CHANGECLAIMS_URL = "https://accounts.logi.com/identity/changeclaims"
+
+// Where Logitech's app sends the reader of its Harmony terms page
+// (en.desktop-app-main.js: myHarmonyToUUrl with the language filled in).
+const val HARMONY_TOU_URL = "https://files.myharmony.com/Assets/legal/en/termsofuse.html"
+
 const val OAUTH_REDIRECT_URI = "com.logitech.harmony://lidsoauth"
 const val OAUTH_SCHEME = "com.logitech.harmony"
+
+/** Asked to accept Logitech's Harmony terms: (terms URL) -> accepted. */
+typealias TouAcceptConsent = suspend (touUrl: String) -> Boolean
 
 data class CatalogTokens(
     val accessToken: String,
@@ -201,6 +211,10 @@ internal fun rejectedMessage(what: String, status: Int, browserHint: Boolean = f
     }
     return "$what: HTTP $status$hint"
 }
+
+internal const val TOU_REFUSAL_MESSAGE =
+    "Logitech's Harmony terms need accepting before device codes can be downloaded. " +
+        "You can accept them here or in Logitech's Harmony app."
 
 // After the browser sign-in already ran: refuse to promise it will run
 // next (#607). Say it is on Logitech's side or the account's instead.

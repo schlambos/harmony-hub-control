@@ -39,6 +39,10 @@ const {
   PROTOCOL_LIST_OPERATION,
   harmonySignin,
   ensureSession,
+  USERINFO_URL,
+  CHANGECLAIMS_URL,
+  HARMONY_TOU_URL,
+  ensureTouAccepted,
   CATALOG_HOSTS,
   SERVICE_GONE_MESSAGE,
   catalogHostCandidates,
@@ -530,6 +534,104 @@ test("a refused sign-in after the browser step points at Logitech's live account
       return true;
     }
   );
+});
+
+test("an account that has not accepted Logitech's Harmony terms is offered them before sign-in, and accepting signs in with the access token only", async () => {
+  const order = [];
+  const client = {
+    async get(url, { token }) {
+      assert.equal(url, `${USERINFO_URL}?client_id=${DEFAULT_CLIENT_ID}`);
+      assert.equal(token, "prompt-acc");
+      order.push("userinfo");
+      return { status: 200, payload: { harmony_tou_accepted: false } };
+    },
+    async post(url, body, { token }) {
+      if (url === CHANGECLAIMS_URL) {
+        assert.equal(token, "prompt-acc");
+        assert.deepEqual(body, {
+          harmony_data_consent: false,
+          harmony_optin_accepted: false,
+          harmony_tou_accepted: true,
+          client_id: DEFAULT_CLIENT_ID,
+        });
+        order.push("changeclaims");
+        return { status: 200, payload: {} };
+      }
+      assert.equal(url, HARMONY_SIGNIN_URL);
+      // The id_token is deleted, as in Logitech's app: access token only.
+      assert.deepEqual(body, { access_token: "prompt-acc" });
+      order.push("signin");
+      return { status: 200, payload: { AccountId: "acct-tou" } };
+    },
+    async postForm() { throw new Error("should not refresh"); },
+  };
+  const session = await ensureSession(client, {
+    loadTokens: () => null,
+    saveTokens: () => {},
+    signIn: async () => ({
+      tokens: { access_token: "prompt-acc", id_token: "prompt-id", refresh_token: "prompt-ref" },
+    }),
+    confirmTou: async ({ touUrl }) => {
+      assert.equal(touUrl, HARMONY_TOU_URL);
+      order.push("offer");
+      return true;
+    },
+  });
+  assert.equal(session.accountId, "acct-tou");
+  assert.deepEqual(session.tokens, { access_token: "prompt-acc", refresh_token: "prompt-ref" });
+  assert.deepEqual(order, ["userinfo", "offer", "changeclaims", "signin"]);
+});
+
+test("refusing Logitech's Harmony terms stops the sign-in with a plain message and never signs in", async () => {
+  const order = [];
+  const client = {
+    async get() { order.push("userinfo"); return { status: 200, payload: { harmony_tou_accepted: false } }; },
+    async post() { order.push("post"); return { status: 200, payload: { AccountId: "x" } }; },
+    async postForm() { throw new Error("should not refresh"); },
+  };
+  await assert.rejects(
+    () =>
+      ensureSession(client, {
+        loadTokens: () => null,
+        signIn: async () => ({ tokens: { access_token: "prompt-acc", id_token: "prompt-id" } }),
+        confirmTou: async () => false,
+      }),
+    (err) => {
+      assert.equal(
+        err.message,
+        "Logitech's Harmony terms need accepting before device codes can be downloaded. " +
+          "You can accept them here or in Logitech's Harmony app."
+      );
+      return true;
+    }
+  );
+  assert.deepEqual(order, ["userinfo"]);
+});
+
+test("an account that already accepted the terms goes straight to sign-in unchanged, and a failed userinfo call falls back to the same flow", async () => {
+  for (const info of [
+    { status: 200, payload: { harmony_tou_accepted: true } },
+    { status: 500, payload: {} },
+    null, // get throws
+  ]) {
+    const bodies = [];
+    const client = {
+      async get() {
+        if (info === null) throw new Error("network down");
+        return info;
+      },
+      async post(_url, body) { bodies.push(body); return { status: 200, payload: { AccountId: "acct-ok" } }; },
+      async postForm() { throw new Error("should not refresh"); },
+    };
+    const tokens = { access_token: "prompt-acc", id_token: "prompt-id", refresh_token: "prompt-ref" };
+    const out = await ensureTouAccepted(client, tokens, {
+      confirmTou: async () => { throw new Error("should not be offered"); },
+    });
+    assert.deepEqual(out, tokens);
+    const session = await harmonySignin(client, out);
+    assert.equal(session.accountId, "acct-ok");
+    assert.deepEqual(bodies, [{ access_token: "prompt-acc", id_token: "prompt-id" }]);
+  }
 });
 
 test("parseOperations uses Discovery's svcs addresses as given and /json/ to /json2/ (#470)", () => {

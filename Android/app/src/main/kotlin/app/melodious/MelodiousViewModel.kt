@@ -141,6 +141,9 @@ data class CatalogTabState(
 /** The question shown before anything is written to the user's Logitech account. */
 data class CatalogAccountWriteRequest(val deviceName: String, val protocols: List<String>)
 
+/** The question shown when the Logitech account has not accepted Harmony's terms. */
+data class CatalogTouRequest(val touUrl: String)
+
 /**
  * A hub switch the user asked for but hasn't confirmed yet. [hubId] is a
  * remembered hub id, or "" when [endpoint] isn't remembered yet.
@@ -218,6 +221,8 @@ data class MelodiousUiState(
     val catalogTab: CatalogTabState? = null,
     /** A download waiting for the user's OK to briefly add the device to their Logitech account. */
     val catalogAccountWrite: CatalogAccountWriteRequest? = null,
+    /** A sign-in waiting for the user to accept Logitech's Harmony terms. */
+    val catalogTouAccept: CatalogTouRequest? = null,
 
     // Bluetooth & admin
     val btAdapterStatus: BtAdapterStatus = BtAdapterStatus(),
@@ -453,6 +458,7 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         signInLauncher = AuthTabSignIn,
         clientIdProvider = { effectiveClientId(prefs.logitechClientId) },
         confirmAccountWrite = { deviceName, protocols -> askCatalogAccountWrite(deviceName, protocols) },
+        confirmTouAccept = { touUrl -> askCatalogTouAccept(touUrl) },
     )
     private var catalogAccountWriteAnswer: CompletableDeferred<Boolean>? = null
 
@@ -472,6 +478,26 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
     /** The user's answer to the account-write question; only the first answer counts. */
     fun answerCatalogAccountWrite(allow: Boolean) {
         catalogAccountWriteAnswer?.complete(allow)
+    }
+
+    private var catalogTouAnswer: CompletableDeferred<Boolean>? = null
+
+    /** Show the Harmony terms question and wait for [answerCatalogTouAccept]. */
+    private suspend fun askCatalogTouAccept(touUrl: String): Boolean {
+        val answer = CompletableDeferred<Boolean>()
+        catalogTouAnswer = answer
+        _uiState.update { it.copy(catalogTouAccept = CatalogTouRequest(touUrl)) }
+        return try {
+            answer.await()
+        } finally {
+            catalogTouAnswer = null
+            _uiState.update { it.copy(catalogTouAccept = null) }
+        }
+    }
+
+    /** The user's answer to the Harmony terms question; only the first answer counts. */
+    fun answerCatalogTouAccept(accept: Boolean) {
+        catalogTouAnswer?.complete(accept)
     }
 
     private val _uiState = MutableStateFlow(

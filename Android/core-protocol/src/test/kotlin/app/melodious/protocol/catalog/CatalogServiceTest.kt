@@ -96,6 +96,68 @@ private fun callbackLauncher(order: MutableList<String>): SignInLauncher =
         }
     }
 
+/** Browser sign-in whose userinfo answer and Harmony sign-in are stubbed for the terms check. */
+private class TouFakeHttp(
+    private val userinfoStatus: Int = 200,
+    private val userinfoPayload: JsonElement? = buildJsonObject { put("harmony_tou_accepted", false) },
+    private val userinfoThrows: Boolean = false,
+    val order: MutableList<String> = mutableListOf(),
+) : CatalogHttp {
+    var signinBody: JsonElement? = null
+    var claimBody: JsonElement? = null
+
+    override suspend fun get(url: String): CatalogHttpResponse =
+        throw AssertionError("unexpected GET $url")
+
+    override suspend fun get(
+        url: String,
+        bearer: String?,
+        extraHeaders: Map<String, String>,
+        authenticated: Boolean,
+    ): CatalogHttpResponse {
+        assertEquals("$USERINFO_URL?client_id=$DEFAULT_CLIENT_ID", url)
+        assertEquals("prompt-acc", bearer)
+        assertTrue(authenticated)
+        order.add("userinfo")
+        if (userinfoThrows) throw java.io.IOException("network down")
+        return CatalogHttpResponse(userinfoStatus, userinfoPayload)
+    }
+
+    override suspend fun postJson(
+        url: String,
+        payload: JsonElement,
+        bearer: String?,
+        extraHeaders: Map<String, String>,
+    ): CatalogHttpResponse {
+        assertEquals("prompt-acc", bearer)
+        return when (url) {
+            CHANGECLAIMS_URL -> {
+                claimBody = payload
+                order.add("changeclaims")
+                CatalogHttpResponse(200, buildJsonObject { })
+            }
+            HARMONY_SIGNIN_URL -> {
+                signinBody = payload
+                order.add("signin")
+                CatalogHttpResponse(200, buildJsonObject { put("AccountId", "fixture-account") })
+            }
+            else -> throw AssertionError("unexpected POST $url")
+        }
+    }
+
+    override suspend fun postForm(url: String, fields: Map<String, String>): CatalogHttpResponse {
+        assertEquals(OAUTH_TOKEN_URL, url)
+        order.add("exchange")
+        return CatalogHttpResponse(200, buildJsonObject {
+            put("access_token", "prompt-acc")
+            put("id_token", "prompt-id")
+            put("refresh_token", "prompt-ref")
+        })
+    }
+
+    override fun clearCookies() { order.add("clearCookies") }
+}
+
 class CatalogServiceTest {
 
     @Test
@@ -201,6 +263,75 @@ class CatalogServiceTest {
             )
         )
         assertFalse(error.message!!.contains("accounts.logi.com"))
+    }
+
+    @Test
+    fun `unaccepted terms are offered before sign-in and accepting signs in with the access token only`(): Unit = runBlocking {
+        val http = TouFakeHttp()
+        val service = CatalogService(
+            http, FakeTokenStore(), callbackLauncher(http.order),
+            confirmTouAccept = { touUrl ->
+                assertEquals(HARMONY_TOU_URL, touUrl)
+                http.order.add("offer")
+                true
+            },
+        )
+        assertTrue(service.signIn().signedIn)
+        assertEquals(listOf("prompt", "exchange", "userinfo", "offer", "changeclaims", "signin"), http.order)
+        assertEquals(
+            buildJsonObject {
+                put("harmony_data_consent", kotlinx.serialization.json.JsonPrimitive(false))
+                put("harmony_optin_accepted", kotlinx.serialization.json.JsonPrimitive(false))
+                put("harmony_tou_accepted", kotlinx.serialization.json.JsonPrimitive(true))
+                put("client_id", DEFAULT_CLIENT_ID)
+            },
+            http.claimBody,
+        )
+        // The id_token is deleted, as in Logitech's app: access token only.
+        assertEquals(
+            buildJsonObject { put("access_token", "prompt-acc") },
+            http.signinBody,
+        )
+    }
+
+    @Test
+    fun `refusing the terms stops the sign-in with a plain message and never signs in`(): Unit = runBlocking {
+        val http = TouFakeHttp()
+        val service = CatalogService(
+            http, FakeTokenStore(), callbackLauncher(http.order),
+            confirmTouAccept = { false },
+        )
+        val error = assertThrows(CatalogError::class.java) {
+            runBlocking { service.signIn() }
+        }
+        assertEquals(
+            "Logitech's Harmony terms need accepting before device codes can be downloaded. " +
+                "You can accept them here or in Logitech's Harmony app.",
+            error.message,
+        )
+        assertEquals(listOf("prompt", "exchange", "userinfo", "clearCookies"), http.order)
+    }
+
+    @Test
+    fun `accepted terms go straight through and a failed userinfo call falls back to the old flow`(): Unit = runBlocking {
+        for (http in listOf(
+            TouFakeHttp(userinfoPayload = buildJsonObject { put("harmony_tou_accepted", true) }),
+            TouFakeHttp(userinfoStatus = 500, userinfoPayload = buildJsonObject { }),
+            TouFakeHttp(userinfoThrows = true),
+        )) {
+            val service = CatalogService(
+                http, FakeTokenStore(), callbackLauncher(http.order),
+                confirmTouAccept = { throw AssertionError("should not be offered") },
+            )
+            assertTrue(service.signIn().signedIn)
+            assertEquals(
+                buildJsonObject {
+                    put("access_token", "prompt-acc")
+                    put("id_token", "prompt-id")
+                },
+                http.signinBody,
+            )
+        }
     }
 
     @Test

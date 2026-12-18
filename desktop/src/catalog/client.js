@@ -4,6 +4,9 @@ const {
   DEFAULT_CLIENT_ID,
   CatalogError,
   oauthRefresh,
+  USERINFO_URL,
+  CHANGECLAIMS_URL,
+  HARMONY_TOU_URL,
 } = require("./oauth");
 
 // Logitech catalog hosts, best first (#470): lb-svcs.myharmony.com no
@@ -63,6 +66,8 @@ const SAVE_DEVICE_URL_RE = new RegExp(
 const DELETE_DEVICES_URL =
   "https://svcs.myharmony.com/SyncPlatform/DeletionManager.svc/json/DeleteDevices";
 const ACCOUNT_ID_RE = /^[A-Za-z0-9._-]+$/;
+const USERINFO_URL_RE =
+  /^https:\/\/accounts\.logi\.com\/identity\/userinfo\?client_id=[A-Za-z0-9._-]+$/;
 const PACKAGE_SCHEMA = "0.2.0";
 const PACKAGE_SOURCE = "logitech-catalog-via-melodious-desktop";
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -201,12 +206,13 @@ class JsonClient {
     const allowed =
       (method === "POST" &&
         (url === "https://accounts.logi.com/identity/oauth2/token" ||
+          url === CHANGECLAIMS_URL ||
           (catalogHost && !u.search && (postPaths.has(u.pathname) || SAVE_DEVICE_URL_RE.test(url))))) ||
       (method === "GET" &&
         !authenticated &&
         catalogHost &&
         u.pathname.startsWith("/HarmonyPlatform/DeviceManager.svc/json2/SearchDevice/manf/")) ||
-      (method === "GET" && authenticated && (PROTOCOL_LIST_URL_RE.test(url) || DEVICE_LIST_URL_RE.test(url)));
+      (method === "GET" && authenticated && (PROTOCOL_LIST_URL_RE.test(url) || DEVICE_LIST_URL_RE.test(url) || USERINFO_URL_RE.test(url)));
     if (!allowed || u.protocol !== "https:" || u.username || u.password || u.hash) {
       throw new CatalogError("Refusing an unexpected catalog endpoint");
     }
@@ -312,13 +318,81 @@ function refusedAfterBrowserMessage(status) {
   );
 }
 
+const TOU_REFUSAL_MESSAGE =
+  "Logitech's Harmony terms need accepting before device codes can be downloaded. " +
+  "You can accept them here or in Logitech's Harmony app.";
+
+// Mirror Logitech's app after the token exchange (en.desktop-app-main.js:
+// SocialLogin -> lip.userInfo -> license-agreement -> createAccountUsingLIDS):
+// read harmony_tou_accepted from identity/userinfo; if it is not true, ask,
+// post the acceptance to identity/changeclaims, then sign in to Harmony with
+// the access token only (the id_token is deleted). A failed userinfo call
+// falls back to the tokens as exchanged, exactly as before this check.
+async function ensureTouAccepted(
+  client,
+  tokens,
+  { clientId = DEFAULT_CLIENT_ID, confirmTou = null } = {}
+) {
+  const cid = String(clientId || DEFAULT_CLIENT_ID).trim() || DEFAULT_CLIENT_ID;
+  let info;
+  try {
+    info = await client.get(
+      `${USERINFO_URL}?client_id=${encodeURIComponent(cid)}`,
+      { token: tokens.access_token, authenticated: true }
+    );
+  } catch {
+    return tokens;
+  }
+  if (
+    info.status !== 200 ||
+    !info.payload ||
+    typeof info.payload !== "object" ||
+    Array.isArray(info.payload)
+  ) {
+    return tokens;
+  }
+  if (!("harmony_tou_accepted" in info.payload)) {
+    return tokens;
+  }
+  if (info.payload.harmony_tou_accepted === true) {
+    return tokens;
+  }
+  if (
+    typeof confirmTou !== "function" ||
+    (await confirmTou({ touUrl: HARMONY_TOU_URL })) !== true
+  ) {
+    throw new CatalogError(TOU_REFUSAL_MESSAGE);
+  }
+  const claim = await client.post(
+    CHANGECLAIMS_URL,
+    {
+      harmony_data_consent: false,
+      harmony_optin_accepted: false,
+      harmony_tou_accepted: true,
+      client_id: cid,
+    },
+    { token: tokens.access_token }
+  );
+  if (claim.status !== 200) {
+    throw new CatalogError(
+      `Logitech did not accept the Harmony terms; try again later (HTTP ${claim.status})`
+    );
+  }
+  const accepted = { access_token: tokens.access_token };
+  if (tokens.refresh_token) {
+    accepted.refresh_token = tokens.refresh_token;
+  }
+  return accepted;
+}
+
 async function harmonySignin(client, tokens, { afterBrowserSignIn = false } = {}) {
+  const signinBody = { access_token: tokens.access_token };
+  if (tokens.id_token) {
+    signinBody.id_token = tokens.id_token;
+  }
   const { status, payload } = await client.post(
     HARMONY_SIGNIN_URL,
-    {
-      access_token: tokens.access_token,
-      id_token: tokens.id_token,
-    },
+    signinBody,
     { token: tokens.access_token }
   );
   if (status !== 200) {
@@ -361,6 +435,7 @@ async function ensureSession(
     saveTokens = null,
     clientId = DEFAULT_CLIENT_ID,
     signIn = null,
+    confirmTou = null,
   } = {}
 ) {
   let tokens = typeof loadTokens === "function" ? await loadTokens() : null;
@@ -393,7 +468,11 @@ async function ensureSession(
   if (typeof saveTokens === "function") {
     await saveTokens(freshTokens);
   }
-  return harmonySignin(client, freshTokens, { afterBrowserSignIn: true });
+  const signinTokens = await ensureTouAccepted(client, freshTokens, {
+    clientId,
+    confirmTou,
+  });
+  return harmonySignin(client, signinTokens, { afterBrowserSignIn: true });
 }
 
 function swapHost(address, hosts, newHost) {
@@ -1213,6 +1292,9 @@ function createCatalogService({
   // Asked before anything is written to the Logitech account:
   // ({ deviceName, protocols }) => Promise<boolean>. Without it, nothing is.
   confirmAccountWrite = null,
+  // Asked to accept Logitech's Harmony terms when the account has not:
+  // ({ touUrl }) => Promise<boolean>. Without it, that sign-in stops.
+  confirmTouAccept = null,
 } = {}) {
   let inMemoryTokens = null;
   let currentSession = null;
@@ -1270,6 +1352,7 @@ function createCatalogService({
         signIn: typeof openSignInWindow === "function"
           ? () => openSignInWindow({ client, clientId: cid })
           : null,
+        confirmTou: confirmTouAccept,
       });
     } catch (error) {
       clearStoredTokens();
@@ -1458,6 +1541,11 @@ module.exports = {
   PACKAGE_SOURCE,
   CatalogError,
   JsonClient,
+  USERINFO_URL,
+  CHANGECLAIMS_URL,
+  HARMONY_TOU_URL,
+  TOU_REFUSAL_MESSAGE,
+  ensureTouAccepted,
   harmonySignin,
   ensureSession,
   CATALOG_HOSTS,

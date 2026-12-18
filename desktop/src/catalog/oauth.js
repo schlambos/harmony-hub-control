@@ -5,6 +5,11 @@ const { DEFAULT_CLIENT_ID } = require("../settings");
 
 const OAUTH_AUTHORIZE_URL = "https://accounts.logi.com/identity/oauth2/authorize";
 const OAUTH_TOKEN_URL = "https://accounts.logi.com/identity/oauth2/token";
+const USERINFO_URL = "https://accounts.logi.com/identity/userinfo";
+const CHANGECLAIMS_URL = "https://accounts.logi.com/identity/changeclaims";
+// Where Logitech's app sends the reader of its Harmony terms page
+// (en.desktop-app-main.js: myHarmonyToUUrl with the language filled in).
+const HARMONY_TOU_URL = "https://files.myharmony.com/Assets/legal/en/termsofuse.html";
 const OAUTH_REDIRECT_URI = "com.logitech.harmony://lidsoauth";
 const OAUTH_SCHEME = "com.logitech.harmony:";
 
@@ -206,6 +211,9 @@ async function oauthRefresh(client, tokens, clientId = DEFAULT_CLIENT_ID) {
 module.exports = {
   OAUTH_AUTHORIZE_URL,
   OAUTH_TOKEN_URL,
+  USERINFO_URL,
+  CHANGECLAIMS_URL,
+  HARMONY_TOU_URL,
   OAUTH_REDIRECT_URI,
   OAUTH_SCHEME,
   DEFAULT_CLIENT_ID,
