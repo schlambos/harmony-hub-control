@@ -27,11 +27,11 @@
 #define FUZZ_WEAK __attribute__((weak))
 
 /* assets.h */
-FUZZ_WEAK void render_harmony_shell(int fd) { (void)fd; }
-FUZZ_WEAK void send_harmony_shell_css(int fd) { (void)fd; }
-FUZZ_WEAK void send_harmony_shell_js(int fd) { (void)fd; }
-FUZZ_WEAK void send_activity_ui_css(int fd) { (void)fd; }
-FUZZ_WEAK void send_activity_ui_js(int fd) { (void)fd; }
+FUZZ_WEAK void render_harmony_shell(int fd, const struct request *req) { (void)fd; (void)req; }
+FUZZ_WEAK void send_harmony_shell_css(int fd, const struct request *req) { (void)fd; (void)req; }
+FUZZ_WEAK void send_harmony_shell_js(int fd, const struct request *req) { (void)fd; (void)req; }
+FUZZ_WEAK void send_activity_ui_css(int fd, const struct request *req) { (void)fd; (void)req; }
+FUZZ_WEAK void send_activity_ui_js(int fd, const struct request *req) { (void)fd; (void)req; }
 FUZZ_WEAK void write_remote_skin_jpg_b64(FILE *f) { (void)f; }
 
 /* html_legacy.h */
