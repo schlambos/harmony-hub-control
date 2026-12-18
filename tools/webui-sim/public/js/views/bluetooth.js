@@ -14,7 +14,7 @@
 import { el, clear, notice, viewHead, dangerGuard } from "../setup-kit.js";
 import {
   getJson, getText, postApiForm, postHubForm,
-  getHubVersion, getBleEnable, setBleEnabled, getBleStatus, scanBle,
+  getBleEnable, setBleEnabled, getBleStatus, scanBle,
   pairBle, unpairBle, getBleBonds, startBleHogp, stopBleHogp,
   sendBleHogpKey, saveBleDevices,
 } from "../api.js";
@@ -309,8 +309,8 @@ export function createBluetoothView(section) {
   section.appendChild(saved.node);
   /* ---- Panel 6: Bluetooth LE on the USB dongle (hci1, W7) --------------
      The built-in Bluetooth above stays on hci0 for the hub's keyboard.
-     This panel is the separate USB BLE dongle: shown disabled (never
-     hidden) when the hub cannot do it. */
+     This panel is the separate USB BLE dongle: shown even before a dongle
+     answers, so the switch is there when one is plugged in. */
   const blePanel = panelWithHead("Bluetooth LE (USB dongle)", "Bluetooth LE on the USB dongle");
   const bleOut = readout();
   const bleStatusLine = el("p", { className: "setup-field-hint", text: "Checking\u2026" });
@@ -321,7 +321,6 @@ export function createBluetoothView(section) {
   const bleTestKeyBtn = el("button", { type: "button", className: "btn btn-quiet btn-sm", text: "Send a test Select key" });
   const bleResults = el("div");
   const bleBondsList = el("div");
-  let bleFeatures = [];
   let bleEnable = null;
   let bleStatus = null;
 
@@ -330,7 +329,7 @@ export function createBluetoothView(section) {
       className: "row",
       children: [
         labeled("ble-enable", "USB Bluetooth LE dongle", bleToggle,
-          "Needs the newer hub kernel, a supported Realtek dongle and a powered OTG hub. Takes effect at the next restart."),
+          "Needs a supported Realtek dongle and a powered OTG hub. Takes effect at the next restart."),
       ],
     }),
     bleStatusLine,
@@ -343,11 +342,11 @@ export function createBluetoothView(section) {
   section.appendChild(blePanel.node);
 
   function renderBlePanel() {
-    const state = { features: bleFeatures, enable: bleEnable, status: bleStatus };
+    const state = { enable: bleEnable, status: bleStatus };
     bleStatusLine.textContent = bleStatusText(state);
     const usable = bleControlsEnabled(state);
     bleToggle.checked = bleEnable?.enabled === true;
-    bleToggle.disabled = !(bleEnable?.supported === true);
+    bleToggle.disabled = !bleEnable;
     bleScanBtn2.disabled = !usable;
     bleHogpStartBtn.disabled = !usable;
     bleHogpStopBtn.disabled = !usable;
@@ -355,12 +354,6 @@ export function createBluetoothView(section) {
   }
 
   async function loadBlePanel() {
-    try {
-      const version = await getHubVersion();
-      bleFeatures = Array.isArray(version?.features) ? version.features : [];
-    } catch (_) {
-      bleFeatures = [];
-    }
     try { bleEnable = await getBleEnable(); } catch (_) { bleEnable = null; }
     try { bleStatus = await getBleStatus(); } catch (_) { bleStatus = null; }
     renderBlePanel();
@@ -369,7 +362,7 @@ export function createBluetoothView(section) {
 
   async function renderBleBonds() {
     clear(bleBondsList);
-    if (!bleControlsEnabled({ features: bleFeatures, enable: bleEnable })) return;
+    if (!bleControlsEnabled({ enable: bleEnable })) return;
     let bonds = [];
     try { bonds = bleBonds(await getBleBonds()); } catch (_) { bonds = []; }
     if (!bonds.length) {

@@ -853,9 +853,9 @@ EOF
         -append "$MEMORY $MTD"
     local result
     for result in wpa2 transition wpa3 wpa3hunting strict_refused; do
-        guest_result "$result" "$R/wifi3.log" || return 1
+        guest_result "wifi3_$result" "$R/wifi3.log" || return 1
     done
-    guest_result recovery "$R/wifi3.log" || grep -aq '^RESULT wifi3_recovery=SKIP$' "$R/wifi3.log" || return 1
+    guest_result wifi3_recovery "$R/wifi3.log" || grep -aq '^RESULT wifi3_recovery=SKIP$' "$R/wifi3.log" || return 1
     grep -aE '^(RESULT wifi3_|CASE )' "$R/wifi3.log"
 }
 
@@ -882,7 +882,7 @@ test_wifi5g() {  # Two-radio proof for the 5 GHz USB Wi-Fi userspace
     [ -f "$rec_src" ] || rec_src="$repo_root/payload/scripts/recovery_ap.sh"
     [ -f "$rec_src" ] || { echo "wifi5g: recovery_ap.sh missing (staged $OUT_DIR/recovery_ap.sh and repo $repo_root/payload/scripts/recovery_ap.sh both absent; run via docker.sh, which stages it into out/ on the host)" >&2; return 1; }
     initramfs_recovery "$fixture" "$HERE/wifi5g_check.sh" "$initrd" \
-        sh mount mkdir cat chmod sleep insmod ifconfig grep killall udhcpc udhcpd rm seq poweroff ip pidof date wc tr cut awk sed brctl iwconfig cp mv ln sync true dirname basename readlink expr
+        sh mount mkdir cat chmod sleep insmod ifconfig grep killall udhcpc udhcpd rm seq poweroff ip pidof date wc tr cut awk sed brctl iwconfig cp mv ln sync true dirname basename readlink expr touch which ls tail
     mkdir -p "$fixture/fixture"
     cp "$OUT_DIR/qemu-wpa-ap" "$fixture/fixture/wpa_supplicant"
     cp "$OUT_DIR/qemu-wpa-cli" "$fixture/fixture/wpa_cli"

@@ -6,8 +6,9 @@ import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * Night mode for the hub's front light (#279). With the Linux 6.18 kernel's light driver the
- * hub keeps the light dark except for red errors, the pairing blink and factory mode. The stock
- * kernel has no such driver: [supported] is false, and Settings shows the switch disabled.
+ * hub keeps the light dark except for red errors, the pairing blink and factory mode. 3.0 is
+ * Linux 6.18 only, so the apps no longer show a kernel-gated state for this; [supported] is
+ * still parsed and reported, but the Settings switch does not gate on it.
  */
 data class HubNightMode(val supported: Boolean, val enabled: Boolean) {
     companion object {

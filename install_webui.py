@@ -352,6 +352,7 @@ BUNDLED_PLUGIN_STAMPS = ["/data/codex/plugins/bundled/com.melodious.webos.stamp"
                          "/data/codex/plugins/bundled/com.melodious.roku.stamp",
                          "/data/codex/plugins/bundled/com.melodious.samsung.stamp",
                          "/data/codex/plugins/bundled/com.melodious.firetv.stamp",
+                         "/data/codex/plugins/bundled/com.melodious.enigma2.stamp",
                          "/data/codex/plugins/bundled/com.melodious.denon.stamp",
                          "/data/codex/plugins/bundled/com.melodious.xbox.stamp",
                          "/data/codex/plugins/bundled/com.melodious.wii.stamp",
@@ -361,6 +362,7 @@ BUNDLED_PLUGIN_PACKAGES = [PAYLOAD / "plugins" / "com.melodious.webos.mpk",
                            PAYLOAD / "plugins" / "com.melodious.roku.mpk",
                            PAYLOAD / "plugins" / "com.melodious.samsung.mpk",
                            PAYLOAD / "plugins" / "com.melodious.firetv.mpk",
+                           PAYLOAD / "plugins" / "com.melodious.enigma2.mpk",
                            PAYLOAD / "plugins" / "com.melodious.denon.mpk",
                            PAYLOAD / "plugins" / "com.melodious.xbox.mpk",
                            PAYLOAD / "plugins" / "com.melodious.wii.mpk",
@@ -2812,6 +2814,10 @@ class Installer:
                 Candidate(
                     "/data/codex/plugins/bundled/com.melodious.firetv.stamp", "644", "runtime",
                     local=PAYLOAD / "plugins" / "com.melodious.firetv.stamp"
+                ),
+                Candidate(
+                    "/data/codex/plugins/bundled/com.melodious.enigma2.stamp", "644", "runtime",
+                    local=PAYLOAD / "plugins" / "com.melodious.enigma2.stamp"
                 ),
                 Candidate(
                     "/data/codex/plugins/bundled/com.melodious.denon.stamp", "644", "runtime",

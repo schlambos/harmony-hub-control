@@ -242,8 +242,9 @@ fun BluetoothScreen(state: MelodiousUiState, viewModel: MelodiousViewModel, onBa
 
             BtStatusBlock(state)
 
-            // USB Bluetooth LE dongle (hci1, W7): shown disabled (never
-            // hidden) on a hub that cannot do it.
+            // USB Bluetooth LE dongle (hci1, W7). 3.0 is Linux 6.18 only: no
+            // kernel-gated state; a dongle that is off or not answering yet
+            // still says so. Disabled only while the hub hasn't answered.
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 SectionLabel("Bluetooth LE (USB dongle)")
                 val ble = state.hubBle
@@ -252,17 +253,16 @@ fun BluetoothScreen(state: MelodiousUiState, viewModel: MelodiousViewModel, onBa
                         title = "USB Bluetooth LE dongle",
                         subtitle = when {
                             ble == null -> if (state.isConnected) "Checking…" else "Connect to your hub to change this"
-                            ble.supported && ble.enabled && ble.bound -> "On hci1 and ready. The built-in Bluetooth above is untouched."
-                            ble.supported && ble.enabled -> "On, but no dongle is answering on hci1 yet. Check the powered OTG hub and restart the hub."
-                            ble.supported -> "Uses a supported Realtek dongle in a powered OTG hub. Takes effect at the next restart."
-                            else -> "Needs the newer hub kernel"
+                            ble.enabled && ble.bound -> "On hci1 and ready. The built-in Bluetooth above is untouched."
+                            ble.enabled -> "On, but no dongle is answering on hci1 yet. Check the powered OTG hub and restart the hub."
+                            else -> "Uses a supported Realtek dongle in a powered OTG hub. Takes effect at the next restart."
                         },
-                        checked = ble?.supported == true && ble.enabled,
-                        enabled = state.isConnected && ble?.supported == true && !state.bleSaving,
+                        checked = ble?.enabled == true,
+                        enabled = state.isConnected && ble != null && !state.bleSaving,
                         onCheckedChange = viewModel::setBleEnabled,
                     )
                 }
-                if (ble?.supported == true && ble.enabled) {
+                if (ble?.enabled == true) {
                     Button(
                         onClick = viewModel::scanBleDevices,
                         enabled = !state.bleBusy,

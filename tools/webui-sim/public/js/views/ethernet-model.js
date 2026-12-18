@@ -234,7 +234,7 @@ export function pollDelay(status) {
 
 /* Text for the "turn on" dialog (here and in Settings). */
 export function turnOnText() {
-  return "Experimental. Needs a self-powered OTG micro-USB Ethernet adapter with a supported chipset (see docs/USB_ETHERNET.md): the hub's micro-USB port can't power it. The hub switches that port to host mode, loads the adapter's driver and gets a wired address (DHCP, or a static address set on the Wired Ethernet page). Once your router answers through the cable, local traffic goes through it; Wi-Fi stays connected. While host mode is active, the micro-USB port can't be used as a USB device port until the hub restarts with Ethernet off. The hub doesn't restart now.";
+  return "Needs a self-powered OTG micro-USB Ethernet adapter with a supported chipset (see docs/USB_ETHERNET.md): the hub's micro-USB port can't power it. The hub switches that port to host mode, loads the adapter's driver and gets a wired address (DHCP, or a static address set on the Wired Ethernet page). Once your router answers through the cable, local traffic goes through it; Wi-Fi stays connected. While host mode is active, the micro-USB port can't be used as a USB device port until the hub restarts with Ethernet off. The hub doesn't restart now.";
 }
 
 /* Text for the "turn off" dialog. A browser connected through the cable

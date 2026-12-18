@@ -1684,11 +1684,11 @@
         <div style="padding-top:var(--space-3);border-top:1px solid var(--divider);display:grid;gap:var(--space-2)">
           <label style="display:flex;align-items:flex-start;gap:8px;font-size:var(--fs-caption);cursor:pointer">
             <input type="checkbox" id="wizardAllowUnprovenPost" ${wiz.allowUnprovenPost ? "checked" : ""} ${wiz.busy ? "disabled" : ""}>
-            <span><strong>EXPERIMENTAL:</strong> Unlock unproven HTTP POST root transport (smoke-tested only; prefer USB or LAN Root).</span>
+            <span>Unlock unproven HTTP POST root transport (smoke-tested only; prefer USB or LAN Root).</span>
           </label>
           <div>
             <button type="button" class="btn btn-outlined btn-sm" data-wizard-manual-action="post-root" ${wiz.busy || !wiz.allowUnprovenPost ? "disabled" : ""}>
-              Experimental POST Root
+              POST Root
             </button>
           </div>
         </div>
