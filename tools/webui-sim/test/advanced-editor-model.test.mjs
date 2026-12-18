@@ -61,7 +61,13 @@ function stubHub({ answer = null, seed = config() } = {}) {
   };
   h.accept = (payload) => {
     h.rev += 1;
-    h.server = { ...h.server, activityList: structuredClone(payload.activityList), mapList: structuredClone(payload.mapList), functionList: structuredClone(payload.functionList), revision: `r${h.rev}` };
+    h.server = {
+      ...h.server,
+      activityList: structuredClone(payload.activityList ?? h.server.activityList),
+      mapList: structuredClone(payload.mapList ?? h.server.mapList),
+      functionList: structuredClone(payload.functionList ?? h.server.functionList),
+      revision: `r${h.rev}`,
+    };
   };
   h.other = (change) => {
     change(h.server);
@@ -89,15 +95,16 @@ function stubHub({ answer = null, seed = config() } = {}) {
 const err = (status, message, extra = {}) => Object.assign(new Error(message), { status, ...extra });
 
 describe("open changes nothing (review B3)", () => {
-  it("the draft is the hub's data, clean, and a save with no edit sends the hub's lists unchanged", async () => {
+  it("the draft is the hub's data, clean, and an unchanged save sends nothing", async () => {
     const h = stubHub();
     assert.equal(h.model.open(301), true);
     assert.equal(h.model.dirty(), false);
     assert.equal(canonical(h.model.draft), canonical(slicesOf(h.server, 301)));
     const r = await h.model.save();
     assert.equal(r.kind, "saved");
-    const sent = h.saves[0];
-    for (const key of ["activityList", "mapList", "functionList"]) assert.equal(canonical(sent[key]), canonical(config()[key]), key);
+    assert.equal(r.unchanged, true);
+    assert.equal(r.message, "No changes to save.");
+    assert.equal(h.saves.length, 0);
   });
 
   it("other activities pass through byte for byte when this one is edited", async () => {
@@ -106,8 +113,82 @@ describe("open changes nothing (review B3)", () => {
     h.model.apply((d) => { d.activity.Name = "TV"; });
     await h.model.save();
     const sent = h.saves[0];
-    assert.equal(canonical(slicesOf(sent, 302)), canonical(slicesOf(config(), 302)));
-    assert.equal(canonical(sent.mapList.ButtonMaps[4]), canonical(config().mapList.ButtonMaps[4]));
+    assert.equal("activityList" in sent, true);
+    assert.equal("mapList" in sent, false);
+    assert.equal("functionList" in sent, false);
+    assert.equal(canonical(slicesOf(h.server, 302)), canonical(slicesOf(config(), 302)));
+    assert.equal(canonical(h.server.mapList.ButtonMaps[4]), canonical(config().mapList.ButtonMaps[4]));
+  });
+
+  it("editing only buttons sends mapList alone", async () => {
+    const h = stubHub();
+    h.model.open(301);
+    h.model.apply((d, alloc) => setAction(d, 0, 1, "ButtonAction", { kind: "command", deviceId: "10", command: { name: "Info" } }, alloc));
+    const r = await h.model.save();
+    assert.equal(r.kind, "saved");
+    const sent = h.saves[0];
+    assert.equal("mapList" in sent, true);
+    assert.equal("activityList" in sent, false);
+    assert.equal("functionList" in sent, false);
+  });
+
+  it("editing only control groups sends functionList alone", async () => {
+    const h = stubHub();
+    h.model.open(301);
+    h.model.apply((d) => { d.fn.FunctionGroups.push({ Name: "Volume", Functions: [] }); });
+    const r = await h.model.save();
+    assert.equal(r.kind, "saved");
+    const sent = h.saves[0];
+    assert.equal("functionList" in sent, true);
+    assert.equal("activityList" in sent, false);
+    assert.equal("mapList" in sent, false);
+  });
+
+  it("editing only activity settings on a non-contiguous Logitech MapList sends activityList alone", async () => {
+    const seed = config();
+    // Group by surface (16414Activity* before 16417Device* before 16417Activity*), as Logitech configs do.
+    seed.mapList.ButtonMaps = [
+      amap(301, 5301, [hard(2001, "VolumeUp", cmd(11, "VolumeUp")), hard(2002, "Menu")]),
+      amap(302, 5302, [hard(2101, "VolumeUp", cmd(11, "VolumeUp"))]),
+      { __type: "DeviceButtonMap", "ButtonMapId-": 5900, "DeviceId-": 10, ButtonMapIdentifier: "16417Device10", ...touchSurface, Buttons: [hard(2900, "Menu")] },
+      amap(301, 5311, [hard(2011, "Menu")], "16417"),
+      amap(302, 5312, [hard(2111, "VolumeUp", cmd(11, "VolumeUp"))], "16417"),
+    ];
+    const h = stubHub({ seed });
+    h.model.open(301);
+    h.model.apply((d) => { d.activity.Name = "Watch TV 2"; });
+    const r = await h.model.save();
+    assert.equal(r.kind, "saved");
+    const sent = h.saves[0];
+    assert.equal("activityList" in sent, true);
+    assert.equal("mapList" in sent, false);
+    assert.equal("functionList" in sent, false);
+  });
+
+  it("issue #685 shape (~1,316 KB full resend): one-button edit sends mapList alone and succeeds", async () => {
+    const seed = config();
+    seed.activityList.Activities[1].Notes = "a".repeat(13 * 1024);
+    seed.functionList.FunctionMaps[1].Notes = "f".repeat(275 * 1024);
+    seed.mapList.ButtonMaps.push({
+      __type: "DeviceButtonMap", "ButtonMapId-": 5901, "DeviceId-": 10, ButtonMapIdentifier: "16417Device10",
+      ...touchSurface, Buttons: [hard(2901, "Menu")], Notes: "m".repeat(1027 * 1024),
+    });
+    const fullBytes = new TextEncoder().encode(JSON.stringify({
+      baseRevision: seed.revision, activityList: seed.activityList, mapList: seed.mapList, functionList: seed.functionList, syncRemote: false,
+    })).length;
+    assert.ok(fullBytes > 1300 * 1024, `full resend is over 1,300 KB (${fullBytes} bytes)`);
+
+    const h = stubHub({ seed });
+    h.model.open(301);
+    h.model.apply((d, alloc) => setAction(d, 0, 1, "ButtonAction", { kind: "command", deviceId: "10", command: { name: "Info" } }, alloc));
+    const r = await h.model.save();
+    assert.equal(r.kind, "saved", r.reason);
+    const sent = h.saves[0];
+    assert.equal("mapList" in sent, true);
+    assert.equal("activityList" in sent, false);
+    assert.equal("functionList" in sent, false);
+    const sentBytes = new TextEncoder().encode(JSON.stringify(sent)).length;
+    assert.ok(sentBytes < fullBytes - 280 * 1024);
   });
 });
 
@@ -117,9 +198,9 @@ describe("#560: every Save ends with a typed result, never silently", () => {
     ["blocked (rules)", {}, (m) => m.apply((d) => { d.activity.Name = ""; })],
     ["blocked (JSON)", {}, (m) => { m.jsonError = "Line 1, column 2: bad"; }],
     ["conflict", {}, (m, h) => h.other((c) => { c.activityList.Activities[0].Name = "Theirs"; })],
-    ["busy", { answer: () => { throw err(503, "hub busy, try again", { retryAfter: 5 }); } }, () => {}],
+    ["busy", { answer: () => { throw err(503, "hub busy, try again", { retryAfter: 5 }); } }, (m) => m.apply((d) => { d.activity.Name = "TV"; })],
     ["unknown", { answer: () => { throw err(504, "the hub is still applying this save"); } }, (m) => m.apply((d) => { d.activity.Name = "TV"; })],
-    ["error", { answer: () => { throw err(400, "body must contain activityList"); } }, () => {}],
+    ["error", { answer: () => { throw err(400, "body must contain activityList"); } }, (m) => m.apply((d) => { d.activity.Name = "TV"; })],
   ];
   for (const [name, opts, setup] of cases) {
     it(name, async () => {
@@ -349,14 +430,40 @@ describe("busy and slow (review M3)", () => {
     assert.deepEqual([r.kind, r.outcome], ["unknown", "changed"]);
   });
 
-  it("a body over 900 KB is refused before it is sent", async () => {
+  it("a changed save between 1 and 2 MiB is sent", async () => {
     const h = stubHub();
     h.model.open(301);
-    h.model.apply((d) => { d.activity.Notes = "x".repeat(950 * 1024); });
+    h.model.apply((d) => { d.activity.Notes = "x".repeat(1100 * 1024); });
     const r = await h.model.save();
-    assert.equal(r.kind, "blocked");
-    assert.match(r.reason, /KB/);
-    assert.equal(h.saves.length, 0);
+    assert.equal(r.kind, "saved", r.reason);
+    assert.equal(h.saves.length, 1);
+  });
+
+  it("no answer after a partial save still verifies against the full merged graph", async () => {
+    const h = stubHub({ answer: (p, hub) => { hub.accept(p); throw err(504, "timeout"); } });
+    h.model.open(301);
+    h.model.apply((d) => { d.activity.Name = "TV"; });
+    const r = await h.model.save();
+    assert.equal(r.kind, "saved");
+    assert.equal(r.unknown, true);
+    assert.match(r.message, /slow to answer/);
+  });
+
+  it("a single oversized resource over 2 MiB is refused naming it and the real 2 MiB limit", async () => {
+    for (const [label, edit] of [
+      ["ActivityList", (d) => { d.activity.Notes = "x".repeat(2 * 1024 * 1024); }],
+      ["MapList", (d) => { d.maps[0].Notes = "x".repeat(2 * 1024 * 1024); }],
+      ["FunctionList", (d) => { d.fn.Notes = "x".repeat(2 * 1024 * 1024); }],
+    ]) {
+      const h = stubHub();
+      h.model.open(301);
+      h.model.apply(edit);
+      const r = await h.model.save();
+      assert.equal(r.kind, "blocked");
+      assert.match(r.reason, new RegExp(`^${label} is 20\\d\\d KB, over the 2048 KB \\(2 MiB\\) the hub accepts\\. Nothing was sent\\.$`));
+      assert.doesNotMatch(r.reason, /Remove unused maps/);
+      assert.equal(h.saves.length, 0);
+    }
   });
 });
 

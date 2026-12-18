@@ -368,7 +368,7 @@ function wireFetch(start) {
     if (u.pathname === "/api/activity-save") {
       const body = JSON.parse(init.body);
       saves.push(body);
-      server = { ...server, activityList: body.activityList, mapList: body.mapList, functionList: body.functionList, revision: `rev${saves.length + 1}` };
+      server = { ...server, activityList: body.activityList ?? server.activityList, mapList: body.mapList ?? server.mapList, functionList: body.functionList ?? server.functionList, revision: `rev${saves.length + 1}` };
       return reply(200, { ok: true, revision: server.revision });
     }
     return reply(404, { ok: false });
@@ -448,7 +448,7 @@ describe("discussion #681: Advanced Editor auto-maps missing remote surfaces on 
     assert.equal(created.Sequences.length, 1, "copied sequences from donor map");
     assert.equal(created.Sequences[0].SequenceId, 77);
 
-    const graph = { activityList: saved.activityList, mapList: saved.mapList, functionList: saved.functionList, deviceList: seed.deviceList };
+    const graph = { activityList: wire.server().activityList, mapList: saved.mapList, functionList: wire.server().functionList, deviceList: seed.deviceList };
     assert.deepEqual(checkGraph(graph, { activityId: "301" }).filter((i) => i.blocks), []);
     if (spawnSync("luajit", ["-v"]).status !== 0) return t.skip("luajit is not available");
     assert.match(luaValidates(graph), /PASS auto-mapped save/);
@@ -592,7 +592,7 @@ describe("discussion #681: Advanced Editor auto-maps missing remote surfaces on 
     assert.equal(created.Buttons.length, donor.Buttons.length);
     assert.equal(created.Sequences.length, donor.Sequences.length);
 
-    const graph = { activityList: saved.activityList, mapList: saved.mapList, functionList: saved.functionList, deviceList: fixture.deviceList };
+    const graph = { activityList: wire.server().activityList, mapList: saved.mapList, functionList: wire.server().functionList, deviceList: fixture.deviceList };
     assert.deepEqual(checkGraph(graph, { activityId }).filter((i) => i.blocks), []);
     if (spawnSync("luajit", ["-v"]).status !== 0) return t.skip("luajit is not available");
     assert.match(luaValidates(graph), /PASS auto-mapped save/);

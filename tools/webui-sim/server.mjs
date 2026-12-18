@@ -572,40 +572,45 @@ function simSaveFault(res, params) {
 function handleActivitySave(res, params) {
   const { baseRevision, activityList, mapList, functionList } = params;
   const syncRemote = params.syncRemote === true || params.syncRemote === "true" || params.syncRemote === "1";
-  if (
-    !activityList || typeof activityList !== "object" || Array.isArray(activityList) ||
-    !mapList || typeof mapList !== "object" || Array.isArray(mapList) ||
-    !functionList || typeof functionList !== "object" || Array.isArray(functionList)
-  ) {
-    sendError(res, 400, "body must contain activityList, mapList, and functionList JSON objects");
+  const hasAct = Object.hasOwn(params, "activityList");
+  const hasMap = Object.hasOwn(params, "mapList");
+  const hasFn = Object.hasOwn(params, "functionList");
+  if ((!hasAct && !hasMap && !hasFn && !syncRemote) ||
+      (hasAct && (!activityList || typeof activityList !== "object" || Array.isArray(activityList))) ||
+      (hasMap && (!mapList || typeof mapList !== "object" || Array.isArray(mapList))) ||
+      (hasFn && (!functionList || typeof functionList !== "object" || Array.isArray(functionList)))) {
+    sendError(res, 400, "body must contain activityList, mapList, or functionList JSON objects");
     return;
   }
-  if (!Array.isArray(activityList.Activities)) {
+  if (hasAct && !Array.isArray(activityList.Activities)) {
     sendError(res, 400, "activityList must contain an Activities array");
     return;
   }
-  if (!Array.isArray(mapList.ButtonMaps)) {
+  if (hasMap && !Array.isArray(mapList.ButtonMaps)) {
     sendError(res, 400, "mapList must contain a ButtonMaps array");
     return;
   }
-  if (!Array.isArray(functionList.FunctionMaps)) {
+  if (hasFn && !Array.isArray(functionList.FunctionMaps)) {
     sendError(res, 400, "functionList must contain a FunctionMaps array");
     return;
   }
   if (!baseRevision || String(baseRevision) !== state.revision) {
     sendJson(res, 409, {
       ok: false,
-      error: "activity resources changed since this editor loaded",
+      error: "activity resources changed since this editor loaded; reload and try again",
       revision: state.revision
     });
     return;
   }
-  const activityChanged = !jsonEqual(activityList, state.activityList);
-  const mapChanged = !jsonEqual(mapList, state.mapList);
-  const functionChanged = !jsonEqual(functionList, state.functionList);
-  state.activityList = activityList;
-  state.mapList = mapList;
-  state.functionList = functionList;
+  const nextAct = hasAct ? activityList : state.activityList;
+  const nextMap = hasMap ? mapList : state.mapList;
+  const nextFn = hasFn ? functionList : state.functionList;
+  const activityChanged = hasAct && !jsonEqual(nextAct, state.activityList);
+  const mapChanged = hasMap && !jsonEqual(nextMap, state.mapList);
+  const functionChanged = hasFn && !jsonEqual(nextFn, state.functionList);
+  state.activityList = nextAct;
+  state.mapList = nextMap;
+  state.functionList = nextFn;
   state.revision = newRevision();
   const remoteRefreshed = activityChanged || mapChanged || functionChanged || syncRemote;
   let message;
