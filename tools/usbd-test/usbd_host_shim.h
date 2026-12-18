@@ -23,6 +23,10 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+/* The target is MIPS Linux, where _IOC_NONE is 1, unlike x86 Linux. */
+#undef _IO
+#define _IO(type, nr) (0x20000000 | ((type) << 8) | (nr))
+
 static inline const char *u_path(const char *p)
 {
 	static __thread char b[512];

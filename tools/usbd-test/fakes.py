@@ -591,7 +591,12 @@ class FakeHal:
     def go_down(self):
         """hal stops: no listener and no connections."""
         self.up = False
+        try:
+            self.srv.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         self.srv.close()
+        self._t.join()
         self.kill_connections()
 
     def come_up(self):

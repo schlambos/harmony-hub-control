@@ -14,6 +14,7 @@ which keeps stock's latch, to show that the recovery tests fail without the fix.
 import os
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -569,6 +570,9 @@ class WedgeTests(unittest.TestCase):
 
     def test_tv_fail_2_hal_down_at_set_configuration(self):
         rig = Rig(self, hal_up=False)
+        with self.assertRaises(OSError):
+            with socket.create_connection(("127.0.0.1", rig.hal.port), timeout=0.2):
+                pass
         rig.start()
         time.sleep(1.0)
         self.assertIsNone(rig.gfs.device_blob, "hal not up at boot: the gadget does not exist yet (stock order)")
