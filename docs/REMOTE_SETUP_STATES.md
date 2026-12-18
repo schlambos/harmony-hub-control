@@ -58,7 +58,7 @@ was set up with. The paths there:
 
 | Path | Cause | Verdict | Fix |
 |---|---|---|---|
-| A | The remote was set up with another hub or account (a second-hand remote or a hub that was factory reset) | `account_conflict`, from the digest the hub sent | Wake it and keep it near the hub, then use **Send hub account to remote** in Remote setup diagnostics; no cradle is needed. The remote may clear its local setup data and sync again. Restart it if the conflict remains. A working cradle remains a stock alternative, not a required cable or charger workaround. |
+| A | The remote was set up with another hub or account (a second-hand remote or a hub that was factory reset) | `account_conflict`, from the digest the hub sent | Wake it and keep it near the hub, then use **Send hub account to remote** in Remote setup diagnostics; no cradle is needed and a running check does not block it. The remote may clear its local setup data and sync again. Restart it if the conflict remains. A working cradle remains a stock alternative, not a required cable or charger workaround. |
 | B | The hub has no account id | was `account_conflict` with factory-reset advice (wrong) | Hub doctor rule `account`; the check says `hub_state_invalid` and offers Repair hub setup. |
 | C | The hub's mode is not the number 3 | the remote stops before any digest ("not in hub mode") | Hub doctor rule `mode`. |
 | D | The hub's discovery server is custom or missing | was `account_conflict` from the hub's file alone (wrong: the remote takes the hub's address in step 2, and the VM synced) | No verdict from the file alone; a digest the remote was sent that differs is still path A. |
@@ -79,7 +79,9 @@ The implementation and firmware evidence line up as follows:
 
 1. The route reads the current radio table and requires the selected slot to
    contain `EquadID` 16417. It refuses an invalid or unpaired slot, another
-   kind of remote, an unreadable table, a pairing window or a running capture.
+   kind of remote, an unreadable table or a pairing window. A running 5-minute
+   check does not stop it: the capture only follows the log, so the button
+   works in the session the check leaves the person in.
 2. It asks the hub engine for `setup.account?getProvisionInfo` with `{}`. The
    live answer must be successful, have the number 3 as `mode`, and contain
    `accountId` and `activeRemoteId`; saved files alone are not enough.
@@ -107,9 +109,28 @@ The implementation and firmware evidence line up as follows:
 5. Both the transport code and the remote handler's `data.errorCode` must be
    200 before the route says the account was sent. Failures and timeouts say
    that sending failed or was not confirmed. Account ids, email addresses,
-   tokens, full provision data and raw replies are not logged or returned. If
-   the conflict screen remains, the success message tells the user to restart
-   the remote with a 15-second Off hold; the hub does not reboot it automatically.
+   tokens, full provision data and raw replies are not logged or returned.
+6. After a confirmed send the hub asks its engine for
+   `connect.statedigest?update` with `{"digest":{}}`. The engine raises its
+   state version and broadcasts `connect.stateDigest?notify` with its digest
+   (`re/luaworks/tasks/connectserver/apihandler/statedigest.lua`
+   `processCmdUpdate`, registered at `re/luaworks/tasks/apilistener.lua:353`),
+   and hal sends that notify to every linked screen remote. The remote's UI
+   takes it in `resyncNotifyCallback` (`appscommon/harmony.lua:4582`): it drops
+   the notify while it is not in surface mode or a USB cable is attached, and
+   otherwise runs `resync("auto")` when its versions differ from the hub's,
+   which a provision resets (`juniper/statedigest.lua:133-136`). Its account
+   check then passes and it pulls the hub's setup. The conflict screen itself
+   stays up until the remote restarts, or until its UI rebuilds its screens
+   when a USB cable is unplugged (`juniper/init.lua:1168-1170`, `:231-245`,
+   `draws/widgets/carousel.lua:200-201`): the remote's own handler that closes
+   it on a provision runs only on cradle or wall adapter power
+   (`juniper/init.lua:1530-1549`), and after this send its charger pickup finds
+   nothing to change (`account.lua:320-322`). The hub never restarts the
+   remote. The result message says that the hub asked the remote to sync
+   again, that the remote does that while it is awake and not charging over
+   USB, and to restart the remote with a 15-second Off hold if the conflict
+   remains. When the hub could not ask for the notify, the message says so.
 
 ## The hub doctor
 

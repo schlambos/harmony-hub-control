@@ -269,11 +269,6 @@ export function createDiagnosticsController({
       emit();
       return;
     }
-    if (running()) {
-      state.accountResult = { ok: false, slot: chosen, message: "Stop the remote setup capture before sending the hub account. Nothing was sent." };
-      emit();
-      return;
-    }
     if (typeof confirmSendHubAccount !== "function") {
       state.accountResult = { ok: false, slot: chosen, message: "Explicit confirmation is required before the hub account can be sent." };
       emit();
@@ -289,8 +284,6 @@ export function createDiagnosticsController({
       if (mine !== generation || disposed) return;
       if (!confirmed) {
         state.accountResult = null;
-      } else if (running()) {
-        state.accountResult = { ok: false, slot: chosen, message: "The remote setup capture started before the send. Stop it and try again; nothing was sent." };
       } else {
         const reply = await api.sendHubAccount({ slot: chosen, confirm: true });
         if (mine !== generation || disposed) return;

@@ -1066,7 +1066,6 @@ static int diag_screen_slot(const char *reply, int slot) {
 static void diag_send_hub_account(int fd, const struct request *req) {
     char rf_reply[4096], command[64], message[256];
     char *reply = NULL, *params = NULL;
-    struct remote_diag_capture cap;
     int slot = json_top_int(req->body, "slot", 0);
     int rc, result, top_code, handler_code, status = 200, sent = 0;
     if (json_top_bool(req->body, "confirm", 0) != 1) {
@@ -1079,12 +1078,10 @@ static void diag_send_hub_account(int fd, const struct request *req) {
             0, "Give the paired screen remote's radio slot, 1 to 6; nothing was sent.");
         return;
     }
-    remote_diag_capture_status(&cap);
-    if (cap.running) {
-        diag_account_response(fd, "409 Conflict", slot,
-            0, "Stop the remote setup capture before sending the hub account; nothing was sent.");
-        return;
-    }
+    /* A running capture is not a reason to refuse: the capture only follows
+       the log, and the send writes nothing into its file. The check flow puts
+       the person in a capture, so refusing here left the conflict with no way
+       out in that session. */
     rc = remotes_snapshot(rf_reply, sizeof(rf_reply));
     if (rc == -2) {
         diag_account_response(fd, "409 Conflict", slot,
@@ -1172,7 +1169,16 @@ static void diag_send_hub_account(int fd, const struct request *req) {
         goto out;
     }
     sent = 1;
-    snprintf(message, sizeof(message), "The hub account was sent to the remote in slot %d. If it still shows Account Conflict, restart the remote with a 15-second Off hold.", slot);
+    /* The remote has the hub's account now, but on battery or USB its screen
+       stays on the conflict until it looks at the hub again. Ask the engine
+       for its own statedigest notify (connect.statedigest?update bumps the
+       state version and broadcasts connect.stateDigest?notify), which is what
+       makes the remote resync without a cradle. */
+    rc = harmony_hbus_call("connect.statedigest?update", "{\"digest\":{}}", reply, 16384);
+    if (rc == 0 && diag_code(reply, "code") == 200)
+        snprintf(message, sizeof(message), "The hub account was sent to the remote in slot %d and the hub asked it to sync again. The remote does that while it is awake and not charging over USB. If it still shows Account Conflict, restart it with a 15-second Off hold.", slot);
+    else
+        snprintf(message, sizeof(message), "The hub account was sent to the remote in slot %d, but the hub could not ask it to sync again. If it still shows Account Conflict, restart it with a 15-second Off hold.", slot);
 out:
     memset(reply, 0, 16384);
     memset(params, 0, 16384);
