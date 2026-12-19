@@ -101,6 +101,43 @@ except ImportError:  # a source checkout: the module is at the repository root
 ROOT = Path(__file__).resolve().parent
 PAYLOAD = ROOT / "payload"
 
+def build_layout_r_slim_root(backup_dir: Path, release_root: Path | None = None) -> dict:
+    """Build Layout R's slim root on this PC from the owner's own backup.
+
+    The Layout R migration's Step 0b (triage T4): runs right after the flash
+    backup in backup_dir is verified and before any hub flash write, so an
+    unsupported mtd3.bin fails while the hub is still untouched. The slim
+    root contains Logitech's binaries from that backup, so it is built here
+    and never downloaded. Pure Python (the desktop app runs this file with
+    its bundled CPython on Windows: no POSIX shell, no admin rights); the
+    builder and its inputs ship inside the hub release zip this installer
+    came from. Returns the builder's result dict; raises a plain error.
+    """
+    base = Path(release_root) if release_root is not None else ROOT
+    builder_path = base / "build/kernel6-sprint1/tools/build_slim_root.py"
+    mtd3 = Path(backup_dir) / "mtd3.bin"
+    if not mtd3.is_file():
+        raise FileNotFoundError(f"no verified hub backup at {mtd3}: back the hub up first")
+    if not builder_path.is_file():
+        raise FileNotFoundError(
+            f"the slim-root builder is not in {base}: run this installer from the "
+            "Melodious hub release files (the desktop app does this for you)")
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("build_slim_root", builder_path)
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    out = Path(backup_dir) / "layout-r-work" / "slim-root-extra.sqfs"
+    return builder.build_slim_root(
+        mtd3,
+        base / "third_party/busybox-1.37.0/busybox",
+        base / "third_party/busybox-1.37.0/applets.txt",
+        base / "build/kernel6-sprint1/slim-root-files",
+        out,
+        busybox_pin_path=base / "build/pins/busybox",
+    )
+
+
 STAGE_PREFIX = "/var/volatile/codex-install-"
 # #453: a 32 MB hub cannot hold the staged candidates and the rollback copies
 # in RAM, and it stalls when /var/volatile fills. /cache is the stock mtd5

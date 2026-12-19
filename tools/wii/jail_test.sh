@@ -17,12 +17,15 @@ cd "$ROOT"
   -Wl,-T,"$ROOT/build/discard-mips-pdr.ld" \
   -ffunction-sections -fdata-sections -Wl,--gc-sections \
   -DSEMANTIC_JSON_MAX_NODES=2048 -DSEMANTIC_JSON_MAX_DEPTH=16 \
-  -I payload/source -I payload/source/webui -o "$TMP/plugin-service" \
+  -I payload/source -I payload/source/webui \
+  -I build/tmp/bearssl-0.6/inc -I build/tmp/bearssl-0.6/src -o "$TMP/plugin-service" \
   payload/source/plugins/ingress.c payload/source/plugins/supervisor.c \
   payload/source/plugins/package.c payload/source/plugins/wire.c \
   payload/source/plugins/store.c payload/source/plugins/proto.c \
   payload/source/plugins/vault.c payload/source/plugins/broker.c \
-  payload/source/webui/semjson.c
+  payload/source/plugins/fetch.c payload/source/plugins/fetch_policy.c \
+  payload/source/webui/semjson.c \
+  $(find build/tmp/bearssl-0.6/src -name '*.c' | LC_ALL=C sort)
 chmod +x "$TMP/plugin-service"
 
 docker run --rm --name "wii-jail-$$" \

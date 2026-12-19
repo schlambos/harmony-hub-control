@@ -42,6 +42,8 @@ K6_CONTENTS = {
     "wpa_supplicant-2.11.tar.gz": b"fake wpa_supplicant tarball\n",
     "libnl-tiny-40493a6.tar.gz": b"fake libnl-tiny tarball\n",
     "wolfssl-5.9.4.tar.gz": b"fake wolfssl tarball\n",
+    # The recovery image's own BusyBox (build.sh BBVER), not the hub one.
+    "busybox-1.36.1.tar.bz2": b"fake recovery busybox tarball\n",
 }
 
 
@@ -62,6 +64,7 @@ def kernel6_build_sh(contents: dict | None = None) -> str:
         "WOLFVER=5.9.4\n", f"WOLFSHA256={_sha(c['wolfssl-5.9.4.tar.gz'])}\n",
         "FWCOMMIT=eab06815cb7f4258852e0d7b3934da8e5c43637a\n",
         "REGDBCOMMIT=412d41068c46d53467135affa1ac9a885af044c7\n",
+        "BBVER=1.36.1\n", f"BBSHA256={_sha(c['busybox-1.36.1.tar.bz2'])}\n",
     ])
 
 
@@ -82,7 +85,7 @@ def write_hub_zip(path: Path, extra: dict | None = None, bad_md5: bool = False, 
                   gpl_source: bool = True, gpl_source_omit: str = "", readme: str = README,
                   patch_inputs: bool = True, version: str = VERSION, kernel6: bool = False,
                   omit: tuple = (), wolf_readme: str | None = None, k6_build: str | None = None,
-                  breadcrumb: bool = True) -> None:
+                  breadcrumb: bool = True, busybox: bytes | None = None) -> None:
     files = {rel: f"content of {rel}\n".encode() for rel in release.HUB_FILES}
     if not breadcrumb:
         del files[release.HUB_BREADCRUMB]
@@ -106,7 +109,12 @@ def write_hub_zip(path: Path, extra: dict | None = None, bad_md5: bool = False, 
                     "third_party/busybox-1.37.0/" + f for f in release.BUSYBOX_SOURCE_FILES] + [
                     "third_party/busybox-1.37.0/patches/0001-fix.patch"]:
                 if rel != gpl_source_omit:
-                    z.writestr(top + rel, readme if rel.endswith("/README.md") else f"source {rel}\n")
+                    body = readme if rel.endswith("/README.md") else f"source {rel}\n"
+                    if rel.endswith("/busybox"):
+                        # The real pinned binary: release.py checks it
+                        # against build/pins/busybox.
+                        body = busybox if busybox is not None else (release.ROOT / rel).read_bytes()
+                    z.writestr(top + rel, body)
             for rel in sorted(release.HUB_NOTICE_FILES):
                 if rel not in omit:
                     z.writestr(top + rel, f"notice {rel}\n")
@@ -126,6 +134,7 @@ def write_hub_zip(path: Path, extra: dict | None = None, bad_md5: bool = False, 
                     release.KERNEL6_SOURCE_DIR + "/patches/0001-x.patch",
                     release.KERNEL6_SOURCE_DIR + "/initramfs/init.c",
                     release.KERNEL6_SOURCE_DIR + "/drivers/harmony_x.c",
+                    release.KERNEL6_SOURCE_DIR + "/slim-root-files/etc/modules",
                 ]
                 for rel in k6_files:
                     if rel in omit:
@@ -150,6 +159,7 @@ class ReleaseToolTest(unittest.TestCase):
 
     def make_release(self, series="hub", tarball: bytes | None = TARBALL, version=VERSION,
                      harmony: bytes | None = HARMONY_TARBALL, kernel6: bool = False, dongle: bool = False,
+                     dongle_sqfs: bool = False,
                      ios: bool = False, k6_tarballs: dict | None = None, k6_omit: tuple = (),
                      auto_kernel6: bool = False, platform_versions: dict[str, str] | None = None, **zip_args):
         if series == "hub" and tarball is not None:
@@ -162,6 +172,10 @@ class ReleaseToolTest(unittest.TestCase):
                 (self.dir / name).write_bytes(f"asset {name}".encode())
             if dongle:
                 (self.dir / "k6s2-dongle-modules.tar").write_bytes(b"asset dongle\n")
+                for lic in release.KERNEL6_FIRMWARE_LICENCES:
+                    (self.dir / lic).write_bytes(f"licence {lic}\n".encode())
+            if dongle_sqfs:
+                (self.dir / "k6s2-dongle.sqfs").write_bytes(b"asset dongle sqfs\n")
                 for lic in release.KERNEL6_FIRMWARE_LICENCES:
                     (self.dir / lic).write_bytes(f"licence {lic}\n".encode())
             contents = dict(K6_CONTENTS)
@@ -558,6 +572,47 @@ class Kernel6AndSourcesTest(ReleaseToolTest):
         self.assertIn("k6s2-dongle-modules.tar", manifest["kernel6"]["assets"])
         self.assertEqual(manifest["kernel6"]["firmwareLicences"], list(release.KERNEL6_FIRMWARE_LICENCES))
 
+    def test_kernel6_dongle_sqfs_requires_firmware_licences(self):
+        manifest = self.make_release(kernel6=True, dongle_sqfs=True)
+        self.verify()
+        self.assertIn("k6s2-dongle.sqfs", manifest["kernel6"]["assets"])
+        self.assertEqual(manifest["kernel6"]["firmwareLicences"],
+                         list(release.KERNEL6_FIRMWARE_LICENCES))
+        self.tearDown(); self.setUp()
+        self.make_release(kernel6=True, dongle_sqfs=True)
+        (self.dir / "LICENCE.mediatek").unlink()
+        with self.assertRaisesRegex(release.ReleaseError, "firmware but its licences are missing"):
+            release.build_manifest(self.dir, "hub", VERSION, "1.2.0", None, apk_reader=fake_apk, kernel6=True)
+
+    def test_slim_root_sqfs_is_refused_as_a_release_asset(self):
+        self.make_release(kernel6=True)
+        (self.dir / release.SLIM_ROOT_ASSET).write_bytes(b"assembled slim root\n")
+        with self.assertRaisesRegex(release.ReleaseError, "must never be a release asset"):
+            release.build_manifest(self.dir, "hub", VERSION, "1.2.0", None, apk_reader=fake_apk, kernel6=True)
+
+    def test_slim_root_sqfs_inside_the_hub_zip_is_refused(self):
+        with self.assertRaisesRegex(release.ReleaseError, "must never be published"):
+            self.make_release(kernel6=True, extra={"slim-root-extra.sqfs": b"assembled slim root\n"})
+
+    def test_busybox_binary_in_the_zip_matches_its_pin(self):
+        manifest = self.make_release(kernel6=True)
+        self.verify()
+        self.assertIn("third_party/busybox-1.37.0/busybox",
+                      [f"third_party/busybox-1.37.0/{f}" for f in release.BUSYBOX_SOURCE_FILES])
+        self.tearDown(); self.setUp()
+        with self.assertRaisesRegex(release.ReleaseError, "busybox differs from the pin"):
+            self.make_release(busybox=b"not the pinned busybox\n")
+        self.tearDown(); self.setUp()
+        with self.assertRaisesRegex(release.ReleaseError, "missing BusyBox licence/source files"):
+            self.make_release(gpl_source_omit="third_party/busybox-1.37.0/busybox")
+
+    def test_kernel6_recovery_busybox_source_is_required(self):
+        manifest = self.make_release(kernel6=True)
+        self.assertEqual(manifest["sources"]["busybox-1.36.1.tar.bz2"],
+                         _sha(K6_CONTENTS["busybox-1.36.1.tar.bz2"]))
+        sums = release.parse_sums((self.dir / release.SUMS_NAME).read_text())
+        self.assertIn("busybox-1.36.1.tar.bz2", sums)
+
     def test_kernel6_dongle_without_firmware_licences_is_rejected(self):
         self.make_release(kernel6=True, dongle=True)
         (self.dir / "LICENCE.mediatek").unlink()
@@ -744,6 +799,29 @@ class HubFilesDriftTest(unittest.TestCase):
         for rel in release.HUB_FILES:
             self.assertTrue((self.root / rel).is_file(), f"HUB_FILES lists {rel}, not in the repo")
 
+    def test_payload_plugins_match_release_lists(self):
+        # Every file git archive puts in the hub zip from payload/plugins/
+        # is one release.py knows: an installed stamp, a plugin package, or
+        # a package source manifest. Apple TV is held out of the zip for
+        # now (hub_zip_archive_paths excludes it), so a zip built from this
+        # repo passes release.py manifest instead of failing on drift.
+        paths = release.hub_zip_archive_paths(kernel6=True)
+        plugins = self.root / "payload/plugins"
+        for path in sorted(plugins.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(self.root).as_posix()
+            if rel in ("payload/plugins/com.melodious.appletv.mpk",
+                       "payload/plugins/com.melodious.appletv.stamp"):
+                self.assertIn(f":(exclude){rel}", paths, rel)
+                continue
+            self.assertTrue(
+                rel in release.HUB_FILES or rel in release.HUB_PLUGIN_PACKAGES
+                or release.HUB_PLUGIN_MANIFEST_RE.match(rel),
+                f"{rel} would fail release.py hub_zip_files")
+        for rel in release.HUB_PLUGIN_PACKAGES:
+            self.assertTrue((self.root / rel).is_file(), rel)
+
     def test_inventory_bins_match_hub_files(self):
         inv = set(self.inventory_install_names())
         hub_bins = {rel.split("/", 2)[-1] for rel in release.HUB_FILES if rel.startswith("payload/bin/")}
@@ -805,7 +883,8 @@ class StageGplSourcesTest(unittest.TestCase):
         self.assertEqual(assets, {
             "busybox-1.37.0.tar.bz2", HARMONY_NAME,
             "linux-6.18.65.tar.xz", "musl-1.2.5.tar.gz", "wpa_supplicant-2.11.tar.gz",
-            "libnl-tiny-40493a6.tar.gz", "wolfssl-5.9.4.tar.gz"})
+            "libnl-tiny-40493a6.tar.gz", "wolfssl-5.9.4.tar.gz",
+            "busybox-1.36.1.tar.bz2"})
         # licences recorded per component, not inferred from a binary
         by_name = {p["name"]: p for p in pins}
         self.assertEqual(by_name["musl-1.2.5.tar.gz"]["licence"], "MIT")

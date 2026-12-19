@@ -49,6 +49,11 @@ HUB_BREADCRUMB = "payload/scripts/codex_breadcrumb.sh"
 # mismatch (dropbear_source.py, install_webui.ps1, desktop/src/hub-update.js).
 DROPBEAR_ASSET = "dropbearmulti"
 DROPBEAR_PIN_FILE = ROOT / "build" / "pins" / "dropbearmulti"
+# The Layout R slim root is built on the owner's PC from their own backed-up
+# mtd3 (build/kernel6-sprint1/tools/build_slim_root.py): it contains
+# Logitech's binaries, so no release asset or hub zip may ever carry it.
+SLIM_ROOT_ASSET = "slim-root-extra.sqfs"
+BUSYBOX_PIN_FILE = ROOT / "build" / "pins" / "busybox"
 # Any of these inside a downloadable asset is the antivirus false positive.
 DROPBEAR_INSIDE = ("payload/bin/dropbearmulti", "tools/hub-root/dropbearmulti")
 
@@ -147,7 +152,10 @@ HUB_PATCH_INPUTS = {"payload/helpers/hal_multiremote_patch.json", "payload/helpe
 HUB_GPL_SOURCE = {"LICENSE", "build/build_harmony_tools_kali.sh", "build/busybox-zig-cc.sh",
                   "build/busybox-zig-ar.sh", "build/discard-mips-pdr.ld"}
 BUSYBOX_SOURCE_DIR = re.compile(r"^third_party/busybox-[0-9.]+/")
-BUSYBOX_SOURCE_FILES = ("LICENSE", "README.md", "busybox.config", "applets.txt")
+BUSYBOX_SOURCE_FILES = ("LICENSE", "README.md", "busybox.config", "applets.txt", "busybox")
+# A plugin package's source manifest (payload/plugins/<id>/manifest.json)
+# rides in the zip beside its .mpk; it is not an installed payload file.
+HUB_PLUGIN_MANIFEST_RE = re.compile(r"^payload/plugins/[^/]+/manifest\.json$")
 # The upstream tarball itself is a release asset beside the hub zip, so the
 # complete source comes from where the binary does (GPLv2 section 3(a)). The
 # README names it and pins its SHA-256.
@@ -172,8 +180,10 @@ HARMONY_UPSTREAM = re.compile(r"\b(Harmony\.hub\.[^\s`|]+\.tar\.zip)[^\n]*`([0-9
 # Linux 6.18 (Melodious 3.0) release assets beside the hub zip. Required set
 # ships together or not at all; the dongle set and the staging-tools archive
 # are optional, but a dongle set brings its firmware licences with it.
-KERNEL6_REQUIRED_ASSETS = ("harmony-hub-loader.uImage", "k6s2-stage2.tar", "k6s2-modules.tar")
-KERNEL6_OPTIONAL_ASSETS = ("k6s2-dongle-modules.tar", "k6s2-staging-tools.tar")
+KERNEL6_REQUIRED_ASSETS = ("harmony-hub-loader.uImage", "k6s2-stage2.tar", "k6s2-modules.tar",
+                           "harmony-hub-loader-layout-r.uImage", "harmony-hub-recovery.uImage",
+                           "k6s2-layout-r-stage2.tar", "k6s2-core.sqfs")
+KERNEL6_OPTIONAL_ASSETS = ("k6s2-dongle-modules.tar", "k6s2-staging-tools.tar", "k6s2-dongle.sqfs")
 KERNEL6_FIRMWARE_LICENCES = ("LICENCE.mediatek", "LICENCE.rtlwifi_firmware.txt", "LICENSE.wireless-regdb")
 # wolfSSL notices ride in the zip for a 6.18 release: wpa_supplicant is not
 # on wolfSSL's GPLv3 exception list, so the combined binary is GPLv3 and
@@ -193,8 +203,11 @@ KERNEL6_SOURCE_FILES = {
     "tools/stage-module-set.sh", "tools/stage-dongle-set.sh",
     "tools/stage-stage2.sh", "tools/mtdflash.c", "tools/k6-stage.c",
     "initramfs/wpa.config",
+    "ar9330_logitech_harmony-hub.layout-r.dts",
+    "ar9330_logitech_harmony-hub.recovery.dts", "recovery.config",
+    "tools/stage-pack.sh", "tools/build-slim-root.sh", "tools/build_slim_root.py",
 }
-KERNEL6_SOURCE_PREFIXES = ("patches/", "initramfs/", "drivers/")
+KERNEL6_SOURCE_PREFIXES = ("patches/", "initramfs/", "drivers/", "slim-root-files/")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 RELEASE_VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:-rc[1-9]\d*(?:\.\d+)?)?")
 
@@ -211,6 +224,32 @@ def dropbear_pin() -> tuple[str, int]:
     if not sha or not size:
         raise ReleaseError(f"{DROPBEAR_PIN_FILE}: expected SHA256= and SIZE= lines")
     return sha.group(1), int(size.group(1))
+
+
+def busybox_pin() -> tuple[str, int]:
+    """(SHA-256, size) from build/pins/busybox."""
+    text = BUSYBOX_PIN_FILE.read_text()
+    sha = re.search(r"^SHA256=([0-9a-f]{64})$", text, re.M)
+    size = re.search(r"^SIZE=([0-9]+)$", text, re.M)
+    if not sha or not size:
+        raise ReleaseError(f"{BUSYBOX_PIN_FILE}: expected SHA256= and SIZE= lines")
+    return sha.group(1), int(size.group(1))
+
+
+def is_slim_root_name(name: str) -> bool:
+    base = name.rsplit("/", 1)[-1].lower()
+    return base.endswith(".sqfs") and "slim-root" in base
+
+
+def check_no_slim_root_assets(folder: Path) -> None:
+    """No release may publish the slim root: it holds Logitech's binaries
+    and is built locally by the installer from the owner's own backup."""
+    for path in sorted(folder.iterdir() if folder.is_dir() else []):
+        if path.is_file() and is_slim_root_name(path.name):
+            raise ReleaseError(
+                f"{path.name} must never be a release asset: the slim root contains "
+                "Logitech's binaries and is built on the owner's PC from their own "
+                "backed-up mtd3 (build/kernel6-sprint1/tools/build_slim_root.py)")
 
 
 def check_no_dropbear_entries(folder: Path, names: list[str]) -> None:
@@ -317,14 +356,15 @@ def parse_kernel6_build_pins(text: str, where: str) -> dict[str, str]:
     assignments are the single source of truth: KVER/KSHA256, MUSLVER/…,
     WPAVER/…, NLCOMMIT/…, WOLFVER/… and the firmware commits)."""
     wanted = ("KVER", "KSHA256", "MUSLVER", "MUSLSHA256", "WPAVER", "WPASHA256",
-              "NLCOMMIT", "NLSHA256", "WOLFVER", "WOLFSHA256", "FWCOMMIT", "REGDBCOMMIT")
+              "NLCOMMIT", "NLSHA256", "WOLFVER", "WOLFSHA256", "FWCOMMIT", "REGDBCOMMIT",
+              "BBVER", "BBSHA256")
     pins: dict[str, str] = {}
     for name in wanted:
         m = re.search(rf"^{name}=\"?([A-Za-z0-9.\-]+)\"?$", text, re.M)
         if not m:
             raise ReleaseError(f"{where}: doesn't pin {name} (build/kernel6-sprint1/build.sh header)")
         pins[name] = m.group(1)
-    for name in ("KSHA256", "MUSLSHA256", "WPASHA256", "NLSHA256", "WOLFSHA256"):
+    for name in ("KSHA256", "MUSLSHA256", "WPASHA256", "NLSHA256", "WOLFSHA256", "BBSHA256"):
         if not re.fullmatch(r"[0-9a-f]{64}", pins[name]):
             raise ReleaseError(f"{where}: {name} is not a SHA-256")
     return pins
@@ -346,6 +386,12 @@ def kernel6_source_assets(pins: dict[str, str], wolf_readme_pins: dict[str, str]
         f"wpa_supplicant-{pins['WPAVER']}.tar.gz": pins["WPASHA256"],
         f"libnl-tiny-{pins['NLCOMMIT'][:7]}.tar.gz": pins["NLSHA256"],
         f"wolfssl-{pins['WOLFVER']}.tar.gz": pins["WOLFSHA256"],
+        # The recovery image embeds its own BusyBox (build.sh BBVER, today
+        # 1.36.1, not the slim root's 1.37): its upstream tarball ships too,
+        # so the binary in harmony-hub-recovery.uImage has its source beside
+        # it. When BBVER catches up with the hub BusyBox this is that same
+        # tarball, and source_assets() refuses if the two pins disagree.
+        f"busybox-{pins['BBVER']}.tar.bz2": pins["BBSHA256"],
     }
 
 
@@ -394,7 +440,12 @@ def source_assets(folder: Path, series: str, version: str, kernel6: bool = False
             if top + build_rel not in names:
                 raise ReleaseError(f"{zip_path.name}: 6.18 release but {build_rel} is missing from the zip")
             pins = parse_kernel6_build_pins(read(build_rel), build_rel)
-            sources.update(kernel6_source_assets(pins, parse_wolfssl_pins(read(wolf_readme), wolf_readme), wolf_readme))
+            k6_sources = kernel6_source_assets(pins, parse_wolfssl_pins(read(wolf_readme), wolf_readme), wolf_readme)
+            for name, digest in k6_sources.items():
+                if name in sources and sources[name] != digest:
+                    raise ReleaseError(f"{zip_path.name}: {name} is pinned twice and the pins "
+                                       f"differ ({sources[name]} in the hub zip, {digest} in {build_rel})")
+            sources.update(k6_sources)
     return sources
 
 
@@ -437,10 +488,11 @@ def kernel6_release_assets(folder: Path) -> list[str]:
     """6.18 assets present in the folder, required first then optional, plus
     the firmware licences a dongle set must carry alongside it."""
     out = [n for n in KERNEL6_REQUIRED_ASSETS + KERNEL6_OPTIONAL_ASSETS if (folder / n).is_file()]
-    if "k6s2-dongle-modules.tar" in out:
+    dongle = next((n for n in ("k6s2-dongle-modules.tar", "k6s2-dongle.sqfs") if n in out), None)
+    if dongle:
         missing = [n for n in KERNEL6_FIRMWARE_LICENCES if not (folder / n).is_file()]
         if missing:
-            raise ReleaseError(f"k6s2-dongle-modules.tar ships firmware but its licences are missing from "
+            raise ReleaseError(f"{dongle} ships firmware but its licences are missing from "
                                f"{folder}: {', '.join(missing)} (LICENCE.mediatek and LICENCE.rtlwifi_firmware.txt "
                                "from linux-firmware at the pinned commit, wireless-regdb's ISC licence)")
         out += list(KERNEL6_FIRMWARE_LICENCES)
@@ -513,6 +565,11 @@ def hub_zip_archive_paths(kernel6: bool = False, root: Path = ROOT) -> list[str]
                   KERNEL6_SOURCE_DIR]
     # Dropbear is the release's own asset, never inside the zip.
     paths.append(f":(exclude){DROPBEAR_INSIDE[0]}")
+    # Apple TV is not release-ready: its package and stamp stay out of the
+    # hub zip until the plugin ships (the other plugins' lists in this file,
+    # install_webui.py/.ps1 and hub-update.js gain it then, together).
+    paths.append(":(exclude)payload/plugins/com.melodious.appletv.mpk")
+    paths.append(":(exclude)payload/plugins/com.melodious.appletv.stamp")
     return paths
 
 
@@ -542,6 +599,16 @@ def hub_zip_files(zip_path: Path, version: str, kernel6: bool = False) -> tuple[
                     f"the release asset {DROPBEAR_ASSET}, fetched in memory when a hub needs it "
                     "(antivirus products quarantine it inside downloads)."
                 )
+            if is_slim_root_name(rel):
+                raise ReleaseError(
+                    f"{zip_path.name}: {rel} is inside this download. The slim root contains "
+                    "Logitech's binaries and must never be published: the installer builds it "
+                    "on the owner's PC from their own backed-up mtd3."
+                )
+            if HUB_PLUGIN_MANIFEST_RE.match(rel):
+                if not info.is_dir():
+                    contents[rel] = z.read(info)
+                continue
             if not info.is_dir() and (rel in HUB_GPL_SOURCE or rel in HUB_NOTICE_FILES
                                       or BUSYBOX_SOURCE_DIR.match(rel)
                                       or rel.startswith(HARMONY_KERNEL_DIR + "/")
@@ -585,6 +652,13 @@ def hub_zip_files(zip_path: Path, version: str, kernel6: bool = False) -> tuple[
             missing.append(dirs[0] + "patches/*.patch")
     if missing:
         raise ReleaseError(f"{zip_path.name}: missing BusyBox licence/source files {', '.join(missing)}")
+    bb_data = contents.get(dirs[0] + "busybox") if dirs else None
+    if bb_data is not None:
+        pin_sha, pin_size = busybox_pin()
+        if len(bb_data) != pin_size or sha256_bytes(bb_data) != pin_sha:
+            raise ReleaseError(
+                f"{zip_path.name}: {dirs[0]}busybox differs from the pin in {BUSYBOX_PIN_FILE} "
+                "(copy the pinned build; do not rebuild it for the release)")
     missing = sorted(HUB_NOTICE_FILES - set(contents))
     if "payload/modules/usb-net/asix.ko" in seen:
         missing += [f"{HARMONY_KERNEL_DIR}/{f}" for f in HARMONY_KERNEL_FILES
@@ -680,6 +754,7 @@ def build_manifest(folder: Path, series: str, version: str, min_hub: str | None,
     for platform, platform_version in platform_versions.items():
         if not RELEASE_VERSION_RE.fullmatch(platform_version):
             raise ReleaseError(f"{platform} version {platform_version!r} is not MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-rcN[.N]")
+    check_no_slim_root_assets(folder)
     names = asset_names(series, version, platform_versions)
     for name in ordered_assets(series, version, platform_versions):
         if not (folder / name).is_file():
