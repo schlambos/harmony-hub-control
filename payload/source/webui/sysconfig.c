@@ -25,6 +25,11 @@ static const char *UPDATE_FILES[] = {
     "codex_dhcpd"
 };
 
+/* The restart after the answer is sent. The tests replace it. */
+#ifndef SYSTEM_REBOOT_CMD
+#define SYSTEM_REBOOT_CMD "(sleep 3; sync; /sbin/reboot) >/dev/null 2>&1 &"
+#endif
+
 int cloud_value_enabled(const char *raw) {
     char value[32];
     size_t i = 0;
@@ -742,9 +747,9 @@ void handle_system(int fd, const struct request *req) {
     char action[64];
     form_value(req->body, "action", action, sizeof(action));
     if (strcmp(action, "reboot") == 0) {
-        render_page(fd, "Rebooting now.");
-        sync();
-        system("/sbin/reboot >/dev/null 2>&1 &");
+        render_message(fd, "200 OK", "Rebooting now.");
+        shutdown(fd, SHUT_WR);
+        if (system(SYSTEM_REBOOT_CMD) != 0) {}
     } else if (strcmp(action, "cloud") == 0 || strcmp(action, "cloud_reboot") == 0) {
         int enabled = form_checked(req->body, "cloudBlocker");
         if (save_cloud_blocker(enabled) != 0) {
