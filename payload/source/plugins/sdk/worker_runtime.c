@@ -496,6 +496,18 @@ void worker_emit_state_changed(struct worker_ctx *ctx, const char *device_id, co
 	}
 }
 
+void worker_emit_state_changed_now(struct worker_ctx *ctx, const char *state_json) {
+	if (!ctx || !state_json) return;
+	size_t slen = strlen(state_json);
+	size_t cap = slen + 64;
+	if (cap > WORKER_FRAME_MAX) return;
+	char *buf = malloc(cap);
+	if (!buf) return;
+	int n = snprintf(buf, cap, "{\"event\":\"state.changed\",\"params\":%s}", state_json);
+	if (n > 0 && (size_t)n < cap) ipc_queue(ctx, buf, (size_t)n);
+	free(buf);
+}
+
 static void handle_hello(struct worker_ctx *ctx, const char *id_raw, const char *params, const char *pend) {
 	int major = 0, max_minor = 0;
 	wjson_int(params, pend, "major", &major);

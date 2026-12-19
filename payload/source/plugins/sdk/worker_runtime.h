@@ -65,6 +65,7 @@ void worker_unwatch_fd(struct worker_ctx *ctx, int fd);
 int worker_reply_ok(struct worker_ctx *ctx, const char *req_id, const char *result_json);
 int worker_reply_err(struct worker_ctx *ctx, const char *req_id, const char *code, const char *msg);
 void worker_emit_state_changed(struct worker_ctx *ctx, const char *device_id, const char *state_json);
+void worker_emit_state_changed_now(struct worker_ctx *ctx, const char *state_json);
 void worker_state_dirty(struct worker_ctx *ctx, const char *device_id);
 void worker_state_forget(struct worker_ctx *ctx, const char *device_id);
 

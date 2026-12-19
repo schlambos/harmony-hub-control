@@ -14,7 +14,12 @@ root=$(cd "$here/../.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT INT TERM
 ${CC:-cc} -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-format-truncation \
-  -o "$out/denon_worker" "$root/payload/source/denon_worker.c"
+  -I"$root/payload/source" -o "$out/denon_worker" "$root/payload/source/denon_worker.c" \
+  "$root/payload/source/plugins/sdk/worker_util.c" \
+  "$root/payload/source/plugins/sdk/worker_json.c" \
+  "$root/payload/source/plugins/sdk/worker_runtime.c" \
+  "$root/payload/source/plugins/sdk/worker_http.c" \
+  "$root/payload/source/plugins/sdk/worker_ssdp.c"
 python3 -I "$here/worker_test.py" --worker "$out/denon_worker"
 
 zig=${OFFICIAL_ZIG:-$(command -v zig || true)}
@@ -23,7 +28,12 @@ if [ -n "$zig" ] && [ -n "$qemu" ]; then
   echo "denon_worker_test: running the suite again on the MIPS worker under $qemu"
   "$zig" cc -target mips-linux-musleabi -Os -static -s \
     -Wl,-T,"$root/build/discard-mips-pdr.ld" -ffunction-sections -fdata-sections \
-    -Wl,--gc-sections -o "$out/denon_worker_mips" "$root/payload/source/denon_worker.c"
+    -Wl,--gc-sections -I"$root/payload/source" -o "$out/denon_worker_mips" "$root/payload/source/denon_worker.c" \
+    "$root/payload/source/plugins/sdk/worker_util.c" \
+    "$root/payload/source/plugins/sdk/worker_json.c" \
+    "$root/payload/source/plugins/sdk/worker_runtime.c" \
+    "$root/payload/source/plugins/sdk/worker_http.c" \
+    "$root/payload/source/plugins/sdk/worker_ssdp.c"
   printf '#!/bin/sh\nexec "%s" "$@"\n' "$qemu" > "$out/denon_worker_mips_run"
   chmod +x "$out/denon_worker_mips"
   python3 - "$out/denon_worker_mips" "$qemu" "$out/denon_worker_mips_shim" <<'PY'
