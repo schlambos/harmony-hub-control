@@ -285,7 +285,10 @@ check_pin androidtv-worker "$OUT/com.melodious.androidtv.mpk"
 OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
   sh "$SCRIPT_DIR/../tools/plugins/build_plugin.sh" com.melodious.roku payload/source/roku_worker.c --http --ssdp "$OUT/com.melodious.roku.mpk"
 check_pin roku-worker "$OUT/com.melodious.roku.mpk"
-  sh "$SCRIPT_DIR/../tools/plugins/build_samsung_plugin.sh" "$BUILD/bearssl-$BEARSSL_VERSION" "$OUT/com.melodious.samsung.mpk"
+OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
+  BEARSSL_DIR="$BUILD/bearssl-$BEARSSL_VERSION" \
+  sh "$SCRIPT_DIR/../tools/plugins/build_plugin.sh" com.melodious.samsung payload/source/samsung_worker.c \
+  --bearssl --http --watch-slots 48 "$OUT/com.melodious.samsung.mpk"
 check_pin samsung-worker "$OUT/com.melodious.samsung.mpk"
 OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
   sh "$SCRIPT_DIR/../tools/plugins/build_firetv_plugin.sh" "$BUILD/bearssl-$BEARSSL_VERSION" "$OUT/com.melodious.firetv.mpk"

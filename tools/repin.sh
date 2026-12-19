@@ -424,14 +424,14 @@ build_one() {
     samsung-worker)
       # The Samsung Tizen TV device plugin: the worker executable packed with its
       # manifest as an MPK1 (docs/PLUGINS.md), plus the stamp that tells an update
-      # the hub's copy is current. tools/plugins/build_samsung_plugin.sh is the one
-      # place it lives.
+      # the hub's copy is current. Its recipe is tools/plugins/build_plugin.sh.
       resolve_zig
       ensure_bearssl
       echo "repin: building samsung-worker..."
       OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
-        sh "$REPO_ROOT/tools/plugins/build_samsung_plugin.sh" "$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION" \
-        "$REPO_ROOT/payload/plugins/com.melodious.samsung.mpk"
+        BEARSSL_DIR="$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION" \
+        sh "$REPO_ROOT/tools/plugins/build_plugin.sh" com.melodious.samsung payload/source/samsung_worker.c \
+        --bearssl --http --watch-slots 48 "$REPO_ROOT/payload/plugins/com.melodious.samsung.mpk"
       ;;
     firetv-worker)
       # The Fire TV device plugin (third_party/firetv-inject embedded). Its recipe
@@ -704,6 +704,7 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
       payload/source/plugins/sdk/*|tools/plugins/build_plugin.sh)
         add_build webos-worker
         add_build xbox-worker
+        add_build samsung-worker
         add_build roku-worker
         add_build denon-worker
         add_build sonos-worker
@@ -767,7 +768,7 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
       payload/source/webos_worker.c|payload/plugins/com.melodious.webos/*|tools/plugins/make_mpk.py|tools/plugins/build_webos_plugin.sh) add_build webos-worker ;;
       payload/source/androidtv_worker.c|payload/plugins/com.melodious.androidtv/*|tools/plugins/build_androidtv_plugin.sh) add_build androidtv-worker ;;
       payload/source/roku_worker.c|payload/plugins/com.melodious.roku/*) add_build roku-worker ;;
-      payload/source/samsung_worker.c|payload/plugins/com.melodious.samsung/*|tools/plugins/build_samsung_plugin.sh) add_build samsung-worker ;;
+      payload/source/samsung_worker.c|payload/plugins/com.melodious.samsung/*) add_build samsung-worker ;;
       payload/source/firetv_worker.c|payload/plugins/com.melodious.firetv/*|tools/plugins/build_firetv_plugin.sh|third_party/firetv-inject/inject.jar) add_build firetv-worker ;;
       payload/source/sonos_worker.c|payload/plugins/com.melodious.sonos/*) add_build sonos-worker ;;
       payload/source/sony_worker.c|payload/plugins/com.melodious.sony/*) add_build sony-worker ;;

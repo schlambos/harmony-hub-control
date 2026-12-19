@@ -51,7 +51,6 @@ COPY_PATHS = (
     "tools/ci/verify_pins.py",
     "tools/plugins/build_webos_plugin.sh",
     "tools/plugins/build_androidtv_plugin.sh",
-    "tools/plugins/build_samsung_plugin.sh",
     "tools/plugins/build_firetv_plugin.sh",
     "tools/plugins/build_xbox_plugin.sh",
     "tools/plugins/build_wii_plugin.sh",

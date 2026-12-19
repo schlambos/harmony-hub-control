@@ -12,8 +12,12 @@ if [ ! -f "$bearssl/inc/bearssl.h" ]; then
 fi
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT INT TERM
+sdk="$root/payload/source/plugins/sdk"
 # shellcheck disable=SC2046,SC2086
 ${CC:-cc} -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-format-truncation \
-  -I"$bearssl/inc" -I"$bearssl/src" -o "$out/samsung_worker" "$root/payload/source/samsung_worker.c" \
+  -DWORKER_HTTP_TLS -DWORKER_WATCH_SLOTS=48 -I"$root/payload/source" -I"$bearssl/inc" -I"$bearssl/src" \
+  -o "$out/samsung_worker" "$root/payload/source/samsung_worker.c" \
+  "$sdk/worker_util.c" "$sdk/worker_json.c" "$sdk/worker_runtime.c" \
+  "$sdk/worker_tls.c" "$sdk/worker_ws.c" "$sdk/worker_http.c" \
   $(find "$bearssl/src" -name '*.c' | LC_ALL=C sort)
 python3 -I "$here/samsung_smoke.py" --samsung-worker "$out/samsung_worker"
