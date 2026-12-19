@@ -137,8 +137,8 @@ detected and how to check a download's checksum.
 **[INSTALL.md](docs/INSTALL.md)** covers every flag, a full flash, turning Melodious off and on
 (`--turn-off`/`--turn-on`, experimental), rolling back and Docker/Unraid. The
 **[2.5 release notes](docs/RELEASE_NOTES_2_5.md)** list what changed and what to check after
-updating. To test the next release, see the
-**[2.6.0-rc6 release notes](docs/RELEASE_NOTES_2_6_0_RC6.md)**.
+updating. See the
+**[2.6.0 release notes](docs/RELEASE_NOTES_2_6_0.md)** for this release.
 
 ### From the command line
 
