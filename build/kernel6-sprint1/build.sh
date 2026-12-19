@@ -290,6 +290,7 @@ build_initramfs() {
     local list="$b/sprint1c-initramfs.list" module
     local init_extra=()
     if [ "$variant" = cut ]; then init_extra=(-DK6_MIGRATION_CUT_TEST); fi
+    if [ "$variant" = norescue ]; then init_extra+=(-DK6_NORESCUE); fi
     case "$b" in */build-malta) init_extra+=(-DK6_MALTA_TEST) ;; esac
     cp "$HERE/initramfs/init.list" "$b/sprint1c-initramfs.list"
     cp "$HERE/initramfs/recovery.sh" "$b/sprint1f-recovery.sh"
@@ -828,6 +829,9 @@ EOF
     # drops embedded /rescue/*.ko (mtd2 holds the NCM recovery image) and appends the Layout R DTB.
     cp "$b/expected-module-sha256" "$set_dir/SHA256SUMS"
     build_initramfs "$b" "$set_dir" norescue "$dongle_id" "$dongle_pack_id" "$core_pack_id"
+    if grep -q "rescue/load.list" "$b/sprint1c-initramfs.list"; then
+        echo "Error: production Layout R (norescue) initramfs must not contain /rescue/load.list" >&2; exit 1
+    fi
     "${mk[@]}" vmlinux.bin dtbs > "$b/final-link-layout-r.log" 2>&1 ||
         { tail -n 30 "$b/final-link-layout-r.log" >&2; exit 1; }
     pack_hub_uimage "$b/arch/mips/boot/vmlinux.bin" "$b/arch/mips/boot/dts/qca/$DTS_LAYOUT_R.dtb" \
@@ -1057,7 +1061,11 @@ MATTER_TEST_MODULES_PY
     package_modules "$dir" qemu
     package_pack "$dir" core qemu
     if [ "$variant" = cut ]; then output="$OUT_DIR/vmlinux-malta-migration-cut"; fi
+    if [ "$variant" = norescue ]; then output="$OUT_DIR/vmlinux-malta-norescue"; fi
     build_initramfs "$b" "$dir" "$variant" "" "" "$(cat "$OUT_DIR/qemu-core-pack-id")"
+    if [ "$variant" = norescue ] && grep -q "rescue/load.list" "$b/sprint1c-initramfs.list"; then
+        echo "Error: Malta norescue initramfs must not contain /rescue/load.list" >&2; exit 1
+    fi
     "${mk[@]}" vmlinux \
         > "$b/build.log" 2>&1 || { grep -n -m 30 -i "error" "$b/build.log" >&2; exit 1; }
     cp "$b/vmlinux" "$output"
@@ -1132,12 +1140,13 @@ case "${1:-all}" in
     malta-loader) build_malta_loader ;;
     malta-recovery) build_malta_recovery ;;
     malta-cut) build_supplicant; build_malta cut ;;
+    malta-norescue) build_supplicant; build_malta norescue ;;
     busybox) build_busybox ;;
     mtdflash) build_mtdflash ;;
     slim-root) bash "$HERE/tools/build-slim-root.sh" ;;
     supplicant) build_supplicant ;;
     qemu-ap) build_supplicant ap ;;
-    layout-r) build_supplicant; build_hub; build_loader; build_recovery; build_mtdflash; build_malta; build_malta_loader; build_malta_recovery; build_busybox ;;
-    all) build_supplicant; build_hub; build_loader; build_recovery; build_malta; build_malta_loader; build_malta_recovery; build_busybox; build_mtdflash ;;
-    *) echo "usage: $0 hub|loader|trampoline|recovery|malta|malta-loader|malta-recovery|malta-cut|busybox|mtdflash|slim-root|supplicant|qemu-ap|layout-r|all" >&2; exit 1 ;;
+    layout-r) build_supplicant; build_hub; build_loader; build_recovery; build_mtdflash; build_malta; build_malta norescue; build_malta_loader; build_malta_recovery; build_busybox ;;
+    all) build_supplicant; build_hub; build_loader; build_recovery; build_malta; build_malta norescue; build_malta_loader; build_malta_recovery; build_busybox; build_mtdflash ;;
+    *) echo "usage: $0 hub|loader|trampoline|recovery|malta|malta-loader|malta-recovery|malta-cut|malta-norescue|busybox|mtdflash|slim-root|supplicant|qemu-ap|layout-r|all" >&2; exit 1 ;;
 esac

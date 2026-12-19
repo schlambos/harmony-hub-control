@@ -29,6 +29,16 @@ case "$mode" in
         : > etc/default/.wh.__dir_opaque
         printf 'opaque-only\n' > etc/default/custom
         ;;
+    upperwh)
+        # Unionfs markers already inside upper/ (Hub 2 has 44 .wh.__dir_opaque
+        # there): a file whiteout, an opaque directory with a custom sibling,
+        # and a whiteout whose target exists in no lowerdir.
+        mkdir -p upper/etc/default upper/opt
+        : > upper/etc/.wh.motd
+        : > upper/etc/default/.wh.__dir_opaque
+        printf 'opaque-only\n' > upper/etc/default/custom
+        : > upper/opt/.wh.gone
+        ;;
     mixed|collision|floor)
         mkdir -p data/resources
         printf 'flat-only sibling\n' > data/resources/unique

@@ -1,7 +1,8 @@
 #!/bin/sh
 # Layout R mtd2 USB CDC-NCM + HTTP + key-only Dropbear recovery /init.
 # Runs 100% from RAM (initramfs): mounts flash partitions read-only only long
-# enough to copy SSH keys, then leaves zero MTD filesystems mounted.
+# enough to copy SSH keys, plus one brief read-write store mount to clear a
+# consumed recovery-request, then leaves zero MTD filesystems mounted.
 export PATH=/sbin:/bin:/usr/sbin:/usr/bin
 export HOME=/root
 
@@ -189,6 +190,25 @@ if [ "$KEY_SRC" = "none" ]; then
         fi
         umount /mnt/ro 2>/dev/null || true
     fi
+fi
+
+# Clear the one-shot recovery-request the loader just honored, so the next
+# boot is a normal one. Brief read-write store mount, then unmount: recovery
+# still keeps zero MTD filesystems mounted. If clearing fails, leave the
+# request in place and log it; repeating recovery is safer than an unexpected
+# normal boot.
+req_idx=$(find_mtd store cache 2>/dev/null || true)
+if [ -n "$req_idx" ] && mount -t jffs2 -o rw,nodev,nosuid,noexec "/dev/mtdblock${req_idx}" /mnt/ro 2>/dev/null; then
+    if [ -e /mnt/ro/kernel6/boot/recovery-request ]; then
+        if rm -f /mnt/ro/kernel6/boot/recovery-request 2>/dev/null; then
+            sync
+            log "cleared recovery-request on store (one-shot request consumed)"
+        else
+            log "could not clear recovery-request on store; leaving it in place"
+        fi
+    fi
+    rm -f /mnt/ro/kernel6/boot/recovery-request.new 2>/dev/null || true
+    umount /mnt/ro 2>/dev/null || true
 fi
 
 chmod 700 /root /root/.ssh

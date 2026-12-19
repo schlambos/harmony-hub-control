@@ -9,12 +9,17 @@
  *     halts cleanly with the solid red LED (never panics PID 1).
  *   - Layout R ("store" + "recovery"):
  *       1. Opens a 2-second Pair-button window (GPIO 11 active-low, blinking front
- *          LED) unless "factoryreset" is in /proc/cmdline (a cold-power-on hold
- *          stays U-Boot's factoryreset -> mtd4-only erase in stage-2, and never
- *          triggers loader recovery). Pressing GPIO 11 during the 2 s window
- *          kexecs the mtd2 recovery image.
- *       2. Otherwise mounts "store" read-only, verifies /kernel6/boot/active (or
- *          previous) by SHA-256 + uImage CRCs, and kexecs stage-2.
+ *          LED). Pressing GPIO 11 during the 2 s window kexecs the mtd2 recovery
+ *          image. If U-Boot already appended "factoryreset" (Pair held from cold
+ *          power-on), a distinct solid-amber 2-second confirmation runs instead:
+ *          releasing Pair strips "factoryreset" and enters mtd2 recovery, and
+ *          only a press held through the whole window lets the flag reach
+ *          stage-2's mtd4-only factory reset.
+ *       2. Otherwise mounts "store" read-only. A one-shot
+ *          /kernel6/boot/recovery-request left by a failed stage-2 boot goes
+ *          straight to mtd2 recovery, ahead of the boot pointers. With no
+ *          request, verifies /kernel6/boot/active (or previous) by SHA-256 +
+ *          uImage CRCs, and kexecs stage-2.
  *       3. If stage-2 is missing or fails verification, verifies mtd2 ("recovery")
  *          header + full-length data CRC32 and kexecs recovery instead of halting.
  *       4. Enters fault_halt() (solid red LED, no panic) only if recovery fails too.
@@ -162,6 +167,28 @@ static int cmdline_has_word(const char *cmdline, const char *word)
 	return 0;
 }
 
+/* Remove every whole-word occurrence of `word` (plus one adjoining space). */
+static void strip_cmdline_word(char *cmdline, const char *word)
+{
+	size_t wlen = strlen(word);
+	char *p;
+
+	for (p = cmdline; (p = strstr(p, word)) != NULL; ) {
+		if ((p == cmdline || p[-1] == ' ') &&
+		    (p[wlen] == '\0' || p[wlen] == ' ' || p[wlen] == '\n')) {
+			char *from = p + wlen;
+
+			if (*from == ' ')
+				from++;
+			else if (p > cmdline && p[-1] == ' ')
+				p--;
+			memmove(p, from, strlen(from) + 1);
+		} else {
+			p += wlen;
+		}
+	}
+}
+
 static uint32_t parse_hex_u32(const char *s)
 {
 	uint32_t v = 0;
@@ -223,32 +250,33 @@ static void fault_halt(const char *reason)
 /* 2-second recovery button window after the loader starts (Layout R only).
  *
  * Gesture separation:
- *   - Holding Pair (GPIO 11) from cold power-on causes U-Boot to append "factoryreset"
- *     to bootargs. When "factoryreset" is present, this window is skipped so the hold
- *     always flows through to stage-2's mtd4-only factory reset and never enters recovery.
- *   - Pressing Pair during this 2 s blink window (after U-Boot handed off without
- *     factoryreset) sends the hub into mtd2 recovery.
+ *   - Pressing Pair during the 2 s blinking-amber window (after U-Boot handed
+ *     off without factoryreset) sends the hub into mtd2 recovery.
+ *   - Holding Pair from cold power-on makes U-Boot append "factoryreset".
+ *     That used to skip this window entirely, so a user holding Pair while
+ *     plugging in power to reach recovery silently wiped mtd4. Now a
+ *     distinct solid-amber 2-second confirmation runs: releasing Pair strips
+ *     "factoryreset" and enters mtd2 recovery, and only a press held through
+ *     the full window lets the flag reach stage-2.
  *   - Holding Pair for 5 s after normal boot completes remains recovery_ap.sh.
+ *
+ * Returns 0 to boot stage-2 normally, 1 to enter mtd2 recovery, and 2 when a
+ * factoryreset hold was confirmed through the full window (flag kept).
  */
-static int check_recovery_button_window(const char *cmdline)
+#define BTN_BOOT_STAGE2		0
+#define BTN_ENTER_RECOVERY	1
+#define BTN_FACTORY_CONFIRMED	2
+
+static int open_led_button(int *led_fd, int *btn_fd)
 {
 	struct gpio_v2_line_request led_req, btn_req;
-	struct gpio_v2_line_values vals;
-	int chip, led_fd = -1, btn_fd = -1, t, consec = 0, triggered = 0;
+	int chip;
 
-	if (cmdline_has_word(cmdline, "factoryreset")) {
-		loader_log("factoryreset active: skipping 2 s recovery button window");
-		return 0;
-	}
-#ifdef K6_MALTA_TEST
-	if (cmdline_has_word(cmdline, "k6.test_button=1")) {
-		loader_log("Pair button pressed during 2 s loader window (Malta test); entering recovery");
-		return 1;
-	}
-#endif
+	*led_fd = -1;
+	*btn_fd = -1;
 	chip = open("/dev/gpiochip0", O_RDWR | O_CLOEXEC);
 	if (chip < 0)
-		return 0;
+		return -1;
 
 	memset(&led_req, 0, sizeof(led_req));
 	led_req.offsets[0] = 1;		/* red active-low */
@@ -261,7 +289,7 @@ static int check_recovery_button_window(const char *cmdline)
 	led_req.config.attrs[0].attr.values = 0ULL;
 	led_req.config.attrs[0].mask = 3ULL;
 	if (ioctl(chip, GPIO_V2_GET_LINE_IOCTL, &led_req) == 0 && led_req.fd >= 0)
-		led_fd = led_req.fd;
+		*led_fd = led_req.fd;
 
 	memset(&btn_req, 0, sizeof(btn_req));
 	btn_req.offsets[0] = 11;	/* Pair button active-low */
@@ -269,26 +297,92 @@ static int check_recovery_button_window(const char *cmdline)
 	snprintf(btn_req.consumer, sizeof(btn_req.consumer), "k6-loader-btn");
 	btn_req.config.flags = GPIO_V2_LINE_FLAG_INPUT | GPIO_V2_LINE_FLAG_ACTIVE_LOW;
 	if (ioctl(chip, GPIO_V2_GET_LINE_IOCTL, &btn_req) == 0 && btn_req.fd >= 0)
-		btn_fd = btn_req.fd;
+		*btn_fd = btn_req.fd;
 	close(chip);
+	return *btn_fd >= 0 ? 0 : -1;
+}
 
-	if (btn_fd < 0) {
+static int button_pressed(int btn_fd)
+{
+	struct gpio_v2_line_values vals;
+
+	vals.mask = 1ULL;
+	vals.bits = 0ULL;
+	return ioctl(btn_fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &vals) == 0 && (vals.bits & 1ULL);
+}
+
+static void set_window_led(int led_fd, uint64_t bits)
+{
+	struct gpio_v2_line_values vals;
+
+	if (led_fd < 0)
+		return;
+	vals.mask = 3ULL;
+	vals.bits = bits;
+	ioctl(led_fd, GPIO_V2_LINE_SET_VALUES_IOCTL, &vals);
+}
+
+static int check_recovery_button_window(char *cmdline)
+{
+	int led_fd = -1, btn_fd = -1, t, consec = 0, triggered = 0;
+
+	if (cmdline_has_word(cmdline, "factoryreset")) {
+#ifdef K6_MALTA_TEST
+		if (cmdline_has_word(cmdline, "k6.test_button_release=1")) {
+			strip_cmdline_word(cmdline, "factoryreset");
+			loader_log("Pair released during factoryreset confirmation (Malta test); entering mtd2 recovery");
+			return BTN_ENTER_RECOVERY;
+		}
+		loader_log("factoryreset hold confirmed (Malta test); factory reset proceeds");
+		return BTN_FACTORY_CONFIRMED;
+#endif
+		if (open_led_button(&led_fd, &btn_fd) < 0) {
+			loader_log("factoryreset active, no button GPIO: factory reset proceeds");
+			return BTN_FACTORY_CONFIRMED;
+		}
+		loader_log("factoryreset confirmation open (2 s solid amber: release Pair for recovery, keep holding only to erase all settings)");
+		for (t = 0; t < BUTTON_WINDOW_TICKS; t++) {
+			set_window_led(led_fd, 3ULL);	/* solid amber */
+			if (!button_pressed(btn_fd)) {
+				consec++;
+				if (consec >= BUTTON_DEBOUNCE_TICKS) {
+					triggered = 1;
+					break;
+				}
+			} else {
+				consec = 0;
+			}
+			loader_msleep(BUTTON_TICK_MS);
+		}
+		set_window_led(led_fd, triggered ? 3ULL : 0ULL);
 		if (led_fd >= 0)
 			close(led_fd);
-		return 0;
+		close(btn_fd);
+		if (triggered) {
+			strip_cmdline_word(cmdline, "factoryreset");
+			loader_log("Pair released during factoryreset confirmation; entering mtd2 recovery");
+			return BTN_ENTER_RECOVERY;
+		}
+		loader_log("Pair held through factoryreset confirmation; factory reset proceeds");
+		return BTN_FACTORY_CONFIRMED;
+	}
+#ifdef K6_MALTA_TEST
+	if (cmdline_has_word(cmdline, "k6.test_button=1")) {
+		loader_log("Pair button pressed during 2 s loader window (Malta test); entering recovery");
+		return BTN_ENTER_RECOVERY;
+	}
+#endif
+	if (open_led_button(&led_fd, &btn_fd) < 0) {
+		if (led_fd >= 0)
+			close(led_fd);
+		return BTN_BOOT_STAGE2;
 	}
 
 	loader_log("recovery button window open (2 s, GPIO11)");
 	for (t = 0; t < BUTTON_WINDOW_TICKS; t++) {
-		if (led_fd >= 0) {
-			/* Blink amber (red+green) at 2.5 Hz during the 2 s window. */
-			vals.mask = 3ULL;
-			vals.bits = ((t / 2) & 1) ? 0ULL : 3ULL;
-			ioctl(led_fd, GPIO_V2_LINE_SET_VALUES_IOCTL, &vals);
-		}
-		vals.mask = 1ULL;
-		vals.bits = 0ULL;
-		if (ioctl(btn_fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &vals) == 0 && (vals.bits & 1ULL)) {
+		/* Blink amber (red+green) at 2.5 Hz during the 2 s window. */
+		set_window_led(led_fd, ((t / 2) & 1) ? 0ULL : 3ULL);
+		if (button_pressed(btn_fd)) {
 			consec++;
 			if (consec >= BUTTON_DEBOUNCE_TICKS) {
 				triggered = 1;
@@ -300,16 +394,13 @@ static int check_recovery_button_window(const char *cmdline)
 		loader_msleep(BUTTON_TICK_MS);
 	}
 
-	if (led_fd >= 0) {
-		vals.mask = 3ULL;
-		vals.bits = triggered ? 3ULL : 0ULL;
-		ioctl(led_fd, GPIO_V2_LINE_SET_VALUES_IOCTL, &vals);
+	set_window_led(led_fd, triggered ? 3ULL : 0ULL);
+	if (led_fd >= 0)
 		close(led_fd);
-	}
 	close(btn_fd);
 	if (triggered)
 		loader_log("Pair button pressed during 2 s loader window; entering mtd2 recovery");
-	return triggered;
+	return triggered ? BTN_ENTER_RECOVERY : BTN_BOOT_STAGE2;
 }
 
 static void read_cmdline(char *buf, size_t size)
@@ -747,6 +838,23 @@ out:
 	return rc;
 }
 
+/* A one-shot request left by stage-2 (init.c) when root/data/core/overlay
+ * failed on a norescue image: checked after the store mounts and before the
+ * active/previous pointers are honored. Any readable non-empty file counts;
+ * the file is written by tmp+fsync+rename, so a torn write never appears. */
+static int store_has_recovery_request(void)
+{
+	char buf[16];
+	int fd = open(BOOT_DIR "/recovery-request", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+	ssize_t n;
+
+	if (fd < 0)
+		return 0;
+	n = read(fd, buf, sizeof(buf));
+	close(fd);
+	return n > 0;
+}
+
 static int loader_run(void)
 {
 	char cmdline[1024], store_dev[16], rec_dev[16];
@@ -760,7 +868,7 @@ static int loader_run(void)
 
 	if (have_recovery) {
 		loader_log("Layout R 6.18 kexec trampoline starting (mtd2 recovery available)");
-		if (check_recovery_button_window(cmdline)) {
+		if (check_recovery_button_window(cmdline) == BTN_ENTER_RECOVERY) {
 			try_load_recovery(rec_dev, rec_size, cmdline);
 			fault_halt("ERROR: mtd2 recovery failed verification after button trigger");
 			return 1;
@@ -789,6 +897,14 @@ static int loader_run(void)
 			return 1;
 		}
 		fault_halt("ERROR: cannot mount mtd5 read-only");
+		return 1;
+	}
+
+	if (have_recovery && store_has_recovery_request()) {
+		umount2(STORE_MOUNT, 0);
+		loader_log("recovery-request on store; entering mtd2 recovery ahead of stage-2 pointers");
+		try_load_recovery(rec_dev, rec_size, cmdline);
+		fault_halt("ERROR: recovery-request seen but mtd2 recovery failed");
 		return 1;
 	}
 

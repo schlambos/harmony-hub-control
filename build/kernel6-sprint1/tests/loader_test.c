@@ -170,6 +170,7 @@ static int sha256_done(struct sha256_state *s, unsigned char out[32])
 #define FD_MANIFEST	206
 #define FD_STAGE2	207
 #define FD_RECOVERY	208
+#define FD_REQUEST	209
 
 static const char *m_cmdline;
 static const char *m_procmtd;
@@ -178,6 +179,8 @@ static size_t m_stage2_len;
 static char m_stage2_id[65];
 static char m_stage2_manifest[128];
 static int m_have_stage2;
+static int m_have_request;
+static const char m_request_text[] = "recovery\n";
 static uint8_t m_rec_uimg[8192];
 static size_t m_rec_len;
 static size_t m_pos[220];
@@ -247,6 +250,10 @@ static int mock_open(const char *path, int flags, ...)
 		m_pos[FD_RECOVERY] = 0;
 		return FD_RECOVERY;
 	}
+	if (m_have_request >= 1 && !strcmp(path, "/mnt/k6-store/kernel6/boot/recovery-request")) {
+		m_pos[FD_REQUEST] = 0;
+		return FD_REQUEST;
+	}
 	if (m_have_stage2 && !strcmp(path, "/mnt/k6-store/kernel6/boot/active")) {
 		m_pos[FD_ACTIVE] = 0;
 		return FD_ACTIVE;
@@ -293,6 +300,11 @@ static ssize_t mock_read(int fd, void *dst, size_t count)
 	if (fd == FD_MANIFEST) return copy_slice(m_stage2_manifest, strlen(m_stage2_manifest), &m_pos[fd], dst, count);
 	if (fd == FD_STAGE2)  return copy_slice(m_stage2_uimg, m_stage2_len, &m_pos[fd], dst, count);
 	if (fd == FD_RECOVERY) return copy_slice(m_rec_uimg, m_rec_len, &m_pos[fd], dst, count);
+	if (fd == FD_REQUEST) {
+		if (m_have_request == 2)
+			return 0;
+		return copy_slice(m_request_text, strlen(m_request_text), &m_pos[fd], dst, count);
+	}
 	return -1;
 }
 
@@ -402,6 +414,7 @@ static void setup_valid_images(void)
 	hex_sha256(m_stage2_manifest, strlen(m_stage2_manifest), m_stage2_id);
 	m_rec_len = make_uimage(m_rec_uimg, 0x80060000U, 0x80060200U, "Linux-6.18.65-recovery", 0x22, 4096);
 	m_have_stage2 = 1;
+	m_have_request = 0;
 }
 
 static int run_case(void)
@@ -453,8 +466,8 @@ int main(void)
 	ASSERT(run_case() == 2 && m_fault_led_lit == 1, "stock map missing stage-2 must fault_halt");
 	ASSERT(m_sleep_ms_total == 0, "stock map must not run 2 s Layout R button window");
 
-	/* Case 2: Layout R, cold-boot factoryreset with GPIO11 STILL HELD -> must skip
-	 * recovery button window and kexec stage-2 with factoryreset intact! */
+	/* Case 2: Layout R, cold-boot factoryreset with GPIO11 HELD THROUGH the
+	 * solid-amber confirmation window -> kexec stage-2 with factoryreset intact. */
 	setup_valid_images();
 	m_procmtd = MTD_LAYOUT_R;
 	m_cmdline = HUB_DT_BOOTARGS_PREFIX "mem=64M factoryreset";
@@ -462,7 +475,21 @@ int main(void)
 	ASSERT(run_case() == 1, "factoryreset hold must kexec stage-2");
 	ASSERT(m_kexec_entry == 0x80060100U, "factoryreset hold must enter stage-2, NOT recovery");
 	ASSERT(strstr(m_kexec_cmdline, "factoryreset") != NULL, "factoryreset must reach stage-2");
-	ASSERT(m_btn_poll_idx == 0, "recovery button window must be skipped when factoryreset is set");
+	ASSERT(m_btn_poll_idx == 20, "confirmation window must sample Pair for the full 2 s");
+	ASSERT(m_sleep_ms_total == 2000, "confirmation window lasts 2 s");
+
+	/* Case 2b: cold-boot factoryreset, then Pair RELEASED during the
+	 * confirmation window -> strip factoryreset and kexec mtd2 recovery, so a
+	 * user reaching for recovery cannot wipe mtd4 by accident. */
+	setup_valid_images();
+	m_procmtd = MTD_LAYOUT_R;
+	m_cmdline = HUB_DT_BOOTARGS_PREFIX "mem=64M factoryreset";
+	memset(m_btn_pattern, 0, sizeof(m_btn_pattern));
+	for (int i = 0; i < 5; i++) m_btn_pattern[i] = 1; /* held at power-on, then released */
+	ASSERT(run_case() == 1 && m_kexec_entry == 0x80060200U, "released Pair must enter mtd2 recovery, NOT stage-2");
+	ASSERT(strstr(m_kexec_cmdline, "factoryreset") == NULL, "factoryreset must be stripped before recovery kexec");
+	ASSERT(strstr(m_log_buf, "Pair released during factoryreset confirmation") != NULL, "log release-for-recovery");
+	ASSERT(m_led_toggles <= 2, "confirmation LED is solid amber, not the blinking recovery window");
 
 	/* Case 3: Layout R, normal boot (no press) -> blinks LED for 2 s, boots stage-2. */
 	setup_valid_images();
@@ -516,6 +543,32 @@ int main(void)
 	ASSERT(run_case() == 2 && m_fault_led_lit == 1, "corrupt mtd2 recovery must fault_halt with red LED");
 	ASSERT(strstr(m_log_buf, "mtd2 recovery uImage header or CRC invalid") != NULL, "log recovery CRC failure");
 
-	printf("ok: loader 2s button window, factoryreset isolation, mtd2 recovery fallback, and full-CRC fault_halt (8/8)\n");
+	/* Case 9: one-shot recovery-request on the store beats a valid stage-2. */
+	setup_valid_images();
+	m_procmtd = MTD_LAYOUT_R;
+	m_cmdline = "mem=64M";
+	m_have_request = 1;
+	memset(m_btn_pattern, 0, sizeof(m_btn_pattern));
+	ASSERT(run_case() == 1 && m_kexec_entry == 0x80060200U, "recovery-request must kexec mtd2 recovery ahead of stage-2");
+	ASSERT(strstr(m_log_buf, "recovery-request on store") != NULL, "log recovery-request priority");
+
+	/* Case 10: recovery-request is honored even when stage-2 is corrupt. */
+	setup_valid_images();
+	m_procmtd = MTD_LAYOUT_R;
+	m_cmdline = "mem=64M";
+	m_have_request = 1;
+	m_stage2_uimg[100] ^= 0xff;
+	memset(m_btn_pattern, 0, sizeof(m_btn_pattern));
+	ASSERT(run_case() == 1 && m_kexec_entry == 0x80060200U, "recovery-request with corrupt stage-2 must reach recovery");
+
+	/* Case 11: an empty recovery-request file (torn write) is not honored. */
+	setup_valid_images();
+	m_procmtd = MTD_LAYOUT_R;
+	m_cmdline = "mem=64M";
+	m_have_request = 2;
+	memset(m_btn_pattern, 0, sizeof(m_btn_pattern));
+	ASSERT(run_case() == 1 && m_kexec_entry == 0x80060100U, "empty recovery-request must boot stage-2 normally");
+
+	printf("ok: loader 2s button window, factoryreset confirmation/release guard, recovery-request priority, mtd2 recovery fallback, and full-CRC fault_halt\n");
 	return 0;
 }
