@@ -1121,6 +1121,7 @@ void render_version_json(int fd) {
         "ha-devices",
         "ha-devices-v2",
         "ha-state",
+        "ha-automation",
         "home-control-devices",
         "import-raw",
         "irdb-import",

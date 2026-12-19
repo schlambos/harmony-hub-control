@@ -11,8 +11,8 @@ BusyBox 1.37 build (135 applets), which replaces the stock BusyBox 1.13.4
 were trimmed (unicode, xz/lzma/bzip2 archive autodetect, the TLS/wget-https
 stack, volumeid probes except the swap signature `matter_usb.sh` reads,
 vi/less/top/editing extras): 924,520 -> 779,224 B with the same applet list.
-The slim root image measures **3,125,248 B (3,052 KiB)** with the new binary
-(vs 2,961,408 B with the stock binary in the same tree): +163,840 B, so 48
+The slim root image measures **3,117,056 B (3,044 KiB)** with the new binary
+(vs 2,953,216 B with the stock binary in the same tree): +163,840 B, so 48
 EBs fit and the 49th is the required margin. `tools/build-slim-root.sh`
 fails closed above 3,211,264 B and proves the new binary, every applet link
 and the absence of `busybox-extra`.
@@ -41,7 +41,7 @@ The QEMU `budget` gate measures both partitions.
 Instead of flashing a ~1.80 MB two-slot image across `mtd1` + `mtd2` (which
 destroys Logitech's stock 2.6.31 fallback in `mtd2`), `build.sh loader` builds
 a minimal one-slot 6.18 `kexec` trampoline (`out/harmony-hub-loader.uImage`,
-strictly enforced `<= 983,040` B; measured `670,984` B with `312,056` B spare)
+strictly enforced `<= 983,040` B; measured `662,395` B with `320,645` B spare)
 that flashes into **`mtd1` alone**, leaving **`mtd2` completely untouched** so
 U-Boot's `bootm 0x9f010000 ; bootm 0x9f100000` automatic fallback to stock
 2.6.31 remains intact.
@@ -273,14 +273,14 @@ records each pack's ID: **the SHA-256 of the pack file itself**
 
 | what | bytes / KiB |
 | --- | --- |
-| `k6s2-core.sqfs` | `1,667,072 B` (`1,628.0 KiB`) |
+| `k6s2-core.sqfs` | `1,662,976 B` (`1,624.0 KiB`) |
 | `k6s2-dongle.sqfs` | `954,368 B` (`932.0 KiB`) |
-| `harmony-hub-k6s2-layout-r.uImage` (stage-2 norescue, as staged on `mtd5`) | `1,391,484 B` (`1,359 KiB`) |
-| `harmony-hub-loader.uImage` | `672,226 B` (the loader needs none of this) |
+| `harmony-hub-k6s2-layout-r.uImage` (stage-2 norescue, as staged on `mtd5`) | `1,373,438 B` (`1,342 KiB`) |
+| `harmony-hub-loader.uImage` | `662,395 B` (the loader needs none of this) |
 | `mtd5` clean | `4,480 KiB` free |
-| `mtd5` after stage-2 | `3,084 KiB` free |
-| `mtd5` after `core.sqfs` | `1,420 KiB` free |
-| `mtd5` with `dongle.sqfs` as well | `468 KiB` free — fits under the **448 KiB floor (D18)**, so every dongle family fits on the store |
+| `mtd5` after stage-2 | `3,088 KiB` free |
+| `mtd5` after `core.sqfs` | `1,428 KiB` free |
+| `mtd5` with `dongle.sqfs` as well | `472 KiB` free — fits under the **448 KiB floor (D18)**, so every dongle family fits on the store |
 | Hub 1 `mtd4` as flashed (2026-12-07) | `3,848 KiB` used, `1,272 KiB` free on the stock 5,120 KiB data partition |
 | Hub 1 Layout R `mtd4` (5,696 KiB), this payload, no plugins | **~1,320 KiB free (measured 1,316–1,328 KiB across runs, `layout-r` gate, Matter 1b)** — **below the 1,536 KiB floor** (pre-existing since PR #519, which fails the gate closed on it) |
 | Hub 1 Layout R `mtd4` + 2 TV plugins (Samsung + Fire TV) | **1,116 KiB free (measured, PR #519)** — **420 KiB below the floor** |
@@ -317,6 +317,40 @@ the initramfs is uncompressed in the kernel and the uImage is LZMA. Clean
 (D18). Hub 1 `mtd4` measured `1,124 KiB` free payload-only and `584 KiB` with
 the bundled plugins; the gate still fails closed on that pre-existing floor
 only.
+
+Measured again for the size review (2026-12-19, same Proof 6): the unused
+kernel modules are gone. `tcp_bic`/`tcp_htcp`/`tcp_westwood` are unset in
+`sprint2.config` and `recovery.config` (they build `default m` under
+`TCP_CONG_ADVANCED`; nothing selects them and Reno stays the default), and
+`usb_f_obex` is excluded from the shipped sets in `build.sh`:
+`USB_G_SERIAL` selects it for the recovery serial console, but `g_serial`
+looks its functions up by name and defaults to CDC ACM (`use_obex` off), and
+no symbol dependency pulls it in. `selftests.ko` stays in the dongle set:
+`NET_SELFTESTS` is `def_tristate` from `PHYLIB`, and `asix` calls
+`net_selftest_*` unguarded, so dropping it would break the dongle Ethernet
+driver's load. The core set drops from 73 to 69 modules (`k6s2-modules.tar`
+-30,720 B raw; `k6s2-core.sqfs` 1,667,072 to 1,662,976 B); the dongle set is
+unchanged. The loader and recovery printk rings drop from shift 17 to 15
+(`vmlinux` -307,200 B in each; `harmony-hub-loader.uImage` 672,226 to
+671,576 B, `harmony-hub-recovery.uImage` 1,620,346 to 1,618,186 B): QEMU boot
+logs to kexec, to the fault halt and to `recovery root ready` are 24-54
+lines (at most 2.9 KiB captured), so a 32 KiB ring still holds the whole
+boot log. The slim root stays at 256K squashfs blocks: rebuilt at 128K it
+measures 3,215,360 B, larger than the 256K image (3,117,056 B) and 4,096 B
+over the `mtd3` limit. Clean `mtd5` leaves 4,480 KiB; stage-2 + `core.sqfs`
+leave 1,428 KiB; adding `dongle.sqfs` leaves **472 KiB free**, still above
+the 448 KiB reserve (D18). Hub 1 `mtd4` measured 1,316 KiB free with the
+payload alone and 492 KiB with the bundled plugins; the gate still fails
+closed on that pre-existing floor only.
+
+Measured again for the Harmony-NG kernel6 port (2026-12-19, `build.sh`
+outputs): LZMA1 `lc=1,lp=2,pb=2` (props `0x6d`) and the config trims shrink
+the two-slot `harmony-hub-k6s2.uImage` from `1,932,092 B` to `1,905,251 B`
+(`-26,841 B`), the Layout R stage-2 from `1,391,120 B` to `1,373,438 B`
+(`-17,682 B`), `harmony-hub-loader.uImage` from `671,576 B` to `662,395 B`
+(`-9,181 B`) and `harmony-hub-recovery.uImage` from `1,618,186 B` to
+`1,598,080 B` (`-20,106 B`), with the AR9330 ath9k patches and the Hub
+driver fixes included. `k6s2-core.sqfs` is unchanged at `1,662,976 B`.
 
 ## Updating the store when the new pack does not fit beside the old one
 

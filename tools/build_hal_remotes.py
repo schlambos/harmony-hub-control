@@ -64,7 +64,7 @@ LDFLAGS = [
 
 # Stock addresses the added code may jump to (glue.s): the bodies of the
 # functions whose entry is hooked, and the HOT thread's loop and exit path.
-STOCK_JUMP_TARGETS = {0x42E084, 0x42E618, 0x42A248, 0x4292F8, 0x42BF04, 0x42D100, 0x42D240}
+STOCK_JUMP_TARGETS = {0x41FC2C, 0x42E084, 0x42E618, 0x42A248, 0x4292F8, 0x42BF04, 0x42D100, 0x42D240}
 
 NOP = 0
 
@@ -84,6 +84,8 @@ def beqz_a2(pc: int, target: int) -> int:
 def hooks(sym: dict[str, int]) -> list[tuple[int, list[int], list[int], str]]:
     """(file offset, stock words, new words, what)."""
     return [
+        (0x1FC20, [0x3C1C0005, 0x279CB900], [j(sym["g_hbus_hlapi"]), NOP],
+         "libhal_hbus_hlapi entry: stamp codexSlot and codexRfid on requests from hot_handler_thread"),
         (0x2D0F8, [0xAFA00038, 0x27B20018], [j(sym["g_hot_loop"]), NOP],
          "HOT thread, after rf_msg_subscribe: the per-slot loop (gate off: the stock loop)"),
         (0x2E078, [0x3C1C0004, 0x279CD4A8], [j(sym["g_send_data"]), NOP],

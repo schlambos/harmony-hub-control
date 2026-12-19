@@ -693,6 +693,24 @@ do
     "a stale scan is retried against the new DeviceList without saving superseded commands")
 end
 
+do
+  local res = freshResources()
+  res.DeviceList = encodeJson({DevicesWithFeatures = {{
+    Device = {["Id-"] = 10, Name = "Receiver", ParentDeviceModel = ""},
+    Commands = {{Name = "0"}, {Name = "InputHDMI1", FunctionId = 23}},
+  }}})
+  local s = makeHarness({resources = res, rfDevices = {screenRemote(102)}})
+  local map = deviceMap(s)
+  local pad, client
+  for _, button in ipairs(map and map.Buttons or {}) do
+    if button.FunctionGroupType == 2 then pad = button end
+    if button.TextOnRemote == "123" then client = button end
+  end
+  check(map and pad and pad.MenuItem.IndexInMenu == 10 and
+    client and client.FunctionGroupType == 36 and #s.saves == 1,
+    "boot repair accepts the stock pad's separate index space")
+end
+
 -- Opt-in local proof with the owner's original resource bytes (not shipped).
 if os.getenv("HUB1_RESOURCES") then
   local res = {}

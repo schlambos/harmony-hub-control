@@ -559,3 +559,28 @@ node tools/ha_devices.mjs send --hub http://<hub-ip>:8080 --entity light.living_
 # Run a local 200-OK webhook listener to inspect incoming Hub POSTs
 node tools/ha_devices.mjs listen --port 8770
 ```
+
+## Screen-remote home controls (lights and plugs)
+
+When the hub advertises `ha-automation` in `GET /api/version`, Home
+Assistant `light`, `switch` and `input_boolean` entities can also be
+picked under **Show on remote home controls** in the integration's
+options.
+
+- Each selected entity appears in the remote's native home-control
+  screens under **LIGHTS** (dimmable lights) or **PLUGS** (on/off lights,
+  switches and input booleans) via the `haautomation` gateway in
+  `AutomationConfig.json`.
+- An entity may be exposed as an AV device, as a remote home-control
+  entry, or both.
+- State stays in RAM only (from `/var/volatile/codex-ha-state.json`).
+  Updates are sent to remotes only when state changes, rate-limited per
+  device, and never stored in flash. If Home Assistant stops pushing for
+  90 s, rows show no connection rather than off.
+- The hub stores the webhook URL only in `/data/codex/ha-automation.json`
+  (never in `AutomationConfig.json`).
+- Taps and sliders post `{"device":"<entity_id>","command":"automation-set","state":{...}}`
+  to the Home Assistant webhook and update hub state only once Home
+  Assistant confirms it in the next snapshot.
+- Removing an entity used by a home-control key, button, activity step or
+  trigger retains it instead of breaking the reference.

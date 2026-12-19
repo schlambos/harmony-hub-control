@@ -429,7 +429,7 @@ build_loader_init() {
 pack_hub_uimage() { # $1 vmlinux.bin, $2 dtb, $3 System.map, $4 uImage name, $5 output uImage, $6 work prefix
     local vmb="$1" dtb="$2" smap="$3" iname="$4" out="$5" wp="$6"
     cat "$vmb" "$dtb" > "$wp.bin"
-    xz --format=lzma --lzma1=preset=9e,dict=8MiB${LZMA_EXTRA:-} -c "$wp.bin" > "$wp.lzma"
+    xz --format=lzma --lzma1=preset=9e,dict=8MiB${LZMA_EXTRA:-,lc=1,lp=2,pb=2} -c "$wp.bin" > "$wp.lzma"
     python3 - "$wp.bin" "$wp.lzma" <<'EOF'
 import os, struct, sys
 with open(sys.argv[2], 'r+b') as f:
@@ -794,10 +794,10 @@ build_hub() {
     # Module loading and loop attachment use the complete BusyBox 1.37 in the
     # slim root (insmod, losetup); there are no host-built helpers for them.
 
-    # vmlinux.bin + DTB, LZMA like the stock image and Harmony-NG (props 0x5d, 8 MB dictionary,
+    # vmlinux.bin + DTB, LZMA like the stock image and Harmony-NG (props 0x6d, 8 MB dictionary,
     # the size in the header: the Atheros U-Boot 1.1.4 decoder reads it), then the uImage
     cat "$b/arch/mips/boot/vmlinux.bin" "$b/arch/mips/boot/dts/qca/$DTS.dtb" > "$b/kernel-dtb.bin"
-    xz --format=lzma --lzma1=preset=9e,dict=8MiB${LZMA_EXTRA:-} -c "$b/kernel-dtb.bin" > "$b/kernel-dtb.lzma"
+    xz --format=lzma --lzma1=preset=9e,dict=8MiB${LZMA_EXTRA:-,lc=1,lp=2,pb=2} -c "$b/kernel-dtb.bin" > "$b/kernel-dtb.lzma"
     python3 - "$b/kernel-dtb.bin" "$b/kernel-dtb.lzma" <<'EOF'
 import os, struct, sys
 with open(sys.argv[2], 'r+b') as f:
@@ -881,6 +881,12 @@ wanted = wanted.split()
 # and nothing needs it; never ship it in a set.
 wanted = [w for w in wanted if w != 'jitterentropy_rng']
 byname.pop('jitterentropy_rng', None)
+# Size review #6: usb_f_obex.ko is built (USB_G_SERIAL selects it for the recovery
+# serial console) but nothing uses it: g_serial looks its functions up by name and
+# defaults to CDC ACM (use_obex=false), and no symbol dependency pulls it in.
+# Never ship it in a set.
+wanted = [w for w in wanted if w != 'usb_f_obex']
+byname.pop('usb_f_obex', None)
 hub_roots = list(wanted)
 wanted += sorted(set(byname) - set(wanted))
 for w in wanted:

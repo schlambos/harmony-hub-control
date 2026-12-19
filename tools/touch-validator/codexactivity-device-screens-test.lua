@@ -159,7 +159,7 @@ for _, fixture in ipairs({
   resetHub(seedState({ ButtonMaps = fixture.maps }))
   local dry = screen({ deviceId = "100", dryRun = true })
   check("skin 102, " .. fixture.label .. ": a dry run succeeds and writes nothing",
-    dry.ok == true and dry.dryRun == true and dry.changed == true and dry.onScreen == 5 and
+    dry.ok == true and dry.dryRun == true and dry.changed == true and dry.onScreen == 3 and
       #hub.saves == 0 and hub.published == 0, encodeJson(dry))
   local real = screen({ deviceId = "100" })
   local built = screenOf(100)
@@ -171,7 +171,7 @@ for _, fixture in ipairs({
     built and built.__type == "DeviceButtonMap" and built["DeviceId-"] == 100 and
       built["ButtonMapId-"] > 52944089 and built["SurfaceId-"] == NULL and
       built["ButtonMapSurfaceId-"] == NULL and built["RemoteId-"] == NULL and
-      #built.Buttons == 9, encodeJson(built))
+      #built.Buttons == 11, encodeJson(built))
   local again = screen({ deviceId = "100" })
   check("skin 102, " .. fixture.label .. ": rebuilding it unchanged saves nothing",
     again.ok == true and again.changed == false and #hub.saves == 1, encodeJson(again))
@@ -189,8 +189,8 @@ check("with a Touch map to copy, the screen still takes its surface and remote",
 resetHub(seedState())
 local plan = screen({ deviceId = "100", dryRun = true })
 check("a dry run reports the keys and buttons it would make",
-  plan.ok and plan.dryRun and plan.changed and plan.onScreen == 5 and
-    table.concat(plan.hardKeys, ",") == "VolumeUp,VolumeDown,VolumeMute,PrevChannel" and
+  plan.ok and plan.dryRun and plan.changed and plan.onScreen == 3 and
+    table.concat(plan.hardKeys, ",") == "Rewind,Info,Exit,VolumeUp,VolumeDown,VolumeMute,PrevChannel" and
     #hub.saves == 0 and hub.published == 0,
   encodeJson(plan))
 
@@ -215,32 +215,42 @@ check("the screen copies the Touch's surface and remote",
   map["SurfaceId-"] == 14551427 and map["ButtonMapSurfaceId-"] == 14551427 and map["RemoteId-"] == 12345678)
 check("the screen has a new map ID above Logitech's", map["ButtonMapId-"] == 52944094, map["ButtonMapId-"])
 
-local soft, hard, ids, idsOk = {}, {}, {}, true
+local soft, pad, hard, ids, idsOk = {}, {}, {}, {}, true
+local numpad
 for _, button in ipairs(map.Buttons) do
   idsOk = idsOk and type(button.ButtonId) == "number" and button.ButtonId > 1878029713 and not ids[button.ButtonId]
   ids[button.ButtonId] = true
-  if button.__type == "SoftRemoteButton" then soft[#soft + 1] = button else hard[#hard + 1] = button end
+  if button.__type == "HardRemoteButton" then
+    hard[#hard + 1] = button
+  elseif button.FunctionGroupType == 2 then
+    pad[#pad + 1] = button
+  elseif button.ButtonAction.ActionName == "Numpad" then
+    numpad = button
+  else
+    soft[#soft + 1] = button
+  end
 end
 check("every button has its own new ID above Logitech's", idsOk)
-local slotsOk = #soft == 5
+local slotsOk = #soft == 2 and #pad == 1 and numpad ~= nil
 for i, button in ipairs(soft) do
   slotsOk = slotsOk and button.MenuItem.IndexInMenu == i - 1 and button.MenuItem.MenuName == "Device.100" and
     button.FunctionGroupType == 0 and button.TextOnRemote == button.ButtonAction.CommandName and
     button.ButtonAction.EventType == 0 and button.ButtonAction["DeviceId-"] == 100
 end
-check("on-screen buttons take one slot each, in the device's order, labelled by command", slotsOk)
+check("ordinary rows, the pad and 123 take their own slots", slotsOk)
 local softNames = {}
 for _, button in ipairs(soft) do softNames[#softNames + 1] = button.TextOnRemote end
-check("commands on hard keys stay off the screen, digits stay on it",
-  table.concat(softNames, ",") == "1,PowerToggle,Display,DmRewind,InputTv",
+check("commands on hard keys and pad digits stay off ordinary rows",
+  table.concat(softNames, ",") == "PowerToggle,InputTv",
   table.concat(softNames, ","))
-check("the power command keeps its function ID", soft[2].ButtonAction["FunctionId-"] == 116 and
-  soft[1].ButtonAction["FunctionId-"] == 0)
+check("the power command keeps its function ID", soft[1].ButtonAction["FunctionId-"] == 116 and
+  soft[2].ButtonAction["FunctionId-"] == 0 and pad[1].ButtonAction["FunctionId-"] == 0)
 local keys = {}
 for _, button in ipairs(hard) do keys[button.ButtonKey] = button.ButtonAction end
-check("hard keys take commands named exactly as one of the wizard's aliases",
+check("hard keys use wizard aliases and obvious fallbacks",
   keys.VolumeUp.CommandName == "VolumeUp" and keys.VolumeMute.CommandName == "Mute" and
-    keys.PrevChannel.CommandName == "Return" and keys.Rewind == nil and
+    keys.PrevChannel.CommandName == "Return" and keys.Rewind.CommandName == "DmRewind" and
+    keys.Info.CommandName == "Display" and keys.Exit.CommandName == "Return" and
     keys.VolumeUp.EventType == 1)
 check("other maps are left alone", stored("MapList").ButtonMaps[2].Buttons[1].TextOnRemote == "Home" and
   #stored("MapList").ButtonMaps == 4)
@@ -267,7 +277,7 @@ for _, button in ipairs(newMap.Buttons) do
   if name == "Sleep" then sleepSlot = button.MenuItem.IndexInMenu end
 end
 check("a rebuild keeps the map and button IDs and adds the new command at the end",
-  rebuilt.ok and rebuilt.changed and kept and sleepSlot == 5 and rebuilt.onScreen == 6, encodeJson(rebuilt))
+  rebuilt.ok and rebuilt.changed and kept and sleepSlot == 3 and rebuilt.onScreen == 4, encodeJson(rebuilt))
 
 -- Removing a screen -------------------------------------------------------------
 local removed = screen({ deviceId = "100", remove = true })
@@ -347,14 +357,23 @@ do
   local rebuiltMap = screenOf(100)
   check("explicit Rebuild keeps per-key choices and derives new soft buttons",
     rederived.ok and menu and encodeJson(hardButton(rebuiltMap, "Menu")) == encodeJson(menu) and
-      not hardButton(rebuiltMap, "PrevChannel") and rederived.onScreen == 6)
+      not hardButton(rebuiltMap, "PrevChannel") and rederived.onScreen == 4,
+    encodeJson(rederived))
 
-  -- IDs are retained when possible, so compare key/command/slot assignments to a fresh build.
+  -- IDs are retained when possible. Compare key/command assignments to a
+  -- fresh build; row places are separate edits and stay as they are.
   local function assignments(map)
     local rows = {}
     for _, button in ipairs(map.Buttons) do
-      rows[#rows + 1] = { button.ButtonKey or button.MenuItem.IndexInMenu, button.ButtonAction.CommandName }
+      rows[#rows + 1] = {
+        button.ButtonKey or button.ButtonAction.CommandName or "123",
+        button.ButtonAction.CommandName or "Numpad",
+      }
     end
+    table.sort(rows, function(a, b)
+      if a[1] == b[1] then return tostring(a[2]) < tostring(b[2]) end
+      return tostring(a[1]) < tostring(b[1])
+    end)
     return encodeJson(rows)
   end
   local reset = screen({ deviceId = "100", resetKeys = true })
@@ -493,7 +512,7 @@ end
 local function describe(map)
   local parts = {}
   for _, button in ipairs(map and map.Buttons or {}) do
-    if not button.ButtonKey then
+    if not button.ButtonKey and button.FunctionGroupType ~= 2 and button.ButtonAction.CommandName then
       parts[#parts + 1] = string.format("%d %s->%s icon %d", button.MenuItem.IndexInMenu,
         button.TextOnRemote, button.ButtonAction.CommandName, button.ButtonAction["FunctionId-"])
     end
@@ -502,33 +521,39 @@ local function describe(map)
 end
 
 do
-  -- A screen nobody edited is built exactly as main builds it.
+  -- The checked-in map is the old builder's output. Migration polishes it
+  -- without discarding its existing rows, then an unchanged rebuild is a no-op.
   resetHub(seedState())
-  screen({ deviceId = "100" })
+  hub.files.MapList.text = fixture("device-screen-unedited-main.json")
+  local migrated = screen({ deviceId = "100" })
   local madeText = hub.files.MapList.text
+  check("an old unedited map migrates without dropping its rows",
+    migrated.ok and migrated.changed and migrated.onScreen == 5 and
+      describe(screenOf(100)) == "0 PowerToggle->PowerToggle icon 116 | 1 Display->Display icon 0 | " ..
+        "2 DmRewind->DmRewind icon 0 | 3 InputTv->InputTv icon 0",
+    describe(screenOf(100)))
   local untouched = screen({ deviceId = "100" })
-  check("an unedited rebuild saves nothing and is byte-identical to main's map",
-    untouched.ok and untouched.changed == false and madeText == fixture("device-screen-unedited-main.json"),
+  check("an unedited rebuild saves nothing and is byte-identical after migration",
+    untouched.ok and untouched.changed == false and madeText == hub.files.MapList.text,
     describe(screenOf(100)))
 
   -- Rename, give an icon, reorder and hide in one save.
   local edited = screen({ deviceId = "100", rows = {
     { commandName = "InputTv", index = 0, text = "TV", functionId = 88 },
-    { commandName = "1", index = 1 },
-    { commandName = "PowerToggle", index = 2 },
-    { commandName = "Display", index = 3, functionId = 195 },
+    { commandName = "PowerToggle", index = 1 },
+    { commandName = "Display", index = 2, functionId = 195 },
     { commandName = "DmRewind", hidden = true },
   } })
   local editedMap = screenOf(100)
   check("a row edit renames, gives an icon to, reorders and hides rows",
     edited.ok and edited.changed and edited.rowsEdited == true and edited.onScreen == 4 and
-      describe(editedMap) == "0 TV->InputTv icon 88 | 1 1->1 icon 0 | 2 PowerToggle->PowerToggle icon 116 | " ..
-        "3 Display->Display icon 195",
-    describe(editedMap))
+      describe(editedMap) == "0 TV->InputTv icon 88 | 1 PowerToggle->PowerToggle icon 116 | " ..
+        "2 Display->Display icon 195",
+    edited.error or describe(editedMap))
   check("a hidden row is recorded on the map, not on the screen",
     editedMap.MelodiousDeviceHiddenRows and editedMap.MelodiousDeviceHiddenRows.dmrewind and
       editedMap.MelodiousDeviceHiddenRows.dmrewind.hidden == true and
-      not string.find(encodeJson(editedMap.Buttons), "DmRewind", 1, true),
+      not describe(editedMap):find("DmRewind", 1, true),
     encodeJson(editedMap.MelodiousDeviceHiddenRows))
 
   -- A rebuild from the device's commands keeps every edit.
@@ -545,8 +570,8 @@ do
   local grown = screen({ deviceId = "100" })
   check("a new command is added at the end with a default row",
     grown.ok and grown.changed and grown.onScreen == 5 and
-      describe(screenOf(100)) == "0 TV->InputTv icon 88 | 1 1->1 icon 0 | 2 PowerToggle->PowerToggle icon 116 | " ..
-        "3 Display->Display icon 195 | 4 Sleep->Sleep icon 0",
+      describe(screenOf(100)) == "0 TV->InputTv icon 88 | 1 PowerToggle->PowerToggle icon 116 | " ..
+        "2 Display->Display icon 195 | 4 Sleep->Sleep icon 0",
     describe(screenOf(100)))
   devices = stored("DeviceList")
   local without = {}
@@ -621,7 +646,7 @@ do
   local made = screenOf(100)
   local madeCount = 0
   for _, button in ipairs(made.Buttons) do
-    if not button.ButtonKey then madeCount = madeCount + 1 end
+    if not button.ButtonKey and button.FunctionGroupType ~= 2 then madeCount = madeCount + 1 end
   end
   -- The device gains a command its screen never had.
   local devices = stored("DeviceList")
@@ -666,6 +691,192 @@ do
       describe(screenOf(lampId)) == "0 Lights off->PowerOff icon 145 | 1 NightMode->NightMode icon 0" and
       screenOf(lampId).MelodiousDeviceHiddenRows.poweron ~= nil,
     describe(screenOf(lampId)))
+end
+
+-- The firmware's own label split, used to check what the remote will draw.
+local function remoteLabelLines(text)
+  if text ~= "TiVo" and text ~= "SetUp" then
+    text = text:gsub("(%l)(%u)", "%1 %2")
+  end
+  if #text > 14 then
+    local rest = text:sub(15):gsub("^%s*(.-)%s*$", "%1")
+    text = text:sub(1, 14) .. "\n" .. rest
+  end
+  local lines = {}
+  for line in (text .. "\n"):gmatch("(.-)\n") do
+    line = line:gsub("^%s+", ""):gsub("%s+$", ""):upper()
+    lines[#lines + 1] = line
+  end
+  return lines
+end
+
+-- Stock number pad, polished labels and hard-key fallbacks -------------------
+do
+  resetHub(seedState())
+  local devices = stored("DeviceList")
+  local names = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0",
+    "NumberPlus", "Enter", "InputComponent1", "AllSurroundDown",
+    "Supercalifragilistic", "PlayPause", "Display", "DmRewind",
+    "ChannelPrev", "List", "Home"}
+  local commands = {}
+  for i, name in ipairs(names) do
+    commands[i] = {["Id-"] = 39000300 + i, Name = name, TransportType = 1, ProtocolId = 2}
+  end
+  devices.DevicesWithFeatures[1].Commands = commands
+  hub.files.DeviceList.text = encodeJson(devices)
+
+  local made = screen({deviceId = "100"})
+  local built = screenOf(100)
+  check("the polished device screen passes the engine validator", made.ok and built ~= nil,
+    made.error or encodeJson(made))
+
+  local padSlots, ordinary, nonPadSeen, padSeen = {}, {}, {}, {}
+  local numpad, nonPadUnique, padUnique, padCount = nil, true, true, 0
+  for _, button in ipairs(built and built.Buttons or {}) do
+    local action = type(button.ButtonAction) == "table" and button.ButtonAction or {}
+    local index = type(button.MenuItem) == "table" and button.MenuItem.IndexInMenu or nil
+    if button.FunctionGroupType == 2 then
+      padCount = padCount + 1
+      padSlots[action.CommandName] = index
+      if padSeen[index] then padUnique = false end
+      padSeen[index] = true
+    elseif action.ActionName == "Numpad" then
+      numpad = button
+      if nonPadSeen[index] then nonPadUnique = false end
+      nonPadSeen[index] = true
+    elseif not button.ButtonKey then
+      ordinary[action.CommandName] = button
+      if nonPadSeen[index] then nonPadUnique = false end
+      nonPadSeen[index] = true
+    end
+  end
+  check("digits and pad variants use the stock FGT 2 slots",
+    padCount == 12 and padSlots["1"] == 0 and padSlots["9"] == 8 and
+      padSlots.NumberPlus == 9 and padSlots["0"] == 10 and padSlots.Enter == 11 and padUnique,
+    encodeJson(padSlots))
+  check("123 is the stock FGT 36 client row and all indexes are unique",
+    numpad and numpad.FunctionGroupType == 36 and numpad.TextOnRemote == "123" and
+      numpad.ButtonAction.__type == "ButtonClientAction" and nonPadUnique,
+    numpad and encodeJson(numpad) or "missing 123")
+
+  local rewind = built and hardButton(built, "Rewind")
+  local info = built and hardButton(built, "Info")
+  local play = built and hardButton(built, "Play")
+  local pause = built and hardButton(built, "Pause")
+  local previous = built and hardButton(built, "PrevChannel")
+  local menu = built and hardButton(built, "Menu")
+  local dvr = built and hardButton(built, "DVR")
+  check("otherwise dead hard keys use obvious fallback aliases",
+    rewind and rewind.ButtonAction.CommandName == "DmRewind" and
+      info and info.ButtonAction.CommandName == "Display" and
+      play and play.ButtonAction.CommandName == "PlayPause" and
+      pause and pause.ButtonAction.CommandName == "PlayPause" and
+      previous and previous.ButtonAction.CommandName == "ChannelPrev" and
+      menu == nil and dvr and dvr.ButtonAction.CommandName == "List",
+    encodeJson(built and built.Buttons or {}))
+
+  local inputText = ordinary.InputComponent1 and ordinary.InputComponent1.TextOnRemote or ""
+  local surroundText = ordinary.AllSurroundDown and ordinary.AllSurroundDown.TextOnRemote or ""
+  local inputLabel = table.concat(remoteLabelLines(inputText), "|")
+  local surroundLabel = table.concat(remoteLabelLines(surroundText), "|")
+  local longLabel = ordinary.Supercalifragilistic and ordinary.Supercalifragilistic.TextOnRemote or ""
+  check("long labels break at words before the firmware splits at 14, using printable text",
+    inputLabel == "INPUT|COMPONENT1" and surroundLabel == "ALL SURROUND|DOWN" and
+      not inputText:find("%c") and not surroundText:find("%c"),
+    inputLabel .. " / " .. surroundLabel)
+  check("an overlong single word is abbreviated instead of wrapped mid-word",
+    #longLabel == 14 and longLabel:sub(-1) == ".", longLabel)
+
+  -- An old default label is polished on rebuild; a custom name is not rewritten.
+  local labelMaps = stored("MapList")
+  for _, candidate in ipairs(labelMaps.ButtonMaps) do
+    if candidate.ButtonMapIdentifier == "16417Device100" then
+      for _, button in ipairs(candidate.Buttons) do
+        if button.ButtonAction.CommandName == "InputComponent1" then
+          button.TextOnRemote = "InputComponent1"
+        elseif button.ButtonAction.CommandName == "AllSurroundDown" then
+          button.TextOnRemote = "My Surround"
+        end
+      end
+    end
+  end
+  hub.files.MapList.text = encodeJson(labelMaps)
+  local relabelled = screen({deviceId = "100"})
+  local migratedInput, migratedCustom = "", ""
+  for _, button in ipairs(screenOf(100).Buttons) do
+    if button.ButtonAction.CommandName == "InputComponent1" then
+      migratedInput = table.concat(remoteLabelLines(button.TextOnRemote), "|")
+    elseif button.ButtonAction.CommandName == "AllSurroundDown" then
+      migratedCustom = button.TextOnRemote
+    end
+  end
+  check("a rebuild polishes old default labels and keeps custom names",
+    relabelled.ok and migratedInput == "INPUT|COMPONENT1" and migratedCustom == "My Surround",
+    migratedInput .. " / " .. migratedCustom)
+
+  local hiddenPad = screen({deviceId = "100", rows = {{commandName = "2", hidden = true}}})
+  local hiddenMap = screenOf(100)
+  local hiddenAgain = screen({deviceId = "100"})
+  local visibleHiddenPad = false
+  for _, button in ipairs(screenOf(100).Buttons) do
+    if button.FunctionGroupType == 2 and button.ButtonAction.CommandName == "2" then
+      visibleHiddenPad = true
+    end
+  end
+  local hiddenMeta = hiddenMap.MelodiousDeviceHiddenRows
+  local afterMeta = screenOf(100).MelodiousDeviceHiddenRows
+  check("a hidden pad digit keeps its marker and stays out of the pad on rebuild",
+    hiddenPad.ok and hiddenAgain.ok and hiddenAgain.changed == false and not visibleHiddenPad and
+      hiddenMeta and hiddenMeta["2"] and hiddenMeta["2"].pad == 1 and
+      afterMeta and afterMeta["2"] and afterMeta["2"].pad == 1,
+    encodeJson(afterMeta))
+
+  -- Simulate the remote's Edit -> drag -> DONE PUT: FGT 0/36 rows are
+  -- renumbered in their new order and marked ButtonState 3. FGT 2 is untouched.
+  local maps = stored("MapList")
+  local remoteMap
+  for _, candidate in ipairs(maps.ButtonMaps) do
+    if candidate.ButtonMapIdentifier == "16417Device100" then remoteMap = candidate end
+  end
+  local rows = {}
+  for _, button in ipairs(remoteMap.Buttons) do
+    if button.__type == "SoftRemoteButton" and
+        (button.FunctionGroupType == 0 or button.FunctionGroupType == 36) and button.ButtonState ~= 4 then
+      rows[#rows + 1] = button
+    end
+  end
+  table.sort(rows, function(a, b) return a.MenuItem.IndexInMenu < b.MenuItem.IndexInMenu end)
+  local expected = {}
+  for i = #rows, 1, -1 do
+    local button = rows[i]
+    button.MenuItem.IndexInMenu = #expected
+    button.ButtonState = 3
+    expected[#expected + 1] = button.ButtonAction.CommandName or "123"
+  end
+  hub.files.MapList.text = encodeJson(maps)
+  devices = stored("DeviceList")
+  table.insert(devices.DevicesWithFeatures[1].Commands,
+    {["Id-"] = 39000399, Name = "Sleep", TransportType = 1, ProtocolId = 2})
+  hub.files.DeviceList.text = encodeJson(devices)
+  expected[#expected + 1] = "Sleep"
+
+  local rebuilt = screen({deviceId = "100"})
+  local after = screenOf(100)
+  local actual = {}
+  local afterRows = {}
+  for _, button in ipairs(after and after.Buttons or {}) do
+    if button.__type == "SoftRemoteButton" and
+        (button.FunctionGroupType == 0 or button.FunctionGroupType == 36) and button.ButtonState ~= 4 then
+      afterRows[#afterRows + 1] = button
+    end
+  end
+  table.sort(afterRows, function(a, b) return a.MenuItem.IndexInMenu < b.MenuItem.IndexInMenu end)
+  for _, button in ipairs(afterRows) do
+    actual[#actual + 1] = button.ButtonAction.CommandName or "123"
+  end
+  check("a rebuild preserves a detectable on-remote reorder and appends new commands",
+    rebuilt.ok and table.concat(actual, ",") == table.concat(expected, ","),
+    rebuilt.error or (table.concat(actual, ",") .. " ~= " .. table.concat(expected, ",")))
 end
 
 print(string.format("%d/%d checks passed", stats.count - stats.failures, stats.count))
