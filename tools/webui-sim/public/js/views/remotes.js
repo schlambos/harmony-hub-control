@@ -56,6 +56,8 @@ import {
   parseRfInfo,
   readActivityButtons,
   remoteActivityMapsSaveOutcome,
+  remoteDiagnosticsNotice,
+  remoteDiagnosticsSections,
   remoteModels,
 } from "./remotes-model.js";
 import {
@@ -590,6 +592,31 @@ export function createRemotesView(section) {
       </div>`;
   }
 
+  function remoteDiagnosticsCard() {
+    const remote = diag.state.remote;
+    if (remote === undefined) {
+      return `<p class="remotes-diag-lead">Remote read-back</p>
+        <p class="list-note">No remote read has run. Check remote takes one small, read-only sample when you press it. Nothing runs in the background.</p>`;
+    }
+    if (remote === null) {
+      return `<p class="remotes-diag-lead">Remote read-back</p>
+        <p class="list-note">The remote check didn't return a result.</p>`;
+    }
+    const notice = remoteDiagnosticsNotice(remote);
+    const sections = remoteDiagnosticsSections(remote);
+    return `<p class="remotes-diag-lead">Remote read-back</p>
+      ${notice ? `<div class="notice ${TONE_CLASS[notice.tone]}" role="status" data-remote-status="${escapeHtml(remote.status || "unknown")}">${escapeHtml(notice.text)}</div>` : ""}
+      ${sections.map((section) => `<div>
+        <p class="remotes-diag-lead">${escapeHtml(section.title)}</p>
+        ${section.note ? `<p class="list-note">${escapeHtml(section.note)}</p>` : ""}
+        ${(section.notices ?? []).map((item) => `<div class="notice ${TONE_CLASS[item.tone] || "notice-warn"}" role="alert">${escapeHtml(item.text)}</div>`).join("")}
+        <ul class="remotes-diag-rows">${(section.rows ?? []).map((row) => `<li class="remotes-diag-row remotes-diag-${row.tone}">
+          <span class="remotes-diag-label">${escapeHtml(row.label)}</span>
+          <span class="remotes-diag-value">${ROW_MARK[row.tone] ? `<b>${ROW_MARK[row.tone]}</b> ` : ""}${escapeHtml(row.value)}${row.detail ? `<br><span class="list-note">${escapeHtml(row.detail)}</span>` : ""}<br><span class="list-note">${escapeHtml(row.at)}</span></span>
+        </li>`).join("")}</ul>
+      </div>`).join("")}`;
+  }
+
   function diagnosticsBody() {
     const snap = diag.state.snapshot;
     if (snap === undefined) return `<div class="m-center remotes-loading">${spinner("Loading")}</div>`;
@@ -626,17 +653,19 @@ export function createRemotesView(section) {
     return `${verdictBox}${repairCard(verdict, status, working)}
       <ul class="remotes-diag-rows" aria-label="Hub checks">${rows}</ul>
       ${doctorBox}
+      ${remoteDiagnosticsCard()}
       <p class="remotes-diag-lead">To run the check</p>
       <ol class="remotes-diag-steps">${DIAGNOSTICS_STEPS.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}</ol>
       <p class="remotes-diag-status" role="status" aria-live="polite" data-diag-status="${escapeHtml(status.state)}">${escapeHtml(status.text)}</p>
       ${status.running ? `<p class="list-note">This page's own background updates are paused while the check runs, so the hub's log stays clear. Keep this page open.</p>` : ""}
       ${diag.state.error ? `<div class="notice notice-error" role="alert">${escapeHtml(diag.state.error)}</div>` : ""}
       <div class="actions">
+        <button type="button" class="btn btn-text btn-sm" data-diag="check-remote"${working || status.running ? " disabled" : ""}>${diag.state.busy === "checking" ? "Checking…" : "Check remote"}</button>
         ${status.running ? "" : `<button type="button" class="btn btn-text btn-sm" data-diag="refresh"${working ? " disabled" : ""}>Refresh</button>`}
         <button type="button" class="btn btn-text" data-diag="download"${working ? " disabled" : ""}>${diag.state.busy === "downloading" ? "Preparing…" : "Download redacted diagnostics"}</button>
         ${start}
       </div>
-      <p class="list-note">The download is one text file: the hub's version and firmware, these checks, the verdict and the log lines the check kept. The hub masks email addresses, Wi-Fi names and passwords, MAC and IP addresses and account, remote and webhook ids before a line is kept. Look it over, then attach it to the GitHub issue.</p>`;
+      <p class="list-note">The download is one text file: the hub's version and firmware, these checks, the verdict, the last remote read-back if you ran one, and the log lines the check kept. The hub masks email addresses, Wi-Fi names and passwords, MAC and IP addresses and account, remote and webhook ids before a line is kept. Look it over, then attach it to the GitHub issue.</p>`;
   }
 
   function diagnosticsCard() {
@@ -721,6 +750,7 @@ export function createRemotesView(section) {
     else if (act === "restart") diag.start({ restart: true });
     else if (act === "stop") diag.stop();
     else if (act === "refresh") diag.load();
+    else if (act === "check-remote") diag.checkRemote();
     else if (act === "download") downloadDiagnostics();
   });
 

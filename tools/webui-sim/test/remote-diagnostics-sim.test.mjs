@@ -239,3 +239,84 @@ describe("simulator Repair hub setup (#278)", () => {
     assert.equal((await diag()).checks.preferences.mode, "number3");
   });
 });
+
+describe("simulator remote read-back", () => {
+  const response = () => post("/api/remotes/diagnostics", { action: "check_remote" });
+  const check = async () => (await response()).json();
+  const control = async () => (await post("/api/sim/diagnostics", {})).json();
+
+  it("reads only on the explicit same-origin check and returns every requested role", async () => {
+    assert.equal((await control()).remoteChecks, 0);
+    await diag();
+    await post("/api/remotes/diagnostics", { action: "start" });
+    await diag();
+    assert.equal((await control()).remoteChecks, 0, "GET and capture polls must not read the remote");
+    const cross = await post("/api/remotes/diagnostics", { action: "check_remote" }, { Origin: "https://evil.example.invalid" });
+    assert.equal(cross.status, 403);
+    assert.equal((await control()).remoteChecks, 0);
+
+    const res = await response();
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.action, "check_remote");
+    assert.equal(body.remote.status, "ok");
+    assert.equal(body.remote.divergence.index.match, "no");
+    assert.equal(body.remote.divergence.index.matched, 3);
+    assert.match(body.remote.divergence.uiDigest.role, /remote UI copy/);
+    assert.match(body.remote.divergence.engineDigest.role, /remote engine copy/);
+    assert.match(body.remote.divergence.hubDigest.role, /hub engine copy/);
+    assert.match(body.remote.divergence.cachedHub.role, /cached hub record/);
+    assert.equal(body.remote.divergence.syncCounter.reading.value, "Fri Dec 18 16:49:19 2026");
+    assert.equal(body.remote.health.batteryVoltage.value, "3.81");
+    assert.equal(body.remote.health.fuelGaugeSoc.value, "20.3");
+    assert.equal(body.remote.health.chargeCurrent.value, "0.28");
+    assert.equal(body.remote.health.temperature.value, "34");
+    assert.equal(body.remote.crashLogs.entries[0].size, null);
+    assert.equal(body.remote.crashLogs.entries[0].date, "2026-12-19T13:36:52Z");
+    assert.match(body.remote.crashLogs.sizeReason, /No crash log was opened or downloaded/);
+    assert.equal(body.remote.exposure.status, "usb_ethernet");
+    assert.match(body.remote.exposure.warning, /trusted network/);
+    assert.equal(body.remote.caps.maxWorkspaceBytes, 21505);
+    assert.equal((await control()).remoteChecks, 1);
+    await diag();
+    assert.equal((await control()).remoteChecks, 1, "a later GET must not read the remote again");
+  });
+
+  it("marks a timeout and skips every later read", async () => {
+    await post("/api/sim/diagnostics", { remoteMode: "timeout" });
+    const body = await check();
+    assert.equal(body.remote.status, "timeout");
+    assert.match(body.remote.message, /remote answered ping/);
+    assert.equal(body.remote.health.temperature.status, "timeout");
+    assert.equal(body.remote.health.powerSource.status, "skipped");
+    assert.equal(body.remote.health.powerSource.at, null);
+    assert.equal(body.remote.crashLogs.reading.status, "skipped");
+    assert.equal(body.remote.crashLogs.entries.length, 0);
+    assert.equal(body.remote.exposure.status, "unknown");
+  });
+
+  it("distinguishes no answer from a remote error and never guesses values", async () => {
+    for (const [mode, status, pingStatus, code] of [["no_answer", "timeout", "timeout", null], ["ping_error", "no_answer", "error", 500]]) {
+      await post("/api/sim/reset", {});
+      await post("/api/sim/diagnostics", { remoteMode: mode });
+      const body = await check();
+      assert.equal(body.remote.status, status, mode);
+      assert.equal(body.remote.ping.status, pingStatus, mode);
+      assert.equal(body.remote.ping.code, code, mode);
+      assert.equal(body.remote.divergence.syncCounter.reading.status, "skipped", mode);
+      assert.equal(body.remote.crashLogs.reading.status, "skipped", mode);
+      assert.equal(body.remote.exposure.status, "unknown", mode);
+    }
+  });
+
+  it("leaves exposure unknown when its read fails", async () => {
+    await post("/api/sim/diagnostics", { remoteMode: "no_usb" });
+    const body = await check();
+    assert.equal(body.remote.status, "partial");
+    assert.equal(body.remote.exposure.reading.status, "error");
+    assert.equal(body.remote.exposure.status, "unknown");
+    assert.equal(body.remote.exposure.warning, null);
+    assert.deepEqual(body.remote.exposure.services, []);
+  });
+});

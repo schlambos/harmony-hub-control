@@ -34,6 +34,9 @@ import {
   readActivityButtons,
   rootMapId,
   remoteKindName,
+  remoteDiagnosticsNotice,
+  remoteDiagnosticsSections,
+  remoteTime,
   remoteModels,
   multiRemoteStatus,
   pairedMessage,
@@ -873,5 +876,125 @@ describe("buildDiagnosticsReport", () => {
   });
   it("names the file for the UTC time it was made", () => {
     assert.equal(diagnosticsReportFilename(new Date(Date.UTC(2027, 0, 2, 3, 4, 5))), "melodious-remote-setup-20270102-030405.txt");
+  });
+});
+
+describe("remote read-back formatting", () => {
+  const at = 1797691017;
+  const reading = (value = null, status = "ok", code = 200, stamp = at) => ({ at: stamp, status, code, value });
+  const digest = (role, configVersion, contentVersion, stateVersion, mode) => ({
+    role, reading: reading(), configVersion, contentVersion, stateVersion,
+    mode, syncStatus: 0, setupComplete: "true",
+  });
+  const remote = () => ({
+    status: "ok",
+    message: "Some committed etags differ; no sync was triggered.",
+    startedAt: at,
+    finishedAt: at,
+    caps: { timeMs: 2000, hotTimeoutMs: 1500, indexBytes: 8192, smallBytes: 4096, maxWorkspaceBytes: 21505 },
+    ping: reading("answered"),
+    rf: {
+      reading: reading(), linkLoss: 2, ioError: 0, timeout: 1, msgSeqError: 3,
+      rxObjects: 40, txObjects: 35, slots: [{ slot: 2, link: 1 }], linkFlagAvailable: true,
+    },
+    divergence: {
+      index: {
+        role: "committed resource etags; raw values withheld, comparison only",
+        remote: reading(), hub: reading(null, "ok", null), rawEtag: "RAW-ETAG-SECRET",
+        match: "no", remoteRecords: 5, hubRecords: 5, matched: 3,
+        different: 1, remoteOnly: 1, hubOnly: 1, unknown: 0,
+        resources: [
+          { name: "ActivityList", status: "match" },
+          { name: "MapList", status: "different" },
+          { name: "Context", status: "match" },
+          { name: "Settings", status: "match" },
+        ],
+      },
+      syncCounter: { role: "last successful sync time (remote local time)", reading: reading("Fri Dec 18 16:49:19 2026") },
+      uiDigest: digest("remote UI copy (/data/luadraws/statedigest.json)", 752, 105, 0, 4),
+      engineDigest: digest("remote engine copy (/data/luaworks/tasks/harmonywebservices/core/statedigest)", 82, 82, 71, null),
+      hubDigest: digest("hub engine copy (/data/luaworks/tasks/harmonywebservices/core/statedigest)", 999, 888, 777, 3),
+      cachedHub: {
+        role: "cached hub record; it may describe a different hub", reading: reading(),
+        fwVer: "4.15.600", skin: "0x6a", linkHw: "usb",
+        serial_number: "SERIAL-SECRET", bt_addr: "02:00:5e:00:00:01",
+      },
+    },
+    health: {
+      batteryVoltage: reading("3.81"), fuelGaugeSoc: reading("20.3"),
+      chargeCurrent: reading("0.28"), temperature: reading("34"), powerSource: reading("usb"),
+      backlight: reading("22"), backlightMax: reading("31"), led: reading("14"), ledMax: reading("99"),
+    },
+    crashLogs: {
+      reading: reading(),
+      sizeReason: "Sizes are unknown: the stock directory listing has no size metadata. No crash log was opened or downloaded.",
+      truncated: false,
+      entries: [
+        { name: "crashlog-ca0100007488266b.json", size: null, date: "2026-12-19T13:36:52Z", dateRole: "filename timestamp" },
+        { name: "crashlog-9201000023b1186b.json", size: null, date: "2026-12-09T01:38:43Z", dateRole: "filename timestamp" },
+      ],
+    },
+    exposure: {
+      reading: reading("up"), status: "usb_ethernet",
+      warning: "USB-Ethernet is active. Stock services on ports 5222 and 8088 listen on all interfaces. Use a trusted network only; no bind or firewall setting was changed.",
+      services: [
+        { port: 5222, bind: "0.0.0.0", owner: "luaworks XMPP" },
+        { port: 8088, bind: "0.0.0.0", owner: "luaworks HBus HTTP/WebSocket/SSDP" },
+      ],
+    },
+  });
+  const section = (remoteValue, title) => remoteDiagnosticsSections(remoteValue).find((s) => s.title === title);
+  const row = (remoteValue, title, label) => section(remoteValue, title)?.rows.find((r) => r.label === label);
+
+  it("formats roles, comparisons, units, crash dates and both read times", () => {
+    const value = remote();
+    assert.equal(remoteTime(0), "time unknown");
+    assert.equal(remoteTime(at), new Date(at * 1000).toISOString());
+    assert.equal(remoteDiagnosticsNotice(value).tone, "warn");
+    assert.match(row(value, "Divergence", "Remote committed etags vs hub current etags").value, /3 match · 1 differ · 1 only on remote · 1 only on hub/);
+    assert.match(row(value, "Divergence", "Remote committed etags vs hub current etags").detail, /^Hub read /);
+    assert.ok(section(value, "remote UI copy (/data/luadraws/statedigest.json)"));
+    assert.ok(section(value, "remote engine copy (/data/luaworks/tasks/harmonywebservices/core/statedigest)"));
+    assert.ok(section(value, "hub engine copy (/data/luaworks/tasks/harmonywebservices/core/statedigest)"));
+    assert.ok(section(value, "cached hub record; it may describe a different hub"));
+    assert.equal(row(value, "Health", "Battery voltage").value, "3.81 V");
+    assert.equal(row(value, "Health", "Fuel-gauge SoC").value, "20.3 %");
+    assert.equal(row(value, "Health", "Charge current").value, "0.28 A");
+    assert.equal(row(value, "Health", "Temperature").value, "34 °C");
+    assert.equal(row(value, "Health", "Backlight actual / maximum").value, "22 / 31");
+    assert.match(row(value, "Health", "Backlight actual / maximum").detail, /actual .* · max /);
+    assert.equal(row(value, "Health", "LED actual / maximum").value, "14 / 99");
+    assert.match(row(value, "Crash logs", "crashlog-ca0100007488266b.json").value, /size unknown · 2026-12-19T13:36:52Z \(filename timestamp\)/);
+    assert.match(section(value, "Crash logs").note, /No crash log was opened or downloaded/);
+    assert.equal(section(value, "USB-Ethernet exposure").notices.length, 1);
+    assert.match(row(value, "USB-Ethernet exposure", "Stock listeners").value, /5222 on 0\.0\.0\.0.*8088 on 0\.0\.0\.0/);
+  });
+
+  it("includes the sample in the report without raw etags or cached identifiers", () => {
+    const { text } = buildDiagnosticsReport(diagSnapshot(), { now: new Date(Date.UTC(2026, 11, 19, 14, 0, 0)), remote: remote() });
+    assert.match(text, /Remote read-back/);
+    assert.match(text, /remote UI copy/);
+    assert.match(text, /3 match · 1 differ/);
+    assert.match(text, /3\.81 V/);
+    assert.match(text, /2026-12-19T13:36:52Z/);
+    assert.match(text, /trusted network/);
+    for (const secret of ["RAW-ETAG-SECRET", "SERIAL-SECRET", "02:00:5e:00:00:01"]) {
+      assert.ok(!text.includes(secret), `${secret} reached the report`);
+    }
+  });
+
+  it("shows skipped, timed-out and failed values as unknown, never as healthy", () => {
+    const value = remote();
+    value.health.batteryVoltage = reading(null, "skipped", null, null);
+    value.health.temperature = reading(null, "timeout", null);
+    value.health.backlightMax = reading(null, "error", 500);
+    value.exposure = { reading: reading(null, "error", 500), status: "unknown", warning: null, services: [] };
+    assert.equal(row(value, "Health", "Battery voltage").value, "Not read");
+    assert.equal(row(value, "Health", "Temperature").value, "Unknown (timed out)");
+    assert.match(row(value, "Health", "Backlight actual / maximum").value, /maximum Unknown \(read failed \(code 500\)\)/);
+    assert.equal(section(value, "USB-Ethernet exposure").notices.length, 0);
+    const { text } = buildDiagnosticsReport(diagSnapshot(), { remote: value });
+    assert.match(text, /Unknown \(timed out\)/);
+    assert.match(text, /Unknown \(read failed \(code 500\)\)/);
   });
 });

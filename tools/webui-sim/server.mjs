@@ -1722,6 +1722,8 @@ function resetSimDiag() {
     restartMs: 0,
     downUntil: 0,
     repairs: 0,
+    remoteMode: "ok",
+    remoteChecks: 0,
     startedAt: 0,
     endedAt: 0,
     result: "idle",
@@ -1872,11 +1874,101 @@ function simDiagRepair(res, params) {
   });
 }
 
+function simRemoteCheck() {
+  const at = Math.floor(Date.now() / 1000);
+  const mode = simDiag.remoteMode;
+  const noAnswer = mode === "no_answer" || mode === "ping_error";
+  const stopped = noAnswer || mode === "timeout";
+  const R = (value = null, code = 200, status = "ok") => ({ at, status, code, value });
+  const S = () => ({ at: null, status: "skipped", code: null, value: null });
+  const remote = (value = null, code = 200, status = "ok") => noAnswer ? S() : R(value, code, status);
+  const later = (value = null, code = 200, status = "ok") => stopped ? S() : R(value, code, status);
+  const ping = mode === "no_answer" ? R(null, null, "timeout")
+    : mode === "ping_error" ? R(null, 500, "error") : R("answered");
+  const temperature = noAnswer ? S() : mode === "timeout" ? R(null, null, "timeout") : R("34");
+  const digest = (role, reading, configVersion, contentVersion, stateVersion, digestMode, syncStatus = 0) => ({
+    role, reading, configVersion, contentVersion, stateVersion,
+    mode: digestMode, syncStatus, setupComplete: reading.status === "skipped" ? "unknown" : "true",
+  });
+  const remoteDigest = (role, configVersion, contentVersion, stateVersion, digestMode) =>
+    digest(role, remote(), noAnswer ? null : configVersion, noAnswer ? null : contentVersion,
+      noAnswer ? null : stateVersion, noAnswer ? null : digestMode, noAnswer ? null : 0);
+  const resources = ["ActivityList", "DeviceList", "MapList", "Context", "Settings", "AutomationConfig", "ProtocolList", "CapabilityList", "ContentUser"]
+    .map((name) => ({ name, status: noAnswer ? "unknown" : ({ ActivityList: "match", MapList: "different", Context: "match", Settings: "match" })[name] || "unknown" }));
+  const warning = "USB-Ethernet is active. Stock services on ports 5222 and 8088 listen on all interfaces. Use a trusted network only; no bind or firewall setting was changed.";
+  const services = [
+    { port: 5222, bind: "0.0.0.0", owner: "luaworks XMPP" },
+    { port: 8088, bind: "0.0.0.0", owner: "luaworks HBus HTTP/WebSocket/SSDP" },
+  ];
+  let status = "ok";
+  let message = "The remote answered ping. Some committed etags differ from the hub's current records; no sync was triggered.";
+  if (mode === "no_answer") {
+    status = "timeout";
+    message = "The remote did not answer within the 2000 ms cap. It may be asleep or the RF link may be down; no remote values were read.";
+  } else if (mode === "ping_error") {
+    status = "no_answer";
+    message = "The remote returned code 500 to the ping read. It may be asleep or the RF link may be down; no remote values were read.";
+  } else if (mode === "timeout") {
+    status = "timeout";
+    message = "The remote answered ping, but a later read reached the 2000 ms cap. Remaining reads were not attempted; those values are unknown.";
+  } else if (mode === "no_usb") {
+    status = "partial";
+    message = "The remote answered ping. Some reads failed; failed values are unknown. No values were guessed.";
+  }
+  return {
+    status, message, startedAt: at, finishedAt: at,
+    caps: { timeMs: 2000, hotTimeoutMs: 1500, indexBytes: 8192, smallBytes: 4096, pingBytes: 64, crashListingBytes: 4096, maxWorkspaceBytes: 21505 },
+    ping,
+    rf: {
+      reading: R(), linkLoss: 2, ioError: 0, timeout: 1, msgSeqError: 3,
+      rxObjects: 40, txObjects: 35, slots: [{ slot: 2, link: 1 }], linkFlagAvailable: true,
+    },
+    divergence: {
+      index: {
+        role: "committed resource etags; raw values withheld, comparison only",
+        remote: remote(), hub: R(null, null),
+        match: noAnswer ? "unknown" : "no",
+        remoteRecords: noAnswer ? 0 : 5, hubRecords: noAnswer ? 0 : 5,
+        matched: noAnswer ? 0 : 3, different: noAnswer ? 0 : 1,
+        remoteOnly: noAnswer ? 0 : 1, hubOnly: noAnswer ? 0 : 1, unknown: 0,
+        resources,
+      },
+      syncCounter: { role: "last successful sync time (remote local time)", reading: remote("Fri Dec 18 16:49:19 2026") },
+      uiDigest: remoteDigest("remote UI copy (/data/luadraws/statedigest.json)", 752, 105, 0, 4),
+      engineDigest: remoteDigest("remote engine copy (/data/luaworks/tasks/harmonywebservices/core/statedigest)", 82, 82, 71, null),
+      hubDigest: digest("hub engine copy (/data/luaworks/tasks/harmonywebservices/core/statedigest)", R(null, null), 999, 888, 777, 3),
+      cachedHub: {
+        role: "cached hub record; it may describe a different hub", reading: remote(),
+        fwVer: noAnswer ? null : "4.15.600", skin: noAnswer ? null : "0x6a", linkHw: noAnswer ? null : "usb",
+      },
+    },
+    health: {
+      batteryVoltage: remote("3.81"), fuelGaugeSoc: remote("20.3"), chargeCurrent: remote("0.28"), temperature,
+      powerSource: later("usb"), backlight: later("22"), backlightMax: later("31"), led: later("14"), ledMax: later("99"),
+    },
+    crashLogs: {
+      reading: later(),
+      sizeReason: "Sizes are unknown: the stock directory listing has no size metadata, and opening a log would read the whole file. No crash log was opened or downloaded.",
+      truncated: false,
+      entries: stopped ? [] : [
+        { name: "crashlog-ca0100007488266b.json", size: null, date: "2026-12-19T13:36:52Z", dateRole: "filename timestamp" },
+        { name: "crashlog-9201000023b1186b.json", size: null, date: "2026-12-09T01:38:43Z", dateRole: "filename timestamp" },
+      ],
+    },
+    exposure: stopped || mode === "no_usb" ? {
+      reading: mode === "no_usb" ? R(null, 500, "error") : S(), status: "unknown", warning: null, services: [],
+    } : { reading: R("up"), status: "usb_ethernet", warning, services },
+  };
+}
+
 function handleDiagSet(res, params) {
   const action = jsonTopToken(params.__raw, "action");
   const restart = jsonTopToken(params.__raw, "restart") === "true";
   simDiagTick();
-  if (action === '"repair_hub_setup"') {
+  if (action === '"check_remote"') {
+    simDiag.remoteChecks += 1;
+    sendJson(res, 200, { ok: true, action: "check_remote", remote: simRemoteCheck() });
+  } else if (action === '"repair_hub_setup"') {
     simDiagRepair(res, params);
   } else if (action === '"start"') {
     const running = simDiag.result === "running";
@@ -1893,7 +1985,7 @@ function handleDiagSet(res, params) {
     }
     sendJson(res, 200, simDiagBody(false, { action: "stop" }));
   } else {
-    sendJson(res, 400, { ok: false, error: 'Send {"action":"start"} or {"action":"stop"} (and "restart": true to start over), or {"action":"repair_hub_setup","confirm":true}.' });
+    sendJson(res, 400, { ok: false, error: 'Send {"action":"start"} or {"action":"stop"} (and "restart": true to start over), {"action":"repair_hub_setup","confirm":true}, or {"action":"check_remote"}.' });
   }
 }
 
@@ -5658,7 +5750,8 @@ async function handleApi(req, res, pathname, url) {
       if (Number(params.maxMs) > 0) simDiag.maxMs = Number(params.maxMs);
       if (Number(params.restartMs) >= 0 && params.restartMs !== undefined) simDiag.restartMs = Number(params.restartMs);
       if (params.saved && typeof params.saved === "object") Object.assign(simDiag.saved, params.saved);
-      sendJson(res, 200, { ok: true, scenario: simDiag.scenario, maxMs: simDiag.maxMs, saved: simDiag.saved });
+      if (typeof params.remoteMode === "string") simDiag.remoteMode = params.remoteMode;
+      sendJson(res, 200, { ok: true, scenario: simDiag.scenario, maxMs: simDiag.maxMs, saved: simDiag.saved, remoteMode: simDiag.remoteMode, remoteChecks: simDiag.remoteChecks });
       return;
     }
     case "GET /api/remote-background":

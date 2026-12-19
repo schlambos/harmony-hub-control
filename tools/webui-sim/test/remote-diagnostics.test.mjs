@@ -42,14 +42,22 @@ const finished = (state, verdict) => {
 };
 
 /* A hub that answers from a queue, and a clock that moves only when told. */
-function rig({ gets = [], posts = [], repairs = [] } = {}) {
+function rig({ gets = [], posts = [], repairs = [], checks = [] } = {}) {
   const log = [];
   const timers = [];
   let nextTimer = 0;
   const getQueue = [...gets];
   const postQueue = [...posts];
   const repairQueue = [...repairs];
+  const checkQueue = [...checks];
   const api = {
+    async checkRemote() {
+      log.push("post:check_remote");
+      if (!checkQueue.length) throw new Error("no answer queued");
+      const next = checkQueue.length > 1 ? checkQueue.shift() : checkQueue[0];
+      if (next instanceof Error) throw next;
+      return structuredClone(next);
+    },
     async repairHubSetup() {
       log.push("post:repair_hub_setup");
       if (!repairQueue.length) throw new Error("no answer queued");
@@ -285,6 +293,45 @@ describe("diagnostics controller", () => {
     const before = r.changes.length;
     await pending.fn();
     assert.equal(r.changes.length, before, "a poll after dispose changed nothing");
+  });
+});
+
+describe("diagnostics controller: remote read-back", () => {
+  const sample = {
+    status: "ok",
+    message: "One point-in-time sample",
+    divergence: { index: { match: "yes", matched: 1, resources: [] } },
+  };
+
+  it("reads the remote only on the explicit check and includes that sample in the report", async () => {
+    const r = rig({ gets: [idle(), { ...idle(), lines: [] }], checks: [{ ok: true, action: "check_remote", remote: sample }] });
+    await r.controller.load();
+    assert.deepEqual(r.log, ["get"]);
+    await r.controller.checkRemote();
+    assert.equal(r.controller.state.remote.status, "ok");
+    assert.equal(r.log.filter((line) => line === "post:check_remote").length, 1);
+    const file = await r.controller.report();
+    assert.match(file.text, /Remote read-back/);
+    assert.match(file.text, /One point-in-time sample/);
+    assert.equal(r.log.filter((line) => line === "post:check_remote").length, 1, "the report must not start another remote read");
+  });
+
+  it("does not check on capture polls or while a capture is running", async () => {
+    const r = rig({ gets: [running(), running()], posts: [running()], checks: [{ ok: true, remote: sample }] });
+    await r.controller.load();
+    await r.controller.start();
+    await r.tick();
+    await r.controller.checkRemote();
+    assert.equal(r.log.filter((line) => line === "post:check_remote").length, 0);
+  });
+
+  it("keeps a failed check unknown and shows the error", async () => {
+    const r = rig({ gets: [idle()], checks: [Object.assign(new Error("check failed"), { status: 500 })] });
+    await r.controller.load();
+    await r.controller.checkRemote();
+    assert.equal(r.controller.state.remote, null);
+    assert.equal(r.controller.state.error, "check failed");
+    assert.equal(r.controller.state.busy, "");
   });
 });
 

@@ -909,6 +909,203 @@ export function diagnosticsDoctorLog(snapshot) {
   return list.map((x) => String(x)).filter(Boolean).slice(-10);
 }
 
+/* One explicit remote sample. The hub returns only approved fields; these
+ * helpers format them for the existing diagnostics card and its text report. */
+export function remoteTime(seconds) {
+  const value = Number(seconds);
+  if (!Number.isFinite(value) || value <= 0) return "time unknown";
+  const date = new Date(value * 1000);
+  return Number.isNaN(date.getTime()) ? "time unknown" : date.toISOString();
+}
+
+function remoteReading(reading) {
+  if (!reading || typeof reading !== "object") return { text: "Not read", tone: "muted", at: "time unknown" };
+  const at = remoteTime(reading.at);
+  if (reading.status === "ok") {
+    return { text: reading.value === null || reading.value === undefined ? "Read" : String(reading.value), tone: "ok", at };
+  }
+  if (reading.status === "timeout") return { text: "Unknown (timed out)", tone: "warn", at };
+  if (reading.status === "error") {
+    const code = Number.isInteger(reading.code) && reading.code >= 0 ? ` (code ${reading.code})` : "";
+    return { text: `Unknown (read failed${code})`, tone: "warn", at };
+  }
+  return { text: "Not read", tone: "muted", at };
+}
+
+function remoteRow(label, reading, detail = "") {
+  const info = remoteReading(reading);
+  return { label, value: info.text, tone: info.tone, at: info.at, detail };
+}
+
+function remoteUnitRow(label, reading, unit = "", detail = "") {
+  const row = remoteRow(label, reading, detail);
+  if (reading?.status === "ok" && reading.value !== null && reading.value !== undefined) row.value = `${reading.value}${unit}`;
+  return row;
+}
+
+const remoteNumber = (value) => value === null || value === undefined || Number(value) < 0 ? "unknown" : String(value);
+
+function remoteDigestRows(digest) {
+  const reading = digest?.reading;
+  const at = remoteTime(reading?.at);
+  const read = remoteReading(reading);
+  return [
+    { label: "Read", value: read.text, tone: read.tone, at, detail: "" },
+    {
+      label: "Versions",
+      value: `config ${remoteNumber(digest?.configVersion)} · content ${remoteNumber(digest?.contentVersion)} · state ${remoteNumber(digest?.stateVersion)}`,
+      tone: "muted", at, detail: "",
+    },
+    {
+      label: "Mode and setup",
+      value: `mode ${remoteNumber(digest?.mode)} · setup complete ${digest?.setupComplete ?? "unknown"} · sync status ${remoteNumber(digest?.syncStatus)}`,
+      tone: "muted", at, detail: "",
+    },
+  ];
+}
+
+export function remoteDiagnosticsNotice(remote) {
+  if (!remote) return null;
+  const diverged = remote.divergence?.index?.match === "no";
+  return {
+    text: String(remote.message || "Remote read-back finished."),
+    tone: remote.status === "ok" && !diverged ? "ok" : "warn",
+  };
+}
+
+export function remoteDiagnosticsSections(remote) {
+  if (!remote) return [];
+  const sections = [];
+  const divergence = remote.divergence ?? {};
+  const index = divergence.index ?? {};
+  const rf = remote.rf ?? {};
+  const health = remote.health ?? {};
+  const crashes = remote.crashLogs ?? {};
+  const exposure = remote.exposure ?? {};
+
+  const rfParts = [
+    `link losses ${remoteNumber(rf.linkLoss)}`,
+    `IO errors ${remoteNumber(rf.ioError)}`,
+    `timeouts ${remoteNumber(rf.timeout)}`,
+    `message sequence errors ${remoteNumber(rf.msgSeqError)}`,
+    `RX/TX objects ${remoteNumber(rf.rxObjects)}/${remoteNumber(rf.txObjects)}`,
+  ];
+  const slots = Array.isArray(rf.slots) ? rf.slots.map((s) => `slot ${s.slot} link ${s.link}`) : [];
+  if (slots.length) rfParts.push(slots.join(", "));
+  else if (rf.linkFlagAvailable === false) rfParts.push("current-link flag not exposed by stock hot.stats");
+  sections.push({
+    title: "Remote answer and RF",
+    note: "Counters are not a current-link flag. The ping result is shown separately.",
+    rows: [
+      remoteRow("Remote ping", remote.ping),
+      { label: "RF counters (hot.stats)", value: rfParts.join(" · "), tone: "muted", at: remoteTime(rf.reading?.at), detail: "" },
+    ],
+  });
+
+  const match = index.match || "unknown";
+  const indexValue = match === "yes"
+    ? `All ${Number(index.matched) || 0} compared records match`
+    : match === "no"
+      ? `${Number(index.matched) || 0} match · ${Number(index.different) || 0} differ · ${Number(index.remoteOnly) || 0} only on remote · ${Number(index.hubOnly) || 0} only on hub`
+      : `Comparison unknown${Number(index.unknown) ? ` (${Number(index.unknown)} unknown)` : ""}`;
+  const indexRows = [{
+    label: "Remote committed etags vs hub current etags",
+    value: indexValue,
+    tone: match === "yes" ? "ok" : match === "no" ? "warn" : "muted",
+    at: remoteTime(index.remote?.at),
+    detail: `Hub read ${remoteTime(index.hub?.at)}`,
+  }];
+  for (const resource of Array.isArray(index.resources) ? index.resources : []) {
+    if (resource.status === "unknown") continue;
+    indexRows.push({
+      label: `Etag ${resource.name}`,
+      value: String(resource.status).replaceAll("_", " "),
+      tone: resource.status === "match" ? "ok" : "warn",
+      at: remoteTime(index.remote?.at),
+      detail: "",
+    });
+  }
+  sections.push({ title: "Divergence", note: index.role || "Raw etag values are withheld; only the comparison is shown.", rows: indexRows });
+  sections.push({
+    title: "Last successful sync (remote local time)",
+    rows: [remoteRow("SyncCounter.json", divergence.syncCounter?.reading)],
+  });
+  for (const [key, fallback] of [["uiDigest", "Remote UI copy"], ["engineDigest", "Remote engine copy"], ["hubDigest", "Hub engine copy"]]) {
+    const digest = divergence[key];
+    if (!digest) continue;
+    sections.push({ title: digest.role || fallback, rows: remoteDigestRows(digest) });
+  }
+  if (divergence.cachedHub) {
+    const cached = divergence.cachedHub;
+    const read = remoteReading(cached.reading);
+    sections.push({
+      title: cached.role || "Cached hub record; it may describe a different hub",
+      rows: [
+        { label: "Read", value: read.text, tone: read.tone, at: read.at, detail: "" },
+        {
+          label: "Cached values",
+          value: `firmware ${cached.fwVer || "unknown"} · skin ${cached.skin || "unknown"} · link ${cached.linkHw || "unknown"}`,
+          tone: "muted", at: read.at, detail: "Serial number, Bluetooth address and other identifiers are not shown",
+        },
+      ],
+    });
+  }
+
+  const backlightDetail = `actual ${remoteTime(health.backlight?.at)} · max ${remoteTime(health.backlightMax?.at)}`;
+  const ledDetail = `actual ${remoteTime(health.led?.at)} · max ${remoteTime(health.ledMax?.at)}`;
+  const backlight = remoteUnitRow("Backlight actual / maximum", health.backlight, "", backlightDetail);
+  if (health.backlight?.status === "ok" && health.backlightMax?.status === "ok") {
+    backlight.value = `${health.backlight.value} / ${health.backlightMax.value}`;
+  } else {
+    backlight.value += `; maximum ${remoteReading(health.backlightMax).text}`;
+  }
+  const led = remoteUnitRow("LED actual / maximum", health.led, "", ledDetail);
+  if (health.led?.status === "ok" && health.ledMax?.status === "ok") {
+    led.value = `${health.led.value} / ${health.ledMax.value}`;
+  } else {
+    led.value += `; maximum ${remoteReading(health.ledMax).text}`;
+  }
+  sections.push({
+    title: "Health",
+    rows: [
+      remoteUnitRow("Battery voltage", health.batteryVoltage, " V"),
+      remoteUnitRow("Fuel-gauge SoC", health.fuelGaugeSoc, " %"),
+      remoteUnitRow("Charge current", health.chargeCurrent, " A"),
+      remoteUnitRow("Temperature", health.temperature, " °C"),
+      remoteUnitRow("Power source", health.powerSource),
+      backlight,
+      led,
+    ],
+  });
+
+  const crashRows = [remoteRow("Directory listing", crashes.reading)];
+  for (const entry of Array.isArray(crashes.entries) ? crashes.entries : []) {
+    crashRows.push({
+      label: String(entry.name),
+      value: `size unknown · ${entry.date || "date unknown"}${entry.dateRole ? ` (${entry.dateRole})` : ""}`,
+      tone: "muted",
+      at: remoteTime(crashes.reading?.at),
+      detail: "",
+    });
+  }
+  sections.push({ title: "Crash logs", note: crashes.sizeReason || "No crash log contents are downloaded.", rows: crashRows });
+
+  const exposureRows = [remoteUnitRow("USB-Ethernet detection", exposure.reading)];
+  const notices = [];
+  if (exposure.status === "usb_ethernet") {
+    exposureRows.push({
+      label: "Stock listeners",
+      value: (Array.isArray(exposure.services) ? exposure.services : []).map((s) => `${s.port} on ${s.bind} (${s.owner})`).join(" · "),
+      tone: "warn",
+      at: remoteTime(exposure.reading?.at),
+      detail: "Detection and documentation only; no bind or firewall change",
+    });
+    if (exposure.warning) notices.push({ text: String(exposure.warning), tone: "warn" });
+  }
+  sections.push({ title: "USB-Ethernet exposure", rows: exposureRows, notices });
+  return sections;
+}
+
 const modeRow = {
   number3: ["3", "ok"],
   number2: ["2, the mode of a hub set up as an Extender, but a remote needs the number 3", "error"],
@@ -1102,7 +1299,7 @@ function hubReportLines(hub) {
  * Nothing in it is an id, a credential, an address or a name: the hub masks
  * the lines and this masks them again; the checks hold only words.
  */
-export function buildDiagnosticsReport(snapshot, { now = new Date() } = {}) {
+export function buildDiagnosticsReport(snapshot, { now = new Date(), remote = undefined } = {}) {
   const verdict = diagnosticsVerdict(snapshot);
   const status = diagnosticsCaptureStatus(snapshot);
   const rows = diagnosticsChecks(snapshot);
@@ -1126,6 +1323,20 @@ export function buildDiagnosticsReport(snapshot, { now = new Date() } = {}) {
     out.push(`  Hub answered: ${events.answered ? "yes" : "no"}`);
     out.push(`  Sync started: ${events.syncStarted ? "yes" : "no"}, ended: ${events.syncEnded ? "yes" : "no"}`);
     out.push(`  Failed requests: ${Number(events.failed) || 0}, radio link losses: ${Number(events.linkLoss) || 0}`);
+  }
+  if (remote) {
+    const notice = remoteDiagnosticsNotice(remote);
+    out.push("", "Remote read-back");
+    if (notice) out.push(`  ${maskLine(notice.text)}`);
+    for (const section of remoteDiagnosticsSections(remote)) {
+      out.push("", maskLine(section.title));
+      if (section.note) out.push(`  ${maskLine(section.note)}`);
+      for (const item of section.notices ?? []) out.push(`  ${maskLine(item.text)}`);
+      for (const row of section.rows ?? []) {
+        const detail = row.detail ? ` (${maskLine(row.detail)})` : "";
+        out.push(`  ${maskLine(row.label)}: ${maskLine(row.value)}${detail} [${maskLine(row.at)}]`);
+      }
+    }
   }
   out.push(
     "",
