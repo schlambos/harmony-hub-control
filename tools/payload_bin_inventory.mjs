@@ -65,11 +65,18 @@ function read(rel) {
 }
 
 function bundledPluginPackages() {
-  const dir = path.join(ROOT, "payload/plugins");
-  if (!fs.existsSync(dir)) return [];
-  return fs.readdirSync(dir, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && entry.name.endsWith(".mpk"))
-    .map((entry) => `payload/plugins/${entry.name}`);
+  const payload = path.join(ROOT, "payload");
+  if (!fs.existsSync(payload)) return [];
+  const packages = [];
+  const walk = (dir, rel) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const child = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(path.join(dir, entry.name), child);
+      else if (entry.isFile() && entry.name.endsWith(".mpk")) packages.push(`payload/${child}`);
+    }
+  };
+  walk(payload, "");
+  return packages;
 }
 
 function extractCUpdateFiles(src) {
