@@ -45,6 +45,7 @@ local ENGINE_GLOBALS = {
 local PAYLOAD_LUA_FILES = {
   "payload/activity/codexactivity.lua",
   "payload/mqtt/codexmqtt.lua",
+  "payload/haautomation/haautomation.lua",
   "payload/scripts/netservicestarter.lua",
 }
 

@@ -19,8 +19,12 @@ the hub's own remote software.
 - An activity started on one shows on both: every state update goes to each
   remote with a screen that is awake.
 - The hub answers each remote's own requests, so each syncs for itself.
-- **They share one setup.** Both are the same model to the hub (EquadID
-  16417), so they get the same activities, buttons and screens.
+- **Shared maps and lists; per-remote settings.** Both are the same model to
+  the hub (EquadID 16417), so they share activities, buttons and screens.
+  Each remote keeps its own brightness, timeouts, clock, locks and background
+  selection (`Settings`), stored by remote RFID (with the radio slot as the
+  second part of the identity). When identity is absent or a per-remote record
+  is missing or unreadable, the hub serves the shared `Settings`.
 - Up to 6 remotes in total, as before.
 
 <table><tr>
@@ -147,11 +151,14 @@ functions at their stock addresses.
   that is never loaded) and one unused program header. The header becomes a
   `PT_LOAD` that maps those bytes at `0x473cd0`, and the code goes there. The
   file keeps its size.
-- **How stock code reaches it.** Eleven hooks, 24 words: the HOT thread's
+- **How stock code reaches it.** Twelve hooks, 26 words: the HOT thread's
   loop, the entries of `hot_send_data`, `hot_hbus_notify_send`,
-  `hot_update_pair_status`, `hot_object_data` and the two `hot.N` parsers, the
-  handler thread's wait, one link test, the same-model unpair, and the
-  `hot.stats` handler.
+  `hot_update_pair_status`, `hot_object_data`, `libhal_hbus_hlapi` and the two
+  `hot.N` parsers, the handler thread's wait, one link test, the same-model
+  unpair, and the `hot.stats` handler. `libhal_hbus_hlapi` stamps `codexSlot`
+  and `codexRfid` onto forwarded requests from the HOT handler thread so
+  hub hooks know which screen remote sent each request (shared fallback when
+  absent or gate off).
 - **Multi-remote.** The 40 per-slot key-thread edits of
   [MULTI_REMOTE.md](MULTI_REMOTE.md) are included unchanged. Its same-model
   unpair is replaced by one that asks both settings:
@@ -170,7 +177,7 @@ which `tools/build_hal_remotes.py` writes from the source:
 | | md5 | Size |
 | --- | --- | --- |
 | Stock `hal` (firmware 4.15.600) | `a3fdd823440c43f36e235fe51c45f008` | 363,640 |
-| `hal` for two remotes with screens | `904560dfaa3dc84a175524c2a80ec240` | 363,640 |
+| `hal` for two remotes with screens | `b23827aa94da1240f1442bd4821be144` | 363,640 |
 
 ### Delivery
 

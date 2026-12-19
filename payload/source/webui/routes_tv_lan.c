@@ -18,7 +18,7 @@
 
 static void device_set_memo_key(char *out, size_t out_len, unsigned int set_hash) {
     static const char *const paths[] = {
-        DEVICE_LIST, PROTOCOL_LIST, MAP_LIST, ACTIVITY_LIST, FUNCTION_LIST
+        DEVICE_LIST, PROTOCOL_LIST, MAP_LIST, ACTIVITY_LIST, FUNCTION_LIST, AUTOMATION_CONFIG
     };
     struct stat st;
     size_t used, i;
@@ -2179,22 +2179,127 @@ static int parse_ha_states_array(
     return 0;
 }
 
-void read_ha_state_snapshot(
+static const char *skip_json_string(const char *p, const char *end) {
+    if (p >= end || *p != '"') return NULL;
+    p++;
+    while (p < end) {
+        if (*p == '\\') {
+            p += 2;
+            continue;
+        }
+        if (*p == '"') return p + 1;
+        p++;
+    }
+    return NULL;
+}
+
+static int parse_ha_automation_object(
+    const char *raw,
+    const char **out_obj,
+    size_t *out_len,
+    int *out_count,
+    char *msg,
+    size_t msglen
+) {
+    const char *start = raw, *end = NULL, *val = NULL, *obj_end = NULL, *p;
+    int count = 0;
+    *out_obj = NULL;
+    *out_len = 0;
+    *out_count = 0;
+    if (!raw) return 0;
+    while (*start && isspace((unsigned char)*start)) start++;
+    if (*start != '{') return 0;
+    end = find_matching_json(start, '{', '}');
+    if (!end) return -1;
+    val = find_top_level_key(start, end, "automation");
+    if (!val) return 0;
+    if (*val != '{') {
+        snprintf(msg, msglen, "automation must be a JSON object");
+        return -1;
+    }
+    obj_end = find_matching_json(val, '{', '}');
+    if (!obj_end || obj_end > end) {
+        snprintf(msg, msglen, "automation object contains unbalanced JSON");
+        return -1;
+    }
+    p = val + 1;
+    while (p < obj_end) {
+        const char *kend, *item_end;
+        while (p < obj_end && isspace((unsigned char)*p)) p++;
+        if (p >= obj_end) break;
+        if (*p != '"') {
+            snprintf(msg, msglen, "automation keys must be JSON strings");
+            return -1;
+        }
+        kend = skip_json_string(p, obj_end);
+        if (!kend) {
+            snprintf(msg, msglen, "automation key contains unbalanced JSON");
+            return -1;
+        }
+        p = kend;
+        while (p < obj_end && isspace((unsigned char)*p)) p++;
+        if (p >= obj_end || *p != ':') {
+            snprintf(msg, msglen, "automation object contains malformed JSON");
+            return -1;
+        }
+        p++;
+        while (p < obj_end && isspace((unsigned char)*p)) p++;
+        if (p >= obj_end || *p != '{') {
+            snprintf(msg, msglen, "each entry in automation must be a JSON object");
+            return -1;
+        }
+        item_end = find_matching_json(p, '{', '}');
+        if (!item_end || item_end >= obj_end) {
+            snprintf(msg, msglen, "automation entry contains unbalanced JSON");
+            return -1;
+        }
+        count++;
+        if (count > MAX_HA_AUTOMATION_ENTITIES) {
+            snprintf(msg, msglen, "at most %d automation entities are accepted per push",
+                MAX_HA_AUTOMATION_ENTITIES);
+            return -1;
+        }
+        p = item_end + 1;
+        while (p < obj_end && isspace((unsigned char)*p)) p++;
+        if (p < obj_end) {
+            if (*p != ',') {
+                snprintf(msg, msglen, "automation object contains malformed JSON");
+                return -1;
+            }
+            p++;
+            while (p < obj_end && isspace((unsigned char)*p)) p++;
+            if (p >= obj_end) {
+                snprintf(msg, msglen, "automation object contains trailing comma");
+                return -1;
+            }
+        }
+    }
+    *out_obj = val;
+    *out_len = (size_t)(obj_end - val) + 1;
+    *out_count = count;
+    return 0;
+}
+
+static void read_ha_state_file_snapshot(
     long *out_version,
     int *out_stale,
     char **out_states,
-    size_t *out_states_len
+    size_t *out_states_len,
+    char **out_automation,
+    size_t *out_automation_len
 ) {
     char *raw = NULL;
-    size_t raw_len = 0, arr_len = 0;
-    const char *arr = NULL;
-    int count = 0;
+    size_t raw_len = 0, arr_len = 0, auto_len = 0;
+    const char *arr = NULL, *auto_obj = NULL;
+    int count = 0, auto_count = 0;
     char msg[128];
     long version = 0, received = 0, now = (long)time(NULL);
     *out_version = 0;
     *out_stale = 1;
     *out_states = NULL;
     *out_states_len = 0;
+    if (out_automation) *out_automation = NULL;
+    if (out_automation_len) *out_automation_len = 0;
     raw = read_file_alloc(HA_STATE_FILE, MAX_HA_STATE_BODY + 4096, &raw_len);
     if (!raw) return;
     version = json_long_range(raw, raw + raw_len, "version", 0);
@@ -2208,9 +2313,29 @@ void read_ha_state_snapshot(
             *out_stale = (received <= 0 || now < received || (now - received) > HA_STATE_STALE_SECONDS) ? 1 : 0;
             *out_states = copy;
             *out_states_len = arr_len;
+            if (out_automation && out_automation_len &&
+                parse_ha_automation_object(raw, &auto_obj, &auto_len, &auto_count, msg, sizeof(msg)) == 0 &&
+                auto_obj && auto_len > 0) {
+                char *acopy = (char *)malloc(auto_len + 1);
+                if (acopy) {
+                    memcpy(acopy, auto_obj, auto_len);
+                    acopy[auto_len] = 0;
+                    *out_automation = acopy;
+                    *out_automation_len = auto_len;
+                }
+            }
         }
     }
     free(raw);
+}
+
+void read_ha_state_snapshot(
+    long *out_version,
+    int *out_stale,
+    char **out_states,
+    size_t *out_states_len
+) {
+    read_ha_state_file_snapshot(out_version, out_stale, out_states, out_states_len, NULL, NULL);
 }
 
 static void send_rate_limited_json(int fd) {
@@ -2227,9 +2352,9 @@ static void send_rate_limited_json(int fd) {
 }
 
 void render_ha_state_post_json(int fd, const struct request *req) {
-    const char *arr = NULL;
-    size_t arr_len = 0, old_len = 0, stored_cap = 0;
-    int count = 0, lock_fd = -1, turn;
+    const char *arr = NULL, *auto_obj = NULL;
+    size_t arr_len = 0, auto_len = 0, old_len = 0, stored_cap = 0;
+    int count = 0, auto_count = 0, lock_fd = -1, turn;
     char msg[256], ip[64];
     char *old_raw = NULL, *stored = NULL;
     long version = 0, now_sec = (long)time(NULL);
@@ -2247,7 +2372,8 @@ void render_ha_state_post_json(int fd, const struct request *req) {
         return;
     }
     msg[0] = 0;
-    if (parse_ha_states_array(req->body, &arr, &arr_len, &count, msg, sizeof(msg)) != 0) {
+    if (parse_ha_states_array(req->body, &arr, &arr_len, &count, msg, sizeof(msg)) != 0 ||
+        parse_ha_automation_object(req->body, &auto_obj, &auto_len, &auto_count, msg, sizeof(msg)) != 0) {
         f = send_json_start(fd, "400 Bad Request");
         if (f) {
             fputs("{\"ok\":false,\"error\":", f);
@@ -2312,7 +2438,7 @@ void render_ha_state_post_json(int fd, const struct request *req) {
         rates[oldest].ms = now_ms;
     }
     version = version > 0 ? version + 1 : 1;
-    stored_cap = arr_len + 1024;
+    stored_cap = arr_len + auto_len + 1024;
     stored = (char *)malloc(stored_cap);
     if (!stored) {
         if (lock_fd >= 0) close(lock_fd);
@@ -2345,6 +2471,22 @@ void render_ha_state_post_json(int fd, const struct request *req) {
             pos += (size_t)snprintf(stored + pos, stored_cap - pos, "],\"states\":");
             if (pos >= stored_cap || arr_len > stored_cap - pos - 2) fits = 0;
         }
+        if (fits) {
+            memcpy(stored + pos, arr, arr_len);
+            pos += arr_len;
+            if (auto_obj && auto_len > 0) {
+                const char *prefix = ",\"automation\":";
+                size_t plen = strlen(prefix);
+                if (plen > stored_cap - pos - 2 || auto_len > stored_cap - pos - plen - 2) {
+                    fits = 0;
+                } else {
+                    memcpy(stored + pos, prefix, plen);
+                    pos += plen;
+                    memcpy(stored + pos, auto_obj, auto_len);
+                    pos += auto_len;
+                }
+            }
+        }
         if (!fits) {
             free(stored);
             if (lock_fd >= 0) close(lock_fd);
@@ -2355,8 +2497,6 @@ void render_ha_state_post_json(int fd, const struct request *req) {
             }
             return;
         }
-        memcpy(stored + pos, arr, arr_len);
-        pos += arr_len;
         stored[pos++] = '}';
         stored[pos] = 0;
         if (write_file_atomic(HA_STATE_FILE, stored, pos) != 0) {
@@ -2374,7 +2514,12 @@ void render_ha_state_post_json(int fd, const struct request *req) {
     if (lock_fd >= 0) close(lock_fd);
     f = send_json_start(fd, "200 OK");
     if (f) {
-        fprintf(f, "{\"ok\":true,\"version\":%ld,\"stored\":%d}\n", version, count);
+        if (auto_obj) {
+            fprintf(f, "{\"ok\":true,\"version\":%ld,\"stored\":%d,\"automationStored\":%d}\n",
+                version, count, auto_count);
+        } else {
+            fprintf(f, "{\"ok\":true,\"version\":%ld,\"stored\":%d}\n", version, count);
+        }
         fclose(f);
     }
 }
@@ -2383,8 +2528,8 @@ void render_ha_state_get_json(int fd, const struct request *req) {
     char since_str[32];
     long since = -1, version = 0;
     int stale = 1, changed = 1, code = 200, i;
-    char *states = NULL;
-    size_t states_len = 0;
+    char *states = NULL, *automation = NULL;
+    size_t states_len = 0, automation_len = 0;
     FILE *f;
     query_value(req->path, "since", since_str, sizeof(since_str));
     if (since_str[0]) {
@@ -2393,7 +2538,7 @@ void render_ha_state_get_json(int fd, const struct request *req) {
         }
         if (!since_str[i]) since = strtol(since_str, NULL, 10);
     }
-    read_ha_state_snapshot(&version, &stale, &states, &states_len);
+    read_ha_state_file_snapshot(&version, &stale, &states, &states_len, &automation, &automation_len);
     if (since >= 0 && since == version && !stale) {
         changed = 0;
         code = 304;
@@ -2404,9 +2549,13 @@ void render_ha_state_get_json(int fd, const struct request *req) {
             code, version, changed ? "true" : "false", stale ? "true" : "false");
         if (states && states_len) fwrite(states, 1, states_len, f);
         else fputs("[]", f);
+        fputs(",\"automation\":", f);
+        if (automation && automation_len) fwrite(automation, 1, automation_len, f);
+        else fputs("{}", f);
         fputs("}\n", f);
         fclose(f);
     }
     free(states);
+    free(automation);
 }
 

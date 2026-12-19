@@ -173,6 +173,7 @@ http-worker|sh tools/http-devices-test/projection_test.sh && python3 tools/http-
 lua-ntp|luajit $LUA/netservicestarter-ntp-test.lua
 lua-settings-put|luajit $LUA/netservicestarter-settings-put-test.lua
 lua-mqtt|luajit $LUA/codexmqtt-test.lua
+lua-ha-automation|luajit $LUA/haautomation-test.lua
 engine-boot|sh tools/engine-boot-test/run.sh
 engine-boot-webui|sh tools/engine-boot-test/run.sh --webui
 engine-boot-mode2|sh tools/engine-boot-test/run.sh --mode2

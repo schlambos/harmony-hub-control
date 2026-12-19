@@ -104,6 +104,11 @@ FLASH_WRITERS: dict[str, tuple[str, str, str]] = {
         "installers build it whole; webui routes write it whole via write_file_atomic_secret",
         "write fails -> the request is answered with an error; the old config stays",
     ),
+    "/data/codex/ha-automation.json": (
+        "HA_FAMILY.automation.MAX_ENTITIES (128) compact entity specs plus one webhook URL (~24 KB max)",
+        "codexactivity.lua HA_FAMILY.automation writes it whole via writeFileAtomic only when changed and removes it when empty",
+        "write fails -> the writer rolls back AutomationConfig and returns an error",
+    ),
     "/data/codex/bt-devices.json": (
         "MAX_BT_DEVICES (12) x MAX_BT_COMMANDS (32) x MAX_BT_SCRIPT_LEN (2 KB)",
         "webui routes_bt.c: the inventory is capped before every save; engine backups beside it",
