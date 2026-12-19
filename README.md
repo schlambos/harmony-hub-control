@@ -22,7 +22,7 @@ account or cloud, so your remotes keep working after Logitech's servers are gone
 in local files.
 
 <p align="center">
-  <img src="docs/screenshots/ios/ipad-remote.png" alt="The iPad app, showing activities, devices, the remote and the extra keys on one screen" height="420">
+  <img src="docs/screenshots/ios/ipad-remote.png" alt="The iPad app, showing activities, devices, the remote and the extra keys on one screen" height="340">
   <img src="docs/screenshots/android/remote.png" alt="The Android app's remote on a phone" height="420">
   <br><sub>The iPad app (left) and the Android app on a phone (right)</sub>
 </p>
