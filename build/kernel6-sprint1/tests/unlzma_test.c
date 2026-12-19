@@ -14,6 +14,9 @@
 
 #include "unlzma.h"
 
+static const char *test_xz_opts = "--lzma1=preset=6,dict=8MiB";
+static int test_expect_props = -1;
+
 static int test_with_xz(void)
 {
 	static uint8_t src[131072], comp[140000], out[131072];
@@ -43,8 +46,8 @@ static int test_with_xz(void)
 	fclose(f);
 
 	snprintf(cmd, sizeof(cmd),
-		 "xz --format=lzma --lzma1=preset=6,dict=8MiB -c %s > %s",
-		 in_path, lz_path);
+		 "xz --format=lzma %s -c %s > %s",
+		 test_xz_opts, in_path, lz_path);
 	rc = system(cmd);
 	remove(in_path);
 	if (rc != 0) {
@@ -61,6 +64,11 @@ static int test_with_xz(void)
 	remove(lz_path);
 	if (clen < UNLZMA_HDR_SIZE + 5)
 		return -1;
+	if (test_expect_props >= 0 && comp[0] != (uint8_t)test_expect_props) {
+		fprintf(stderr, "FAIL: LZMA props byte is 0x%02x, expected 0x%02x\n",
+			comp[0], test_expect_props);
+		return -1;
+	}
 
 	/* 1. Unknown-size stream (end-marker terminated, as emitted directly by xz -c). */
 	if (unlzma_decode(comp, clen, out, sizeof(out), &olen) != 0 ||
@@ -106,5 +114,11 @@ static int test_with_xz(void)
 
 int main(void)
 {
+	if (test_with_xz() != 0)
+		return 1;
+	/* The hub images use LZMA1 lc=1,lp=2,pb=2 (props 0x6d, lc+lp=3): the
+	 * bounded loader decoder must round-trip that stream too. */
+	test_xz_opts = "--lzma1=preset=9e,dict=8MiB,lc=1,lp=2,pb=2";
+	test_expect_props = 0x6d;
 	return test_with_xz() == 0 ? 0 : 1;
 }
