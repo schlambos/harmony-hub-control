@@ -30,12 +30,13 @@ export function createDiagnosticsController({
   onChange = () => {},
 }) {
   /* snapshot: undefined until the first read, null when it failed.
-     busy: "", "loading", "starting", "stopping", "repairing" or "downloading".
+     remote: undefined until Check remote is pressed, null when that check failed.
+     busy: "", "loading", "starting", "stopping", "checking", "repairing" or "downloading".
      repaired (#278): null, or what "Repair hub setup" did and where the hub's
      restart is: phase "restarting" (asking every REPAIR_POLL_MS), "back" (the
      hub answered again, with the setup read afresh) or "late" (it did not
      answer in time). */
-  const state = { snapshot: undefined, error: "", busy: "", failures: 0, repaired: null };
+  const state = { snapshot: undefined, remote: undefined, error: "", busy: "", failures: 0, repaired: null };
   let timer = null;
   let restartTimer = null;
   let held = false;
@@ -182,6 +183,30 @@ export function createDiagnosticsController({
     schedule();
   }
 
+  /* One explicit remote sample. Ordinary loads and capture polls never call it. */
+  async function checkRemote() {
+    if (state.busy || running()) return;
+    const mine = ++generation;
+    cancelTimer();
+    state.busy = "checking";
+    state.error = "";
+    emit();
+    try {
+      const reply = await api.checkRemote();
+      if (mine !== generation || disposed) return;
+      state.remote = reply?.remote ?? null;
+      state.failures = 0;
+    } catch (error) {
+      if (mine !== generation || disposed) return;
+      state.remote = null;
+      state.error = error?.message || "The hub couldn't check the remote.";
+    }
+    if (mine !== generation || disposed) return;
+    state.busy = "";
+    emit();
+    schedule();
+  }
+
   /* #278: ask the hub to repair its setup (mode 2 to 3) and restart. The page
      has already shown the person what it does and asked. Afterwards the hub
      is down for a while: read it every REPAIR_POLL_MS until it answers again
@@ -265,7 +290,7 @@ export function createDiagnosticsController({
     emit();
     try {
       const snapshot = await api.getRemoteDiagnostics({ lines: true });
-      return buildDiagnosticsReport(withRemotes(snapshot, state.snapshot), { now: now() });
+      return buildDiagnosticsReport(withRemotes(snapshot, state.snapshot), { now: now(), remote: state.remote });
     } catch (error) {
       state.error = error?.message || "The hub didn't send the diagnostics.";
       return null;
@@ -283,5 +308,5 @@ export function createDiagnosticsController({
     release();
   }
 
-  return { state, load, start, stop, repair, report, dispose, running, pollMs: DIAGNOSTICS_POLL_MS };
+  return { state, load, start, stop, checkRemote, repair, report, dispose, running, pollMs: DIAGNOSTICS_POLL_MS };
 }

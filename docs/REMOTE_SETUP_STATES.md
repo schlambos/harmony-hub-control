@@ -150,6 +150,38 @@ screen, and Android (Settings, Remotes help). One text in all three
    percentage stops for more than a few minutes, run Remote setup
    diagnostics.
 
+## On-demand remote read-back
+
+Remote setup diagnostics has a **Check remote** button. It takes one small,
+read-only sample only when that button is pressed. Opening the card, refreshing
+it, polling a capture, and downloading a report do not contact the remote.
+There is no polling loop, daemon, background task, remote write, or forced sync.
+
+The hub uses a direct client on its local hal LTCP socket. Each HBus read has a
+2,000 ms client deadline and a 1,500 ms HOT timeout. A failed ping stops the
+check. If the remote answers ping but a later read times out, later reads are
+skipped and the report says that the remote was awake. A failed or skipped
+value is **unknown**, never guessed.
+
+| Read | Byte cap | What diagnostics shows |
+| --- | ---: | --- |
+| Remote and hub `index.json` | 8,192 each | Whether committed `etag` and `hetag` values match, with match, difference, missing and unknown counts. Raw values are withheld because some contain personal data. |
+| `SyncCounter.json` | 4,096 | Last successful sync time, labelled as remote local time. |
+| Remote UI `statedigest.json` | 4,096 | Config, content and state versions, mode, setup and sync status, labelled **remote UI copy**. |
+| Remote engine `statedigest` | 4,096 | The same fields, labelled **remote engine copy**. Different version numbers do not by themselves prove staleness. |
+| Hub engine `statedigest` | 4,096 | The hub's current versions beside the remote copies. |
+| Cached `hubsysinfo.json` | 4,096 | Firmware, skin and link type, labelled **cached hub record; it may describe a different hub**. Serial number, Bluetooth address and other identifiers are not shown. |
+| `hot.stats` | 4,096 | RF counters and per-slot link flags when the hal exposes them. Stock single-remote counters are not presented as a current-link flag; ping is separate. |
+| PMIC and fuel-gauge sysfs files | 4,096 each | Battery voltage, fuel-gauge SoC, charge current, temperature and power source. Only the leading text token is used because sysfs reports a 4,096-byte size. |
+| Backlight and LED sysfs files | 4,096 each | Actual and maximum backlight and LED values, with a timestamp for each read. |
+| `usb0/operstate` | 4,096 | USB-Ethernet detection. When present, diagnostics warns that stock services on 5222 and 8088 listen on all interfaces and says to use a trusted network only. No bind or firewall setting is changed. A failed read leaves exposure unknown. |
+| `/cache` directory listing | 4,096 | Crash-log names and filename-derived dates. Sizes are unknown because the stock listing has no size metadata and opening a log would read the whole file. No crash log is opened or downloaded. |
+
+Each HBus read uses a fresh bounded connection and at most 21,505 bytes of
+workspace, including JSON-head and framing allowances. The directory listing
+uses one bounded open/read/close connection and a smaller workspace. Results
+are returned in the response and are not stored on the hub.
+
 ## Not testable in the VM
 
 - Firmware 4.11.6: Hub 1's root is 4.15.600 and no 4.11.6 root image exists

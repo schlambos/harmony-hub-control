@@ -46,8 +46,20 @@ ${CC:-cc} -std=gnu99 -O1 -g $SAN -Wall -Wextra -Wno-unused-function -Wno-unused-
     -o "$dir/test_capture" "$ROOT/tools/remote-diag-test/test_remote_diag_capture.c" \
     "$W/remote_diag.c" "$W/routes_remote_diag.c" "$W/http.c" "$W/auth.c" "$W/io.c" "$W/json.c" \
     "$ROOT/tools/fuzz/fuzz_stubs.c" "$ROOT/payload/source/common/hub_io.c" \
-    "$ROOT/payload/source/common/hub_http_parse.c"
+    "$ROOT/payload/source/common/hub_ltcp_wire.c" "$ROOT/payload/source/common/hub_http_parse.c"
 FAKE_LOGREAD_DIR="$dir/fixtures" FAKE_LOGREAD_PID="$dir/logread.pid" "$dir/test_capture"
+
+# shellcheck disable=SC2086
+${CC:-cc} -std=gnu99 -O1 -g $SAN -Wall -Wextra -Wno-unused-function -Wno-unused-parameter $INC \
+    -DREMOTE_DIAG_HAL_PORT=26716 \
+    -DRESOURCES_DIR="\"$dir/resources\"" \
+    -DACCOUNT_STATEDIGEST_FILE="\"$dir/statedigest\"" \
+    -o "$dir/test_visibility" "$ROOT/tools/remote-diag-test/test_remote_visibility.c" \
+    "$W/remote_diag.c" "$W/routes_remote_diag.c" "$W/http.c" "$W/auth.c" "$W/io.c" "$W/json.c" \
+    "$ROOT/tools/fuzz/fuzz_stubs.c" "$ROOT/payload/source/common/hub_io.c" \
+    "$ROOT/payload/source/common/hub_ltcp_wire.c" "$ROOT/payload/source/common/hub_http_parse.c" \
+    -lpthread
+"$dir/test_visibility"
 
 # Whatever the tests started must be gone: no capture and no logread.
 sleep 1

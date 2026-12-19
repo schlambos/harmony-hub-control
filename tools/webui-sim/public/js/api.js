@@ -292,6 +292,14 @@ export function setRemoteDiagnostics(action, { restart = false } = {}) {
   });
 }
 
+// One explicit, read-only sample from the remote. No polling or sync.
+export function checkRemote() {
+  return request("/api/remotes/diagnostics", {
+    method: "POST",
+    body: { action: "check_remote" },
+  });
+}
+
 // #278: "Repair hub setup". A hub that Logitech's cloud activated in mode 2
 // keeps that mode after it is rooted, so a screen remote pairs and never
 // syncs. The hub saves a copy of its setup file, changes the mode to 3 and
