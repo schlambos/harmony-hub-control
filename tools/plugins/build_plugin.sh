@@ -5,17 +5,19 @@
 # tools/repin.sh and build/build_harmony_tools_kali.sh both run it.
 #
 #   OFFICIAL_ZIG=/path/to/zig PDR_LD=build/discard-mips-pdr.ld \
-#     sh tools/plugins/build_plugin.sh <plugin-dir-name> <worker.c> [--bearssl] OUT.mpk [EXTRA_SRCS...]
+#     sh tools/plugins/build_plugin.sh <plugin-dir-name> <worker.c> [--bearssl] [--http] [--ssdp] OUT.mpk [EXTRA_SRCS...]
 #
-# When --bearssl is passed, BEARSSL_DIR (or BEARSSL, defaulting to
-# build/tmp/bearssl-0.6) names the extracted BearSSL 0.6 tree, and worker_tls.c
-# + worker_ws.c are linked alongside the core SDK TUs.
+# Optional SDK modules:
+#   --bearssl  link BearSSL 0.6 (BEARSSL_DIR / BEARSSL, default build/tmp/bearssl-0.6)
+#              plus worker_tls.c and worker_ws.c (and -DWORKER_HTTP_TLS when --http is set).
+#   --http     link worker_http.c.
+#   --ssdp     link worker_ssdp.c.
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$HERE/../.." && pwd)
 
 test "$#" -ge 3 || {
-  echo "usage: $0 <plugin-dir-name> <worker.c> [--bearssl] OUT.mpk [EXTRA_SRCS...]" >&2
+  echo "usage: $0 <plugin-dir-name> <worker.c> [--bearssl] [--http] [--ssdp] OUT.mpk [EXTRA_SRCS...]" >&2
   exit 2
 }
 
@@ -24,13 +26,19 @@ WORKER_SRC=$2
 shift 2
 
 USE_BEARSSL=0
-if [ "${1:-}" = "--bearssl" ]; then
-  USE_BEARSSL=1
-  shift
-fi
+USE_HTTP=0
+USE_SSDP=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --bearssl) USE_BEARSSL=1; shift ;;
+    --http) USE_HTTP=1; shift ;;
+    --ssdp) USE_SSDP=1; shift ;;
+    *) break ;;
+  esac
+done
 
 test "$#" -ge 1 || {
-  echo "usage: $0 <plugin-dir-name> <worker.c> [--bearssl] OUT.mpk [EXTRA_SRCS...]" >&2
+  echo "usage: $0 <plugin-dir-name> <worker.c> [--bearssl] [--http] [--ssdp] OUT.mpk [EXTRA_SRCS...]" >&2
   exit 2
 }
 
@@ -62,11 +70,21 @@ TMP=$(mktemp -d "${TMPDIR:-/tmp}/plugin-build.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 
 SDK_SRCS="$SDK_DIR/worker_util.c $SDK_DIR/worker_json.c $SDK_DIR/worker_runtime.c"
+SDK_CFLAGS=""
+if [ "$USE_HTTP" -eq 1 ]; then
+  SDK_SRCS="$SDK_SRCS $SDK_DIR/worker_http.c"
+fi
+if [ "$USE_SSDP" -eq 1 ]; then
+  SDK_SRCS="$SDK_SRCS $SDK_DIR/worker_ssdp.c"
+fi
 
 if [ "$USE_BEARSSL" -eq 1 ]; then
   BEARSSL_PATH=${BEARSSL_DIR:-${BEARSSL:-$REPO_ROOT/build/tmp/bearssl-0.6}}
   BEARSSL=$(CDPATH= cd -- "$BEARSSL_PATH" && pwd)
   SDK_SRCS="$SDK_SRCS $SDK_DIR/worker_tls.c $SDK_DIR/worker_ws.c"
+  if [ "$USE_HTTP" -eq 1 ]; then
+    SDK_CFLAGS="$SDK_CFLAGS -DWORKER_HTTP_TLS"
+  fi
   (
     # Built from the BearSSL folder's parent so its paths are relative; the
     # sorted file list keeps the link order, and so the output, identical.
@@ -74,7 +92,7 @@ if [ "$USE_BEARSSL" -eq 1 ]; then
     name=$(basename "$BEARSSL")
     # shellcheck disable=SC2046,SC2086
     "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -flto -static -s "-Wl,-T,$PDR_LD" \
-      -ffunction-sections -fdata-sections -Wl,--gc-sections \
+      -ffunction-sections -fdata-sections -Wl,--gc-sections $SDK_CFLAGS \
       -I"$REPO_ROOT/payload/source" -I"$name/inc" -I"$name/src" \
       -o "$TMP/worker" "$WORKER_SRC" $SDK_SRCS $EXTRA \
       $(find "$name/src" -name '*.c' | LC_ALL=C sort)
@@ -82,7 +100,7 @@ if [ "$USE_BEARSSL" -eq 1 ]; then
 else
   # shellcheck disable=SC2086
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -flto -static -s "-Wl,-T,$PDR_LD" \
-    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections $SDK_CFLAGS \
     -I"$REPO_ROOT/payload/source" \
     -o "$TMP/worker" "$WORKER_SRC" $SDK_SRCS $EXTRA
 fi
