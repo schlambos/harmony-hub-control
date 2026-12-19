@@ -106,6 +106,20 @@ jobs:
           python3 tools/plugins/test_webos_jail.py --worker /tmp/webos-worker qemu-mips payload/bin/plugin-service
           cc -static -Os -w -o /tmp/plugin-fixture tools/plugins/fixture_worker.c
           python3 tools/plugins/test_compat_faults.py --worker /tmp/plugin-fixture qemu-mips payload/bin/plugin-service
+      - name: "Samsung Tizen plugin worker under the production jail"
+        run: |
+          (cd build/tmp && cc -static -Os -w -DWORKER_HTTP_TLS -DWORKER_WATCH_SLOTS=48 \
+            -I"$GITHUB_WORKSPACE/payload/source" -Ibearssl-0.6/inc -Ibearssl-0.6/src \
+            -o /tmp/samsung-worker \
+            "$GITHUB_WORKSPACE/payload/source/samsung_worker.c" \
+            "$GITHUB_WORKSPACE/payload/source/plugins/sdk/worker_util.c" \
+            "$GITHUB_WORKSPACE/payload/source/plugins/sdk/worker_json.c" \
+            "$GITHUB_WORKSPACE/payload/source/plugins/sdk/worker_runtime.c" \
+            "$GITHUB_WORKSPACE/payload/source/plugins/sdk/worker_tls.c" \
+            "$GITHUB_WORKSPACE/payload/source/plugins/sdk/worker_ws.c" \
+            "$GITHUB_WORKSPACE/payload/source/plugins/sdk/worker_http.c" \
+            $(find bearssl-0.6/src -name '*.c' | LC_ALL=C sort))
+          python3 tools/samsung/samsung_jail_test.py --worker /tmp/samsung-worker qemu-mips payload/bin/plugin-service
       - name: Keep the build output when it differs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

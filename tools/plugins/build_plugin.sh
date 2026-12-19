@@ -12,12 +12,13 @@
 #              plus worker_tls.c and worker_ws.c (and -DWORKER_HTTP_TLS when --http is set).
 #   --http     link worker_http.c.
 #   --ssdp     link worker_ssdp.c.
+#   --watch-slots N  compile the runtime with N fd watch slots (default 24)
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$HERE/../.." && pwd)
 
 test "$#" -ge 3 || {
-  echo "usage: $0 <plugin-dir-name> <worker.c> [--bearssl] [--http] [--ssdp] OUT.mpk [EXTRA_SRCS...]" >&2
+  echo "usage: $0 <plugin-dir-name> <worker.c> [--bearssl] [--http] [--ssdp] [--watch-slots N] OUT.mpk [EXTRA_SRCS...]" >&2
   exit 2
 }
 
@@ -28,17 +29,23 @@ shift 2
 USE_BEARSSL=0
 USE_HTTP=0
 USE_SSDP=0
+SDK_CFLAGS=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --bearssl) USE_BEARSSL=1; shift ;;
     --http) USE_HTTP=1; shift ;;
     --ssdp) USE_SSDP=1; shift ;;
+    --watch-slots)
+      [ "$#" -ge 2 ] || { echo "--watch-slots needs a number" >&2; exit 2; }
+      SDK_CFLAGS="$SDK_CFLAGS -DWORKER_WATCH_SLOTS=$2"
+      shift 2
+      ;;
     *) break ;;
   esac
 done
 
 test "$#" -ge 1 || {
-  echo "usage: $0 <plugin-dir-name> <worker.c> [--bearssl] [--http] [--ssdp] OUT.mpk [EXTRA_SRCS...]" >&2
+  echo "usage: $0 <plugin-dir-name> <worker.c> [--bearssl] [--http] [--ssdp] [--watch-slots N] OUT.mpk [EXTRA_SRCS...]" >&2
   exit 2
 }
 
@@ -70,7 +77,6 @@ TMP=$(mktemp -d "${TMPDIR:-/tmp}/plugin-build.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 
 SDK_SRCS="$SDK_DIR/worker_util.c $SDK_DIR/worker_json.c $SDK_DIR/worker_runtime.c"
-SDK_CFLAGS=""
 if [ "$USE_HTTP" -eq 1 ]; then
   SDK_SRCS="$SDK_SRCS $SDK_DIR/worker_http.c"
 fi
