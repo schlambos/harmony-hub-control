@@ -757,12 +757,21 @@ builds the screen from the device's commands:
 - A hard key takes the first command named exactly as one of the
   activity wizard's aliases for it (`VolumeUp`, `Mute`, `Return` for
   Back, `Select`, the arrows, transport and colour keys, and so on). The
-  volume keys also take `BrightnessUp` and `BrightnessDown`.
-- Every other command is an on-screen button in the device's command
-  order, labelled with its name. Each takes its own slot (`IndexInMenu`
-  0, 1, 2…, `FunctionGroupType` 0, `MenuName` `Device.<id>`), so no two
-  buttons share a slot. Digits are on-screen buttons too, not a number
-  pad.
+  volume keys also take `BrightnessUp` and `BrightnessDown`. If those
+  aliases find nothing, obvious fallbacks fill the otherwise dead key:
+  prefixed Rewind/FastForward names, `PlayPause` on Play and Pause,
+  `List` on DVR, `Display` on Info, `Return`/`Back` on Exit, and
+  `ChannelPrev` on PrevChannel. On a normal rebuild, a fallback
+  does not remove a row already on an existing screen.
+- Every command not taken by a hard key is an ordinary on-screen button
+  in the device's command order. Default labels are CamelCase-split and
+  broken at words before the firmware's 14-byte split, using printable
+  spaces; an overlong word ends in a period. Custom row names are kept.
+- A visible digit or pad variant uses FGT 2 and its stock pad slot, and
+  the screen gains a `123` row (FGT 36, `ButtonClientAction` `Numpad`).
+  Ordinary rows and `123` have unique indexes in the shared non-pad
+  space; pad indexes are separate. The web and Android ordinary-row
+  editors leave pad digits and `123` out.
 - The map copies its surface and remote IDs from a Touch map the hub
   already has. A hub with none, such as one set up offline where no
   cloud sync ever wrote a Logitech 16417 map, still gets the screen when
@@ -816,7 +825,7 @@ Each entry names a command that has a row on this device's screen
 | `text` | The row's name on the remote: 1 to 64 printable characters, no escape sequences |
 | `functionId` | The icon the remote draws, an integer from 0 to 300. 0 draws none |
 | `hidden` | `true` keeps the row off the screen, `false` shows it again |
-| `index` | The row's place among the rows on the screen, an integer from 0 to 255 and below the number of rows |
+| `index` | The ordinary row's place, an integer from 0 to 255 and below the number of ordinary rows. Pad commands keep their stock pad slots |
 
 The list is sent on as it came in. Only these fields are accepted; an unknown
 field, a missing `commandName`, an entry that changes nothing, a command with
@@ -832,10 +841,13 @@ hub answers without it, and the apps then say the hub needs updating.
 What a rebuild keeps, for each row whose command still exists: its name, its
 icon when above 0 (on the long-press action too) and its place. New commands
 go at the end with default rows, and rows whose command is gone are dropped.
-A row that is hidden is recorded on the map in
+A detectable on-remote reorder (`IndexInMenu` renumbered and `ButtonState: 3`)
+keeps its order, including `123`. Saving ordinary row edits places `123` after
+the editable rows. A row that is hidden is recorded on the map in
 `MelodiousDeviceHiddenRows`, keyed by the lower case command name, so it
 stays off the screen across a rebuild; showing it again gives it a default
-row back in its own place. A screen nobody edited is built exactly as before.
+row back in its own place. A hidden pad entry also records its pad slot so
+the ordinary-row editors can omit it.
 
 Only MapList is saved, with a new etag, then the engine reloads it and
 the hub publishes a new revision, so the Touch pulls the screen by
@@ -844,8 +856,8 @@ their screens from `/api/ha-devices` instead.
 
 The writer's reply is the body: `200` with `ok`, `changed`, `dryRun`,
 `removed`, `deviceId`, `hardKeys` (the keys used) and `onScreen` (how
-many on-screen buttons); key edits and resets also return `keysEdited: true`,
-and row edits `rowsEdited: true`.
+many visible non-pad buttons, including `123`); key edits and resets also
+return `keysEdited: true`, and row edits `rowsEdited: true`.
 A missing or non-numeric `deviceId` gives
 `400`; a writer refusal gives `422` with `error`; a writer that cannot be
 reached gives `503`.

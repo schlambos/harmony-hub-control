@@ -84,6 +84,8 @@ typedef int (*log_fn)(int, const char *, ...);
 #define pthread_cond_wait ((int (*)(void *, void *))GOT(-0x7f2c))
 #define pthread_cond_signal ((int (*)(void *))GOT(-0x7c1c))
 #define json_integer ((void *(*)(long long))GOT(-0x7984))
+#define json_object ((void *(*)(void))GOT(-0x7c18))
+#define json_object_get ((void *(*)(void *, const char *))GOT(-0x7c4c))
 #define json_object_set_new_nocheck ((int (*)(void *, const char *, void *))GOT(-0x7a80))
 #define STAT_NAMES ((const char **)GOT(-0x7bd8))
 
@@ -110,6 +112,7 @@ int orig_hot_hbus_notify_send(void *data, void *len);
 int orig_hot_hbus(void *request);
 int orig_hot_open(void *file, const char *path);
 int orig_hot_object_data(void *ctx, u32 *obj);
+int orig_hbus_hlapi(void *request);
 
 /* ---- state ---- */
 
@@ -130,6 +133,10 @@ struct ts_state {
 	u8 last_req;    /* slot of the request the handler thread took last */
 	u8 last_active; /* slot heard last */
 	u8 reply_slot;  /* slot the handler thread's current request came from */
+	u32 handler_sp; /* stack pointer inside hot_handler_thread */
+
+	u32 rfid[SLOTS + 1];      /* slot -> RFID for 16417 slots (pair-table snapshot) */
+	char skin[SLOTS + 1][12]; /* slot -> SkinId for 16417 slots (pair-table snapshot) */
 
 	/*
 	 * Slots and their contexts. Written under alloc_mutex by whichever thread
@@ -662,20 +669,34 @@ int ts_notify_send(void *data, void *len)
 	return res;
 }
 
-/* hot_update_pair_status(table): the stock function, plus which slots hold a screen remote. */
+/* hot_update_pair_status(table): the stock function, plus which slots hold a screen remote
+ * and their RFID / SkinId snapshot (stride 0x18: EquadID +0, RFID +4, SkinId +8, slot +0x14). */
 void ts_update_pair_status(u8 *table)
 {
 	u32 juniper = JUNIPER_INDEX;
-	u32 i, mask = 0;
+	u32 i, j, s, mask = 0;
+	u32 rfid[SLOTS + 1];
 	s32 idx;
 
+	for (s = 0; s <= SLOTS; s++)
+		rfid[s] = 0;
 	for (i = 0; i < SLOTS; i++, table += 0x18) {
 		idx = (s32)U32(table, 0x14);
 		if (idx > 0 && U16(table, 0) == MODEL_SCREEN) {
 			juniper = (u32)idx;
-			if (slot_ok((u32)idx))
+			if (slot_ok((u32)idx)) {
 				mask |= 1u << idx;
+				rfid[idx] = U32(table, 4);
+				for (j = 0; j < 11 && table[8 + j]; j++)
+					ts.skin[idx][j] = (char)table[8 + j];
+				ts.skin[idx][j] = 0;
+			}
 		}
+	}
+	for (s = 1; s <= SLOTS; s++) {
+		ts.rfid[s] = rfid[s];
+		if (!((mask >> s) & 1))
+			ts.skin[s][0] = 0;
 	}
 	JUNIPER_INDEX = juniper;
 	ts.mask = mask;
@@ -704,7 +725,53 @@ int ts_handler_wait(u32 *obj, int *timeout)
 	rc = hot_object_wait(obj, timeout);
 	ts.reply_slot = U8(obj, 0xc);
 	ts.last_req = ts.reply_slot;
+	ts.handler_sp = (u32)&rc;
 	return rc;
+}
+
+/*
+ * libhal_hbus_hlapi(request): the single funnel for control., harmony., proxy.,
+ * connect. and setup. requests forwarded to the Lua engine. Stamp codexSlot and
+ * codexRfid from the radio pair-table snapshot so engine hooks (Settings now;
+ * favourites, activity lists, HA screens, home-control keys and alias maps in
+ * later phases) know which screen remote sent the request.
+ */
+int ts_hbus_hlapi(void *request)
+{
+	u32 here = (u32)&here;
+	u32 d, slot, rfid;
+	void *conn, *data;
+
+	ts_init();
+	if (!ts.two || HOT_MODE || !request)
+		return orig_hbus_hlapi(request);
+	conn = (void *)U32(request, 0x28);
+	if (!conn || U32(conn, 4) != 3)
+		return orig_hbus_hlapi(request);
+	/* pairingbutton and wlanstatus also use source=3 from other threads. */
+	d = here < ts.handler_sp ? ts.handler_sp - here : here - ts.handler_sp;
+	if (!ts.handler_sp || d >= 0x3000)
+		return orig_hbus_hlapi(request);
+	slot = ts.reply_slot;
+	rfid = (slot_ok(slot) && ((ts.mask >> slot) & 1)) ? ts.rfid[slot] : 0;
+	data = (void *)U32(request, 0x0c);
+	if (rfid) {
+		if (!data) {
+			data = json_object();
+			if (data)
+				U32(request, 0x0c) = (u32)data;
+		}
+		if (data && U32(data, 0) == 0) { /* JSON_OBJECT */
+			json_object_set_new_nocheck(data, "codexSlot", json_integer((long long)slot));
+			json_object_set_new_nocheck(data, "codexRfid", json_integer((long long)rfid));
+		}
+	} else if (data && U32(data, 0) == 0) {
+		if (json_object_get(data, "codexSlot"))
+			json_object_set_new_nocheck(data, "codexSlot", json_integer(0));
+		if (json_object_get(data, "codexRfid"))
+			json_object_set_new_nocheck(data, "codexRfid", json_integer(0));
+	}
+	return orig_hbus_hlapi(request);
 }
 
 /* "hot.<n>.<cmd>" or "/rf/hot/<n>/<path>": n = 10 + slot names a remote. */
