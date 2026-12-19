@@ -262,7 +262,8 @@ function mappingPointsAtRoleDevice(mapping, roleDeviceIds) {
  * - Non-member "Extra controls" are kept (any device in DeviceList works on
  *   hard keys, even when not a role member). They are flagged `extra: true`
  *   so the UI can badge them ("Extra control · not powered by activity").
- * - Mappings whose device vanished from the hub are dropped.
+ * - Existing mappings whose device vanished from the hub are kept so opening
+ *   and saving cannot delete them.
  * - Never overwrites source=user or source=existing.
  * - Fills empty keys (and refreshes source=default) from deriveDefaultButtons
  *   only when `fillDefaults` is true. The wizard passes false when opening an
@@ -283,15 +284,16 @@ export function reconcileWizardButtons(buttons, roles, devices, options) {
   for (const [key, mapping] of Object.entries(buttons ?? {})) {
     const isSequence = mapping?.sequence?.sequenceId != null;
     if (!mapping?.command?.name && !isSequence) continue;
-    // Drop mappings whose device is gone from the hub entirely. A sequence
-    // press names no device; its sequence is checked at save time.
-    if (!isSequence && deviceIds.size && !deviceIds.has(String(mapping.deviceId))) continue;
+    const source = mapping.source || BUTTON_SOURCE.user;
+    const missingDevice = !isSequence && deviceIds.size > 0 && !deviceIds.has(String(mapping.deviceId));
+    // Drop mappings whose device is gone unless the activity already had them.
+    // A sequence press names no device; its sequence is checked at save time.
+    if (missingDevice && source !== BUTTON_SOURCE.existing) continue;
     // Drop default entries so they refresh from defaults; keep user/existing
     // even when the device is not a role member (extra controls, P13).
-    const source = mapping.source || BUTTON_SOURCE.user;
     if (source === BUTTON_SOURCE.user || source === BUTTON_SOURCE.existing) {
       const extra = isSequence ? false : !mappingPointsAtRoleDevice(mapping, roleDeviceIds);
-      next[key] = { ...mapping, source, extra };
+      next[key] = { ...mapping, source, extra, missingDevice };
     }
     /* source=default entries are dropped so they refresh from defaults. */
   }
@@ -796,6 +798,12 @@ function composeButtonMap(draft, activityId, config, alloc, existing) {
 
   const buttons = [];
   for (const [buttonKey, mapping] of Object.entries(draft.buttons ?? {})) {
+    const original = existingByKey.get(buttonKey);
+    // An untouched mapping on a missing device round-trips exactly as stored.
+    if (mapping?.source === BUTTON_SOURCE.existing && mapping?.missingDevice && original) {
+      buttons.push(cloneJsonResource(original));
+      continue;
+    }
     let pressAction = null;
     if (mapping?.sequence?.sequenceId != null) {
       pressAction = sequenceActionFor(config, activityId, map, mapping.sequence.sequenceId, alloc, 1, allMaps);
