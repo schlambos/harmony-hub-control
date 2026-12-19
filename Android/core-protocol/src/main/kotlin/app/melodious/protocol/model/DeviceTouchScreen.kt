@@ -125,8 +125,8 @@ object DeviceTouchScreens {
     }
 
     /**
-     * A device's screen rows in slot order, then the hidden ones. Same rules as the web UI's
-     * deviceScreenRows in ir-model.js.
+     * A device's ordinary screen rows in slot order, then the hidden ones. FGT 2 pad digits and
+     * the 123 client row are excluded. Same rules as the web UI's deviceScreenRows in ir-model.js.
      */
     fun rows(snapshot: HubConfigSnapshot, deviceId: String): List<DeviceScreenRow> {
         val screen = screen(maps(snapshot), deviceId)
@@ -134,6 +134,7 @@ object DeviceTouchScreens {
             .mapNotNull { value ->
                 val button = value as? JsonObject ?: return@mapNotNull null
                 if (button.text("__type")?.contains("SoftRemoteButton") != true) return@mapNotNull null
+                if ((button["FunctionGroupType"] as? JsonPrimitive)?.intOrNull == 2) return@mapNotNull null
                 val action = button["ButtonAction"] as? JsonObject ?: return@mapNotNull null
                 val command = action.text("CommandName") ?: return@mapNotNull null
                 DeviceScreenRow(
@@ -154,6 +155,7 @@ object DeviceTouchScreens {
         for ((key, kept) in hidden) {
             val command = names[key.lowercase()] ?: continue // a command the device no longer has
             val look = kept as? JsonObject
+            if ((look?.get("pad") as? JsonPrimitive)?.intOrNull != null) continue
             rows += DeviceScreenRow(
                 commandName = command,
                 text = look?.text("text")?.takeIf { it.isNotEmpty() } ?: command,

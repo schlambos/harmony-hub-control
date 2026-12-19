@@ -147,13 +147,30 @@ only. Editors work to these rules:
 | Map | Owned | Carried through |
 | --- | --- | --- |
 | `16417Activity<id>` | On-screen buttons, hard keys, gestures and sequences (Web/Desktop Touch & HA Control Studio, `#touch/<id>`); on-screen buttons and sequences (native Android app) | Number pad, Touch-only actions, and a sequence with a step that isn't a command or a wait |
-| `16417Device<id>` made on the hub | The whole map, built from the device's commands (`POST /api/device-screen` or `POST /api/ha-devices`), with self-long on one-shot commands; its rows' name, icon, place and hidden state are kept across a rebuild | Map and button IDs |
+| `16417Device<id>` made on the hub | The whole map, built from the device's commands (`POST /api/device-screen` or `POST /api/ha-devices`), with self-long on one-shot commands; its ordinary rows' name, icon, place and hidden state are kept across a rebuild, including a detectable on-remote reorder | Map and button IDs |
 | `16417Device<id>` made by Logitech | Nothing | The whole map |
 | `16414Activity<id>`, `16422Activity<id>`, `16423Activity<id>` | Hard keys (the same editor from Settings → Remotes, `#touch/<id>/<EquadID>`) | Everything else |
 | `16414Root`, `16422Root`, `16423Root` | The three activity buttons of that remote (Settings → Remotes → Activity buttons, `#activitybuttons/<EquadID>`) | Other buttons |
 | `16422Root`, `16422Activity<id>` | The Companion's home control keys `Ha1`–`Ha4`, `Ha<n>Up/Down`, `HcUp/HcDown` and the map's `Nothing` sequence (Settings → Remotes → Home control buttons, `#homebuttons`, [HOME_CONTROL_BUTTONS.md](HOME_CONTROL_BUTTONS.md)) | Other buttons |
 | `16417Root`, `16417Activity<id>` | A Harmony Elite's or 950's home control keys `HomeControl1`–`HomeControl4`, `HomeControl<n>Up/Down`, `HcUp/HcDown`, and in the root map `HomeControlPlus`/`HomeControlMinus` when missing (`#homebuttons/screen`) | Other buttons |
 | Any other root map | Nothing | The whole map |
+
+A hub-built device screen with a visible pad command adds the stock `123` row
+(`FunctionGroupType: 36`, `ButtonClientAction` `Numpad`). Digits and pad variants
+use FGT 2 and their stock slots. Ordinary rows and `123` have unique indexes in
+the shared non-pad space; pad indexes are separate. The web and Android ordinary-
+row editors leave pad digits and `123` out.
+
+Default command labels are CamelCase-split and broken at words before the
+firmware's 14-byte split, using printable spaces. An overlong word is shortened
+with a final period. Custom row names are not rewritten. When the usual aliases
+leave a hard key unmatched, obvious fallbacks such as `DmRewind` → Rewind,
+`Display` → Info and `PlayPause` → Play/Pause fill it without removing an
+existing row.
+
+An on-remote reorder is detectable from its renumbered `IndexInMenu` values and
+`ButtonState: 3`. A rebuild preserves that order and appends new commands.
+Saving ordinary row edits places `123` after the editable rows.
 
 The activity wizard (web and Android) owns each activity's
 `16414Activity<id>` map and the hard buttons of its `16417Activity<id>` map;
@@ -263,8 +280,9 @@ separately. Slots are fixed:
   map), the hub's reader indexes `buttons` by `IndexInMenu` alone, so the
   later entry in the `Buttons` array overwrites the earlier one and both
   on-screen rows execute the later button's command. The screens the hub
-  builds (`POST /api/device-screen`) avoid this by placing every on-screen
-  button in function group 0 with a unique slot.
+  builds (`POST /api/device-screen`) avoid this by giving every ordinary row
+  and the FGT 36 `123` row a unique slot in their shared non-pad space. FGT 2
+  pad digits use their own separate slots.
 
 ## Validation
 

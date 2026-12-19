@@ -2740,6 +2740,29 @@ local TOUCH_SCREEN_KEYS = {
   {"PrevChannel", "back|return|previous"}
 }
 
+-- Used only when the wizard's aliases above find nothing. These fill otherwise
+-- dead keys with an obvious command; they never replace a wizard-alias match.
+local TOUCH_SCREEN_FALLBACK_ALIASES = {
+  Play = "playpause",
+  Pause = "playpause",
+  DVR = "list|recordlist|reclist",
+  Info = "display",
+  Exit = "return|back",
+  PrevChannel = "channelprev|channelprevious",
+}
+local TOUCH_SCREEN_FALLBACK_SUFFIXES = {Rewind = "rewind", FastForward = "fastforward"}
+
+-- The remote's numpad chooses a physical key by CommandName and fires the
+-- button's own IndexInMenu. Slots match Logitech's maps; FGT 2 has its own
+-- index space, separate from ordinary rows and the FGT 36 `123` row.
+local TOUCH_PAD_SLOTS = {
+  ["1"] = 0, ["2"] = 1, ["3"] = 2, ["4"] = 3, ["5"] = 4,
+  ["6"] = 5, ["7"] = 6, ["8"] = 7, ["9"] = 8,
+  ["-"] = 9, ["."] = 9, ["*"] = 9, numberplus = 9,
+  ["0"] = 10,
+  enter = 11, numberenter = 11, ["#"] = 11, ent = 11,
+}
+
 -- One-shot HA / toggle commands (P11, proven G3/G4/S1/S3/S5/S6): a plain
 -- button double-fires when held >=300ms. Giving the generated device screen
 -- a self-long (ButtonLongPressAction == ButtonAction, EventType 2) makes the
@@ -2838,6 +2861,38 @@ local function screenCommandKey(name)
   return (string.gsub(string.lower(tostring(name or "")), "[^%w]", ""))
 end
 
+local function abbreviateScreenLabel(text)
+  if #text <= 14 then return text end
+  return string.sub(text, 1, 13) .. "."
+end
+
+-- The remote splits CamelCase, uppercases, then hard-breaks at byte 14. Keep
+-- short names as they are. For a longer name, pre-split at words and pad the
+-- first line to byte 14 with printable spaces so the remote breaks there too.
+local function screenLabel(name)
+  local spaced = name
+  if name ~= "TiVo" and name ~= "SetUp" then
+    spaced = string.gsub(name, "(%l)(%u)", "%1 %2")
+  end
+  spaced = string.gsub(spaced, "%s+", " ")
+  spaced = string.gsub(spaced, "^%s+", "")
+  spaced = string.gsub(spaced, "%s+$", "")
+  if #spaced <= 14 then return name end
+  local words = {}
+  for word in string.gmatch(spaced, "%S+") do words[#words + 1] = word end
+  local first = table.remove(words, 1) or spaced
+  while #words > 0 do
+    local candidate = first .. " " .. words[1]
+    if #candidate > 14 then break end
+    first = candidate
+    table.remove(words, 1)
+  end
+  first = abbreviateScreenLabel(first)
+  if #words == 0 then return first end
+  local second = abbreviateScreenLabel(table.concat(words, " "))
+  return first .. string.rep(" ", 15 - #first) .. second
+end
+
 -- The first command named exactly as one of the aliases. Unlike the
 -- wizard, no substring matches: "right" is in "BrightnessUp" and "clear" in
 -- "ClearVoice", and a command no key takes is still on screen.
@@ -2846,6 +2901,17 @@ local function screenCommandFor(commandsByKey, key, aliases)
   for alias in string.gmatch(aliases, "[^|]+") do
     local candidate = commandsByKey[screenCommandKey(alias)]
     if candidate and (not first or candidate.order < first.order) then
+      first = candidate
+    end
+  end
+  return first and first.command
+end
+
+local function screenCommandEnding(commandsByKey, suffix)
+  local first
+  for key, candidate in pairs(commandsByKey) do
+    if #key > #suffix and string.sub(key, -#suffix) == suffix and
+        (not first or candidate.order < first.order) then
       first = candidate
     end
   end
@@ -2890,9 +2956,9 @@ local function touchScreenTemplate(buttonMaps)
 end
 
 -- Build a device's screen from its commands: the hard keys the wizard's
--- aliases find, and every other command on screen in the device's order,
--- one to a slot, so no two buttons share an IndexInMenu. Buttons that keep
--- their key or command keep their ButtonId.
+-- aliases and obvious fallbacks find, and every other command in device order.
+-- Ordinary rows and `123` have unique non-pad slots; FGT 2 digits have their
+-- own pad slots. Buttons that keep their key or command keep their ButtonId.
 --
 -- An edited row keeps its text, FunctionId and place on rebuild (#310); new
 -- commands go at the end and rows whose command is gone are dropped. Hidden
@@ -2961,26 +3027,35 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
     if id and id > 0 then
       if string.find(kind, "HardRemoteButton", 1, true) and type(button.ButtonKey) == "string" then
         oldIds["hard:" .. button.ButtonKey] = id
-      elseif string.find(kind, "SoftRemoteButton", 1, true) and type(action) == "table" and
-          type(action.CommandName) == "string" then
-        local softKey = "soft:" .. string.lower(action.CommandName)
-        oldIds[softKey] = oldIds[softKey] or id
-        -- The row as it is on the screen now: a name, an icon and a place
-        -- someone chose keep their own values through a rebuild.
-        if not oldLooks[softKey] then
-          local menu = type(button.MenuItem) == "table" and button.MenuItem or {}
-          oldLooks[softKey] = {
-            text = type(button.TextOnRemote) == "string" and button.TextOnRemote ~= "" and
-              button.TextOnRemote or nil,
-            functionId = tonumber(action["FunctionId-"]),
-            index = tonumber(menu.IndexInMenu)
-          }
+      elseif string.find(kind, "SoftRemoteButton", 1, true) and type(action) == "table" then
+        local softKey
+        if action.ActionName == "Numpad" then
+          softKey = "numpad"
+        elseif type(action.CommandName) == "string" then
+          softKey = "soft:" .. string.lower(action.CommandName)
+        end
+        if softKey then
+          oldIds[softKey] = oldIds[softKey] or id
+          -- The row as it is on the screen now: a custom name, an icon and a
+          -- place keep their values. Text still equal to the command name is
+          -- the builder's old default, so a rebuild can polish that label.
+          if not oldLooks[softKey] then
+            local menu = type(button.MenuItem) == "table" and button.MenuItem or {}
+            local text = type(button.TextOnRemote) == "string" and button.TextOnRemote ~= "" and
+              button.TextOnRemote or nil
+            if text == action.CommandName and softKey ~= "numpad" then text = nil end
+            oldLooks[softKey] = {
+              text = text,
+              functionId = tonumber(action["FunctionId-"]),
+              index = tonumber(menu.IndexInMenu)
+            }
+          end
         end
       end
     end
   end
   -- Rows the user hid. They have no button, so their look lives on the map:
-  -- {hidden = true} plus whichever of text, functionId and index was set.
+  -- {hidden = true} plus whichever of text, functionId, index and pad was set.
   -- A command that is gone keeps its entry, like a hard-key choice does.
   local hiddenRows, hiddenFlags = {}, {}
   for name, value in pairs(old and type(old.MelodiousDeviceHiddenRows) == "table" and
@@ -2991,7 +3066,8 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
         hidden = true,
         text = type(kept.text) == "string" and kept.text or nil,
         functionId = type(kept.functionId) == "number" and kept.functionId or nil,
-        index = type(kept.index) == "number" and kept.index or nil
+        index = type(kept.index) == "number" and kept.index or nil,
+        pad = type(kept.pad) == "number" and kept.pad or nil
       }
       hiddenFlags[name] = true
     end
@@ -3066,11 +3142,36 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
       Id = 0
     }
   end
+  local padSlots, padSlotTaken = {}, {}
+  for i, command in ipairs(commands) do
+    if i % 64 == 0 then keepAlive() end
+    local lower = string.lower(command.Name)
+    local key = screenCommandKey(lower)
+    if key == "" then key = lower end
+    local slot = TOUCH_PAD_SLOTS[key]
+    if slot ~= nil and not padSlotTaken[slot] then
+      padSlots[lower] = slot
+      padSlotTaken[slot] = true
+    end
+  end
   local hard, onKey = {}, {}
   for _, key in ipairs(TOUCH_SCREEN_KEYS) do
     local command = screenCommandFor(commandsByKey, key[1], key[2])
-    -- Keep deriving soft buttons from the default aliases, just as before.
-    if command then onKey[command] = true end
+    local fallback = false
+    if not command then
+      local aliases = TOUCH_SCREEN_FALLBACK_ALIASES[key[1]]
+      if aliases then command = screenCommandFor(commandsByKey, key[1], aliases) end
+      local suffix = TOUCH_SCREEN_FALLBACK_SUFFIXES[key[1]]
+      if not command and suffix then command = screenCommandEnding(commandsByKey, suffix) end
+      fallback = command ~= nil
+    end
+    -- New screens keep key commands off ordinary rows. On an existing screen,
+    -- a fallback adds its key without erasing a row the owner already has.
+    if command then
+      local lower = string.lower(command.Name)
+      local keptRow = old and not resetKeys and (oldLooks["soft:" .. lower] or hiddenRows[lower])
+      if not fallback or not keptRow then onKey[command] = true end
+    end
     if overrides[key[1]] ~= nil then command = commandsByName[overrides[key[1]]] end
     if command then
       -- P11 Option B: one-shot commands get a self-long so the hub fires
@@ -3092,13 +3193,16 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
     end
   end
   local buttons, rows, rowLooks = {}, {}, {}
+  local pad = {}
   for i, command in ipairs(commands) do
     if i % 64 == 0 then keepAlive() end
+    local lower = string.lower(command.Name)
+    local padSlot = padSlots[lower]
     -- A device whose commands all matched physical keys still needs a row
-    -- on the screen. Keep one hard-key command as a touch target too.
-    if not onKey[command] or
+    -- on the screen. Keep one hard-key command as a touch target too. A pad
+    -- command keeps its pad row even when the same command has a hard key.
+    if padSlot or not onKey[command] or
         ((ensureSoft or (#hard == 0 and next(overrides))) and i == #commands and #buttons == 0) then
-      local lower = string.lower(command.Name)
       rows[lower] = true
       -- The row's look: what the screen has now, then what a hidden row
       -- kept, then this request's edit.
@@ -3109,7 +3213,7 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
       end
       local kept = hiddenRows[lower]
       if type(kept) == "table" then
-        if kept.text ~= nil then look.text = kept.text end
+        if kept.text ~= nil and kept.text ~= command.Name then look.text = kept.text end
         if kept.functionId ~= nil then look.functionId = kept.functionId end
         if kept.index ~= nil then look.index = kept.index end
       end
@@ -3130,10 +3234,12 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
         hiddenFlags[lower] = true
       end
       if hiddenFlags[lower] then
-        hiddenRows[lower] = {hidden = true, text = look.text, functionId = look.functionId, index = look.index}
+        hiddenRows[lower] = {
+          hidden = true, text = look.text, functionId = look.functionId, index = look.index, pad = padSlot
+        }
       else
         hiddenRows[lower] = nil
-        rowLooks[lower] = look
+        if not padSlot then rowLooks[lower] = look end
         local action = commandAction(command, 0)
         local longPress = json.null
         if isOneShotCommand(command) then
@@ -3145,15 +3251,17 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
             longPress["FunctionId-"] = look.functionId
           end
         end
-        buttons[#buttons + 1] = {
-          FunctionGroupType = 0,
+        local target, group, index, label = buttons, 0, #buttons, screenLabel(command.Name)
+        if padSlot then target, group, index, label = pad, 2, padSlot, command.Name end
+        target[#target + 1] = {
+          FunctionGroupType = group,
           ButtonImageKey = json.null,
           ["ImageId-"] = 0,
-          MenuItem = {IndexInMenu = #buttons, MenuName = "Device." .. deviceId},
+          MenuItem = {IndexInMenu = index, MenuName = "Device." .. deviceId},
           ButtonId = buttonId("soft:" .. lower),
           ButtonState = 1,
           ButtonAction = action,
-          TextOnRemote = look.text or command.Name,
+          TextOnRemote = look.text or label,
           __type = "SoftRemoteButton",
           ButtonImagePath = json.null,
           ButtonDoublePressAction = json.null,
@@ -3162,13 +3270,35 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
       end
     end
   end
+  local rowCount = #buttons
+  if #pad > 0 then
+    local look = {index = oldLooks.numpad and oldLooks.numpad.index or nil}
+    -- Ordinary row edits use indexes without the client row. Put `123` after
+    -- those rows on an edit; a plain rebuild keeps its on-remote place.
+    if rowEdits ~= nil then look.index = nil end
+    rowLooks.numpad = look
+    buttons[#buttons + 1] = {
+      FunctionGroupType = 36,
+      ButtonImageKey = json.null,
+      ["ImageId-"] = 0,
+      MenuItem = {IndexInMenu = #buttons, MenuName = "Device." .. deviceId},
+      ButtonId = buttonId("numpad"),
+      ButtonState = 1,
+      ButtonAction = {__type = "ButtonClientAction", ActionName = "Numpad", Order = 0, EventType = 0, Id = 0},
+      TextOnRemote = "123",
+      __type = "SoftRemoteButton",
+      ButtonImagePath = json.null,
+      ButtonDoublePressAction = json.null,
+      ButtonLongPressAction = json.null
+    }
+  end
   local takenIndexes = {}
   for key, edit in pairs(edits) do
     if not rows[key] then
       return nil, "rows names " .. tostring(edit.commandName) .. ", which has no row on this device's screen"
     end
     if edit.index ~= nil and rowLooks[key] then
-      if edit.index >= #buttons then
+      if edit.index >= rowCount then
         return nil, "rows." .. tostring(edit.commandName) .. ".index is past the last row on the screen"
       end
       if takenIndexes[edit.index] then
@@ -3182,7 +3312,8 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
   -- request placed wins a slot another row already had.
   local ranked = {}
   for i, button in ipairs(buttons) do
-    local lower = string.lower(button.ButtonAction.CommandName)
+    local commandName = button.ButtonAction.CommandName
+    local lower = commandName and string.lower(commandName) or "numpad"
     local look = rowLooks[lower]
     local placed = edits[lower] ~= nil and edits[lower].index ~= nil
     ranked[i] = {button = button, rank = look and look.index or (100000 + i), placed = placed, at = i}
@@ -3199,6 +3330,9 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
   for i, item in ipairs(ranked) do
     buttons[i] = item.button
     buttons[i].MenuItem.IndexInMenu = i - 1
+  end
+  for _, button in ipairs(pad) do
+    buttons[#buttons + 1] = button
   end
   for _, button in ipairs(hard) do
     buttons[#buttons + 1] = button
@@ -3287,7 +3421,7 @@ local function touchScreenSummary(map)
   for _, button in ipairs(map and map.Buttons or {}) do
     if button.ButtonKey then
       summary.hardKeys[#summary.hardKeys + 1] = button.ButtonKey
-    else
+    elseif button.FunctionGroupType ~= 2 then
       summary.onScreen = summary.onScreen + 1
     end
   end
@@ -8407,11 +8541,13 @@ function remoteMapRepair.validateChangedMaps(changedMaps, activityList, deviceLi
       if type(b) ~= "table" then return nil, "invalid button in " .. label end
       if deviceMap and b.__type == "SoftRemoteButton" then
         local menu = b.MenuItem
-        local slot = type(menu) == "table" and wholeNumber(menu.IndexInMenu, 0, #m.Buttons - 1)
-        if not slot or slots[slot] or menu.MenuName ~= "Device." .. tostring(m["DeviceId-"]) then
+        local high = b.FunctionGroupType == 2 and math.huge or #m.Buttons - 1
+        local slot = type(menu) == "table" and wholeNumber(menu.IndexInMenu, 0, high)
+        local slotKey = (b.FunctionGroupType == 2 and "pad:" or "soft:") .. tostring(slot)
+        if not slot or slots[slotKey] or menu.MenuName ~= "Device." .. tostring(m["DeviceId-"]) then
           return nil, "invalid soft button slot in " .. label
         end
-        slots[slot] = true
+        slots[slotKey] = true
       elseif b.__type ~= "HardRemoteButton" or type(b.ButtonKey) ~= "string" or b.ButtonKey == "" then
         return nil, "invalid hard button in " .. label
       end
