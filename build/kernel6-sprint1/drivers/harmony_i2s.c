@@ -179,7 +179,7 @@ static irqreturn_t hi2s_irq(int irq, void *data)
 	writel(st, s->mbox + MBOX_INT_STATUS);
 	if (st & INT_TX) {
 		spin_lock(&s->irq_lock);
-		if (s->tx.open && !tx_idle(s)) {
+		if (s->tx.open && s->tx.started && !tx_idle(s)) {
 			writel(DMA_RESUME, s->mbox + MBOX_TX_CTRL);
 		} else if (s->tx.open && s->tx.started && s->tx.replay != s->tx.head) {
 			/* Held key (ath_i2s.ko's interrupt does the same): everything written
@@ -199,7 +199,7 @@ static irqreturn_t hi2s_irq(int irq, void *data)
 	}
 	if (st & INT_RX) {
 		wake_up_interruptible(&s->rx_wait);
-		if (s->rx.open)
+		if (s->rx.open && s->rx.started)
 			writel(DMA_RESUME, s->mbox + MBOX_RX_CTRL);
 	}
 	return st & (INT_TX | INT_RX) ? IRQ_HANDLED : IRQ_NONE;
@@ -257,14 +257,16 @@ static int hi2s_release(struct inode *inode, struct file *f)
 	struct hi2s *s = to_hi2s(f);
 	struct ring *r = (f->f_mode & FMODE_READ) ? &s->rx : &s->tx;
 	unsigned long flags;
+	u32 irq_bit = (f->f_mode & FMODE_READ) ? INT_RX : INT_TX;
 	int i;
 
 	mutex_lock(&s->lock);
 	spin_lock_irqsave(&s->irq_lock, flags);
 	writel(DMA_PAUSE, s->mbox + ((f->f_mode & FMODE_READ) ? MBOX_RX_CTRL : MBOX_TX_CTRL));
-	writel(readl(s->mbox + MBOX_INT_ENABLE) & ~((f->f_mode & FMODE_READ) ? INT_RX : INT_TX),
-	       s->mbox + MBOX_INT_ENABLE);
+	writel(readl(s->mbox + MBOX_INT_ENABLE) & ~irq_bit, s->mbox + MBOX_INT_ENABLE);
+	writel(irq_bit, s->mbox + MBOX_INT_STATUS);
 	r->open = false;
+	r->started = false;
 	spin_unlock_irqrestore(&s->irq_lock, flags);
 	if (!(f->f_mode & FMODE_READ))
 		gpiod_set_array_value(s->ports->ndescs, s->ports->desc, s->ports->info,
@@ -297,7 +299,9 @@ static ssize_t hi2s_write(struct file *f, const char __user *ubuf, size_t len, l
 	/* TX DMA starts only on I2S_START, after the write: a stream must fit the ring */
 	if (len > (size_t)TX_DESCS * BUF_SIZE)
 		return -E2BIG;
+	spin_lock_irqsave(&s->irq_lock, flags);
 	writel(readl(s->mbox + MBOX_INT_ENABLE) | INT_TX, s->mbox + MBOX_INT_ENABLE);
+	spin_unlock_irqrestore(&s->irq_lock, flags);
 	while (done < len) {
 		struct mbox_desc *d = &r->desc[r->head];
 		size_t n = min_t(size_t, len - done, BUF_SIZE);
@@ -328,9 +332,12 @@ static ssize_t hi2s_read(struct file *f, char __user *ubuf, size_t len, loff_t *
 {
 	struct hi2s *s = to_hi2s(f);
 	struct ring *r = &s->rx;
+	unsigned long flags;
 	size_t done = 0;
 
+	spin_lock_irqsave(&s->irq_lock, flags);
 	writel(readl(s->mbox + MBOX_INT_ENABLE) | INT_RX, s->mbox + MBOX_INT_ENABLE);
+	spin_unlock_irqrestore(&s->irq_lock, flags);
 	if (!r->started) {
 		/* ath_i2s.ko: the first read only starts receive; nothing is ready, it returns 0 */
 		writel(r->desc_dma + r->head * sizeof(*r->desc), s->mbox + MBOX_RX_DESC);
@@ -378,6 +385,7 @@ static long hi2s_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
 	struct hi2s *s = to_hi2s(f);
 	unsigned long ports, flags;
+	long ret;
 	u32 v;
 	int i;
 
@@ -393,11 +401,14 @@ static long hi2s_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		return 0;
 	}
 	case I2S_FREQ:
-		if (readl(s->stereo + ST_CLK_DIV) == (u32)arg)
+		mutex_lock(&s->lock);
+		if (readl(s->stereo + ST_CLK_DIV) == (u32)arg) {
+			mutex_unlock(&s->lock);
 			return 0;
-		if (s->tx.started)
+		}
+		if (s->tx.open && s->tx.started)
 			writel(DMA_PAUSE, s->mbox + MBOX_TX_CTRL);
-		if (s->rx.started)
+		if (s->rx.open && s->rx.started)
 			writel(DMA_PAUSE, s->mbox + MBOX_RX_CTRL);
 		writel((u32)arg, s->stereo + ST_CLK_DIV);
 		stereo_reset(s);
@@ -405,10 +416,11 @@ static long hi2s_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		 * resumes it here): I2S_START and I2S_DRAIN resume it. Resuming an empty transmit
 		 * DMA after this reset left the receiver reading only idle samples (Hub 2: hal
 		 * sets the clock before every learn, so ir.cap never saw a signal). */
-		if (s->tx.started && !tx_idle(s))
+		if (s->tx.open && s->tx.started && !tx_idle(s))
 			writel(DMA_RESUME, s->mbox + MBOX_TX_CTRL);
-		if (s->rx.started)
+		if (s->rx.open && s->rx.started)
 			writel(DMA_RESUME, s->mbox + MBOX_RX_CTRL);
+		mutex_unlock(&s->lock);
 		return 0;
 	case I2S_DSIZE:
 		v = dsize_config((int)arg);
@@ -459,7 +471,8 @@ static long hi2s_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 			s->tx.started = true;
 		}
 		spin_unlock_irqrestore(&s->irq_lock, flags);
-		return wait_event_interruptible_timeout(s->tx_wait, tx_idle(s), 10 * HZ) > 0 ? 0 : -ETIMEDOUT;
+		ret = wait_event_interruptible_timeout(s->tx_wait, tx_idle(s), 10 * HZ);
+		return ret > 0 ? 0 : (ret == 0 ? -ETIMEDOUT : ret);
 	}
 	return -ENOTTY;
 }
