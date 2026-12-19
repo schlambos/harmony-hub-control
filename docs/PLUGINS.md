@@ -389,16 +389,46 @@ credentials if configured.
 | `GET /health` | Worker health and counters, with bounded recent device state, outcome and staleness. |
 | `POST /inspect` | Package bytes (`application/octet-stream`); returns the manifest and total size. |
 | `POST /install` | The same package bytes following user confirmation. |
+| `POST /install-from-repo` | `{"url":"...","sha256":"...","size":N}` (same-origin JSON, behind sign-in). The hub downloads the package itself via `--fetch`, verifies size and SHA-256 in RAM, and installs it. Extra fields are ignored. |
 | `POST /rollback`, `POST /remove` | `{"id":"example.dimmer"}`. |
 | `GET /devices?pluginId=example.dimmer` | Registered devices, current settings revisions and redacted values. |
 | `POST /devices` | `pluginId`, `deviceId`, `typeId`, `name`, `values` and, when editing, the current `revision`. Retry a create with the same opaque device ID; never generate one per attempt. |
 | `POST /pair` | `{"id":"example.dimmer","action":"start"|"status"|"submit"|"cancel","params":{...}}`; relays the worker's generic pairing session reply. |
 
-From SSH, `plugin-service --inspect FILE`, `--install FILE`, `--ensure FILE`, `--list`,
+From SSH, `plugin-service --inspect FILE`, `--install FILE`, `--ensure FILE`, `--fetch URL SHA256 SIZE`, `--list`,
 `--rollback ID` and `--remove ID` use the same package store. The app's initial
 control path supports manual device setup, generic pairing sessions and engine
 `fire`. Discovery, live schema actions and app gesture leases in the contract
 remain extension points without a management implementation in this cut.
+
+#### Repository fetch
+
+`--fetch URL SHA256 SIZE` is request-driven (no background polling) and
+downloads a single plugin package into RAM staging (`/var/volatile`), checks
+its exact size and SHA-256, and only then passes it to `--install`. Nothing is
+written to flash until those checks pass. The 256 KiB package limit, 16 KiB
+manifest limit and 1,536 KiB flash floor are unchanged.
+
+- **Allowlist.** The entry URL must be
+  `https://github.com/schlambos/melodious-plugins/releases/download/<tag>/<asset>`
+  with no port, userinfo, query string, fragment or `..` segment. At most three
+  redirects are followed, each `https` and only to
+  `release-assets.githubusercontent.com`, `objects.githubusercontent.com` or
+  `github-releases.githubusercontent.com`. Any resolved IPv4 address in
+  `0.0.0.0/8`, `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`
+  or `169.254.0.0/16` is refused before connecting.
+- **TLS.** BearSSL TLS 1.2 with SNI and hostname verification against four
+  embedded root certificates (USERTrust ECC, USERTrust RSA, ISRG Root X1 and
+  ISRG Root X2, generated from `payload/source/plugins/fetch_roots.pem` into
+  `fetch_roots.h` by `tools/plugins/gen_fetch_roots.py`). The hub clock must
+  be set (`>= 2026-01-01`).
+- **Limits.** 8 s connect timeout, 60 s total timeout, one retry on transient
+  network or TLS errors. `Transfer-Encoding: chunked` is refused.
+- **Routing.** When the cloud blocker is active (no default route), the fetch
+  adds one `/32` host route for the resolved server address through the saved
+  LAN gateway for the length of the connection and removes it afterwards; it
+  never adds a default route. A route left by a killed fetch is swept by the
+  next fetch. When a default route is already present, no host route is added.
 
 ### Offline verification
 

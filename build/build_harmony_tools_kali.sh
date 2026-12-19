@@ -237,16 +237,9 @@ check_zig "OFFICIAL_ZIG" "$OFFICIAL_ZIG" "$OFFICIAL_ZIG_SHA256" "$OFFICIAL_ZIG_F
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -mcpu=mips32 -Os -static -s "$PDR_LDFLAGS" \
     -o build/output/codex_flash_free \
     payload/source/codex_flash_free.c
-  "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
-    -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    -DSEMANTIC_JSON_MAX_NODES=2048 -DSEMANTIC_JSON_MAX_DEPTH=16 \
-    -I payload/source -I payload/source/webui -o build/output/plugin-service \
-    payload/source/plugins/ingress.c payload/source/plugins/supervisor.c payload/source/plugins/package.c \
-    payload/source/plugins/wire.c payload/source/plugins/store.c payload/source/plugins/proto.c \
-    payload/source/plugins/vault.c payload/source/plugins/broker.c payload/source/webui/semjson.c
 )
 
-for _zig_bin in codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_hubd codex_dhcpd codex_portal codex_usbeth melodious-usbd codex_flash_free plugin-service; do
+for _zig_bin in codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_hubd codex_dhcpd codex_portal codex_usbeth melodious-usbd codex_flash_free; do
   check_pin "$_zig_bin" "$OUT/$_zig_bin"
 done
 
@@ -266,6 +259,24 @@ if [ "$BEARSSL_FOUND_SHA256" != "$BEARSSL_SHA256" ]; then
 fi
 rm -rf "$BUILD/bearssl-$BEARSSL_VERSION"
 tar -C "$BUILD" -xzf "$BEARSSL_TARBALL"
+
+# plugin-service: its repository fetch (plugins/fetch.c) is a BearSSL TLS client.
+(
+  cd "$REPO_ROOT"
+  # shellcheck disable=SC2046
+  "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -DSEMANTIC_JSON_MAX_NODES=2048 -DSEMANTIC_JSON_MAX_DEPTH=16 \
+    -I payload/source -I payload/source/webui \
+    -I "build/tmp/bearssl-$BEARSSL_VERSION/inc" -I "build/tmp/bearssl-$BEARSSL_VERSION/src" \
+    -o build/output/plugin-service \
+    payload/source/plugins/ingress.c payload/source/plugins/supervisor.c payload/source/plugins/package.c \
+    payload/source/plugins/wire.c payload/source/plugins/store.c payload/source/plugins/proto.c \
+    payload/source/plugins/vault.c payload/source/plugins/broker.c \
+    payload/source/plugins/fetch.c payload/source/plugins/fetch_policy.c payload/source/webui/semjson.c \
+    $(find "build/tmp/bearssl-$BEARSSL_VERSION/src" -name '*.c' | LC_ALL=C sort)
+)
+check_pin plugin-service "$OUT/plugin-service"
 
 # The same scripts the repin uses, so the two cannot drift.
 OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
