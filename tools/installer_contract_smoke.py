@@ -1844,8 +1844,11 @@ class PythonInstallerMutating(unittest.TestCase):
                     (INST.PAYLOAD / "activity" / "codexactivity.lua").read_bytes(),
                 "/pkg/codexmqtt/codexmqtt.lua":
                     (INST.PAYLOAD / "mqtt" / "codexmqtt.lua").read_bytes(),
+                "/pkg/haautomation/haautomation.lua":
+                    (INST.PAYLOAD / "haautomation" / "haautomation.lua").read_bytes(),
                 "/pkg/codexactivity/manifest.json": b'{"plugin":"codexactivity"}\n',
                 "/pkg/codexmqtt/manifest.json": b'{"plugin":"codexmqtt"}\n',
+                "/pkg/haautomation/manifest.json": b'{"plugin":"haautomation"}\n',
             }
             for path, data in same.items():
                 hub.fs[path] = {"data": data, "mode": "644"}

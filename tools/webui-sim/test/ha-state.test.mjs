@@ -429,6 +429,47 @@ int main(void) {
     /* 9. Second push after rate window -> version 2 */
     run_post(good, strlen(good), resp, sizeof(resp));
     if (!strstr(resp, "\\"version\\":2")) return 18;
+    run_get("/api/ha-state", resp, sizeof(resp));
+    if (!strstr(resp, "\\"automation\\":{}")) return 19;
+
+    /* 10. Nested "automation" inside states is ignored at top level */
+    sleep(2);
+    const char *nested = "{\\"states\\":[{\\"key\\":\\"media_player.automation\\",\\"power\\":\\"on\\",\\"name\\":\\"automation\\"}]}";
+    run_post(nested, strlen(nested), resp, sizeof(resp));
+    if (!strstr(resp, "200 OK") || strstr(resp, "automationStored")) return 20;
+
+    /* 11. Valid compact automation map with 100 entities round-trips cleanly */
+    sleep(2);
+    char auto100[16384];
+    size_t ap = (size_t)snprintf(auto100, sizeof(auto100), "{\\"states\\":[],\\"automation\\":{");
+    for (int i = 0; i < 100; i++) {
+        ap += (size_t)snprintf(auto100 + ap, sizeof(auto100) - ap,
+            "%s\\"light.lamp_%d\\":{\\"on\\":true,\\"brightness254\\":%d}", i ? "," : "", i, (i % 254) + 1);
+    }
+    snprintf(auto100 + ap, sizeof(auto100) - ap, "}}");
+    run_post(auto100, strlen(auto100), resp, sizeof(resp));
+    if (!strstr(resp, "200 OK") || !strstr(resp, "\\"automationStored\\":100")) return 21;
+    run_get("/api/ha-state", resp, sizeof(resp));
+    if (!strstr(resp, "\\"light.lamp_99\\":{\\"on\\":true,\\"brightness254\\":100}")) return 22;
+
+    /* 12. 129 automation entities -> 400 */
+    char auto129[16384];
+    ap = (size_t)snprintf(auto129, sizeof(auto129), "{\\"states\\":[],\\"automation\\":{");
+    for (int i = 0; i < 129; i++) {
+        ap += (size_t)snprintf(auto129 + ap, sizeof(auto129) - ap,
+            "%s\\"light.l_%d\\":{\\"on\\":false}", i ? "," : "", i);
+    }
+    snprintf(auto129 + ap, sizeof(auto129) - ap, "}}");
+    run_post(auto129, strlen(auto129), resp, sizeof(resp));
+    if (!strstr(resp, "400 Bad Request")) return 23;
+
+    /* 13. Non-object automation or non-object entry -> 400 */
+    const char *bad_auto = "{\\"states\\":[],\\"automation\\":[]}";
+    run_post(bad_auto, strlen(bad_auto), resp, sizeof(resp));
+    if (!strstr(resp, "400 Bad Request")) return 24;
+    const char *bad_entry = "{\\"states\\":[],\\"automation\\":{\\"light.a\\":true}}";
+    run_post(bad_entry, strlen(bad_entry), resp, sizeof(resp));
+    if (!strstr(resp, "400 Bad Request")) return 25;
 
     return 0;
 }
