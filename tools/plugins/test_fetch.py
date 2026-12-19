@@ -425,11 +425,14 @@ def main() -> int:
                 time.sleep(0.05)
 
             def fetch(url: str = BASE_URL, sha: str = mpk_sha, size: int = mpk_size,
-                      extra_env: dict[str, str] | None = None, timeout: int = 30) -> tuple[int, dict]:
+                      extra_env: dict[str, str] | None = None, timeout: int = 30,
+                      ensure: bool = False) -> tuple[int, dict]:
                 env = os.environ.copy()
                 if extra_env:
                     env.update(extra_env)
                 cmd = [args.qemu, str(args.service), "--fetch", url, sha, str(size)]
+                if ensure:
+                    cmd.append("--ensure")
                 r = subprocess.run(cmd, text=True, capture_output=True, env=env, timeout=timeout)
                 try:
                     data = json.loads(r.stdout.strip().splitlines()[-1])
@@ -496,6 +499,16 @@ def main() -> int:
             assert [p["manifest"]["id"] for p in listed["plugins"]] == [PLUGIN_ID], listed
             remove_plugin()
             print("ok: happy path (3 redirects, SNI, route dance with guard active, stale sweep, install)")
+
+            # 1b. Legacy conversion explicitly selects --ensure; ordinary fetch stays --install.
+            reset_scenario(ctrl, {"mode": "ok"})
+            rc, data = fetch(ensure=True)
+            assert rc == 0 and data.get("ok") is True, (rc, data)
+            rc, data = fetch(ensure=True)
+            assert rc == 0 and data.get("changed") is False, (rc, data)
+            check_clean("conversion ensure")
+            remove_plugin()
+            print("ok: conversion fetch uses --ensure and leaves identical installed bytes unchanged")
 
             # 2. Entry allowlist refusals.
             reset_scenario(ctrl, {"mode": "ok"})

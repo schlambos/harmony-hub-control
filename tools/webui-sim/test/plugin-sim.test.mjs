@@ -6,7 +6,11 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const SERVER = fileURLToPath(new URL("../server.mjs", import.meta.url));
-const MPK = fileURLToPath(new URL("../../../payload/plugins/com.melodious.wii.mpk", import.meta.url));
+const manifest = readFileSync(new URL("../../../payload/plugins/com.melodious.wii/manifest.json", import.meta.url));
+const header = Buffer.alloc(8);
+header.write("MPK1", 0, "ascii");
+header.writeUInt32BE(manifest.length, 4);
+const MPK = Buffer.concat([header, manifest, Buffer.from("simulator worker")]);
 const PORT = 19100 + Math.floor(Math.random() * 200);
 const BASE = `http://127.0.0.1:${PORT}`;
 let proc;
@@ -52,8 +56,8 @@ describe("simulator generic Wii plugin", () => {
     assert.equal(health.workers.find((worker) => worker.id === "com.melodious.xbox").radio, false);
   });
 
-  it("inspects the real MPK binary without confusing it for form data", async () => {
-    const bytes = readFileSync(MPK);
+  it("inspects MPK framing without confusing it for form data", async () => {
+    const bytes = MPK;
     const response = await fetch(`${BASE}/api/plugins/v1/inspect`, {
       method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: bytes,
     });

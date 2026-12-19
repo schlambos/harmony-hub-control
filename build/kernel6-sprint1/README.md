@@ -19,8 +19,10 @@ and the absence of `busybox-extra`.
 
 Hub 1's `mtd4` budget is **measured**, not projected: the QEMU `layout-r`
 gate extracts Hub 1's real flash backup onto Layout R's `mtd4`, applies this
-PR's payload and reports `df` at each plugin wave (JFFS2 compressed sizes).
-On the 5,696 KiB partition, Hub 1's data with this PR's payload leaves
+PR's payload and reports `df` at the payload and explicit on-demand plugin waves
+(JFFS2 compressed sizes). Releases carry no MPKs. The figures below are historical
+measurements with the former bundled wave, not current release behavior.
+On the 5,696 KiB partition, Hub 1's data with that payload left
 **1,320 KiB free with no plugins** (1,328 KiB once the bundled webOS and
 Android TV plugins are installed and the legacy daemons they replace are
 retired) — **below the 1,536 KiB floor by 216 KiB**

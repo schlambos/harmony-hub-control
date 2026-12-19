@@ -50,19 +50,6 @@ PINNED_BINARIES = {
     "dropbearmulti": "payload/bin/dropbearmulti",
     "melodious-usbd": "payload/bin/melodious-usbd",
     "plugin-service": "payload/bin/plugin-service",
-    #: a first-party device plugin: an MPK1 package, not a payload/bin binary
-    "webos-worker": "payload/plugins/com.melodious.webos.mpk",
-    "androidtv-worker": "payload/plugins/com.melodious.androidtv.mpk",
-    "roku-worker": "payload/plugins/com.melodious.roku.mpk",
-    "samsung-worker": "payload/plugins/com.melodious.samsung.mpk",
-    "firetv-worker": "payload/plugins/com.melodious.firetv.mpk",
-    "sonos-worker": "payload/plugins/com.melodious.sonos.mpk",
-    "sony-worker": "payload/plugins/com.melodious.sony.mpk",
-    "enigma2-worker": "payload/plugins/com.melodious.enigma2.mpk",
-    "denon-worker": "payload/plugins/com.melodious.denon.mpk",
-    "xbox-worker": "payload/plugins/com.melodious.xbox.mpk",
-    "wii-worker": "payload/plugins/com.melodious.wii.mpk",
-    "http-worker": "payload/plugins/com.melodious.http.mpk",
 }
 
 #: payload/bin files that are lists, not binaries
@@ -266,21 +253,16 @@ class Checker:
             if path.name not in pinned:
                 self.problems.append(f"{MODULES_README}: {path.name} has no row")
 
-    def plugin_stamps(self) -> None:
-        """The stamp an update compares is the MD5 of the MPK1 it stands for."""
-        for stamp in sorted((self.root / "payload/plugins").glob("*.stamp")):
-            package = stamp.with_suffix(".mpk")
-            rel = str(stamp.relative_to(self.root))
-            self.checked += 1
-            if not package.is_file():
-                self.problems.append(f"{rel}: stamps {package.name}, which is not in payload/plugins")
-                continue
-            want = hashlib.md5(package.read_bytes()).hexdigest() + "\n"
-            if stamp.read_text(encoding="utf-8") != want:
-                self.problems.append(f"{rel}: is not the MD5 of {package.name} (run sh tools/repin.sh)")
+    def plugin_packages(self) -> None:
+        """Melodious carries no plugin packages or stamps; the repository supplies them."""
+        for pattern in ("*.mpk", "*.stamp"):
+            for path in sorted((self.root / "payload/plugins").glob(pattern)):
+                self.checked += 1
+                rel = str(path.relative_to(self.root))
+                self.problems.append(f"{rel}: bundled plugin artifact; plugins come from the repository")
 
     def run(self) -> list[str]:
-        self.plugin_stamps()
+        self.plugin_packages()
         self.pins_dir()
         self.manifest()
         self.single_home()

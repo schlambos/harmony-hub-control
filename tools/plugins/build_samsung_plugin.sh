@@ -1,14 +1,12 @@
 #!/bin/sh
-# Build the Samsung Tizen TV device plugin: payload/source/samsung_worker.c linked with
-# BearSSL, then packed with its manifest as an MPK1 (docs/PLUGINS.md), and the
-# stamp an update compares. The one place this recipe lives: tools/repin.sh and
-# build/build_harmony_tools_kali.sh (the CI rebuild check) both run it.
+# Build the Samsung Tizen TV device plugin: payload/source/samsung_worker.c linked
+# with BearSSL, then packed with its manifest as an MPK1 (docs/PLUGINS.md) for the
+# plugin repository. Melodious releases do not include the output.
 #
 #   OFFICIAL_ZIG=/path/to/zig PDR_LD=build/discard-mips-pdr.ld \
 #     sh tools/plugins/build_samsung_plugin.sh BEARSSL_DIR OUT.mpk
 #
-# BEARSSL_DIR is the extracted bearssl-0.6 folder. OUT.mpk's stamp (its MD5, one
-# line) is written beside it as OUT.stamp when OUT is under payload/plugins.
+# BEARSSL_DIR is the extracted bearssl-0.6 folder.
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$HERE/../.." && pwd)
@@ -33,15 +31,3 @@ trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 )
 python3 "$HERE/make_mpk.py" "$REPO_ROOT/payload/plugins/com.melodious.samsung/manifest.json" "$TMP/worker" "$OUT" >/dev/null
 echo "samsung worker: $(wc -c < "$TMP/worker" | tr -d ' ') bytes, package: $(wc -c < "$OUT" | tr -d ' ') bytes"
-case "$OUT" in
-  *payload/plugins/*.mpk)
-    python3 - "$OUT" <<'PY'
-import hashlib
-import sys
-from pathlib import Path
-
-package = Path(sys.argv[1])
-package.with_suffix(".stamp").write_text(hashlib.md5(package.read_bytes()).hexdigest() + "\n")
-PY
-    ;;
-esac

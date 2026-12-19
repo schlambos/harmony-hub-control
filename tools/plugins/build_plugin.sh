@@ -1,8 +1,7 @@
 #!/bin/sh
-# Build a device-plugin worker against payload/source/plugins/sdk/, pack it with
-# its manifest as an MPK1 (docs/PLUGINS.md), and write the MD5 .stamp when the
-# output lives under payload/plugins/. The one place this recipe lives:
-# tools/repin.sh and build/build_harmony_tools_kali.sh both run it.
+# Build a device-plugin worker against payload/source/plugins/sdk/ and pack it
+# with its manifest as an MPK1 (docs/PLUGINS.md) for the plugin repository.
+# Melodious releases do not include the output.
 #
 #   OFFICIAL_ZIG=/path/to/zig PDR_LD=build/discard-mips-pdr.ld \
 #     sh tools/plugins/build_plugin.sh <plugin-dir-name> <worker.c> [--bearssl] [--http] [--ssdp] OUT.mpk [EXTRA_SRCS...]
@@ -107,15 +106,3 @@ fi
 
 python3 "$HERE/make_mpk.py" "$MANIFEST" "$TMP/worker" "$OUT" >/dev/null
 echo "$PLUGIN worker: $(wc -c < "$TMP/worker" | tr -d ' ') bytes, package: $(wc -c < "$OUT" | tr -d ' ') bytes"
-case "$OUT" in
-  *payload/plugins/*.mpk)
-    python3 - "$OUT" <<'PY'
-import hashlib
-import sys
-from pathlib import Path
-
-package = Path(sys.argv[1])
-package.with_suffix(".stamp").write_text(hashlib.md5(package.read_bytes()).hexdigest() + "\n")
-PY
-    ;;
-esac

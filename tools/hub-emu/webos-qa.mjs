@@ -16,10 +16,12 @@
 //      records (the real 2.x writer's output) still work, and the old daemon is gone
 //   D  a failed migration leaves the old daemon serving and the old store untouched
 //   E  what happens to a TV paired after the migration when the plugin is later removed
-//   F  the flash-tight hub (about 1,272 KiB free) updates, and a hub with no room for even the
-//      transient refuses, rolls the whole update back and still controls the TV the old way
+//   F  the flash-tight hub (about 1,272 KiB free) updates; below the conversion transient the
+//      update continues unconverted, the old TV keeps working, and a later fetch finishes
 //      (both through hub_update.sh as the desktop app runs it)
 //   G  the engine-facing port answers fast while the worker crashes, hangs or is fed junk
+//   H  the conversion predicate, Android TV credential migration, installed-plugin preservation,
+//      and an offline webOS conversion that a later fetch finishes
 
 import { execFileSync, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -37,6 +39,7 @@ const API = process.env.API ?? "http://127.0.0.1:8788";
 const CTRL = process.env.CTRL ?? "http://127.0.0.1:8789";
 const PS = "/data/codex/bin/plugin-service";
 const MPK = "/opt/hub/plugins/com.melodious.webos.mpk";
+const ANDROID_MPK = "/opt/hub/plugins/com.melodious.androidtv.mpk";
 const KIB = 1024;
 
 let failed = 0;
@@ -120,7 +123,7 @@ function startLegacy() {
   // The real 2.x daemon was 218,600 bytes. A script that execs the stand-in on its first line and
   // then carries the rest as inert bytes is that size on disk, so the swap's flash is measured honestly.
   const wrapper = Buffer.from('#!/bin/sh\nexec python3 /opt/fake_legacy.py "$@"\n');
-  const real = fs.readFileSync(path.join(REPO, "payload/plugins/com.melodious.webos.mpk"));
+  const real = fs.readFileSync(path.join(HERE, "build", "com.melodious.webos.mpk"));
   dx("cat > /data/codex/bin/codex_webos", { input: Buffer.concat([wrapper, Buffer.concat([real, real]).subarray(0, 218600 - wrapper.length)]) });
   put("/data/codex/webos_service.sh", LEGACY_SERVICE);
   dx("chmod 755 /data/codex/bin/codex_webos /data/codex/webos_service.sh; rm -f /tmp/legacy.count /tmp/legacy.last /tmp/legacy.bindfail; " +
@@ -177,6 +180,7 @@ print(json.dumps({"plugin": pages("/data/codex/plugins"), "legacyDaemon": legacy
                   "scripts": sum(-(-os.lstat(p).st_size // 4096) * 4096 for p in ("/data/codex/init.sh", "/data/codex/bundled_plugins.sh") if os.path.exists(p))}))
 EOF`));
 const fileBytes = (p) => { const o = dx(`wc -c < ${p} 2>/dev/null || echo -1`).trim(); return Number(o); };
+const fileMd5 = (p) => dx(`md5sum ${p} 2>/dev/null | awk '{print $1}'`).trim();
 
 function restartService() {
   dx("for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline 2>/dev/null | grep -q 'plugin-servic[e].mips' && kill -9 ${p#/proc/}; done; " +
@@ -191,9 +195,13 @@ function resetHub() {
      "mkdir -p /data/codex/webos", { allowFail: true });
 }
 
-const ensure = (dir = "/tmp/stage/plugins") => spawnSync("docker", ["exec", C, "sh", "-c", `sh /data/codex/bundled_plugins.sh ensure ${dir}`], { encoding: "utf8" });
-const bp = (args) => spawnSync("docker", ["exec", C, "sh", "-c", `sh /data/codex/bundled_plugins.sh ${args}`], { encoding: "utf8" });
+const ensure = (dir = "/tmp/stage/plugins") => spawnSync("docker", ["exec", C, "sh", "-c", `${PS} --ensure ${dir}/com.melodious.webos.mpk`], { encoding: "utf8" });
+const bp = (args, repository = false) => spawnSync("docker", ["exec", C, "sh", "-c", `${repository ? "PLUGIN_SERVICE=/tmp/plugin-service-fetch " : ""}sh /data/codex/bundled_plugins.sh ${args}`], { encoding: "utf8" });
+const convert = () => bp("convert", true);
 const stagePlugin = (mpk = MPK) => dx(`mkdir -p /tmp/stage/plugins && cp ${mpk} /tmp/stage/plugins/com.melodious.webos.mpk`);
+const stageAndroidPlugin = () => dx(`mkdir -p /tmp/stage/plugins && cp ${ANDROID_MPK} /tmp/stage/plugins/com.melodious.androidtv.mpk`);
+const ensureAndroid = () => spawnSync("docker", ["exec", C, "sh", "-c", `${PS} --ensure /tmp/stage/plugins/com.melodious.androidtv.mpk`], { encoding: "utf8" });
+const fetchLog = () => dx("cat /tmp/repository-fetch.log 2>/dev/null || true");
 
 async function pairTv(id, mac = "aa:bb:cc:11:22:33", host = "127.0.0.1", name = "Theater LG") {
   const saved = await post("/api/webos/save", { id, host, mac, name });
@@ -244,7 +252,40 @@ if (marker === "0") {
 }
 copyIn(path.join(REPO, "payload/scripts/bundled_plugins.sh"), "/data/codex/bundled_plugins.sh");
 copyIn(path.join(REPO, "desktop/src/hub-update/hub_update.sh"), "/tmp/hub_update.sh");
-dx("chmod 755 /data/codex/bundled_plugins.sh; mkdir -p /data/codex/plugins/bundled");
+copyIn(path.join(HERE, "build", "com.melodious.androidtv.mpk"), "/opt/hub/plugins/com.melodious.androidtv.mpk");
+put("/tmp/plugin-service-fetch", `#!/bin/sh
+if [ "$1" != "--fetch" ]; then
+  exec /data/codex/bin/plugin-service "$@"
+fi
+url=$2
+case "$url" in
+  *com.melodious.webos-1.0.0/com.melodious.webos.mpk) package=/opt/hub/plugins/com.melodious.webos.mpk ;;
+  *com.melodious.androidtv-1.0.0/com.melodious.androidtv.mpk) package=/opt/hub/plugins/com.melodious.androidtv.mpk ;;
+  *) echo '{"ok":false,"error":"url_refused"}'; exit 1 ;;
+esac
+echo "$url" >> /tmp/repository-fetch.log
+if [ -f /tmp/repository-offline ]; then
+  echo '{"ok":false,"error":"offline"}'
+  exit 1
+fi
+cp "$package" /tmp/repository.mpk || exit 1
+actual=$(sha256sum /tmp/repository.mpk | awk '{print $1}')
+if [ "$actual" != "$3" ]; then
+  echo '{"ok":false,"error":"hash_mismatch"}'
+  exit 1
+fi
+actual=$(wc -c < /tmp/repository.mpk | tr -d ' ')
+if [ "$actual" != "$4" ]; then
+  echo '{"ok":false,"error":"size_mismatch"}'
+  exit 1
+fi
+mode=\${5:---install}
+/data/codex/bin/plugin-service "$mode" /tmp/repository.mpk
+rc=$?
+rm -f /tmp/repository.mpk
+exit "$rc"
+`);
+dx("chmod 755 /data/codex/bundled_plugins.sh /tmp/plugin-service-fetch; mkdir -p /data/codex/plugins/bundled; rm -f /tmp/repository-fetch.log /tmp/repository-offline");
 // Start from clean fakes: a TV left muted, or a listener left over, by a previous run would change what
 // the checks see.
 dx("for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline 2>/dev/null | grep -q 'fake_webos_t[v].py\\|wol_liste[n].py' && kill -9 ${p#/proc/}; done; true", { allowFail: true });
@@ -260,6 +301,12 @@ const recordTvToken = record.DeviceList.DevicesWithFeatures.find((e) => String(e
   .Device.Tokens.Parameters.find((t) => t.Key === "{d}").Value;
 await fetch(`${CTRL}/legacy-engine/load`, { method: "POST", body: JSON.stringify(record) });
 
+let ack;
+let tvId;
+
+// The default runs every section. QA_ONLY=conversion runs only H, independently
+// of the older port-crash sections, without changing any assertion.
+if (!process.env.QA_ONLY || process.env.QA_ONLY === "conversion") {
 // ============================================================ A. the real worker, the real routes
 console.log("\n== A. real MIPS worker under the real supervisor, behind the real codex_webui ==");
 resetHub();
@@ -355,7 +402,7 @@ r = ensure();
 check("B1 legacy first: the plugin installs while the old daemon keeps 8096", r.status === 0, r.stdout + r.stderr);
 await sleep(1500);
 const before1 = legacyCount();
-let ack = eng8096(ENG)?.json;
+ack = eng8096(ENG)?.json;
 check("B1 the old daemon still answers 8096 (the plugin did not take the port from it)", ack?.by === "legacy" && legacyCount() === before1 + 1, JSON.stringify(ack));
 dx("for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline 2>/dev/null | grep -q 'fake_legac[y].py' && kill -9 ${p#/proc/}; done; kill -STOP $(cat /var/run/codex-webos-service.pid) 2>/dev/null; true", { allowFail: true }); // crash it, and keep the loop from respawning for this check
 const took = await until(async () => {
@@ -394,16 +441,16 @@ setMode("/tmp/modeA", "accept");
 ensure();
 const first = await pairTv(undefined, "aa:bb:cc:11:22:33", "127.0.0.1", "Theater LG");
 check("(setup) a TV is paired through the plugin to learn a key the fake TV accepts", first.done?.state === "paired");
-const tvId = first.tvId;
+tvId = first.tvId;
 const legacyTsv = dx("cat /data/codex/plugins/state/com.melodious.webos/vault/tvs.tsv");
-bp("undo /tmp/stage/plugins"); dx(`${PS} --remove com.melodious.webos`, { allowFail: true });
+dx(`${PS} --remove com.melodious.webos`, { allowFail: true });
 dx("rm -rf /data/codex/plugins/state; mkdir -p /data/codex/webos");
 put("/data/codex/webos/tvs.tsv", legacyTsv); dx("chmod 600 /data/codex/webos/tvs.tsv");
 const legacyMd5 = md5(legacyTsv);
 startLegacy(); await sleep(1200);
 const stage1 = tvEvents("a").length;
-const upd = ensure();
-check("C the update's ensure step installs the plugin while the old daemon is still serving", upd.status === 0 && /"ok":true/.test(upd.stdout), upd.stdout + upd.stderr);
+const upd = convert();
+check("C the update's conversion fetches and ensures the plugin while the old daemon is still serving", upd.status === 0 && /"ok":true/.test(upd.stdout), upd.stdout + upd.stderr);
 check("C the migration marker exists, the vault copy equals the 2.x store byte for byte, and the original is untouched",
   dx("ls /data/codex/plugins/state/com.melodious.webos/migrated.v1").includes("migrated.v1") &&
   dx("cat /data/codex/plugins/state/com.melodious.webos/vault/tvs.tsv") === legacyTsv &&
@@ -435,7 +482,7 @@ console.log("\n== D. a migration that fails leaves the old daemon serving ==");
 const noHello = path.join(os.tmpdir(), "no-hello-webos.mpk");
 {
   // the real manifest, a worker that never says hello (a fixture built for MIPS)
-  const mpk = fs.readFileSync(path.join(REPO, "payload/plugins/com.melodious.webos.mpk"));
+  const mpk = fs.readFileSync(path.join(HERE, "build", "com.melodious.webos.mpk"));
   const mlen = mpk.readUInt32BE(4);
   const fx = fs.readFileSync(path.join(HERE, "build", "fixture-no-hello.mips"));
   const out = Buffer.concat([mpk.subarray(0, 8 + mlen), fx]);
@@ -486,22 +533,25 @@ check("E reinstalling re-migrates that old store: the pre-migration TV is back, 
 note("E result: removing the plugin loses every TV paired while it was active; reinstalling restores only the 2.x store's TVs (no write-back, by design)");
 dx(`${PS} --remove com.melodious.webos`, { allowFail: true });
 
+}
+
+if (!process.env.QA_ONLY || process.env.QA_ONLY === "conversion" || process.env.QA_ONLY === "desktop" || process.env.QA_ONLY === "desktop-f1" || process.env.QA_ONLY === "desktop-f2") {
 // ============================================================ F. flash-tight hubs, through the desktop app's own update path
 console.log("\n== F. flash-tight hubs: hub-update.js + hub_update.sh against the real plugin-service ==");
 {
   const { updateHub, HUB_FILES } = require(path.join(REPO, "desktop/src/hub-update.js"));
   const sshShim = path.join(os.tmpdir(), "docker-exec-ssh.sh");
-  fs.writeFileSync(sshShim, `#!/bin/sh\nshift $(( $# - 1 ))\nexec docker exec -i ${C} sh -c "$1"\n`, { mode: 0o755 });
+  fs.writeFileSync(sshShim, `#!/bin/sh\nshift $(( $# - 1 ))\nexec docker exec -i -e PLUGIN_SERVICE=/tmp/plugin-service-fetch ${C} sh -c "$1"\n`, { mode: 0o755 });
   // The files this release changes on a hub one release behind; plugin-service itself is a wrapper in
   // hub-emu, so it is left out (the real hub gets the shipped one in the same update).
-  const rels = ["payload/scripts/bundled_plugins.sh", "payload/plugins/com.melodious.webos.stamp", "payload/scripts/init.sh"];
+  const rels = ["payload/scripts/bundled_plugins.sh", "payload/scripts/init.sh"];
   const mk = (rel) => {
     const body = fs.readFileSync(path.join(REPO, rel));
     const [dest, mode, reboot] = HUB_FILES[rel];
     return { rel, dest, mode, reboot, body, md5: md5(body), name: rel.replace(/\//g, "_") };
   };
-  const mpkBody = fs.readFileSync(path.join(REPO, "payload/plugins/com.melodious.webos.mpk"));
-  const payload = { version: "9.9.9", files: rels.map(mk), plugins: [{ rel: "payload/plugins/com.melodious.webos.mpk", name: "com.melodious.webos.mpk", body: mpkBody }] };
+  const mpkBody = fs.readFileSync(path.join(HERE, "build", "com.melodious.webos.mpk"));
+  const payload = { version: "9.9.9", files: rels.map(mk) };
   const OLD_INIT = "#!/bin/sh\n# the previous release's init.sh\n";
   const OLD_SCRIPT = "#!/bin/sh\n# the previous release's bundled_plugins.sh\n";
   const ballastTo = (targetAvail) => {
@@ -516,10 +566,16 @@ console.log("\n== F. flash-tight hubs: hub-update.js + hub_update.sh against the
   async function oldHub() {
     // A 2.x hub: the old daemon running, a TV paired the 2.x way, the previous release's scripts.
     resetHub(); restartService(); stagePlugin(); setMode("/tmp/modeA", "accept");
+    dx("cat > /data/codex/bin/dropbearmulti; chmod 755 /data/codex/bin/dropbearmulti", { input: fs.readFileSync(path.join(REPO, "payload/bin/dropbearmulti")) });
     ensure();
+    const ready = await until(async () => {
+      const h = await api("/api/plugins/v1/health");
+      return h.json?.workers?.find?.((w) => w.id === "com.melodious.webos")?.health === "ready" || h.text.includes('"health":"ready"');
+    }, 10000);
+    if (!ready) throw new Error("F setup: the webOS worker did not become ready");
     const p1 = await pairTv(undefined, "aa:bb:cc:11:22:33", "127.0.0.1", "Theater LG");
     const tsv = dx("cat /data/codex/plugins/state/com.melodious.webos/vault/tvs.tsv");
-    bp("undo /tmp/stage/plugins"); dx(`${PS} --remove com.melodious.webos`, { allowFail: true });
+    dx(`${PS} --remove com.melodious.webos`, { allowFail: true });
     dx("rm -rf /data/codex/plugins /tmp/stage; mkdir -p /data/codex/webos");
     put("/data/codex/webos/tvs.tsv", tsv); dx("chmod 600 /data/codex/webos/tvs.tsv");
     put("/data/codex/init.sh", OLD_INIT); put("/data/codex/bundled_plugins.sh", OLD_SCRIPT); dx("chmod 755 /data/codex/init.sh /data/codex/bundled_plugins.sh");
@@ -533,7 +589,7 @@ console.log("\n== F. flash-tight hubs: hub-update.js + hub_update.sh against the
   });
 
   // ---- F1: the owner's hub: about 1,272 KiB free
-  {
+  if (process.env.QA_ONLY !== "desktop-f2") {
     const { tsv, tvId: legacyTv } = await oldHub();
     const avail = ballastTo(1272 * KIB);
     const before = statvfs();
@@ -550,7 +606,7 @@ console.log("\n== F. flash-tight hubs: hub-update.js + hub_update.sh against the
     }, 8000, 300);
     check("F1 the hub was asked to reboot once (after the plugin was installed)", reb === rebootsBefore + 1, `${rebootsBefore} -> ${reb}`);
     const sAfter = state();
-    check("F1 the new init.sh, bundled_plugins.sh and stamp are in place", sAfter.init !== OLD_INIT && sAfter.script !== OLD_SCRIPT && sAfter.stamp === 33, JSON.stringify({ ...sAfter, init: sAfter.init.length, script: sAfter.script.length }));
+    check("F1 the new init.sh and conversion script are in place, with no plugin stamp", sAfter.init !== OLD_INIT && sAfter.script !== OLD_SCRIPT && sAfter.stamp === -1, JSON.stringify({ ...sAfter, init: sAfter.init.length, script: sAfter.script.length }));
     check("F1 codex_webos and webos_service.sh are gone, the old daemon and its loop are not running", sAfter.daemon === -1 && sAfter.loop === -1 && !legacyAlive() && !loopAlive());
     const reused1 = await until(() => tvEvents("a").slice(mark1).some((e) => e.event === "registered" && e.reused === true), 20000);
     const prompts1 = tvEvents("a").slice(mark1).filter((e) => /prompt|pair_request|pairing/i.test(JSON.stringify(e)) && e.event !== "registered");
@@ -559,7 +615,7 @@ console.log("\n== F. flash-tight hubs: hub-update.js + hub_update.sh against the
     const after = statvfs();
     const netUsed = after.used - before.used;
     note(`F1 measured on /data (tmpfs, exact, 4 KiB pages): used ${before.used} -> ${after.used} = ${netUsed >= 0 ? "+" : ""}${netUsed} bytes; free ${before.avail} -> ${after.avail}`);
-    note(`F1 the swap in raw bytes: -${sBefore.daemon} codex_webos, -${sBefore.loop} webos_service.sh, +${fileBytes("/data/codex/plugins/slots/com.melodious.webos/1/worker")} worker, +${fileBytes("/data/codex/plugins/slots/com.melodious.webos/1/manifest.json")} manifest, +${fileBytes("/data/codex/plugins/state/com.melodious.webos/vault/tvs.tsv")} vault, +${sAfter.stamp} stamp`);
+    note(`F1 the swap in raw bytes: -${sBefore.daemon} codex_webos, -${sBefore.loop} webos_service.sh, +${fileBytes("/data/codex/plugins/slots/com.melodious.webos/1/worker")} worker, +${fileBytes("/data/codex/plugins/slots/com.melodious.webos/1/manifest.json")} manifest, +${fileBytes("/data/codex/plugins/state/com.melodious.webos/vault/tvs.tsv")} vault`);
     const partsAfter = usageByPart();
     const swapNet = (partsAfter.plugin + partsAfter.legacyDaemon) - (partsBefore.plugin + partsBefore.legacyDaemon);
     note(`F1 by part (4 KiB pages): plugin files ${partsBefore.plugin} -> ${partsAfter.plugin}; old daemon files ${partsBefore.legacyDaemon} -> ${partsAfter.legacyDaemon}; ` +
@@ -569,35 +625,43 @@ console.log("\n== F. flash-tight hubs: hub-update.js + hub_update.sh against the
     results_F1 = { before, after, netUsed };
   }
 
-  // ---- F2: no room for even the transient
-  {
+  // ---- F2: below the conversion transient, the update continues unconverted
+  if (process.env.QA_ONLY !== "desktop-f1") {
     await oldHub();
     const need = mpkBody.length + 128 * KIB;
     const avail = ballastTo(need - 4 * KIB);
     const sBefore = state();
     const tsvBefore = md5(dx("cat /data/codex/webos/tvs.tsv"));
     const b4 = legacyCount();
-    const rebootsBeforeF2 = (await (await fetch(`${CTRL}/status`)).json()).rebootCount;
     let res, err;
     try { res = await updateHub({ payload, host: "127.0.0.1", keyPath: "/dev/null", sshPath: sshShim, pollMs: 200, rebootWaitMs: 10, versionProbe: async () => ({ version: "9.9.9" }) }); } catch (e) { err = e; }
-    await sleep(4000); // a (wrongly) requested reboot would land 3 s after the result
-    check(`F2 a hub with ${(avail / KIB).toFixed(0)} KiB free (below ${(need / KIB).toFixed(0)} KiB: package + margin) refuses: hub-update.js reports the rollback`, !res && /went back to its previous software/.test(err?.message ?? ""), String(err?.message ?? JSON.stringify(res)));
+    await sleep(4000);
+    check(`F2 a hub with ${(avail / KIB).toFixed(0)} KiB free (below ${(need / KIB).toFixed(0)} KiB: package + margin) takes the update without the plugin`, !!res?.ok, String(err?.message ?? JSON.stringify(res)));
     const sAfter = state();
-    check("F2 every file is back as it was: the old init.sh and bundled_plugins.sh, no stamp", sAfter.init === OLD_INIT && sAfter.script === OLD_SCRIPT && sAfter.stamp === -1);
-    check("F2 codex_webos and webos_service.sh are back (never removed), and the old daemon and loop are still running",
+    check("F2 the new init.sh and conversion script are in place, with no stamp and no rollback", sAfter.init !== OLD_INIT && sAfter.script !== OLD_SCRIPT && sAfter.stamp === -1);
+    check("F2 codex_webos and webos_service.sh are kept, and the old daemon and loop are still running",
       sAfter.daemon === sBefore.daemon && sAfter.loop === sBefore.loop && legacyAlive() && loopAlive());
     ack = eng8096(ENG)?.json;
     check("F2 the TV still answers on 8096 through the old daemon", ack?.by === "legacy" && legacyCount() === b4 + 1, JSON.stringify(ack));
-    check("F2 no plugin is installed, the store is untouched, no reboot was requested",
-      /"plugins":\[\]/.test(dx(`${PS} --list`)) && md5(dx("cat /data/codex/webos/tvs.tsv")) === tsvBefore &&
-      (await (await fetch(`${CTRL}/status`)).json()).rebootCount === rebootsBeforeF2);
+    check("F2 no plugin is installed and the store is untouched",
+      /"plugins":\[\]/.test(dx(`${PS} --list`)) && md5(dx("cat /data/codex/webos/tvs.tsv")) === tsvBefore);
     check("F2 the staging folder is gone from the hub's RAM (nothing left behind)", dx("ls -d /var/volatile/codex-update-* 2>/dev/null | wc -l").trim() === "0");
+
+    dx("rm -f /data/ballast");
+    const retry = convert();
+    check("F2 a later fetch finishes the conversion", retry.status === 0 && /com\.melodious\.webos/.test(dx(`${PS} --list`)), retry.stdout + retry.stderr);
+    bp("retire", true);
+    check("F2 retirement after the retry removes the old daemon and preserves the migrated store",
+      !legacyAlive() && !loopAlive() && md5(dx("cat /data/codex/plugins/state/com.melodious.webos/vault/tvs.tsv")) === tsvBefore);
     stopLegacyHard();
   }
   dx("rm -f /data/ballast");
 }
 var results_F1;
 
+}
+
+if (!process.env.QA_ONLY || process.env.QA_ONLY === "conversion") {
 // ============================================================ G. engine-facing latency under worker failures
 console.log("\n== G. the engine port answers fast while the worker misbehaves ==");
 resetHub(); restartService(); stagePlugin(); ensure();
@@ -630,6 +694,73 @@ results.malformed = { p95: jtimes[Math.floor(jtimes.length * 0.95)], max: jtimes
 for (const [k, v] of Object.entries(results)) {
   note(`G ${k}: ${v.n} POSTs, p95 ${v.p95.toFixed(1)} ms, max ${v.max.toFixed(1)} ms`);
   check(`G ${k}: p95 <= 10 ms (the existing bar), max <= 500 ms`, v.p95 <= 10 && v.max <= 500, `p95 ${v.p95.toFixed(1)} max ${v.max.toFixed(1)}`);
+}
+
+}
+
+// ============================================================ H. conversion predicate, Android TV and offline retry
+console.log("\n== H. conversion fetches only what is needed, preserves credentials, and retries offline ==");
+if (!process.env.QA_ONLY || process.env.QA_ONLY === "conversion" || process.env.QA_ONLY === "android") {
+resetHub(); restartService();
+dx("rm -rf /data/codex/androidtv /tmp/repository-fetch.log /tmp/repository-offline; mkdir -p /data/codex/androidtv");
+put("/data/resources/DeviceList.json", '{"DevicesWithFeatures":[]}');
+const none = convert();
+check("H a hub with neither TV installs and fetches nothing", none.status === 0 && fetchLog() === "" &&
+  /"plugins":\[\]/.test(dx(`${PS} --list`)), none.stdout + none.stderr);
+
+stageAndroidPlugin();
+const androidInstalled = ensureAndroid();
+check("H (setup) the real Android TV package installs", androidInstalled.status === 0, androidInstalled.stdout + androidInstalled.stderr);
+const androidKey = "/data/codex/plugins/state/com.melodious.androidtv/vault/client.key.der";
+const androidCert = "/data/codex/plugins/state/com.melodious.androidtv/vault/client.crt.der";
+await until(() => fileBytes(androidKey) > 0 && fileBytes(androidCert) > 0, 10000);
+dx(`mkdir -p /data/codex/androidtv; cp ${androidKey} ${androidCert} /data/codex/androidtv/; : > /data/codex/androidtv/tvs.tsv`);
+const legacyKeyMd5 = fileMd5("/data/codex/androidtv/client.key.der");
+const legacyCertMd5 = fileMd5("/data/codex/androidtv/client.crt.der");
+dx(`${PS} --remove com.melodious.androidtv; rm -f /tmp/repository-fetch.log`, { allowFail: true });
+const androidConverted = convert();
+check("H an Android TV store fetches only com.melodious.androidtv with --ensure", androidConverted.status === 0 &&
+  fetchLog().includes("com.melodious.androidtv-1.0.0") && !fetchLog().includes("com.melodious.webos-1.0.0") &&
+  /com\.melodious\.androidtv/.test(dx(`${PS} --list`)), androidConverted.stdout + androidConverted.stderr);
+check("H the Android TV identity migrates byte for byte and the legacy store is untouched",
+  fileMd5(androidKey) === legacyKeyMd5 && fileMd5(androidCert) === legacyCertMd5 &&
+  fileMd5("/data/codex/androidtv/client.key.der") === legacyKeyMd5 &&
+  fileMd5("/data/codex/androidtv/client.crt.der") === legacyCertMd5);
+const androidFetches = fetchLog();
+const androidAgain = convert();
+check("H an installed Android TV plugin is left alone", androidAgain.status === 0 && fetchLog() === androidFetches &&
+  /com\.melodious\.androidtv/.test(dx(`${PS} --list`)), androidAgain.stdout + androidAgain.stderr);
+
+}
+
+if (!process.env.QA_ONLY || process.env.QA_ONLY === "conversion" || process.env.QA_ONLY === "webos") {
+resetHub(); restartService(); stagePlugin(); setMode("/tmp/modeA", "accept");
+ensure();
+await until(async () => {
+  const h = await api("/api/plugins/v1/health");
+  return h.json?.workers?.find?.((w) => w.id === "com.melodious.webos")?.health === "ready" || h.text.includes('"health":"ready"');
+}, 10000);
+const conversionPair = await pairTv(undefined, "aa:bb:cc:11:22:33", "127.0.0.1", "Theater LG");
+check("H (setup) a TV is paired to create independent legacy credentials", conversionPair.done?.state === "paired", JSON.stringify(conversionPair));
+const conversionTsv = dx("cat /data/codex/plugins/state/com.melodious.webos/vault/tvs.tsv");
+dx(`${PS} --remove com.melodious.webos`, { allowFail: true });
+dx("rm -rf /data/codex/plugins/state /data/codex/androidtv /tmp/repository-fetch.log; mkdir -p /data/codex/webos /data/codex/androidtv");
+put("/data/resources/DeviceList.json", '{"DevicesWithFeatures":[]}');
+put("/data/codex/webos/tvs.tsv", conversionTsv); dx("chmod 600 /data/codex/webos/tvs.tsv");
+startLegacy(); await sleep(1200);
+dx("touch /tmp/repository-offline");
+const offline = convert();
+check("H an offline conversion fails without retiring the working legacy daemon", offline.status !== 0 &&
+  legacyAlive() && loopAlive() && fileBytes("/data/codex/bin/codex_webos") > 0 &&
+  bp("legacy com.melodious.webos", true).status === 0, offline.stdout + offline.stderr);
+dx("rm -f /tmp/repository-offline");
+const online = convert();
+check("H a later fetch installs the waiting webOS plugin", online.status === 0 &&
+  /com\.melodious\.webos/.test(dx(`${PS} --list`)), online.stdout + online.stderr);
+bp("retire", true);
+check("H retirement after the online retry preserves the migrated credentials and removes the legacy daemon",
+  !legacyAlive() && !loopAlive() && fileMd5("/data/codex/plugins/state/com.melodious.webos/vault/tvs.tsv") === md5(conversionTsv));
+stopLegacyHard();
 }
 
 console.log(`\n${failed ? `${failed} FAILED` : "all webOS QA checks passed"}`);

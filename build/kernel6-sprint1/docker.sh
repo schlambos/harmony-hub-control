@@ -28,7 +28,7 @@ if [ -d "$REPO_ROOT/payload/scripts" ]; then
     done
     # The layout-r Hub 1 budget overlays the full mtd4 payload inventory, so
     # the installer's /pkg Lua files and every /data/codex/bin binary are
-    # staged too, plus the first-party plugin packages it installs.
+    # staged too. Plugin packages come from the repository, not this payload.
     for f in activity/codexactivity.lua mqtt/codexmqtt.lua; do
         [ -f "$REPO_ROOT/payload/$f" ] || { echo "docker.sh: missing staged input $REPO_ROOT/payload/$f" >&2; exit 1; }
         cp "$REPO_ROOT/payload/$f" "$HERE/out/$(basename "$f")"
@@ -39,8 +39,6 @@ if [ -d "$REPO_ROOT/payload/scripts" ]; then
         [ -f "$REPO_ROOT/payload/bin/$b" ] || { echo "docker.sh: missing staged input $REPO_ROOT/payload/bin/$b" >&2; exit 1; }
         cp "$REPO_ROOT/payload/bin/$b" "$HERE/out/$b"
     done
-    mkdir -p "$HERE/out/plugins-budget-bundled"
-    cp "$REPO_ROOT"/payload/plugins/*.mpk "$HERE/out/plugins-budget-bundled/" 2>/dev/null || true
     # The slim root's own BusyBox: the complete 1.37 build, with its applet
     # link list. The QEMU gates run hub scripts on this binary, never on the
     # recovery BusyBox or a test-staged busybox-extra.

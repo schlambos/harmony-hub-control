@@ -307,7 +307,7 @@ is removed, and the legacy daemon must not be running at the same time. The
 service only binds the port when nothing else holds it, retrying every half
 second, so a legacy daemon that is still running keeps serving until it exits
 or is retired, and a daemon started later cannot bind: at no moment do two
-processes answer. Nothing in this framework starts the legacy daemon again.
+processes answer. `init.sh` starts a legacy daemon only while its conversion is incomplete.
 
 Installing one of those plugins also migrates its old store in place. The hub
 copies `/data/codex/webos/tvs.tsv` and the Android TV files
@@ -319,59 +319,39 @@ legacy store exactly as it was; once committed, the legacy files are never
 read again. Existing device IDs, ownership tags, input maps, activity
 references and button overrides are untouched, so nobody re-pairs a TV.
 
-### Bundled first-party plugins
+### First-party plugins and legacy TV conversion
 
-`com.melodious.webos`, `com.melodious.androidtv`, `com.melodious.firetv`,
-`com.melodious.enigma2`, `com.melodious.roku`, `com.melodious.samsung`,
-`com.melodious.denon` and `com.melodious.xbox` ship inside a release.
-Fire TV, Enigma2, Xbox and Denon never had a legacy daemon; Enigma2 is new in
-3.0 (see [ENIGMA2.md](ENIGMA2.md)), Xbox is wake and status only (see
-`docs/XBOX.md`), and `com.melodious.denon` covers Denon/Marantz receivers plus
-HEOS players (see `docs/DENON.md`). `com.melodious.samsung` (Samsung Tizen TVs,
-`docs/SAMSUNG_TV.md`), `com.melodious.sony` (Sony Bravia TVs, `docs/SONY.md`)
-and `com.melodious.roku` also ship inside a release but replace nothing (the
-Roku plugin is how Melodious adds a new Roku, which the stock engine could only
-ever route to one already in a hub's setup).
-`com.melodious.sonos` (Sonos speakers, `docs/SONOS.md`) also ships inside a
-release but replaces nothing: stock-config Sonos devices stay on the engine's
-own path, and this plugin is how Melodious adds a new one.
-`com.melodious.wii` (Nintendo Wii power over Bluetooth, `docs/WII_POWER.md`)
-also ships inside a release and replaces nothing; it is the only bundled plugin
-that declares `radio`. `com.melodious.http` (generic private-LAN HTTP devices
-with discrete power and 30 row-backed custom commands, see
-`docs/HTTP_DEVICES.md`) also ships inside a release and replaces nothing. The
-installers and the app's hub update install them, with these rules.
+First-party plugins live in `schlambos/melodious-plugins`. A Melodious release
+carries no MPKs or plugin stamps. Install one through the plugin repository, or
+download it in an app and upload it through `POST /inspect` and `POST /install`.
+Plugin updates are offered on demand, never installed automatically.
 
-- **Delivery.** The package is never kept on flash. The installer or the update
-  sends it to the hub's RAM staging folder and runs
-  `/data/codex/bundled_plugins.sh ensure <dir>`, which calls
-  `plugin-service --ensure FILE`. A small stamp file
-  (`/data/codex/plugins/bundled/<id>.stamp`, the package's MD5) is what an update
-  compares: only when it differs are the packages sent and `ensure` run, so a
-  plugin the owner removed stays removed.
-- **`--ensure FILE`** installs a package only when the hub does not already run
-  exactly those bytes (or a newer version); it writes nothing when there is nothing
-  to do and prints `{"ok":true,"changed":false}`. Otherwise it is `--install`: stage
-  a copy of the old store in the vault, probe the new worker, publish, commit the
-  migration marker.
-- **The old daemon is touched last.** `bundled_plugins.sh retire` stops its service
-  loop and itself, and deletes its files, only after the update has otherwise
-  succeeded (after the restart and the health check, or just before the reboot).
-  A refused `ensure`, or any later failure, rolls the whole update back with the
-  daemon and its store exactly as they were. `bundled_plugins.sh undo` removes a
-  plugin the update installed fresh, or steps an upgraded one back one generation,
-  before the files are restored.
-- **Flash.** Installing replaces a daemon, so it is a swap, not growth. A bundled
-  replacement installed through `--ensure` needs `package size + 128 KiB` free
-  while both exist (`PLUGIN_SWAP_MARGIN`), and each vault write it makes needs
-  32 KiB beyond the record (`PLUGIN_VAULT_SWAP_MARGIN`), instead of the 1,536 KiB
-  floor. Third-party plugins, and `--install` of anything, keep the floor. A
-  refusal reports `{"error":"low_flash","required":N,"available":M}`. Measured for
-  the webOS swap (`tools/plugins/measure_swap.py`): removed `codex_webos` 218,600
-  bytes and `webos_service.sh` 947; added the installed worker 197,240, its
-  manifest 3,788, the vault record about 150, the stamp 33 and
-  `bundled_plugins.sh` 4,144: **net -14,192 bytes raw, about -10,024 bytes in the
-  JFFS2 model**. `plugin-service` itself (150,088 bytes) is the framework, not the swap.
+Only the two legacy TV integrations convert automatically during an update:
+`com.melodious.webos` and `com.melodious.androidtv`.
+
+- **The predicate.** A plugin is needed when any of these exists: its legacy store
+  (`/data/codex/webos/tvs.tsv` or a file in `/data/codex/androidtv/`), a file in
+  its own state or vault under `/data/codex/plugins/state/<id>/`, or its
+  `melodious-webos-` / `melodious-androidtv-` tag in
+  `/data/resources/DeviceList.json`. A hub with none of these signals gets nothing.
+  An installed plugin is left alone and is never auto-removed.
+- **Conversion.** On every update path, a needed, uninstalled plugin is fetched
+  from the repository and installed with `plugin-service --ensure` before the
+  legacy daemon is retired. The existing store migration above preserves devices
+  and credentials, so there is no re-pairing. Retirement happens only after the
+  update has otherwise succeeded. A successful user upload or repository install
+  also finishes any pending retirement.
+- **Offline or refused conversion.** The update continues without the plugin and
+  the legacy daemon is not retired. `init.sh` keeps that daemon starting while the
+  conversion is incomplete, so the TV keeps working. A later update, user upload
+  or repository fetch can finish the conversion without re-pairing.
+- **Flash.** Only this conversion install uses `--ensure` and its legacy swap
+  margin: `package size + 128 KiB` while both exist (`PLUGIN_SWAP_MARGIN`), and
+  32 KiB beyond each record migrated during that install (`PLUGIN_VAULT_SWAP_MARGIN`).
+  Later vault writes and every user install, including `--install` and an ordinary
+  repository `--fetch`, keep the 1,536 KiB floor. A refusal reports
+  `{"error":"low_flash","required":N,"available":M}` and
+  leaves the legacy daemon active.
 - **Removing a plugin** stops its worker first (the supervisor is told before the
   state is deleted), then deletes its slots and its state tree: the vault, the
   migration marker and every credential saved through it. Reinstalling a plugin
@@ -395,7 +375,7 @@ credentials if configured.
 | `POST /devices` | `pluginId`, `deviceId`, `typeId`, `name`, `values` and, when editing, the current `revision`. Retry a create with the same opaque device ID; never generate one per attempt. |
 | `POST /pair` | `{"id":"example.dimmer","action":"start"|"status"|"submit"|"cancel","params":{...}}`; relays the worker's generic pairing session reply. |
 
-From SSH, `plugin-service --inspect FILE`, `--install FILE`, `--ensure FILE`, `--fetch URL SHA256 SIZE`, `--list`,
+From SSH, `plugin-service --inspect FILE`, `--install FILE`, `--ensure FILE`, `--fetch URL SHA256 SIZE [--ensure]`, `--list`,
 `--rollback ID` and `--remove ID` use the same package store. The app's initial
 control path supports manual device setup, generic pairing sessions and engine
 `fire`. Discovery, live schema actions and app gesture leases in the contract
@@ -407,7 +387,9 @@ remain extension points without a management implementation in this cut.
 downloads a single plugin package into RAM staging (`/var/volatile`), checks
 its exact size and SHA-256, and only then passes it to `--install`. Nothing is
 written to flash until those checks pass. The 256 KiB package limit, 16 KiB
-manifest limit and 1,536 KiB flash floor are unchanged.
+manifest limit and 1,536 KiB flash floor are unchanged. Only the legacy TV
+conversion script appends `--ensure`, which selects the conversion swap margin
+described above; an ordinary repository install never uses it.
 
 - **Allowlist.** The entry URL must be
   `https://github.com/schlambos/melodious-plugins/releases/download/<tag>/<asset>`

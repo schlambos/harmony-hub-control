@@ -11,7 +11,7 @@ import { createRequire } from "node:module";
 import { createFakeHubEnv } from "./helpers/fake-ssh.mjs";
 
 const require = createRequire(import.meta.url);
-const { HUB_FILES, HUB_PLUGIN_PACKAGES } = require("../src/hub-update.js");
+const { HUB_FILES } = require("../src/hub-update.js");
 const { writeHubTree, zipFolder } = createFakeHubEnv();
 const {
   WIZARD_CHANNELS,
@@ -1251,7 +1251,6 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
           const synth = makeSyntheticVerifiedPayload("2.2.0");
           writeHubTree(top, {
             ...Object.fromEntries(synth.files.map((f) => [f.rel, f.body])),
-            ...Object.fromEntries([...HUB_PLUGIN_PACKAGES].map((rel) => [rel, "plugin package\n"])),
           });
           const realZip = path.join(zipBuildDir, "melodious-hub-2.2.0.zip");
           zipFolder(top, realZip);

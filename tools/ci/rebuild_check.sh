@@ -148,16 +148,6 @@ for name in $BUILT codex_flash_free; do
     status=1
   fi
 done
-# The first-party device plugins are MPK1 packages, built from their worker and manifest.
-for _plugin in webos androidtv roku samsung firetv sonos sony denon xbox http; do
-  _mpk="com.melodious.$_plugin.mpk"
-  if [ -f "$OUT/$_mpk" ] && cmp -s "$OUT/$_mpk" "payload/plugins/$_mpk"; then
-    note ok "payload/plugins/$_mpk  $(sha256_of "payload/plugins/$_mpk")"
-  else
-    note FAIL "payload/plugins/$_mpk: not what tools/plugins/build_${_plugin}_plugin.sh builds from its source"
-    status=1
-  fi
-done
 note skipped "payload/modules/usb-net/*.ko (kernel tree and backport sources are not in the repository)"
 
 if [ "$status" -eq 0 ]; then

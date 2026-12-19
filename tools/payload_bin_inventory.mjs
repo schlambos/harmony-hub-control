@@ -64,6 +64,21 @@ function read(rel) {
   return fs.readFileSync(path.join(ROOT, rel), "utf8");
 }
 
+function bundledPluginPackages() {
+  const payload = path.join(ROOT, "payload");
+  if (!fs.existsSync(payload)) return [];
+  const packages = [];
+  const walk = (dir, rel) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const child = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(path.join(dir, entry.name), child);
+      else if (entry.isFile() && entry.name.endsWith(".mpk")) packages.push(`payload/${child}`);
+    }
+  };
+  walk(payload, "");
+  return packages;
+}
+
 function extractCUpdateFiles(src) {
   const block = src.match(
     /static const char \*UPDATE_FILES\[\] = \{([\s\S]*?)\};/,
@@ -97,8 +112,15 @@ function sameSet(a, b) {
   return sa.every((v, i) => v === sb[i]);
 }
 
-export function checkDrift(inventory = buildInventory(fs.readFileSync(MANIFEST_PATH, "utf8"))) {
+export function checkDrift(
+  inventory = buildInventory(fs.readFileSync(MANIFEST_PATH, "utf8")),
+  pluginPackages = bundledPluginPackages(),
+) {
   const problems = [];
+
+  for (const rel of pluginPackages) {
+    problems.push(`${rel} is bundled; plugins come from the repository, not a Melodious release`);
+  }
 
   for (const name of inventory.install) {
     const p = path.join(BIN_DIR, name);

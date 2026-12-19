@@ -561,10 +561,10 @@ static const char *install(const char *root, const struct paths *paths, struct p
     struct statvfs space;
     if (statvfs(root, &space) != 0) return "capacity_unknown";
     uint64_t free_bytes = (uint64_t)space.f_bavail * space.f_frsize;
-    /* A bundled first-party package that replaces a legacy daemon (--ensure) needs
-       only the transient room while both exist: its own size plus a margin. The
-       daemon it replaces is deleted afterwards, so the swap shrinks flash. Anything
-       else, including every third-party upload, keeps the 1,536 KiB floor. */
+    /* A converting first-party package that replaces a legacy daemon (--ensure)
+       needs only the transient room while both exist: its own size plus a margin.
+       The daemon it replaces is deleted afterwards, so the swap shrinks flash.
+       Anything else, including every user install, keeps the 1,536 KiB floor. */
     uint64_t need = swap ? (uint64_t)p->size + PLUGIN_SWAP_MARGIN
                          : (uint64_t)FLASH_FLOOR + STAGE_MARGIN + p->size;
     if (free_bytes < need) {
@@ -583,7 +583,7 @@ static const char *install(const char *root, const struct paths *paths, struct p
     const char *error = NULL;
     int published = 0;
     int mig_rc = plugin_migrate_legacy(root, p->id,
-        legacy_dir_override[0] ? legacy_dir_override : getenv("MELODIOUS_LEGACY_DIR"));
+        legacy_dir_override[0] ? legacy_dir_override : getenv("MELODIOUS_LEGACY_DIR"), swap);
     if (mig_rc == -ENOSPC) error = "low_flash";
     else if (mig_rc != 0) error = "migration_failed";
     else if (!stage(candidate, p) || !sync_dir(paths->owner)) error = "staging_failed";
@@ -601,9 +601,9 @@ static const char *install(const char *root, const struct paths *paths, struct p
 }
 
 /* --ensure: install a first-party package only when the hub does not already
- * run exactly these bytes (or a newer version of it). The updater and the
- * installers run it on every update, so it must cost nothing and write nothing
- * when there is nothing to do. */
+ * run exactly these bytes (or a newer version of it). Legacy TV conversion uses
+ * it after the needed check, so an installed plugin costs nothing and writes
+ * nothing when there is nothing to do. */
 static int file_equals(const char *path, const unsigned char *bytes, size_t size)
 {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);

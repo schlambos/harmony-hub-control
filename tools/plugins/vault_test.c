@@ -96,19 +96,21 @@ int main(void)
     setenv("MELODIOUS_TEST_FLASH_FREE", "1024", 1);
     rc = plugin_vault_set(root, "com.example.one", "refused", (const unsigned char *)"x", 1);
     CHECK(rc == -ENOSPC, "a hub below the flash floor refuses new records");
-    /* Hub 1 had about 1,272 KiB free. A third-party plugin is held to the 1,536 KiB
-     * floor there; the first-party plugins that replace a legacy daemon are not,
-     * because the daemon they replace always saved its own store with no floor. */
+    /* At 1,272 KiB free, ordinary writes keep the 1,536 KiB floor. Only the
+     * converting migration below uses the legacy vault margin. */
     setenv("MELODIOUS_TEST_FLASH_FREE", "1302528", 1); /* 1,272 KiB */
     rc = plugin_vault_set(root, "com.example.one", "tight", (const unsigned char *)"x", 1);
     CHECK(rc == -ENOSPC, "a third-party plugin still needs the floor at 1,272 KiB free");
     CHECK(!plugin_replaces_legacy_daemon("com.example.one") && plugin_replaces_legacy_daemon("com.melodious.webos") &&
-          plugin_replaces_legacy_daemon("com.melodious.androidtv"), "only the two bundled replacements are exempt");
+          plugin_replaces_legacy_daemon("com.melodious.androidtv"), "only the two legacy replacements are identified");
     rc = plugin_vault_set(root, "com.melodious.webos", "tvs.tsv", (const unsigned char *)"tv\tdata\n", 8);
-    CHECK(rc == 0, "the webOS plugin saves its TVs at 1,272 KiB free");
-    setenv("MELODIOUS_TEST_FLASH_FREE", "20000", 1); /* under the 32 KiB margin */
+    CHECK(rc == -ENOSPC, "a webOS vault write outside conversion keeps the floor");
+    setenv("MELODIOUS_TEST_FLASH_FREE", "1576960", 1); /* 1,540 KiB */
     rc = plugin_vault_set(root, "com.melodious.webos", "tvs.tsv", (const unsigned char *)"tv\tdata\n", 8);
-    CHECK(rc == -ENOSPC, "even the webOS plugin refuses when almost nothing is left");
+    CHECK(rc == 0, "an ordinary vault write passes above the floor");
+    setenv("MELODIOUS_TEST_FLASH_FREE", "20000", 1);
+    rc = plugin_vault_set(root, "com.melodious.webos", "tvs.tsv", (const unsigned char *)"tv\tdata\n", 8);
+    CHECK(rc == -ENOSPC, "an ordinary vault write refuses when almost nothing is left");
     unsetenv("MELODIOUS_TEST_FLASH_FREE");
     plugin_vault_delete(root, "com.melodious.webos", "tvs.tsv");
     plugin_vault_delete(root, "com.example.one", "big");
@@ -120,8 +122,12 @@ int main(void)
     put_file(path, "webos1a2b3c4d\t192.168.1.40\taa:bb:cc:dd:ee:ff\t-\tLiving Room LG\n", 0600);
 
     CHECK(!plugin_migration_committed(root, "com.melodious.webos"), "nothing is committed yet");
-    rc = plugin_migrate_legacy(root, "com.melodious.webos", legacy);
-    CHECK(rc == 0, "the legacy webOS store migrates");
+    setenv("MELODIOUS_TEST_FLASH_FREE", "1302528", 1); /* 1,272 KiB */
+    rc = plugin_migrate_legacy(root, "com.melodious.webos", legacy, 0);
+    CHECK(rc == -ENOSPC, "a user-install migration keeps the full floor");
+    plugin_migration_abort(root, "com.melodious.webos");
+    rc = plugin_migrate_legacy(root, "com.melodious.webos", legacy, 1);
+    CHECK(rc == 0, "the converting migration uses the legacy vault margin");
     snprintf(path, sizeof(path), "%s/state/com.melodious.webos/vault/tvs.tsv", root);
     CHECK(read_back(path, buf, sizeof(buf)) &&
           !strcmp(buf, "webos1a2b3c4d\t192.168.1.40\taa:bb:cc:dd:ee:ff\t-\tLiving Room LG\n"),
@@ -139,12 +145,12 @@ int main(void)
           "an aborted migration still leaves the legacy store alone");
 
     /* Staged again, then committed once the worker proved healthy. */
-    CHECK(plugin_migrate_legacy(root, "com.melodious.webos", legacy) == 0, "migration restages");
+    CHECK(plugin_migrate_legacy(root, "com.melodious.webos", legacy, 1) == 0, "migration restages");
     CHECK(plugin_migration_commit(root, "com.melodious.webos") == 0, "the cutover is committed");
     CHECK(plugin_migration_committed(root, "com.melodious.webos"), "the marker is readable");
     snprintf(path, sizeof(path), "%s/webos/tvs.tsv", legacy);
     put_file(path, "changed after cutover\n", 0600);
-    CHECK(plugin_migrate_legacy(root, "com.melodious.webos", legacy) == 0, "a committed plugin is skipped");
+    CHECK(plugin_migrate_legacy(root, "com.melodious.webos", legacy, 1) == 0, "a committed plugin is skipped");
     snprintf(path, sizeof(path), "%s/state/com.melodious.webos/vault/tvs.tsv", root);
     CHECK(read_back(path, buf, sizeof(buf)) && strstr(buf, "webos1a2b3c4d"),
           "a committed vault is never overwritten by the legacy store");
@@ -165,7 +171,7 @@ int main(void)
     snprintf(path, sizeof(path), "%s/androidtv/notes.txt", legacy);
     put_file(path, "not a credential", 0600);
 
-    rc = plugin_migrate_legacy(root, "com.melodious.androidtv", legacy);
+    rc = plugin_migrate_legacy(root, "com.melodious.androidtv", legacy, 1);
     CHECK(rc == 0, "the legacy Android TV store migrates");
     static const char *const expected[] = {
         "client.key.der", "client.crt.der", "tvs.tsv",
@@ -182,9 +188,10 @@ int main(void)
           "the hub identity stays where it was");
 
     /* -- an unrelated plugin is a no-op ------------------------------------------ */
-    CHECK(plugin_migrate_legacy(root, "com.example.other", legacy) == 0, "other plugins migrate nothing");
-    CHECK(plugin_migrate_legacy(root, "com.example.other", "/nonexistent") == 0,
+    CHECK(plugin_migrate_legacy(root, "com.example.other", legacy, 0) == 0, "other plugins migrate nothing");
+    CHECK(plugin_migrate_legacy(root, "com.example.other", "/nonexistent", 0) == 0,
           "a missing legacy store is not an error");
+    unsetenv("MELODIOUS_TEST_FLASH_FREE");
 
     if (failures) {
         printf("FAIL plugin vault (%d of %d)\n", failures, checks);

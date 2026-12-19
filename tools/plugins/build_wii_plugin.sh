@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build com.melodious.wii: the jail-safe Wii Remote worker and its manifest as
-# an MPK1, plus the MD5 stamp used by bundled-plugin updates. Credit for the
+# an MPK1 for the plugin repository. Credit for the
 # protocol behaviour: mohnen, PR #608, nickbits1024/esp32-wii-controller and
 # rnconrad/WiimoteEmulator (see payload/source/wii_tables.c and docs/WII_POWER.md).
 #
@@ -33,15 +33,3 @@ trap 'rm -rf "$TMP"' EXIT HUP INT TERM
   "$REPO_ROOT/payload/source/webui/semjson.c"
 python3 "$HERE/make_mpk.py" "$REPO_ROOT/payload/plugins/com.melodious.wii/manifest.json" "$TMP/worker" "$OUT" >/dev/null
 echo "wii worker: $(wc -c < "$TMP/worker" | tr -d ' ') bytes, package: $(wc -c < "$OUT" | tr -d ' ') bytes"
-case "$OUT" in
-  *payload/plugins/*.mpk)
-    python3 - "$OUT" <<'PY'
-import hashlib
-import sys
-from pathlib import Path
-
-package = Path(sys.argv[1])
-package.with_suffix(".stamp").write_text(hashlib.md5(package.read_bytes()).hexdigest() + "\n")
-PY
-    ;;
-esac

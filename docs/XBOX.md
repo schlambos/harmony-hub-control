@@ -2,8 +2,8 @@
 
 The hub can turn an Xbox One or Xbox Series console on over your network and
 tell whether it is awake. It is a first-party device plugin
-(`com.melodious.xbox`), installed with the hub update like the webOS and
-Android TV plugins. Everything else stays on IR, which every Xbox still
+(`com.melodious.xbox`), installed from the plugin repository or by an app
+upload. Everything else stays on IR, which every Xbox still
 accepts — the Series has an IR receiver beside the bind button.
 
 This is deliberately a small plugin: wake and status only, on the home

@@ -2,8 +2,7 @@
 
 The hub controls a Sony Bravia TV directly over your network — no Home
 Assistant in between. It is a first-party device plugin
-(`com.melodious.sony`), installed with the hub update like the webOS,
-Android TV and Fire TV plugins.
+(`com.melodious.sony`), installed from the plugin repository or by an app upload.
 
 Bravia's control protocol is Sony's ScalarWebAPI on port 80: JSON-RPC
 calls to `/sony/system`, `/sony/avContent` and `/sony/audio` give

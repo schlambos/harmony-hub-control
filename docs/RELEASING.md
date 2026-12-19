@@ -86,7 +86,7 @@ APK's own versionCode, and the rc2 APK's file name.
      ```sh
      git archive --format=zip --prefix="melodious-hub-$v/" -o "$folder/melodious-hub-$v.zip" HEAD \
        Install_Harmony_Control.cmd install_webui.py install_webui.ps1 dropbear_source.py \
-       payload/bin payload/helpers payload/activity payload/mqtt payload/scripts payload/androidtv payload/modules payload/plugins \
+       payload/bin payload/helpers payload/activity payload/mqtt payload/scripts payload/androidtv payload/modules \
        LICENSE third_party/busybox-1.37.0 third_party/linux-2.6.31-harmony \
        third_party/bearssl-0.6 third_party/nimble-1.8.0 third_party/tinycrypt \
        build/build_harmony_tools_kali.sh \
@@ -97,6 +97,8 @@ APK's own versionCode, and the rc2 APK's file name.
      The exclusion keeps Dropbear out of the hub zip: it goes out as the
      release's own `dropbearmulti` asset, and the installers fetch it only
      when a hub needs it. `release.py` fails if the zip still contains it.
+     `payload/plugins` is not in the archive: plugins come from
+     `schlambos/melodious-plugins`, and `release.py` rejects any plugin artifact.
 
      For a 3.0 zip append `third_party/wolfssl-5.9.4 build/kernel6-sprint1` (the
      helper's `--kernel6` list says the same; build the list from the helper so a
@@ -186,7 +188,7 @@ APK's own versionCode, and the rc2 APK's file name.
      pins, as is the Harmony kernel archive when `asix.ko` ships (pinned in
      the zip's `third_party/linux-2.6.31-harmony/README.md`);
    - the zip carries the BearSSL, NimBLE and TinyCrypt licence notices for
-     the binaries that link them (the plugin workers, `codex_ble`);
+     the binaries that link them (`plugin-service`, `codex_ble`);
    - for a 6.18 release: the zip carries `third_party/wolfssl-5.9.4/`
      (licence, exception list, README) and `build/kernel6-sprint1/`
      (build/docker scripts, configs, DTS, patches, `initramfs/`, `drivers/`,

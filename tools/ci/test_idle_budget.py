@@ -87,6 +87,13 @@ class IdleBudget(unittest.TestCase):
         self.assertTrue(any("starts codex_bthid_keyboard without its setup gate" in p for p in problems), problems)
         self.assertTrue(any("starts codex_bt_pair_agent without its setup gate" in p for p in problems), problems)
 
+    def test_legacy_tv_services_started_ungated_fail(self):
+        for name in ("androidtv_service.sh", "webos_service.sh"):
+            with self.subTest(service=name):
+                text = self.paths[INIT] + f"\nif [ -x /data/codex/{name} ]; then\n  /data/codex/{name} >/dev/null 2>&1 &\nfi\n"
+                problems = self.problems(**{INIT: text})
+                self.assertTrue(any(f"starts {name} without its setup gate" in p for p in problems), problems)
+
     def test_an_installer_starting_the_text_runtime_ungated_fails(self):
         for where in (PY, PS1, DESKTOP):
             text = self.paths[where] + "\n" + BTHID_START

@@ -31,4 +31,10 @@ describe("payload_bin_inventory", () => {
     const result = checkDrift();
     assert.equal(result.ok, true, result.problems.join("; "));
   });
+
+  it("rejects a bundled MPK", () => {
+    const result = checkDrift(undefined, ["payload/plugins/com.melodious.webos.mpk"]);
+    assert.equal(result.ok, false);
+    assert.ok(result.problems.some((problem) => problem.includes("payload/plugins/com.melodious.webos.mpk")));
+  });
 });

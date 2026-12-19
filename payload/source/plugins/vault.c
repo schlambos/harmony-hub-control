@@ -172,8 +172,8 @@ static size_t vault_usage_excluding(const char *vdir, const char *exclude_key)
     return total;
 }
 
-int plugin_vault_set(const char *root, const char *plugin, const char *key,
-                     const unsigned char *data, size_t len)
+static int vault_set_with_floor(const char *root, const char *plugin, const char *key,
+                                const unsigned char *data, size_t len, uint64_t floor)
 {
     char vdir[360], path[440];
     int rc;
@@ -183,11 +183,15 @@ int plugin_vault_set(const char *root, const char *plugin, const char *key,
     if ((rc = ensure_parents_for_vault(root, plugin, vdir, sizeof(vdir))) != 0) return rc;
     used = vault_usage_excluding(vdir, key);
     if (used + len > PLUGIN_VAULT_QUOTA_MAX) return -EFBIG;
-    if ((rc = check_flash_floor(vdir, len,
-                                plugin_replaces_legacy_daemon(plugin) ? PLUGIN_VAULT_SWAP_MARGIN
-                                                                      : PLUGIN_FLASH_FLOOR)) != 0) return rc;
+    if ((rc = check_flash_floor(vdir, len, floor)) != 0) return rc;
     if (snprintf(path, sizeof(path), "%s/%s", vdir, key) >= (int)sizeof(path)) return -ENAMETOOLONG;
     return atomic_write_file(vdir, path, data ? data : (const unsigned char *)"", len, 0600);
+}
+
+int plugin_vault_set(const char *root, const char *plugin, const char *key,
+                     const unsigned char *data, size_t len)
+{
+    return vault_set_with_floor(root, plugin, key, data, len, PLUGIN_FLASH_FLOOR);
 }
 
 int plugin_vault_delete(const char *root, const char *plugin, const char *key)
@@ -277,7 +281,7 @@ void plugin_migration_abort(const char *root, const char *plugin)
 }
 
 static int copy_legacy_file_to_vault(const char *root, const char *plugin,
-                                     const char *src_path, const char *key)
+                                     const char *src_path, const char *key, uint64_t floor)
 {
     unsigned char *buf;
     struct stat st;
@@ -309,7 +313,7 @@ static int copy_legacy_file_to_vault(const char *root, const char *plugin,
         got += (size_t)n;
     }
     close(fd);
-    rc = plugin_vault_set(root, plugin, key, buf, got);
+    rc = vault_set_with_floor(root, plugin, key, buf, got, floor);
     free(buf);
     return rc;
 }
@@ -326,16 +330,18 @@ static int is_androidtv_legacy_file(const char *name)
     return 0;
 }
 
-int plugin_migrate_legacy(const char *root, const char *plugin, const char *legacy_root)
+int plugin_migrate_legacy(const char *root, const char *plugin, const char *legacy_root, int converting)
 {
     char src_dir[320], src_file[440];
     const char *base;
+    uint64_t floor = converting && plugin_replaces_legacy_daemon(plugin)
+        ? PLUGIN_VAULT_SWAP_MARGIN : PLUGIN_FLASH_FLOOR;
     if (!root || !plugin) return -EINVAL;
     if (plugin_migration_committed(root, plugin)) return 0;
     base = (legacy_root && legacy_root[0]) ? legacy_root : "/data/codex";
     if (strcmp(plugin, "com.melodious.webos") == 0) {
         if (snprintf(src_file, sizeof(src_file), "%s/webos/tvs.tsv", base) >= (int)sizeof(src_file)) return -ENAMETOOLONG;
-        return copy_legacy_file_to_vault(root, plugin, src_file, "tvs.tsv");
+        return copy_legacy_file_to_vault(root, plugin, src_file, "tvs.tsv", floor);
     }
     if (strcmp(plugin, "com.melodious.androidtv") == 0) {
         DIR *d;
@@ -347,7 +353,7 @@ int plugin_migrate_legacy(const char *root, const char *plugin, const char *lega
             int rc;
             if (!is_androidtv_legacy_file(de->d_name)) continue;
             if (snprintf(src_file, sizeof(src_file), "%s/%s", src_dir, de->d_name) >= (int)sizeof(src_file)) continue;
-            rc = copy_legacy_file_to_vault(root, plugin, src_file, de->d_name);
+            rc = copy_legacy_file_to_vault(root, plugin, src_file, de->d_name, floor);
             if (rc != 0) {
                 closedir(d);
                 return rc;

@@ -58,6 +58,24 @@ if [ -x /data/codex/bin/plugin-service ]; then
   ) </dev/null >/dev/null 2>&1 &
 fi
 
+# An unconverted hub keeps its 2.x TV daemon, including when the repository is
+# offline. Once the plugin is installed, plugin-service owns the compatibility
+# port and the legacy service stays stopped. A missing or older conversion
+# script fails safe toward the working legacy daemon.
+legacy_tv_needed() {
+  [ -f /data/codex/bundled_plugins.sh ] || return 0
+  sh /data/codex/bundled_plugins.sh legacy "$1"
+  case $? in 0|2) return 0 ;; *) return 1 ;; esac
+}
+
+if [ -x /data/codex/androidtv_service.sh ] && legacy_tv_needed com.melodious.androidtv; then
+  /data/codex/androidtv_service.sh >/dev/null 2>&1 &
+fi
+
+if [ -x /data/codex/webos_service.sh ] && legacy_tv_needed com.melodious.webos; then
+  /data/codex/webos_service.sh >/dev/null 2>&1 &
+fi
+
 if [ -z "$HUB_ID" ]; then
   echo "$(date) missing numeric /data/codex/hub_id; skipping HBus startup actions" >> "$LOG"
 fi
@@ -116,7 +134,8 @@ fi
 # while the hub is idle"): the Bluetooth keyboard helpers are only any use to a
 # hub that has such a device, and start the moment the web app pairs or adds
 # one (codex_webui), with no restart. The network TV workers are plugin
-# workers, started and kept by plugin-service.
+# workers, started and kept by plugin-service; only an unconverted legacy TV
+# uses the service loops above.
 #
 # A Bluetooth target of the hub's keyboard: saved in the web app
 # (bt-devices.json), or the last one paired or picked (bthid_target,
