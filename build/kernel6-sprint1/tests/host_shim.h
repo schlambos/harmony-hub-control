@@ -139,6 +139,9 @@ static u32 host_mbox[HOST_MBOX_WORDS];
 static u32 host_stereo[HOST_STEREO_WORDS];
 static u32 host_gpio[HOST_GPIO_WORDS];
 static u32 host_mbox_reset_count;	/* MBOX_FIFO_RESET writes */
+static int host_lock_depth;		/* spinlocks currently held (irq_lock tracking) */
+static unsigned long host_int_enable_unlocked;	/* MBOX_INT_ENABLE writes with no spinlock held */
+static int host_wait_force_error;	/* when set, the next timeout wait returns it at once */
 static u32 host_stereo_reset_count;	/* ST_CONFIG reset-bit writes */
 
 /* ---- DMA buffers -------------------------------------------------------- */
@@ -280,6 +283,8 @@ static void host_writel(u32 value, void *p)
 {
 	uintptr_t a = (uintptr_t)p;
 
+	if (a == (uintptr_t)(host_mbox + 0x4c / 4) && host_lock_depth == 0)
+		host_int_enable_unlocked++;
 	*(volatile u32 *)p = value;
 	if (a == (uintptr_t)host_stereo && (value & 0x80000))
 		host_stereo_reset_count++;
@@ -301,20 +306,21 @@ static void wake_up_interruptible(wait_queue_head_t *wq) { (void)wq; }
 	   (cond) ? (__r = 0) : (__r = -ERESTARTSYS); __r; })
 #define wait_event_interruptible_timeout(wq, cond, tmo)				\
 	({ long __r = 0; int __n = 0; (void)(tmo);				\
-	   while (!(cond) && __n++ < HOST_WAIT_STEPS) {				\
+	   if (host_wait_force_error) { __r = host_wait_force_error; host_wait_force_error = 0; } \
+	   else { while (!(cond) && __n++ < HOST_WAIT_STEPS) {			\
 		   host_dma_step(); host_dispatch_irq();				\
 	   }									\
-	   (cond) ? (__r = 1) : (__r = 0); __r; })
+	   __r = (cond) ? 1 : 0; } __r; })
 
 /* ---- locks -------------------------------------------------------------- */
 static void mutex_init(mutex_t *m) { m->locked = 0; }
 static void mutex_lock(mutex_t *m) { m->locked = 1; }
 static void mutex_unlock(mutex_t *m) { m->locked = 0; }
 #define spin_lock_init(l) do { *(l) = 0; } while (0)
-#define spin_lock(l) do { (void)(l); } while (0)
-#define spin_unlock(l) do { (void)(l); } while (0)
-#define spin_lock_irqsave(l, flags) do { (void)(l); (flags) = 0; } while (0)
-#define spin_unlock_irqrestore(l, flags) do { (void)(l); (void)(flags); } while (0)
+#define spin_lock(l) do { (void)(l); host_lock_depth++; } while (0)
+#define spin_unlock(l) do { (void)(l); host_lock_depth--; } while (0)
+#define spin_lock_irqsave(l, flags) do { (void)(l); (flags) = 0; host_lock_depth++; } while (0)
+#define spin_unlock_irqrestore(l, flags) do { (void)(l); (void)(flags); host_lock_depth--; } while (0)
 
 /* ---- user copies, delays, gpio, reset, irq, misc ------------------------ */
 static int copy_from_user(void *dst, const void *src, unsigned long n) { memcpy(dst, src, n); return 0; }

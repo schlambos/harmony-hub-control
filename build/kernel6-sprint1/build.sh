@@ -428,7 +428,7 @@ build_loader_init() {
 pack_hub_uimage() { # $1 vmlinux.bin, $2 dtb, $3 System.map, $4 uImage name, $5 output uImage, $6 work prefix
     local vmb="$1" dtb="$2" smap="$3" iname="$4" out="$5" wp="$6"
     cat "$vmb" "$dtb" > "$wp.bin"
-    xz --format=lzma --lzma1=preset=9e,dict=8MiB${LZMA_EXTRA:-} -c "$wp.bin" > "$wp.lzma"
+    xz --format=lzma --lzma1=preset=9e,dict=8MiB${LZMA_EXTRA:-,lc=1,lp=2,pb=2} -c "$wp.bin" > "$wp.lzma"
     python3 - "$wp.bin" "$wp.lzma" <<'EOF'
 import os, struct, sys
 with open(sys.argv[2], 'r+b') as f:
@@ -793,10 +793,10 @@ build_hub() {
     # Module loading and loop attachment use the complete BusyBox 1.37 in the
     # slim root (insmod, losetup); there are no host-built helpers for them.
 
-    # vmlinux.bin + DTB, LZMA like the stock image and Harmony-NG (props 0x5d, 8 MB dictionary,
+    # vmlinux.bin + DTB, LZMA like the stock image and Harmony-NG (props 0x6d, 8 MB dictionary,
     # the size in the header: the Atheros U-Boot 1.1.4 decoder reads it), then the uImage
     cat "$b/arch/mips/boot/vmlinux.bin" "$b/arch/mips/boot/dts/qca/$DTS.dtb" > "$b/kernel-dtb.bin"
-    xz --format=lzma --lzma1=preset=9e,dict=8MiB${LZMA_EXTRA:-} -c "$b/kernel-dtb.bin" > "$b/kernel-dtb.lzma"
+    xz --format=lzma --lzma1=preset=9e,dict=8MiB${LZMA_EXTRA:-,lc=1,lp=2,pb=2} -c "$b/kernel-dtb.bin" > "$b/kernel-dtb.lzma"
     python3 - "$b/kernel-dtb.bin" "$b/kernel-dtb.lzma" <<'EOF'
 import os, struct, sys
 with open(sys.argv[2], 'r+b') as f:
