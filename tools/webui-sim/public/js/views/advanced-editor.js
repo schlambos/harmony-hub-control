@@ -6,7 +6,7 @@
 
 import * as api from "../api.js";
 import * as hub from "../state.js";
-import { ACTIVITY_TYPES, ROLE_TYPES, parseActivityActions } from "../wizard-model.js";
+import { ACTIVITY_TYPES, ROLE_TYPES, offerSwapRetarget, parseActivityActions, retargetActivitySlices, showSwapLeftovers } from "../wizard-model.js";
 import { buttonPickerSheet, showCurrentRow } from "./button-picker.js";
 import { inputNames } from "./device-settings-model.js";
 import { confirmDialog, escapeHtml as esc, icon, imageTile, openMenu, openSheet, snackbar, spinner } from "../ui/shell.js";
@@ -56,6 +56,7 @@ export function createAdvancedEditorView(section) {
   let loading = false;
   let busyTimer = null;
   let unsubscribe = null;
+  let pendingSwaps = [];
   const icon$ = { glyph: ICON_GLYPHS[0], color: ICON_COLORS[0], busy: false };
 
   section.innerHTML = `<div class="ae" data-ae>
@@ -453,6 +454,7 @@ export function createAdvancedEditorView(section) {
     }
     setStatus(result);
     renderIssues();
+    if (result.kind === "saved") await showSwapLeftovers(confirmDialog, activityName(draft()?.activity), pendingSwaps.splice(0), draft());
     return result;
   }
 
@@ -494,6 +496,7 @@ export function createAdvancedEditorView(section) {
     });
     if (discard) {
       model.discard();
+      pendingSwaps = [];
       markDirty();
     }
     return discard;
@@ -514,6 +517,7 @@ export function createAdvancedEditorView(section) {
 
   function openActivity(id) {
     if (!model.open(id)) return false;
+    pendingSwaps = [];
     autoMapDraft();
     return true;
   }
@@ -562,12 +566,18 @@ export function createAdvancedEditorView(section) {
     const rf = t.dataset.roleField;
     if (rf && rf !== "delay") {
       const i = Number(t.closest("[data-role]").dataset.role);
+      const fromId = rf === "device" && text(draft()?.activity.Roles[i]?.["DeviceId-"]);
       edit((d) => {
         const role = d.activity.Roles[i];
         if (rf === "device") { role["DeviceId-"] = Number(t.value); role.SelectedInput = null; }
         if (rf === "type") role.__type = t.value;
         if (rf === "input") role.SelectedInput = t.value ? { ChannelNumber: null, "Id-": role.SelectedInput?.["Id-"] ?? 0, Name: t.value } : null;
       }, { redraw: rf === "device" });
+      if (fromId && t.value && fromId !== t.value) {
+        offerSwapRetarget(openSheet, esc, draft(), fromId, deviceLabel(config(), fromId), hub.deviceById(t.value), (swap) => edit((d) => {
+          pendingSwaps.push(retargetActivitySlices({ ...d, ...swap }));
+        }, { redraw: true }));
+      }
     }
     if (t.matches("[data-upload]") && t.files?.[0]) {
       try {
@@ -656,7 +666,7 @@ export function createAdvancedEditorView(section) {
       case "more": return moreMenu(t);
       case "diff": return showDiff();
       case "keepmine": model.keepMine(); return setStatus({ kind: "idle" });
-      case "usehub": if (model.useHub()) autoMapDraft(); json.load({ force: true }); status = { kind: "idle" }; renderRoster(); return renderWork();
+      case "usehub": if (model.useHub()) { pendingSwaps = []; autoMapDraft(); } json.load({ force: true }); status = { kind: "idle" }; renderRoster(); return renderWork();
       default:
     }
   });

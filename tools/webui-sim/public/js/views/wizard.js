@@ -21,10 +21,12 @@ import {
   holdSupported,
   inputOptions,
   mappingSourceLabel,
+  offerSwapRetarget,
   parseActivityActions,
   preferredDeviceForButtonKey,
   reconcileWizardButtons,
   saveDraftWithRebase,
+  showSwapLeftovers,
   steppedHold,
 } from "../wizard-model.js";
 import {
@@ -56,6 +58,7 @@ import {
   searchDeviceCommands,
   showPressedChip,
 } from "./button-picker.js";
+import { slicesOf } from "./advanced-editor-model.js";
 import { readActivitySequences } from "./touch-model.js";
 
 const SEQUENCES_CHIP = "__sequences__";
@@ -82,7 +85,7 @@ const JOB_RANK = new Map(ROLE_TYPES.map((t, i) => [t.type, i]));
 const BACK_NAMES = new Set(REMOTE_BUTTONS.find((b) => b.label === "Back").aliases.split("|").map(commandKey));
 
 function emptyDraft() {
-  return { name: "", type: 1, roles: [], buttons: {}, enterSteps: [], leaveSteps: [] };
+  return { name: "", type: 1, roles: [], buttons: {}, enterSteps: [], leaveSteps: [], deviceSwaps: [] };
 }
 
 /* Power and input commands are not start/end steps: the hub already sends
@@ -251,6 +254,11 @@ export function createWizardView(section) {
     if (prev) draft.roles[index] = role;
     else draft.roles.push(role);
     rolesChanged();
+    const fromId = prev?.deviceId;
+    if (!editId || !fromId) return;
+    const byId = devicesById();
+    offerSwapRetarget(openSheet, escapeHtml, slicesOf(hub.state.config, editId), fromId, deviceLabel(byId, fromId), byId.get(deviceId),
+      () => draft.deviceSwaps.push({ fromId, toId: deviceId }));
   }
 
   function removeJob(index) {
@@ -766,6 +774,7 @@ export function createWizardView(section) {
       dirty = false;
       await hub.reloadConfig();
       snackbar(`Saved “${outcome.name}”`);
+      await showSwapLeftovers(confirmDialog, outcome.name, outcome.retargetReports);
       if (!section.hidden) location.hash = "#activities";
     } catch (error) {
       // Reload the latest hub config for inspection, but keep the original
