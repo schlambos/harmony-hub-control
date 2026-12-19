@@ -2740,6 +2740,29 @@ local TOUCH_SCREEN_KEYS = {
   {"PrevChannel", "back|return|previous"}
 }
 
+-- Used only when the wizard's aliases above find nothing. These fill otherwise
+-- dead keys with an obvious command; they never replace a wizard-alias match.
+local TOUCH_SCREEN_FALLBACK_ALIASES = {
+  Play = "playpause",
+  Pause = "playpause",
+  DVR = "list|recordlist|reclist",
+  Info = "display",
+  Exit = "return|back",
+  PrevChannel = "channelprev|channelprevious",
+}
+local TOUCH_SCREEN_FALLBACK_SUFFIXES = {Rewind = "rewind", FastForward = "fastforward"}
+
+-- The remote's numpad chooses a physical key by CommandName and fires the
+-- button's own IndexInMenu. Slots match Logitech's maps; FGT 2 has its own
+-- index space, separate from ordinary rows and the FGT 36 `123` row.
+local TOUCH_PAD_SLOTS = {
+  ["1"] = 0, ["2"] = 1, ["3"] = 2, ["4"] = 3, ["5"] = 4,
+  ["6"] = 5, ["7"] = 6, ["8"] = 7, ["9"] = 8,
+  ["-"] = 9, ["."] = 9, ["*"] = 9, numberplus = 9,
+  ["0"] = 10,
+  enter = 11, numberenter = 11, ["#"] = 11, ent = 11,
+}
+
 -- One-shot HA / toggle commands (P11, proven G3/G4/S1/S3/S5/S6): a plain
 -- button double-fires when held >=300ms. Giving the generated device screen
 -- a self-long (ButtonLongPressAction == ButtonAction, EventType 2) makes the
@@ -2838,6 +2861,38 @@ local function screenCommandKey(name)
   return (string.gsub(string.lower(tostring(name or "")), "[^%w]", ""))
 end
 
+local function abbreviateScreenLabel(text)
+  if #text <= 14 then return text end
+  return string.sub(text, 1, 13) .. "."
+end
+
+-- The remote splits CamelCase, uppercases, then hard-breaks at byte 14. Keep
+-- short names as they are. For a longer name, pre-split at words and pad the
+-- first line to byte 14 with printable spaces so the remote breaks there too.
+local function screenLabel(name)
+  local spaced = name
+  if name ~= "TiVo" and name ~= "SetUp" then
+    spaced = string.gsub(name, "(%l)(%u)", "%1 %2")
+  end
+  spaced = string.gsub(spaced, "%s+", " ")
+  spaced = string.gsub(spaced, "^%s+", "")
+  spaced = string.gsub(spaced, "%s+$", "")
+  if #spaced <= 14 then return name end
+  local words = {}
+  for word in string.gmatch(spaced, "%S+") do words[#words + 1] = word end
+  local first = table.remove(words, 1) or spaced
+  while #words > 0 do
+    local candidate = first .. " " .. words[1]
+    if #candidate > 14 then break end
+    first = candidate
+    table.remove(words, 1)
+  end
+  first = abbreviateScreenLabel(first)
+  if #words == 0 then return first end
+  local second = abbreviateScreenLabel(table.concat(words, " "))
+  return first .. string.rep(" ", 15 - #first) .. second
+end
+
 -- The first command named exactly as one of the aliases. Unlike the
 -- wizard, no substring matches: "right" is in "BrightnessUp" and "clear" in
 -- "ClearVoice", and a command no key takes is still on screen.
@@ -2846,6 +2901,17 @@ local function screenCommandFor(commandsByKey, key, aliases)
   for alias in string.gmatch(aliases, "[^|]+") do
     local candidate = commandsByKey[screenCommandKey(alias)]
     if candidate and (not first or candidate.order < first.order) then
+      first = candidate
+    end
+  end
+  return first and first.command
+end
+
+local function screenCommandEnding(commandsByKey, suffix)
+  local first
+  for key, candidate in pairs(commandsByKey) do
+    if #key > #suffix and string.sub(key, -#suffix) == suffix and
+        (not first or candidate.order < first.order) then
       first = candidate
     end
   end
@@ -2890,9 +2956,9 @@ local function touchScreenTemplate(buttonMaps)
 end
 
 -- Build a device's screen from its commands: the hard keys the wizard's
--- aliases find, and every other command on screen in the device's order,
--- one to a slot, so no two buttons share an IndexInMenu. Buttons that keep
--- their key or command keep their ButtonId.
+-- aliases and obvious fallbacks find, and every other command in device order.
+-- Ordinary rows and `123` have unique non-pad slots; FGT 2 digits have their
+-- own pad slots. Buttons that keep their key or command keep their ButtonId.
 --
 -- An edited row keeps its text, FunctionId and place on rebuild (#310); new
 -- commands go at the end and rows whose command is gone are dropped. Hidden
@@ -2961,26 +3027,35 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
     if id and id > 0 then
       if string.find(kind, "HardRemoteButton", 1, true) and type(button.ButtonKey) == "string" then
         oldIds["hard:" .. button.ButtonKey] = id
-      elseif string.find(kind, "SoftRemoteButton", 1, true) and type(action) == "table" and
-          type(action.CommandName) == "string" then
-        local softKey = "soft:" .. string.lower(action.CommandName)
-        oldIds[softKey] = oldIds[softKey] or id
-        -- The row as it is on the screen now: a name, an icon and a place
-        -- someone chose keep their own values through a rebuild.
-        if not oldLooks[softKey] then
-          local menu = type(button.MenuItem) == "table" and button.MenuItem or {}
-          oldLooks[softKey] = {
-            text = type(button.TextOnRemote) == "string" and button.TextOnRemote ~= "" and
-              button.TextOnRemote or nil,
-            functionId = tonumber(action["FunctionId-"]),
-            index = tonumber(menu.IndexInMenu)
-          }
+      elseif string.find(kind, "SoftRemoteButton", 1, true) and type(action) == "table" then
+        local softKey
+        if action.ActionName == "Numpad" then
+          softKey = "numpad"
+        elseif type(action.CommandName) == "string" then
+          softKey = "soft:" .. string.lower(action.CommandName)
+        end
+        if softKey then
+          oldIds[softKey] = oldIds[softKey] or id
+          -- The row as it is on the screen now: a custom name, an icon and a
+          -- place keep their values. Text still equal to the command name is
+          -- the builder's old default, so a rebuild can polish that label.
+          if not oldLooks[softKey] then
+            local menu = type(button.MenuItem) == "table" and button.MenuItem or {}
+            local text = type(button.TextOnRemote) == "string" and button.TextOnRemote ~= "" and
+              button.TextOnRemote or nil
+            if text == action.CommandName and softKey ~= "numpad" then text = nil end
+            oldLooks[softKey] = {
+              text = text,
+              functionId = tonumber(action["FunctionId-"]),
+              index = tonumber(menu.IndexInMenu)
+            }
+          end
         end
       end
     end
   end
   -- Rows the user hid. They have no button, so their look lives on the map:
-  -- {hidden = true} plus whichever of text, functionId and index was set.
+  -- {hidden = true} plus whichever of text, functionId, index and pad was set.
   -- A command that is gone keeps its entry, like a hard-key choice does.
   local hiddenRows, hiddenFlags = {}, {}
   for name, value in pairs(old and type(old.MelodiousDeviceHiddenRows) == "table" and
@@ -2991,7 +3066,8 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
         hidden = true,
         text = type(kept.text) == "string" and kept.text or nil,
         functionId = type(kept.functionId) == "number" and kept.functionId or nil,
-        index = type(kept.index) == "number" and kept.index or nil
+        index = type(kept.index) == "number" and kept.index or nil,
+        pad = type(kept.pad) == "number" and kept.pad or nil
       }
       hiddenFlags[name] = true
     end
@@ -3066,11 +3142,36 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
       Id = 0
     }
   end
+  local padSlots, padSlotTaken = {}, {}
+  for i, command in ipairs(commands) do
+    if i % 64 == 0 then keepAlive() end
+    local lower = string.lower(command.Name)
+    local key = screenCommandKey(lower)
+    if key == "" then key = lower end
+    local slot = TOUCH_PAD_SLOTS[key]
+    if slot ~= nil and not padSlotTaken[slot] then
+      padSlots[lower] = slot
+      padSlotTaken[slot] = true
+    end
+  end
   local hard, onKey = {}, {}
   for _, key in ipairs(TOUCH_SCREEN_KEYS) do
     local command = screenCommandFor(commandsByKey, key[1], key[2])
-    -- Keep deriving soft buttons from the default aliases, just as before.
-    if command then onKey[command] = true end
+    local fallback = false
+    if not command then
+      local aliases = TOUCH_SCREEN_FALLBACK_ALIASES[key[1]]
+      if aliases then command = screenCommandFor(commandsByKey, key[1], aliases) end
+      local suffix = TOUCH_SCREEN_FALLBACK_SUFFIXES[key[1]]
+      if not command and suffix then command = screenCommandEnding(commandsByKey, suffix) end
+      fallback = command ~= nil
+    end
+    -- New screens keep key commands off ordinary rows. On an existing screen,
+    -- a fallback adds its key without erasing a row the owner already has.
+    if command then
+      local lower = string.lower(command.Name)
+      local keptRow = old and not resetKeys and (oldLooks["soft:" .. lower] or hiddenRows[lower])
+      if not fallback or not keptRow then onKey[command] = true end
+    end
     if overrides[key[1]] ~= nil then command = commandsByName[overrides[key[1]]] end
     if command then
       -- P11 Option B: one-shot commands get a self-long so the hub fires
@@ -3092,13 +3193,16 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
     end
   end
   local buttons, rows, rowLooks = {}, {}, {}
+  local pad = {}
   for i, command in ipairs(commands) do
     if i % 64 == 0 then keepAlive() end
+    local lower = string.lower(command.Name)
+    local padSlot = padSlots[lower]
     -- A device whose commands all matched physical keys still needs a row
-    -- on the screen. Keep one hard-key command as a touch target too.
-    if not onKey[command] or
+    -- on the screen. Keep one hard-key command as a touch target too. A pad
+    -- command keeps its pad row even when the same command has a hard key.
+    if padSlot or not onKey[command] or
         ((ensureSoft or (#hard == 0 and next(overrides))) and i == #commands and #buttons == 0) then
-      local lower = string.lower(command.Name)
       rows[lower] = true
       -- The row's look: what the screen has now, then what a hidden row
       -- kept, then this request's edit.
@@ -3109,7 +3213,7 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
       end
       local kept = hiddenRows[lower]
       if type(kept) == "table" then
-        if kept.text ~= nil then look.text = kept.text end
+        if kept.text ~= nil and kept.text ~= command.Name then look.text = kept.text end
         if kept.functionId ~= nil then look.functionId = kept.functionId end
         if kept.index ~= nil then look.index = kept.index end
       end
@@ -3130,10 +3234,12 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
         hiddenFlags[lower] = true
       end
       if hiddenFlags[lower] then
-        hiddenRows[lower] = {hidden = true, text = look.text, functionId = look.functionId, index = look.index}
+        hiddenRows[lower] = {
+          hidden = true, text = look.text, functionId = look.functionId, index = look.index, pad = padSlot
+        }
       else
         hiddenRows[lower] = nil
-        rowLooks[lower] = look
+        if not padSlot then rowLooks[lower] = look end
         local action = commandAction(command, 0)
         local longPress = json.null
         if isOneShotCommand(command) then
@@ -3145,15 +3251,17 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
             longPress["FunctionId-"] = look.functionId
           end
         end
-        buttons[#buttons + 1] = {
-          FunctionGroupType = 0,
+        local target, group, index, label = buttons, 0, #buttons, screenLabel(command.Name)
+        if padSlot then target, group, index, label = pad, 2, padSlot, command.Name end
+        target[#target + 1] = {
+          FunctionGroupType = group,
           ButtonImageKey = json.null,
           ["ImageId-"] = 0,
-          MenuItem = {IndexInMenu = #buttons, MenuName = "Device." .. deviceId},
+          MenuItem = {IndexInMenu = index, MenuName = "Device." .. deviceId},
           ButtonId = buttonId("soft:" .. lower),
           ButtonState = 1,
           ButtonAction = action,
-          TextOnRemote = look.text or command.Name,
+          TextOnRemote = look.text or label,
           __type = "SoftRemoteButton",
           ButtonImagePath = json.null,
           ButtonDoublePressAction = json.null,
@@ -3162,13 +3270,35 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
       end
     end
   end
+  local rowCount = #buttons
+  if #pad > 0 then
+    local look = {index = oldLooks.numpad and oldLooks.numpad.index or nil}
+    -- Ordinary row edits use indexes without the client row. Put `123` after
+    -- those rows on an edit; a plain rebuild keeps its on-remote place.
+    if rowEdits ~= nil then look.index = nil end
+    rowLooks.numpad = look
+    buttons[#buttons + 1] = {
+      FunctionGroupType = 36,
+      ButtonImageKey = json.null,
+      ["ImageId-"] = 0,
+      MenuItem = {IndexInMenu = #buttons, MenuName = "Device." .. deviceId},
+      ButtonId = buttonId("numpad"),
+      ButtonState = 1,
+      ButtonAction = {__type = "ButtonClientAction", ActionName = "Numpad", Order = 0, EventType = 0, Id = 0},
+      TextOnRemote = "123",
+      __type = "SoftRemoteButton",
+      ButtonImagePath = json.null,
+      ButtonDoublePressAction = json.null,
+      ButtonLongPressAction = json.null
+    }
+  end
   local takenIndexes = {}
   for key, edit in pairs(edits) do
     if not rows[key] then
       return nil, "rows names " .. tostring(edit.commandName) .. ", which has no row on this device's screen"
     end
     if edit.index ~= nil and rowLooks[key] then
-      if edit.index >= #buttons then
+      if edit.index >= rowCount then
         return nil, "rows." .. tostring(edit.commandName) .. ".index is past the last row on the screen"
       end
       if takenIndexes[edit.index] then
@@ -3182,7 +3312,8 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
   -- request placed wins a slot another row already had.
   local ranked = {}
   for i, button in ipairs(buttons) do
-    local lower = string.lower(button.ButtonAction.CommandName)
+    local commandName = button.ButtonAction.CommandName
+    local lower = commandName and string.lower(commandName) or "numpad"
     local look = rowLooks[lower]
     local placed = edits[lower] ~= nil and edits[lower].index ~= nil
     ranked[i] = {button = button, rank = look and look.index or (100000 + i), placed = placed, at = i}
@@ -3199,6 +3330,9 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
   for i, item in ipairs(ranked) do
     buttons[i] = item.button
     buttons[i].MenuItem.IndexInMenu = i - 1
+  end
+  for _, button in ipairs(pad) do
+    buttons[#buttons + 1] = button
   end
   for _, button in ipairs(hard) do
     buttons[#buttons + 1] = button
@@ -3287,7 +3421,7 @@ local function touchScreenSummary(map)
   for _, button in ipairs(map and map.Buttons or {}) do
     if button.ButtonKey then
       summary.hardKeys[#summary.hardKeys + 1] = button.ButtonKey
-    else
+    elseif button.FunctionGroupType ~= 2 then
       summary.onScreen = summary.onScreen + 1
     end
   end
@@ -3725,6 +3859,89 @@ local function stringValues(entry)
   return values
 end
 
+local function validRemoteRfid(raw)
+  local s
+  if type(raw) == "string" then
+    if not string.match(raw, "^[1-9]%d*$") then return nil end
+    s = raw
+  elseif type(raw) == "number" and raw >= 1 and raw <= 4294967295 and raw == math.floor(raw) then
+    s = string.format("%.0f", raw)
+  else
+    return nil
+  end
+  local n = tonumber(s)
+  if not n or n < 1 or n > 4294967295 or n ~= math.floor(n) then return nil end
+  return s, n
+end
+
+local function loadPerRemoteRecord(rfid)
+  if type(system.loadDataFile) ~= "function" then return nil, nil end
+  local ok, text = pcall(system.loadDataFile, "settings.json", "codex/per-remote/" .. rfid)
+  if not ok or type(text) ~= "string" or text == "" or #text > 4096 then
+    return nil, nil
+  end
+  local dok, doc = pcall(json.decode, text)
+  if not dok or type(doc) ~= "table" or doc == json.null or doc.version ~= 1 then
+    return nil, text
+  end
+  return doc, text
+end
+
+local function savePerRemoteRecord(rfid, doc)
+  if type(system.saveDataFile) ~= "function" then return nil, "saveDataFile unavailable" end
+  local out = {
+    rfid = doc.rfid,
+    slot = doc.slot,
+    version = 1,
+    rev = doc.rev or 0,
+    backgroundImage = doc.backgroundImage,
+    userImages = doc.userImages,
+  }
+  if type(doc.values) == "table" and next(doc.values) ~= nil then
+    out.values = doc.values
+  end
+  local okEnc, encoded = pcall(json.encode, out)
+  if not okEnc or type(encoded) ~= "string" or #encoded > 4096 then
+    return nil, "per-remote settings could not be encoded"
+  end
+  local ok, saved, err = pcall(system.saveDataFile, "settings.json", encoded, "codex/per-remote/" .. rfid)
+  if not ok then return nil, tostring(saved) end
+  if not saved then return nil, tostring(err) end
+  return true
+end
+
+local function otherRemoteImages(excludeRfid)
+  local kept = {}
+  local okLfs, lfs = pcall(require, "lfs")
+  if not okLfs or type(lfs) ~= "table" or type(lfs.dir) ~= "function" then
+    return kept, false
+  end
+  local base = (type(system.getDataPath) == "function" and system.getDataPath() or "/data") ..
+    "/codex/per-remote"
+  local okDir, iter, state = pcall(lfs.dir, base)
+  if not okDir then
+    return kept, true
+  end
+  for entry in iter, state do
+    if entry ~= excludeRfid and string.match(entry, "^[1-9]%d*$") then
+      local doc = loadPerRemoteRecord(entry)
+      if doc then
+        if type(doc.backgroundImage) == "table" then
+          for _, v in ipairs(doc.backgroundImage) do
+            if type(v) == "string" then kept[v] = true end
+          end
+        end
+        if type(doc.userImages) == "table" then
+          for _, v in ipairs(doc.userImages) do
+            if type(v) == "string" then kept[v] = true end
+          end
+        end
+      end
+    end
+  end
+  return kept, true
+end
+
 local function commitRemoteBackground(request)
   if not blockerActive() then
     return {
@@ -3739,6 +3956,13 @@ local function commitRemoteBackground(request)
       localOnly = true,
       error = "a Harmony sync is in progress; try again when it finishes"
     }
+  end
+  local targetRfid, targetRfidNum
+  if request.rfid ~= nil and request.rfid ~= "" then
+    targetRfid, targetRfidNum = validRemoteRfid(request.rfid)
+    if not targetRfid then
+      return {ok = false, localOnly = true, error = "invalid remote id"}
+    end
   end
   local snapshot = resourceSnapshot("Settings")
   if not snapshot then
@@ -3756,8 +3980,20 @@ local function commitRemoteBackground(request)
     return {ok = false, localOnly = true, error = "this remote's settings have no background"}
   end
   local originalBackground, originalUserImages = background.Values, userImages.Values
+  local perRemoteDoc, previousText
   local oldBackground = stringValues(background)
   local oldUserImages = stringValues(userImages)
+  if targetRfid then
+    perRemoteDoc, previousText = loadPerRemoteRecord(targetRfid)
+    if perRemoteDoc then
+      if type(perRemoteDoc.backgroundImage) == "table" then
+        oldBackground = stringValues({Values = perRemoteDoc.backgroundImage})
+      end
+      if type(perRemoteDoc.userImages) == "table" then
+        oldUserImages = stringValues({Values = perRemoteDoc.userImages})
+      end
+    end
+  end
   local newBackground, newUserImages = oldBackground, oldUserImages
   local saved
 
@@ -3816,12 +4052,52 @@ local function commitRemoteBackground(request)
   local result = {
     ok = true,
     localOnly = true,
+    rfid = targetRfid,
     saved = saved,
     background = newBackground[1],
     userImages = newUserImages,
     changed = not (sameValue(oldBackground, newBackground) and sameValue(oldUserImages, newUserImages))
   }
   if not result.changed then
+    return result
+  end
+  if targetRfid then
+    local nextDoc = {
+      rfid = targetRfidNum,
+      slot = perRemoteDoc and perRemoteDoc.slot,
+      version = 1,
+      rev = (perRemoteDoc and type(perRemoteDoc.rev) == "number" and perRemoteDoc.rev or 0) + 1,
+      values = perRemoteDoc and type(perRemoteDoc.values) == "table" and perRemoteDoc.values or {},
+      backgroundImage = newBackground,
+      userImages = newUserImages,
+    }
+    local ok, saveError = savePerRemoteRecord(targetRfid, nextDoc)
+    if not ok then
+      local restored = false
+      if previousText then
+        local rok, rsaved = pcall(system.saveDataFile, "settings.json", previousText, "codex/per-remote/" .. targetRfid)
+        restored = rok and rsaved and true or false
+      end
+      if saved then
+        deleteRemoteImage(saved)
+      end
+      return {ok = false, localOnly = true, rolledBack = restored, error = saveError}
+    end
+    local otherKept, canDelete = otherRemoteImages(targetRfid)
+    if canDelete then
+      local kept = otherKept
+      for _, value in ipairs(newUserImages) do kept[value] = true end
+      for _, value in ipairs(stringValues(background)) do kept[value] = true end
+      for _, value in ipairs(stringValues(userImages)) do kept[value] = true end
+      for _, value in ipairs(oldUserImages) do
+        if not kept[value] and string.match(value, REMOTE_IMAGE_NAME) then
+          deleteRemoteImage(value)
+        end
+      end
+    end
+    bumpRevision(true)
+    result.configVersion = digest.configVersion
+    result.contentVersion = digest.contentVersion
     return result
   end
   background.Values = newBackground
@@ -3837,7 +4113,7 @@ local function commitRemoteBackground(request)
     end
     return {ok = false, localOnly = true, rolledBack = restored and true or false, error = saveError}
   end
-  local kept = {}
+  local kept = otherRemoteImages(nil)
   for _, value in ipairs(newUserImages) do
     kept[value] = true
   end
@@ -6775,7 +7051,14 @@ local function haSetFrom(set, family)
   if family.plugin and #devices ~= 1 then
     return nil, "a plugin settings change must describe one device"
   end
-  if #devices > 0 and not out.webhook then
+  if family == HA_FAMILY and set.automation ~= nil then
+    local autoSet, autoErr = HA_FAMILY.automation.validate(set.automation, out.webhook)
+    if not autoSet then
+      return nil, autoErr
+    end
+    out.automation = autoSet
+  end
+  if (#devices > 0 or (out.automation and #out.automation.devices > 0)) and not out.webhook then
     return nil, "webhook must be a plain http:// URL the hub can reach"
   end
   local keys, entities, names = {}, {}, {}
@@ -7647,15 +7930,34 @@ local function commitHaDevices(request, family)
       return {ok = false, localOnly = true, error = validationError}
     end
   end
+  local autoPlan, oldAutoFile
+  if family == HA_FAMILY and set.automation ~= nil then
+    local autoError
+    autoPlan, autoError = HA_FAMILY.automation.planCommit(
+      set.automation, oldMaps.resource, activities.resource
+    )
+    keepAlive()
+    if not autoPlan then
+      return {ok = false, localOnly = true, error = autoError}
+    end
+    result.automation = autoPlan.result
+    result.changed = result.changed or autoPlan.configChanged or
+      autoPlan.desiredChanged or autoPlan.shouldRemoveConfig
+    oldAutoFile = readFile(HA_FAMILY.automation.CONFIG_FILE)
+  end
   if request.dryRun == true or not result.changed then
     result.dryRun = request.dryRun == true
     return result
   end
 
-  local encoded, text = pcall(encodeDeviceList, deviceList)
-  keepAlive()
-  if not encoded then
-    return {ok = false, localOnly = true, error = "could not encode DeviceList: " .. tostring(text)}
+  local resourceChanged = devicesChanged or protocolsChanged or activitiesChanged or functionsChanged or mapsChanged
+  local encoded, text
+  if devicesChanged then
+    encoded, text = pcall(encodeDeviceList, deviceList)
+    keepAlive()
+    if not encoded then
+      return {ok = false, localOnly = true, error = "could not encode DeviceList: " .. tostring(text)}
+    end
   end
   local function restore()
     local protocolsOk = not protocolsChanged or saveResource(
@@ -7672,7 +7974,26 @@ local function commitHaDevices(request, family)
     local mapsOk = not mapsChanged or saveResource(
       "MapList", referenceBefore.MapList or oldMaps.resource, oldMaps.etag, oldMaps.hetag
     )
-    return protocolsOk and activitiesOk and functionsOk and devicesOk and mapsOk
+    local autoOk = true
+    if autoPlan and autoPlan.configChanged then
+      if autoPlan.oldConfig then
+        autoOk = saveResource(
+          "AutomationConfig", autoPlan.oldConfig.resource,
+          autoPlan.oldConfig.etag, autoPlan.oldConfig.hetag, autoPlan.oldConfigText
+        )
+      else
+        os.remove(HA_FAMILY.automation.RESOURCE_DIR .. HA_FAMILY.automation.AUTOMATION_FILE)
+      end
+    end
+    local autoFileOk = true
+    if autoPlan and (autoPlan.desiredChanged or autoPlan.shouldRemoveConfig) then
+      if oldAutoFile ~= nil then
+        autoFileOk = writeFileAtomic(HA_FAMILY.automation.CONFIG_FILE, oldAutoFile)
+      else
+        os.remove(HA_FAMILY.automation.CONFIG_FILE)
+      end
+    end
+    return protocolsOk and activitiesOk and functionsOk and devicesOk and mapsOk and autoOk and autoFileOk
   end
   -- Save only what changed: each new etag makes the Touch pull that list.
   -- The protocol goes first, so the engine never loads a device without it,
@@ -7695,32 +8016,55 @@ local function commitHaDevices(request, family)
     tokenCounter = tokenCounter + 1
     saved, saveError = saveResource("MapList", mapList, localEtag(), localHetag())
   end
+  if saved and autoPlan and autoPlan.configChanged then
+    tokenCounter = tokenCounter + 1
+    saved, saveError = saveResource("AutomationConfig", autoPlan.nextConfig, localEtag(), localHetag())
+  end
+  if saved and autoPlan and autoPlan.desiredChanged then
+    saved, saveError = writeFileAtomic(HA_FAMILY.automation.CONFIG_FILE, autoPlan.desiredJson)
+  elseif saved and autoPlan and autoPlan.shouldRemoveConfig then
+    os.remove(HA_FAMILY.automation.CONFIG_FILE)
+  end
   if not saved then
     local restored = restore()
     return {ok = false, localOnly = true, rolledBack = restored and true or false, error = saveError}
   end
-  local reload = {"DeviceList", "ProtocolList"}
+  local reload = {}
+  if devicesChanged or protocolsChanged then
+    reload[#reload + 1] = "DeviceList"
+    reload[#reload + 1] = "ProtocolList"
+  end
   if activitiesChanged then reload[#reload + 1] = "ActivityList" end
   if functionsChanged then reload[#reload + 1] = "FunctionList" end
-  if mapsChanged then
-    reload[#reload + 1] = "MapList"
+  if mapsChanged then reload[#reload + 1] = "MapList" end
+  if autoPlan and autoPlan.configChanged then reload[#reload + 1] = "AutomationConfig" end
+  if #reload > 0 then
+    local sent, reloaded = pcall(engineReload.send, "config_new", reload)
+    if not sent or reloaded ~= true then
+      local restored = restore()
+      pcall(engineReload.send, "config_new", reload)
+      return {
+        ok = false,
+        localOnly = true,
+        rolledBack = restored and true or false,
+        error = "Harmony engine rejected the " .. family.label .. " device reload"
+      }
+    end
+    result.reloaded = true
+    result.activityEngineReady = publishLocalRevision()
+    result.configVersion = digest.configVersion
+  else
+    result.reloaded = false
+    result.activityEngineReady = true
+    result.configVersion = digest.configVersion
   end
-  local sent, reloaded = pcall(engineReload.send, "config_new", reload)
-  if not sent or reloaded ~= true then
-    local restored = restore()
-    pcall(engineReload.send, "config_new", reload)
-    return {
-      ok = false,
-      localOnly = true,
-      rolledBack = restored and true or false,
-      error = "Harmony engine rejected the " .. family.label .. " device reload"
-    }
+  if autoPlan and autoPlan.shouldNudge then
+    pcall(HA_FAMILY.automation.nudgeInit)
   end
-  -- New etags plus a new revision: the Touch pulls both lists on its own.
-  result.reloaded = true
-  result.activityEngineReady = publishLocalRevision()
-  result.configVersion = digest.configVersion
-  if #result.added > 0 and not paired and not hasScreen then
+  if autoPlan then
+    HA_FAMILY.automation.noteCommitted(autoPlan)
+  end
+  if resourceChanged and #result.added > 0 and not paired and not hasScreen then
     local flag = io.open(PAIRED_DEVICE_MAP_FLAG, "a")
     if flag then flag:close() end
   end
@@ -8265,11 +8609,13 @@ function remoteMapRepair.validateChangedMaps(changedMaps, activityList, deviceLi
       if type(b) ~= "table" then return nil, "invalid button in " .. label end
       if deviceMap and b.__type == "SoftRemoteButton" then
         local menu = b.MenuItem
-        local slot = type(menu) == "table" and wholeNumber(menu.IndexInMenu, 0, #m.Buttons - 1)
-        if not slot or slots[slot] or menu.MenuName ~= "Device." .. tostring(m["DeviceId-"]) then
+        local high = b.FunctionGroupType == 2 and math.huge or #m.Buttons - 1
+        local slot = type(menu) == "table" and wholeNumber(menu.IndexInMenu, 0, high)
+        local slotKey = (b.FunctionGroupType == 2 and "pad:" or "soft:") .. tostring(slot)
+        if not slot or slots[slotKey] or menu.MenuName ~= "Device." .. tostring(m["DeviceId-"]) then
           return nil, "invalid soft button slot in " .. label
         end
-        slots[slot] = true
+        slots[slotKey] = true
       elseif b.__type ~= "HardRemoteButton" or type(b.ButtonKey) ~= "string" or b.ButtonKey == "" then
         return nil, "invalid hard button in " .. label
       end
@@ -9154,12 +9500,16 @@ local function workerLoop()
       reportLoopStep("resourceReload", "codexactivity resource reload failed:", reloaded, reloadError)
       local hueOk, hueError = pcall(configReady.initializeHue)
       reportLoopStep("hueInit", "codexactivity Hue initialization failed:", hueOk, hueError)
+      local haAutoInitOk, haAutoInitError = pcall(HA_FAMILY.automation.initialize)
+      reportLoopStep("haAutoInit", "codexactivity HA automation initialization failed:", haAutoInitOk, haAutoInitError)
       -- After the Hue plugin's re-discovery has had its pass: a bridge that
       -- still reports a removed light puts it straight back into
       -- AutomationConfig and LIGHTS, and this sweep removes it again (#504).
       -- With no ignored devices recorded it is one small file read.
       local sweptIgnored, sweepError = pcall(remoteMapRepair.automationDevices.checkIgnored)
       reportLoopStep("hueIgnored", "codexactivity ignored home-control device sweep failed:", sweptIgnored, sweepError)
+      local repairedHaAuto, haAutoRepairError = pcall(HA_FAMILY.automation.checkRepair)
+      reportLoopStep("haAutoRepair", "codexactivity HA automation repair failed:", repairedHaAuto, haAutoRepairError)
       local checked, checkError = pcall(remoteMapRepair.checkDeviceMaps)
       reportLoopStep("deviceMaps", "codexactivity device map check failed:", checked, checkError)
     end
@@ -9222,6 +9572,9 @@ local HOME_REMOTES = {
 -- first load after this plugin starts, keys are left to the engine.
 local engineAccount = nil
 -- The home key pressed last, per EquadID.
+-- Later phase: hal_remotes now stamps params.codexRfid and params.codexSlot
+-- onto forwarded requests, so routeHomeControlKey / lastHomeKey can key by
+-- RFID (with slot) for per-remote rocker memory and alias-map routing.
 local lastHomeKey = {}
 -- The key each rocker was renamed to at its press (false: left as it is),
 -- so its holds and release go to the same key.
@@ -11138,29 +11491,35 @@ function remoteMapRepair.automationDevices.list()
   end
   table.sort(ids)
   for _, id in ipairs(ids) do
-    local plan = plans[id]
-    if not plan then
-      plan = harness.plan(
-        config.resource, maps and maps.resource or nil,
-        activities and activities.resource or nil, id)
+    local rawDevice = type(config.resource.devices) == "table" and config.resource.devices[id] or nil
+    if type(rawDevice) == "table" and rawDevice.gatewayId == HA_FAMILY.automation.GATEWAY_ID then
+      -- Melodious-owned HA automation entries are managed by the integration,
+      -- not the one-by-one Logitech home-control remove list.
+    else
+      local plan = plans[id]
+      if not plan then
+        plan = harness.plan(
+          config.resource, maps and maps.resource or nil,
+          activities and activities.resource or nil, id)
+      end
+      local labels = {}
+      for _, reference in ipairs(plan.references) do
+        labels[#labels + 1] = reference.label
+      end
+      local entry = {
+        id = id,
+        name = plan.name,
+        type = plan.type,
+        manufacturer = plan.manufacturer,
+        model = plan.model,
+        gatewayId = plan.gatewayId,
+        gatewayName = plan.gatewayName,
+        gatewayLastDevice = plan.gatewayLastDevice,
+        alsoClears = labels
+      }
+      devices[#devices + 1] = entry
+      keepAlive()
     end
-    local labels = {}
-    for _, reference in ipairs(plan.references) do
-      labels[#labels + 1] = reference.label
-    end
-    local entry = {
-      id = id,
-      name = plan.name,
-      type = plan.type,
-      manufacturer = plan.manufacturer,
-      model = plan.model,
-      gatewayId = plan.gatewayId,
-      gatewayName = plan.gatewayName,
-      gatewayLastDevice = plan.gatewayLastDevice,
-      alsoClears = labels
-    }
-    devices[#devices + 1] = entry
-    keepAlive()
   end
   -- Ignored devices (#504) stay listed so they can be added back: ones the
   -- bridge has just re-added are flagged in place, and ones still absent
@@ -11214,6 +11573,13 @@ function remoteMapRepair.automationDevices.remove(request)
       type(oldConfig.resource.devices[id]) ~= "table" then
     -- An unknown id changes nothing at all: no backup, no save, no reload.
     return {ok = true, localOnly = true, noOp = true, removed = {}, references = {}}
+  end
+  if oldConfig.resource.devices[id].gatewayId == HA_FAMILY.automation.GATEWAY_ID then
+    return {
+      ok = false,
+      localOnly = true,
+      error = "This Home Assistant device is managed by the Home Assistant integration; untick it there instead"
+    }
   end
   if resources.isAnySyncInProgress() then
     return {
@@ -11687,7 +12053,8 @@ function remoteMapRepair.automationDevices.checkIgnored()
   end
   local present = {}
   for id in pairs(ignored) do
-    if type(oldConfig.resource.devices[id]) == "table" then
+    local dev = oldConfig.resource.devices[id]
+    if type(dev) == "table" and dev.gatewayId ~= HA_FAMILY.automation.GATEWAY_ID then
       present[#present + 1] = tostring(id)
     end
   end
@@ -11816,6 +12183,557 @@ function remoteMapRepair.automationDevices.checkIgnored()
     backupDir = backupDir,
     configVersion = digest.configVersion
   }
+end
+
+-- Home Assistant entities projected into AutomationConfig.json under one
+-- Melodious-owned gateway (haautomation). Stored on HA_FAMILY (no new local)
+-- so haSetFrom and commitHaDevices can call it before remoteMapRepair.
+HA_FAMILY.automation = {
+  GATEWAY_ID = "melodious-ha",
+  GATEWAY_TYPE = "haautomation",
+  GATEWAY_NAME = "Home Assistant",
+  CONFIG_FILE = "/data/codex/ha-automation.json",
+  RESOURCE_DIR = "/data/resources/",
+  AUTOMATION_FILE = "AutomationConfig.json",
+  MAX_ENTITIES = 128,
+  -- Generic domain -> stock automation mapping. Follow-up domains (cover,
+  -- binary_sensor, sensor, scene, script, climate, lock) slot in here.
+  DOMAINS = {
+    light = {type = "lamp", defaultClass = "bulb", allowDim = true},
+    switch = {type = "lamp", defaultClass = "plug", allowDim = false},
+    input_boolean = {type = "lamp", defaultClass = "plug", allowDim = false},
+  },
+  TYPES = {lamp = true},
+  CLASSES = {bulb = true, plug = true},
+  RETAIN_REF_KINDS = {maps = true, button = true, activity = true, trigger = true},
+  initChecked = false,
+  repairCooldownTicks = 0,
+  lastConfigRaw = nil,
+  lastAutoRaw = nil,
+}
+
+function HA_FAMILY.automation.udnFor(entity)
+  local h = 5381
+  for i = 1, #entity do
+    h = (h * 131 + string.byte(entity, i)) % 4294967296
+  end
+  return string.format("melha-%08x", h)
+end
+
+function HA_FAMILY.automation.validate(rawList, webhook)
+  local auto = HA_FAMILY.automation
+  local items = haList(rawList)
+  if not items or #items > auto.MAX_ENTITIES then
+    return nil, "automation must be a list of at most " .. auto.MAX_ENTITIES .. " entities"
+  end
+  local cleanWebhook = haWebhook(webhook)
+  if #items > 0 and not cleanWebhook then
+    return nil, "webhook must be a plain http:// URL the hub can reach"
+  end
+  local devices, seenEntity, seenUdn = {}, {}, {}
+  for i, raw in ipairs(items) do
+    if type(raw) ~= "table" then
+      return nil, "automation entry " .. i .. " must be an object"
+    end
+    local entity = haValue(raw.entity, 128)
+    if not entity or not string.match(entity, "^[a-z0-9_]+%.[a-z0-9_]+$") then
+      return nil, "automation entry " .. i .. " needs an entity ID such as light.kitchen"
+    end
+    if seenEntity[entity] then
+      return nil, "automation entity " .. entity .. " is listed twice"
+    end
+    local domain = string.match(entity, "^([a-z0-9_]+)%.")
+    local mapping = domain and auto.DOMAINS[domain] or nil
+    if not mapping then
+      return nil, entity .. ": domain " .. tostring(domain or "") .. " is not supported for remote home controls"
+    end
+    local name = haLabel(raw.name, 64)
+    if not name then
+      return nil, entity .. ": name must be 1-64 characters without quotes or backslashes"
+    end
+    local devType = raw.type == nil and mapping.type or tostring(raw.type)
+    if not auto.TYPES[devType] or devType ~= mapping.type then
+      return nil, entity .. ": type " .. devType .. " is not valid for " .. domain
+    end
+    local devClass = raw.class == nil and mapping.defaultClass or tostring(raw.class)
+    if not auto.CLASSES[devClass] then
+      return nil, entity .. ": class " .. devClass .. " is not in the supported vocabulary"
+    end
+    local dimLevel = false
+    if raw.dimLevel ~= nil then
+      if type(raw.dimLevel) ~= "boolean" then
+        return nil, entity .. ": dimLevel must be a boolean"
+      end
+      if raw.dimLevel and not mapping.allowDim then
+        return nil, entity .. ": dimLevel is not supported for " .. domain
+      end
+      dimLevel = raw.dimLevel
+    end
+    local model = (raw.model == nil or raw.model == json.null) and domain or haLabel(raw.model, 64)
+    if not model then
+      return nil, entity .. ": model must be 1-64 characters without quotes or backslashes"
+    end
+    local udn = auto.udnFor(entity)
+    if seenUdn[udn] then
+      return nil, entity .. ": identifier collided with " .. seenUdn[udn]
+    end
+    seenEntity[entity] = true
+    seenUdn[udn] = entity
+    devices[#devices + 1] = {
+      udn = udn,
+      entity = entity,
+      domain = domain,
+      name = name,
+      type = devType,
+      class = devClass,
+      dimLevel = dimLevel,
+      model = model,
+    }
+  end
+  table.sort(devices, function(a, b) return a.entity < b.entity end)
+  return {webhook = cleanWebhook, devices = devices}
+end
+
+function HA_FAMILY.automation.deviceEntry(spec, ts)
+  return {
+    type = spec.type,
+    gatewayId = HA_FAMILY.automation.GATEWAY_ID,
+    name = spec.name,
+    manufacturer = HA_MANUFACTURER,
+    model = spec.model,
+    gatewayDeviceId = spec.entity,
+    capabilities = {
+      class = spec.class,
+      dimUpDown = false,
+      dimLevel = spec.dimLevel,
+      temp = false,
+      hueSat = false,
+      xy = false,
+      battery = false,
+      edit = 0,
+    },
+    ts = ts,
+  }
+end
+
+function HA_FAMILY.automation.sameDevice(a, b)
+  if type(a) ~= "table" or type(b) ~= "table" then
+    return false
+  end
+  local ac = copyValue(a)
+  local bc = copyValue(b)
+  ac.ts = nil
+  bc.ts = nil
+  return sameValue(ac, bc)
+end
+
+function HA_FAMILY.automation.groupIdFor(device)
+  if type(device) ~= "table" then return nil end
+  if device.type == "lamp" then
+    if type(device.capabilities) == "table" and device.capabilities.dimLevel == true then
+      return "all-lamps-group"
+    end
+    return "all-plugs-group"
+  end
+  return nil
+end
+
+function HA_FAMILY.automation.ensureSeat(config, device, udn)
+  local wantedGroup = HA_FAMILY.automation.groupIdFor(device)
+  local changed = false
+  if type(config.groups) == "table" then
+    for _, gid in ipairs({"all-lamps-group", "all-plugs-group"}) do
+      if gid ~= wantedGroup then
+        local grp = config.groups[gid]
+        if type(grp) == "table" and type(grp.deviceIds) == "table" then
+          for idx = #grp.deviceIds, 1, -1 do
+            if remoteMapRepair.automationDevices.sameId(grp.deviceIds[idx], udn) then
+              table.remove(grp.deviceIds, idx)
+              changed = true
+            end
+          end
+        end
+      end
+    end
+  end
+  local already = false
+  if wantedGroup and type(config.groups) == "table" and type(config.groups[wantedGroup]) == "table" then
+    local list = config.groups[wantedGroup].deviceIds
+    if type(list) == "table" then
+      for _, member in ipairs(list) do
+        if remoteMapRepair.automationDevices.sameId(member, udn) then
+          already = true
+          break
+        end
+      end
+    end
+  end
+  if not already then
+    remoteMapRepair.automationDevices.addToAutoGroup(config, device, udn)
+    changed = true
+  end
+  return changed
+end
+
+function HA_FAMILY.automation.prepare(specSet, oldConfigResource, mapList, activityList, existingConfigFile)
+  local auto = HA_FAMILY.automation
+  local clone = remoteMapRepair.homeControlAutomation.cloneJson
+  local result = {
+    gatewayId = auto.GATEWAY_ID,
+    changed = false,
+    count = #specSet.devices,
+    added = {},
+    updated = {},
+    removed = {},
+    retained = {},
+    unchanged = 0,
+  }
+  local oldRaw = type(existingConfigFile) == "string" and existingConfigFile or nil
+  local oldDecoded
+  if oldRaw then
+    local ok, parsed = pcall(json.decode, oldRaw)
+    if ok and type(parsed) == "table" then
+      oldDecoded = parsed
+    end
+  end
+  local nextConfig
+  if type(oldConfigResource) == "table" then
+    nextConfig = clone(oldConfigResource)
+  elseif #specSet.devices > 0 then
+    nextConfig = {
+      gateways = {}, devices = {}, groups = {}, maps = {},
+      programs = {}, scenes = {}, scenes2 = {}, unknownDevices = {},
+    }
+  else
+    return {
+      result = result,
+      nextConfig = nil,
+      configChanged = false,
+      desiredJson = nil,
+      desiredChanged = false,
+      shouldRemoveConfig = oldRaw ~= nil,
+      shouldNudge = false,
+    }
+  end
+  if type(nextConfig.gateways) ~= "table" then nextConfig.gateways = {} end
+  if type(nextConfig.devices) ~= "table" then nextConfig.devices = {} end
+  if type(nextConfig.groups) ~= "table" then nextConfig.groups = {} end
+  local now = math.floor(tonumber(os.time()) or 0)
+  local wanted = {}
+  local desiredDevices = {}
+  local gatewayChanged = false
+  local seatChanged = false
+  local desiredGw = {
+    id = auto.GATEWAY_ID,
+    udn = auto.GATEWAY_ID,
+    type = auto.GATEWAY_TYPE,
+    name = auto.GATEWAY_NAME,
+    status = "ok",
+  }
+  if #specSet.devices > 0 and not sameValue(nextConfig.gateways[auto.GATEWAY_ID], desiredGw) then
+    nextConfig.gateways[auto.GATEWAY_ID] = desiredGw
+    gatewayChanged = true
+  end
+  for _, spec in ipairs(specSet.devices) do
+    local existing = nextConfig.devices[spec.udn]
+    if existing ~= nil and (type(existing) ~= "table" or existing.gatewayId ~= auto.GATEWAY_ID) then
+      return nil, spec.entity .. ": AutomationConfig ID " .. spec.udn .. " belongs to another gateway"
+    end
+    local entry = auto.deviceEntry(spec, type(existing) == "table" and existing.ts or now)
+    if existing == nil then
+      nextConfig.devices[spec.udn] = entry
+      auto.ensureSeat(nextConfig, entry, spec.udn)
+      result.added[#result.added + 1] = spec.name
+      seatChanged = true
+    elseif auto.sameDevice(existing, entry) then
+      if auto.ensureSeat(nextConfig, existing, spec.udn) then
+        seatChanged = true
+      end
+      result.unchanged = result.unchanged + 1
+    else
+      entry.ts = now
+      nextConfig.devices[spec.udn] = entry
+      if auto.ensureSeat(nextConfig, entry, spec.udn) then
+        seatChanged = true
+      end
+      result.updated[#result.updated + 1] = spec.name
+    end
+    wanted[spec.udn] = true
+    desiredDevices[#desiredDevices + 1] = {
+      entity = spec.entity,
+      name = spec.name,
+      type = spec.type,
+      class = spec.class,
+      dimLevel = spec.dimLevel,
+      model = spec.model,
+    }
+    keepAlive()
+  end
+  local ownedIds = {}
+  for id, dev in pairs(nextConfig.devices) do
+    if type(dev) == "table" and dev.gatewayId == auto.GATEWAY_ID and not wanted[tostring(id)] then
+      ownedIds[#ownedIds + 1] = tostring(id)
+    end
+  end
+  table.sort(ownedIds)
+  for _, id in ipairs(ownedIds) do
+    local dev = nextConfig.devices[id]
+    local plan = remoteMapRepair.automationDevices.plan(nextConfig, mapList, activityList, id)
+    local usedBy = {}
+    for _, ref in ipairs(plan.references) do
+      if auto.RETAIN_REF_KINDS[ref.kind] then
+        usedBy[#usedBy + 1] = ref.label
+      end
+    end
+    if #usedBy > 0 then
+      if not sameValue(nextConfig.gateways[auto.GATEWAY_ID], desiredGw) then
+        nextConfig.gateways[auto.GATEWAY_ID] = desiredGw
+        gatewayChanged = true
+      end
+      if auto.ensureSeat(nextConfig, dev, id) then
+        seatChanged = true
+      end
+      result.retained[#result.retained + 1] = {
+        id = id,
+        entity = type(dev.gatewayDeviceId) == "string" and dev.gatewayDeviceId or id,
+        name = plan.name,
+        usedBy = usedBy,
+      }
+      desiredDevices[#desiredDevices + 1] = {
+        entity = type(dev.gatewayDeviceId) == "string" and dev.gatewayDeviceId or id,
+        name = plan.name,
+        type = type(dev.type) == "string" and dev.type or "lamp",
+        class = type(dev.capabilities) == "table" and dev.capabilities.class or "plug",
+        dimLevel = type(dev.capabilities) == "table" and dev.capabilities.dimLevel == true or false,
+        model = type(dev.model) == "string" and dev.model or "light",
+      }
+    else
+      remoteMapRepair.automationDevices.apply(nextConfig, nil, id)
+      result.removed[#result.removed + 1] = plan.name
+    end
+    keepAlive()
+  end
+  table.sort(desiredDevices, function(a, b) return a.entity < b.entity end)
+  local remaining = 0
+  for _, dev in pairs(nextConfig.devices) do
+    if type(dev) == "table" and dev.gatewayId == auto.GATEWAY_ID then
+      remaining = remaining + 1
+    end
+  end
+  if remaining == 0 and nextConfig.gateways[auto.GATEWAY_ID] ~= nil then
+    nextConfig.gateways[auto.GATEWAY_ID] = nil
+    gatewayChanged = true
+  end
+  result.count = remaining
+  local configChanged = #result.added > 0 or #result.updated > 0 or
+    #result.removed > 0 or gatewayChanged or seatChanged
+  local webhook = specSet.webhook
+  if not webhook and oldDecoded and type(oldDecoded.webhook) == "string" then
+    webhook = haWebhook(oldDecoded.webhook)
+  end
+  local desiredObj, desiredJson, desiredChanged, shouldRemoveConfig
+  if remaining > 0 then
+    desiredObj = {version = 1, webhook = webhook, devices = desiredDevices}
+    local sameFile = type(oldDecoded) == "table" and
+      oldDecoded.version == 1 and
+      oldDecoded.webhook == webhook and
+      sameValue(oldDecoded.devices, desiredDevices)
+    if not sameFile then
+      local ok, enc = pcall(json.encode, desiredObj)
+      if not ok then
+        return nil, "could not encode Home Assistant automation config: " .. tostring(enc)
+      end
+      desiredJson = enc
+      desiredChanged = true
+    else
+      desiredChanged = false
+    end
+    shouldRemoveConfig = false
+  else
+    desiredChanged = false
+    shouldRemoveConfig = oldRaw ~= nil
+  end
+  result.changed = configChanged or desiredChanged or shouldRemoveConfig
+  return {
+    result = result,
+    nextConfig = nextConfig,
+    configChanged = configChanged,
+    desiredJson = desiredJson,
+    desiredChanged = desiredChanged,
+    shouldRemoveConfig = shouldRemoveConfig,
+    shouldNudge = remaining > 0,
+  }
+end
+
+function HA_FAMILY.automation.planCommit(specSet, mapList, activityList)
+  local auto = HA_FAMILY.automation
+  local configPath = auto.RESOURCE_DIR .. auto.AUTOMATION_FILE
+  local oldConfigText = readFile(configPath)
+  local oldConfig, configError = resourceSnapshot("AutomationConfig")
+  if not oldConfig and oldConfigText ~= nil then
+    return nil, configError or "could not read AutomationConfig"
+  end
+  local plan, err = auto.prepare(
+    specSet, oldConfig and oldConfig.resource or nil, mapList, activityList,
+    readFile(auto.CONFIG_FILE)
+  )
+  if not plan then
+    return nil, err
+  end
+  plan.oldConfig = oldConfig
+  plan.oldConfigText = oldConfigText
+  return plan
+end
+
+function HA_FAMILY.automation.noteCommitted(plan)
+  local auto = HA_FAMILY.automation
+  if plan and plan.desiredChanged then
+    auto.lastConfigRaw = plan.desiredJson
+  elseif plan and plan.shouldRemoveConfig then
+    auto.lastConfigRaw = nil
+  end
+  auto.lastAutoRaw = nil
+  auto.initChecked = false
+end
+
+function HA_FAMILY.automation.nudgeInit()
+  if not blockerActive() or not system.isMessageRegistered("init_plugin") then
+    return false
+  end
+  local status, _, config = resources.getResource("AutomationConfig")
+  if tostring(status) ~= "200" or type(config) ~= "table" then
+    return false
+  end
+  local gateways = type(config.gateways) == "table" and config.gateways or {}
+  local gw = gateways[HA_FAMILY.automation.GATEWAY_ID]
+  if type(gw) == "table" and gw.type == HA_FAMILY.automation.GATEWAY_TYPE and gw.status == "ok" then
+    local automation = require("tasks.automation.apihandler.automation")
+    if not automation.isPluginInitialized(HA_FAMILY.automation.GATEWAY_TYPE) then
+      if system.broadcastMessage("init_plugin", HA_FAMILY.automation.GATEWAY_TYPE) == false then
+        error("init_plugin broadcast failed")
+      end
+    end
+    return true
+  end
+  return false
+end
+
+function HA_FAMILY.automation.initialize()
+  local auto = HA_FAMILY.automation
+  if auto.initChecked or not blockerActive() or not configReady.state() or
+      not system.isMessageRegistered("init_plugin") then
+    return
+  end
+  auto.nudgeInit()
+  auto.initChecked = true
+end
+
+-- Recover Melodious-owned entries if a stock Hue whole-file PUT dropped them
+-- (§5.2 risk 1). Steady-state passes only compare raw text.
+function HA_FAMILY.automation.checkRepair()
+  local auto = HA_FAMILY.automation
+  if (auto.repairCooldownTicks or 0) > 0 then
+    auto.repairCooldownTicks = auto.repairCooldownTicks - 1
+    return nil
+  end
+  if not blockerActive() or resources.isAnySyncInProgress() or
+      not system.isMessageRegistered("config_new") or readFile(REQUEST_FILE) ~= nil then
+    return nil
+  end
+  local cfgRaw = readFile(auto.CONFIG_FILE)
+  if type(cfgRaw) ~= "string" then
+    auto.lastConfigRaw = nil
+    auto.lastAutoRaw = nil
+    return nil
+  end
+  local autoPath = auto.RESOURCE_DIR .. auto.AUTOMATION_FILE
+  local autoRaw = readFile(autoPath)
+  if cfgRaw == auto.lastConfigRaw and autoRaw == auto.lastAutoRaw then
+    return nil
+  end
+  local okCfg, cfg = pcall(json.decode, cfgRaw)
+  if not okCfg or type(cfg) ~= "table" or type(cfg.devices) ~= "table" or #cfg.devices == 0 then
+    auto.lastConfigRaw = cfgRaw
+    auto.lastAutoRaw = autoRaw
+    return nil
+  end
+  local missing = false
+  local okAuto, curAuto = false, nil
+  if type(autoRaw) == "string" then
+    okAuto, curAuto = pcall(json.decode, autoRaw)
+  end
+  if not okAuto or type(curAuto) ~= "table" or type(curAuto.gateways) ~= "table" or
+      type(curAuto.gateways[auto.GATEWAY_ID]) ~= "table" or type(curAuto.devices) ~= "table" then
+    missing = true
+  else
+    for _, item in ipairs(cfg.devices) do
+      local udn = type(item) == "table" and type(item.entity) == "string" and auto.udnFor(item.entity) or nil
+      if udn and type(curAuto.devices[udn]) ~= "table" then
+        missing = true
+        break
+      end
+    end
+  end
+  if not missing then
+    auto.lastConfigRaw = cfgRaw
+    auto.lastAutoRaw = autoRaw
+    return nil
+  end
+  local specSet, valErr = auto.validate(cfg.devices, cfg.webhook)
+  if not specSet then
+    auto.repairCooldownTicks = 40
+    log.notice("codexactivity: HA automation repair skipped invalid config:", tostring(valErr))
+    return nil
+  end
+  local oldConfig = resourceSnapshot("AutomationConfig")
+  if oldConfig == nil and autoRaw ~= nil then
+    auto.repairCooldownTicks = 40
+    return nil
+  end
+  local oldMaps = resourceSnapshot("MapList")
+  local activities = resourceSnapshot("ActivityList")
+  local plan, planErr = auto.prepare(
+    specSet, oldConfig and oldConfig.resource or nil,
+    oldMaps and oldMaps.resource or nil,
+    activities and activities.resource or nil, cfgRaw
+  )
+  if not plan or not plan.configChanged then
+    auto.lastConfigRaw = cfgRaw
+    auto.lastAutoRaw = autoRaw
+    return nil
+  end
+  local mapText = readFile(auto.RESOURCE_DIR .. "MapList.json")
+  if not (readFile(autoPath) == autoRaw and mapText and remoteMapRepair.backupResources(mapText)) then
+    auto.repairCooldownTicks = 40
+    return nil
+  end
+  local function stillCurrent()
+    return not resources.isAnySyncInProgress() and blockerActive() and readFile(autoPath) == autoRaw
+  end
+  local saved, saveErr = saveResource(
+    "AutomationConfig", plan.nextConfig, localEtag(), localHetag(), nil, stillCurrent
+  )
+  if not saved then
+    auto.repairCooldownTicks = 40
+    log.notice("codexactivity: HA automation repair save deferred:", tostring(saveErr))
+    return nil
+  end
+  local sent, reloaded = pcall(engineReload.send, "config_new", {"AutomationConfig"})
+  if not sent or reloaded ~= true then
+    if oldConfig then
+      saveResource("AutomationConfig", oldConfig.resource, oldConfig.etag, oldConfig.hetag, autoRaw)
+    end
+    pcall(engineReload.send, "config_new", {"AutomationConfig"})
+    auto.repairCooldownTicks = 40
+    log.notice("codexactivity: HA automation repair reload failed")
+    return nil
+  end
+  publishLocalRevision()
+  auto.lastConfigRaw = cfgRaw
+  auto.lastAutoRaw = readFile(autoPath)
+  pcall(auto.nudgeInit)
+  log.notice("codexactivity: restored Melodious HA automation entries after external AutomationConfig write")
+  return {ok = true, localOnly = true, restored = true}
 end
 
 -- Activity start steps (#294). The patches below install once per engine
@@ -13181,6 +14099,13 @@ end
 
 function status(self)
   return statusResponse()
+end
+
+function reportHaCallFailed(info)
+  if type(info) ~= "table" then
+    return false
+  end
+  return remoteMapRepair.activitySteps.outcome.haFailed(info)
 end
 
 function exit(self)

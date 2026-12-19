@@ -95,11 +95,26 @@ local resMgrStub = {
 }
 
 local handlers = {}
+local perRemoteFiles, perRemoteSaves = {}, {}
+local function perRemoteKey(folder, file)
+  return tostring(folder or "") .. "/" .. tostring(file or "")
+end
 local uuidCounter = 0
 package.preload["system"] = function()
   local s = anything()
   rawset(s, "io", fakeIo)
   rawset(s, "getFirmwareVersion", function() return "4.15.600" end)
+  rawset(s, "saveDataFile", function(file, data, folder)
+    local key = perRemoteKey(folder, file)
+    perRemoteSaves[#perRemoteSaves + 1] = { folder = folder, file = file, data = data }
+    perRemoteFiles[key] = data
+    return true, #data
+  end)
+  rawset(s, "loadDataFile", function(file, folder)
+    local data = perRemoteFiles[perRemoteKey(folder, file)]
+    if not data then return nil, "missing" end
+    return data
+  end)
   rawset(s, "uuid", function()
     uuidCounter = uuidCounter + 1
     return string.format("12345678-1234-4234-a234-%012d", uuidCounter)
@@ -505,6 +520,168 @@ check("mode-3 reload with Settings stored: the chunk loads", ok, err)
 check("blank-hub seed: a stored clock choice is never overwritten",
   #saves == 0 and clockOf(stored.Settings.resource) == "false",
   "saves=" .. #saves .. " " .. encodeJson(saves))
+
+check("blank-hub seed: a stored clock choice is never overwritten",
+  #saves == 0 and clockOf(stored.Settings.resource) == "false",
+  "saves=" .. #saves .. " " .. encodeJson(saves))
+
+-- Per-remote Settings (v1): keyed by codexRfid with codexSlot as the second
+-- part of the identity stamped by hal_remotes.
+stored.Settings = {
+  etag = '"shared-1"', hetag = "100",
+  resource = settingsBody("true", "30"),
+}
+table.insert(stored.Settings.resource.Settings, {
+  SettingId = 4, MaxCount = 1, MinCount = 0,
+  Values = { "85" }, Name = "ScreenBrightness", DefaultValue = JSON_NULL,
+})
+perRemoteFiles, perRemoteSaves, saves = {}, {}, {}
+
+local function putFor(slot, rfid, values, extra)
+  local body = fullSettingsBody(values)
+  local params = { uri = SETTINGS_URI, resource = body, codexSlot = slot, codexRfid = rfid }
+  if extra then
+    for k, v in pairs(extra) do params[k] = v end
+  end
+  return putResource("proxy.resource?put", "put", params)
+end
+local function getFor(slot, rfid)
+  return getResource("proxy.resource?get", "get", {
+    uri = SETTINGS_URI, codexSlot = slot, codexRfid = rfid,
+  })
+end
+local function valIn(res, name)
+  local e = entryOf(res, name)
+  return e and e.Values and e.Values[1]
+end
+
+-- Migration: first remote with no per-remote file yet inherits the existing
+-- shared Settings verbatim (and base etag/hetag).
+r = getFor(2, 1001)
+check("per-remote get (no record yet): inherits shared settings verbatim",
+  r.data.code == "200" and r.data.etag == '"shared-1"' and r.data.hetag == "100" and
+  valIn(r.data.resource, "TwelveHourClock") == "true" and
+  valIn(r.data.resource, "ScreenBrightness") == "85" and
+  valIn(r.data.resource, "ScreenTimeout") == "30",
+  encodeJson(r.data))
+
+-- Remote A (slot 2, RFID 1001) changes brightness & clock: stored only in
+-- A's record; base Settings is untouched, and Remote B (slot 3, RFID 2002)
+-- still sees the original shared values.
+perRemoteSaves, saves = {}, {}
+r = putFor(2, 1001, {
+  TwelveHourClock = "false", ScreenBrightness = "40", ScreenTimeout = "30",
+  BackgroundImage = "evil.png", UserImages = "evil.png", IsWiFiEnabled = "false",
+})
+check("per-remote put A: stored under codex/per-remote/1001/settings.json, base untouched",
+  r.data.code == "204" and #saves == 0 and #perRemoteSaves == 1 and
+  perRemoteSaves[1].folder == "codex/per-remote/1001" and
+  perRemoteSaves[1].file == "settings.json" and
+  valIn(stored.Settings.resource, "ScreenBrightness") == "85" and
+  valIn(stored.Settings.resource, "TwelveHourClock") == "true" and
+  r.data.etag ~= '"shared-1"' and r.data.hetag ~= "100",
+  encodeJson(r.data) .. " prs=" .. #perRemoteSaves)
+local etagA, hetagA = r.data.etag, r.data.hetag
+
+local rA = getFor(2, 1001)
+local rB = getFor(3, 2002)
+check("per-remote get A: returns A's own choices and deterministic etag/hetag",
+  valIn(rA.data.resource, "ScreenBrightness") == "40" and
+  valIn(rA.data.resource, "TwelveHourClock") == "false" and
+  valIn(rA.data.resource, "BackgroundImage") == "13279029_abc.png" and
+  entryOf(rA.data.resource, "IsWiFiEnabled") == nil and
+  rA.data.etag == etagA and rA.data.hetag == hetagA,
+  encodeJson(rA.data))
+check("per-remote get B: unaffected by A's put and base table not mutated",
+  valIn(rB.data.resource, "ScreenBrightness") == "85" and
+  valIn(rB.data.resource, "TwelveHourClock") == "true" and
+  valIn(stored.Settings.resource, "ScreenBrightness") == "85" and
+  rB.data.etag == '"shared-1"' and rB.data.hetag == "100",
+  encodeJson(rB.data))
+
+-- Remote B saves its own choices; A keeps its own even across a slot change.
+perRemoteSaves = {}
+r = putFor(3, 2002, {
+  TwelveHourClock = "true", ScreenBrightness = "95", ScreenTimeout = "120",
+})
+check("per-remote put B: independent record under 2002",
+  r.data.code == "204" and #perRemoteSaves == 1 and
+  perRemoteSaves[1].folder == "codex/per-remote/2002",
+  encodeJson(perRemoteSaves))
+rA = getFor(5, 1001) -- slot changed on re-pair: still keyed by RFID 1001
+rB = getFor(3, 2002)
+check("per-remote keyed by RFID: slot change still serves A's choices; B has B's",
+  valIn(rA.data.resource, "ScreenBrightness") == "40" and
+  valIn(rA.data.resource, "ScreenTimeout") == "30" and
+  valIn(rB.data.resource, "ScreenBrightness") == "95" and
+  valIn(rB.data.resource, "ScreenTimeout") == "120",
+  encodeJson({ a = rA.data.resource, b = rB.data.resource }))
+
+-- Repeated identical PUT for A: no flash write, same etag/hetag.
+perRemoteSaves = {}
+r = putFor(2, 1001, {
+  TwelveHourClock = "false", ScreenBrightness = "40", ScreenTimeout = "30",
+})
+check("per-remote repeated put: no write, same etag/hetag",
+  r.data.code == "204" and #perRemoteSaves == 0 and
+  r.data.etag == etagA and r.data.hetag == hetagA,
+  encodeJson(r.data))
+
+-- Background selection stored in A's record survives A's own-settings PUT.
+perRemoteFiles["codex/per-remote/1001/settings.json"] = encodeJson({
+  rfid = 1001, slot = 2, version = 1, rev = 2,
+  values = { TwelveHourClock = "false", ScreenBrightness = "40", ScreenTimeout = "30" },
+  backgroundImage = { "remote_a_bg.png" },
+  userImages = { "remote_a_bg.png", "13279029_abc.png" },
+})
+rA = getFor(2, 1001)
+check("per-remote background: served from A's record, B stays on base background",
+  valIn(rA.data.resource, "BackgroundImage") == "remote_a_bg.png" and
+  encodeJson(entryOf(rA.data.resource, "UserImages").Values) == '["remote_a_bg.png","13279029_abc.png"]' and
+  valIn(getFor(3, 2002).data.resource, "BackgroundImage") == "13279029_abc.png",
+  encodeJson(rA.data.resource))
+perRemoteSaves = {}
+r = putFor(2, 1001, {
+  TwelveHourClock = "false", ScreenBrightness = "55", ScreenTimeout = "30",
+  BackgroundImage = "stale_bg.png", UserImages = "stale_bg.png",
+})
+rA = getFor(2, 1001)
+check("per-remote own-settings put preserves backgroundImage and userImages",
+  #perRemoteSaves == 1 and valIn(rA.data.resource, "ScreenBrightness") == "55" and
+  valIn(rA.data.resource, "BackgroundImage") == "remote_a_bg.png" and
+  encodeJson(entryOf(rA.data.resource, "UserImages").Values) == '["remote_a_bg.png","13279029_abc.png"]',
+  encodeJson(rA.data.resource))
+
+-- Sync in progress: per-remote PUT swallowed.
+perRemoteSaves, syncing = {}, true
+r = putFor(2, 1001, { TwelveHourClock = "true", ScreenBrightness = "10", ScreenTimeout = "30" })
+syncing = false
+check("per-remote put during sync: swallowed, not saved",
+  r.data.code == "204" and #perRemoteSaves == 0 and
+  valIn(getFor(2, 1001).data.resource, "ScreenBrightness") == "55",
+  encodeJson(r.data))
+
+-- Corrupt per-remote file and invalid/absent identity fall back to shared.
+perRemoteFiles["codex/per-remote/1001/settings.json"] = "{corrupt json"
+r = getFor(2, 1001)
+check("corrupt per-remote settings: falls back to shared settings",
+  r.data.code == "200" and r.data.etag == '"shared-1"' and
+  valIn(r.data.resource, "ScreenBrightness") == "85",
+  encodeJson(r.data))
+for _, bad in ipairs({
+  { slot = 0, rfid = 1001 },
+  { slot = 2, rfid = 0 },
+  { slot = 7, rfid = 1001 },
+  { slot = 2, rfid = "1001" },
+  { slot = 2, rfid = -1 },
+  { slot = nil, rfid = 1001 },
+}) do
+  r = getFor(bad.slot, bad.rfid)
+  check("invalid identity (" .. tostring(bad.slot) .. "," .. tostring(bad.rfid) .. "): falls back to shared",
+    r.data.code == "200" and r.data.etag == '"shared-1"' and
+    valIn(r.data.resource, "ScreenBrightness") == "85",
+    encodeJson(r.data))
+end
 
 print(string.format("%d/%d checks passed", stats.count - stats.failures, stats.count))
 os.exit(stats.failures == 0 and 0 or 1)

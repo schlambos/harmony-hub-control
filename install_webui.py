@@ -961,6 +961,7 @@ GATE_SCRIPT_SPECS: list[tuple[str, str, str, Path]] = [
     ("/data/codex/codex_breadcrumb.sh", "755", "runtime", PAYLOAD / "scripts" / "codex_breadcrumb.sh"),
     ("/pkg/codexactivity/codexactivity.lua", "644", "plugin", PAYLOAD / "activity" / "codexactivity.lua"),
     ("/pkg/codexmqtt/codexmqtt.lua", "644", "plugin", PAYLOAD / "mqtt" / "codexmqtt.lua"),
+    ("/pkg/haautomation/haautomation.lua", "644", "plugin", PAYLOAD / "haautomation" / "haautomation.lua"),
 ]
 
 # Runs on the hub. install_webui.ps1 carries an identical copy
@@ -1006,7 +1007,7 @@ USB_ETH_CONF=/data/codex/usb_eth.conf
 WIFI_WAIT=${CODEX_WIFI_WAIT:-15}
 
 BOOTSTRAP_ALWAYS="/etc/init.d/rcS.local /opt/luaworks/tasks/connectserver/netservicestarter.lua"
-BOOTSTRAP_IF_PRESENT="/data/codex/init.sh /data/codex/offline_egress_guard.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /data/codex/matter_usb.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/bundled_plugins.sh /data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /pkg/codexactivity/codexactivity.lua /pkg/codexmqtt/codexmqtt.lua"
+BOOTSTRAP_IF_PRESENT="/data/codex/init.sh /data/codex/offline_egress_guard.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /data/codex/matter_usb.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/bundled_plugins.sh /data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /pkg/codexactivity/codexactivity.lua /pkg/codexmqtt/codexmqtt.lua /pkg/haautomation/haautomation.lua"
 
 die() { echo "error=$*"; exit 1; }
 
@@ -2969,6 +2970,12 @@ class Installer:
                 Candidate(
                     "/pkg/codexmqtt/codexmqtt.lua", "644", "plugin", local=PAYLOAD / "mqtt" / "codexmqtt.lua"
                 ),
+                Candidate(
+                    "/pkg/haautomation/haautomation.lua",
+                    "644",
+                    "plugin",
+                    local=PAYLOAD / "haautomation" / "haautomation.lua",
+                ),
             ]
         )
 
@@ -2996,6 +3003,7 @@ class Installer:
             ("/etc/tdeenable", "1\n"),
             ("/pkg/codexactivity/manifest.json", '{"plugin":"codexactivity"}\n'),
             ("/pkg/codexmqtt/manifest.json", '{"plugin":"codexmqtt"}\n'),
+            ("/pkg/haautomation/manifest.json", '{"plugin":"haautomation"}\n'),
         ):
             candidates.append(Candidate(dest, "644", "config", text=text, condition="if-missing"))
         # Multiple remotes of one model: only when asked, either way.
@@ -4817,7 +4825,7 @@ class Installer:
         # stock BusyBox has no sync applet, so there is no sync to call.
         # Same wiring as desktop hub_update.sh's apply_wiring.
         post = (
-            "mkdir -p /data/codex/bin /data/codex/modules/usb-net /etc/dropbear /home/root/.ssh /data/codexmqtt /pkg/codexactivity /pkg/codexmqtt; "
+            "mkdir -p /data/codex/bin /data/codex/modules/usb-net /etc/dropbear /home/root/.ssh /data/codexmqtt /pkg/codexactivity /pkg/codexmqtt /pkg/haautomation; "
             "mkdir -p /data/codex/matter; chmod 700 /data/codex/matter; "
             "ok=1; "
             "for d in dropbear dropbearkey; do "

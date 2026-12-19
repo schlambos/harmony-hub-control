@@ -538,13 +538,14 @@ export function touchScreenKeyRows(config, deviceId) {
 
 /* A device's screen rows as the row editor shows them (#310): every command
    on the screen in slot order, with the name, icon and hidden state it has
-   now. A hidden row has no button on the screen; the hub keeps it in
+   now. FGT 2 pad digits and the 123 client row are not ordinary rows. A hidden
+   row has no button on the screen; the hub keeps it in
    MelodiousDeviceHiddenRows, keyed by the lower case command name. */
 export function deviceScreenRows(config, deviceId) {
   const id = String(deviceId);
   const map = touchScreenMap(config, id);
   const rows = (map?.Buttons ?? [])
-    .filter((b) => b?.__type?.includes("SoftRemoteButton") && b?.ButtonAction?.CommandName)
+    .filter((b) => b?.__type?.includes("SoftRemoteButton") && b?.FunctionGroupType !== 2 && b?.ButtonAction?.CommandName)
     .map((b) => ({
       commandName: String(b.ButtonAction.CommandName),
       text: String(b.TextOnRemote ?? b.ButtonAction.CommandName),
@@ -560,6 +561,7 @@ export function deviceScreenRows(config, deviceId) {
     .filter((c) => c?.Name)
     .map((c) => [String(c.Name).toLowerCase(), String(c.Name)]));
   for (const [key, kept] of Object.entries(hidden)) {
+    if (typeof kept?.pad === "number") continue;
     const name = names.get(String(key).toLowerCase());
     if (!name) continue; // a command the device no longer has
     rows.push({

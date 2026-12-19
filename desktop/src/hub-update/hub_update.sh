@@ -564,7 +564,7 @@ apply() {
   # and links already correct reserve nothing.
   reserve_wiring() {
     mkdir -p "$R/data/codex/bin" "$R/etc/dropbear" "$R/home/root/.ssh" \
-             "$R/data/codexmqtt" "$R/pkg/codexactivity" "$R/pkg/codexmqtt" || return 1
+             "$R/data/codexmqtt" "$R/pkg/codexactivity" "$R/pkg/codexmqtt" "$R/pkg/haautomation" || return 1
     for d in dropbear dropbearkey; do
       if [ "$(link_target_of "$R/data/codex/bin/$d")" != "dropbearmulti" ]; then
         rm -f "$R/data/codex/bin/$d.codex-new-link"

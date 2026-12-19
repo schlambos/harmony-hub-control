@@ -97,7 +97,7 @@ class World:
         self.latency = int(latency_ms * MS)
         self.hub: Hal | None = None
         self.remotes: dict[int, Hal] = {}
-        self.pairs: list[tuple[int, int]] = []  # (EquadID, slot) as the radio lists them
+        self.pairs: list[tuple] = []  # (EquadID, slot) or (EquadID, slot, rfid[, skin]) as the radio lists them
         self.air_filter = None  # fn(src_hal, dst_hal, frame) -> False to lose the frame
         self.air: list = []  # (time, src name, dst name, frame)
 
@@ -491,9 +491,18 @@ class Hal:
 
     def h_paired(self, t: Thread, a) -> int:
         self.uc.mem_write(a[0], b"\0" * (6 * 0x18))
-        for i, (model, slot) in enumerate(self.world.pairs):
-            self.uc.mem_write(a[0] + i * 0x18, struct.pack(">H", model))
-            self.w32(a[0] + i * 0x18 + 0x14, slot)
+        for i, entry in enumerate(self.world.pairs):
+            model, slot = entry[0], entry[1]
+            rfid = entry[2] if len(entry) > 2 else 0
+            skin = entry[3] if len(entry) > 3 else b""
+            base = a[0] + i * 0x18
+            self.uc.mem_write(base, struct.pack(">H", model))
+            if rfid:
+                self.w32(base + 0x04, rfid)
+            if skin:
+                raw = skin[:11] if isinstance(skin, bytes) else skin.encode()[:11]
+                self.uc.mem_write(base + 0x08, raw + b"\0")
+            self.w32(base + 0x14, slot)
         return len(self.world.pairs)
 
     # ---- imports: pthreads ----
@@ -618,12 +627,22 @@ class Hal:
     # ---- imports: jansson, as far as hot.stats goes ----
 
     def _json(self, value) -> int:
-        self.json_next += 16
-        self.json[self.json_next] = value
-        return self.json_next
+        # Allocate an 8-byte jansson-like header in heap so freestanding C can
+        # inspect type (0 = JSON_OBJECT) at +0 and refcount at +4.
+        jtype = 0 if isinstance(value, dict) else 3
+        addr = self.alloc(8, struct.pack(">II", jtype, 1))
+        self.json[addr] = value
+        return addr
 
     def i_json_object(self, t, a):
         return self._json({})
+
+    def i_json_object_get(self, t, a):
+        obj = self.json.get(a[0])
+        if not isinstance(obj, dict):
+            return 0
+        key = self.cstr(a[1]).decode()
+        return obj.get(key, 0) if key in obj and isinstance(obj[key], int) and obj[key] in self.json else 0
 
     def i_json_integer(self, t, a):
         return self._json((a[0] << 32) | a[1])

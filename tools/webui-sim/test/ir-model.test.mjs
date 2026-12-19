@@ -27,6 +27,7 @@ import {
   normalizeRemoteCentralPath,
   describeInventory,
   deviceUsage,
+  deviceScreenRows,
   hasPairedScreenRemote,
   touchScreenKeyRows,
   touchScreenState,
@@ -79,6 +80,34 @@ describe("device remote screen keys", () => {
     ]);
     reply = { ok: true, changed: false };
     await assert.rejects(saveDeviceKeys({ deviceId: 2, changes }), /Update the hub/);
+  });
+});
+
+describe("device screen rows", () => {
+  it("keeps number-pad digits and the 123 client row out of ordinary row editing", () => {
+    const config = {
+      deviceList: { DevicesWithFeatures: [{ Device: { "Id-": "2" }, Commands: [{ Name: "2" }] }] },
+      mapList: { ButtonMaps: [
+        {
+          ButtonMapIdentifier: "16417Device2",
+          MelodiousDeviceHiddenRows: { "2": { hidden: true, pad: 1 } },
+          Buttons: [
+            { __type: "SoftRemoteButton", FunctionGroupType: 0, TextOnRemote: "TV", MenuItem: { IndexInMenu: 0 },
+              ButtonAction: { CommandName: "InputTv", "FunctionId-": 88 } },
+            { __type: "SoftRemoteButton", FunctionGroupType: 2, TextOnRemote: "1", MenuItem: { IndexInMenu: 0 },
+              ButtonAction: { CommandName: "1", "FunctionId-": 20 } },
+            { __type: "SoftRemoteButton", FunctionGroupType: 36, TextOnRemote: "123", MenuItem: { IndexInMenu: 1 },
+              ButtonAction: { __type: "ButtonClientAction", ActionName: "Numpad" } },
+            { __type: "SoftRemoteButton", FunctionGroupType: 0, TextOnRemote: "Power", MenuItem: { IndexInMenu: 2 },
+              ButtonAction: { CommandName: "PowerToggle", "FunctionId-": 116 } },
+          ],
+        },
+      ] },
+    };
+    assert.deepEqual(deviceScreenRows(config, "2").map(({ commandName, index }) => ({ commandName, index })), [
+      { commandName: "InputTv", index: 0 },
+      { commandName: "PowerToggle", index: 2 },
+    ]);
   });
 });
 

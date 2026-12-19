@@ -768,5 +768,134 @@ class PatchFile(unittest.TestCase):
         self.assertEqual(len(PATCHED), len(STOCK))
 
 
+@unittest.skipUnless(STOCK and emu, "needs HAL_STOCK, unicorn and pyelftools")
+class IdentityStamp(unittest.TestCase):
+    """hal_remotes stamps codexSlot and codexRfid into forwarded hlapi requests."""
+
+    HLAPI = 0x41FC20
+    HLAPI_BODY = 0x41FC2C
+
+    def _run_case(self, image: bytes, gates: str | None, pairs: list[tuple], requests: list[tuple],
+                  unpair_after: tuple[int, list[tuple]] | None = None):
+        w = emu.World(latency_ms=2)
+        w.pairs = pairs
+        hub = emu.Hal(w, image, "hub", "hub", gates=gates)
+        if word(image, 0x28A38) != 0x8F9982A0:
+            hub.handler_wait = jump_target(image, 0x28A38)
+        forwarded: list[dict | None] = []
+        side_forwarded: list[dict | None] = []
+        cur_bucket = forwarded
+
+        def on_hlapi_body(t, a):
+            data_ptr = hub.u32(a[0] + 0x0C)
+            if data_ptr:
+                raw = hub.json[data_ptr]
+                cur_bucket.append({k: (hub.json[v] if isinstance(v, int) and v in hub.json else v) for k, v in raw.items()})
+            else:
+                cur_bucket.append(None)
+            return 0
+
+        hub.internal[self.HLAPI_BODY] = on_hlapi_body
+        hub.uc.mem_write(self.HLAPI_BODY, bytes.fromhex("03e0000800000000"))
+        hub.uc.hook_add(emu.UC_HOOK_CODE, hub._on_code, begin=self.HLAPI_BODY, end=self.HLAPI_BODY)
+
+        conn = hub.alloc(0x40)
+        hub.w32(conn + 0x04, 3)  # source=3, as hot_handler_thread uses
+
+        def make_req(initial: dict | None):
+            req = hub.alloc(0x40)
+            hub.w32(req + 0x28, conn)
+            if initial is not None:
+                d = hub._json({k: hub._json(v) for k, v in initial.items()})
+                hub.w32(req + 0x0C, d)
+            return req
+
+        req_iter = iter(requests)
+        hub.seen = []
+
+        def on_req(slot, typ, payload):
+            nonlocal cur_bucket
+            hub.seen.append((slot, typ & 0xFF, payload))
+            initial = next(req_iter)[1]
+            cur_bucket = forwarded
+            return ("hlapi", make_req(initial))
+
+        def handler_gen():
+            req_obj = emu.HOT_REQUEST_OBJ
+            while True:
+                yield ("call", emu.HOT_OBJECT_LOCK, req_obj)
+                yield ("call", hub.handler_wait, req_obj, 0)
+                data, size, typ, slot = hub.u32(req_obj), hub.u32(req_obj + 4), hub.u32(req_obj + 8), hub.u8(req_obj + 0xC)
+                payload = hub.read(data, size) if data else b""
+                _, hreq = on_req(slot, typ, payload)
+                yield ("call", self.HLAPI, hreq)
+                yield ("call", emu.HOT_OBJECT_FREE, req_obj)
+                yield ("call", emu.HOT_SEND_DATA, (typ & 0xFFFFFF00) | ((typ & 0xFF) + 0x80), emu.iov(hub, b"ok"), 1)
+
+        remotes = {e[1]: emu.Hal(w, STOCK, f"remote{e[1]}", "remote", slot=e[1]) for e in pairs if e[0] == SCREEN}
+        hub.start()
+        hub.spawn("handler", gen=handler_gen())
+        results = []
+        for r in remotes.values():
+            r.start()
+            r.spawn("handler", gen=emu.handler(r, lambda slot, typ, p: None))
+        w.run()
+
+        for idx, (slot, _) in enumerate(requests):
+            if unpair_after and idx == unpair_after[0]:
+                tbl = hub.alloc(6 * 0x18)
+                for i, entry in enumerate(unpair_after[1]):
+                    model, s, rfid, skin = entry
+                    base = tbl + i * 0x18
+                    hub.uc.mem_write(base, struct.pack(">H", model))
+                    hub.w32(base + 0x04, rfid)
+                    hub.uc.mem_write(base + 0x08, skin[:11] + b"\0")
+                    hub.w32(base + 0x14, s)
+                hub.call(0x42E6E0, tbl)
+            r = remotes[slot]
+            r.spawn("app", gen=emu.request(r, 9, f"req-{slot}".encode(), 5000, results, slot))
+            w.run()
+
+        # Simulate another thread with source=3 (pairingbutton / wlanstatus).
+        cur_bucket = side_forwarded
+        hub.call(self.HLAPI, make_req({"status": "Connected"}))
+        return forwarded, side_forwarded
+
+    def test_two_remotes_stamped_and_spoof_overwritten(self):
+        pairs = [(SMART, 1), (SCREEN, 2, 1001, b"99"), (SCREEN, 3, 2002, b"112"), (SCREEN, 4, 0, b"100")]
+        reqs = [
+            (2, {"uri": "Settings"}),
+            (3, None),
+            (2, {"codexSlot": 3, "codexRfid": 2002}),
+            (4, {"codexSlot": 2, "codexRfid": 1001}),
+        ]
+        fwd, side = self._run_case(PATCHED, "100", pairs, reqs)
+        self.assertEqual(fwd[0]["codexSlot"], 2)
+        self.assertEqual(fwd[0]["codexRfid"], 1001)
+        self.assertEqual(fwd[1], {"codexSlot": 3, "codexRfid": 2002})
+        self.assertEqual(fwd[2], {"codexSlot": 2, "codexRfid": 1001})
+        self.assertEqual(fwd[3], {"codexSlot": 0, "codexRfid": 0})
+        self.assertNotIn("codexSlot", side[0])
+        self.assertNotIn("codexRfid", side[0])
+
+    def test_gate_off_leaves_requests_untouched(self):
+        pairs = [(SMART, 1), (SCREEN, 2, 1001, b"99")]
+        reqs = [(2, {"uri": "Settings"}), (2, None)]
+        for gates in ("000", None):
+            fwd, _ = self._run_case(PATCHED, gates, pairs, reqs)
+            self.assertNotIn("codexSlot", fwd[0])
+            self.assertNotIn("codexRfid", fwd[0])
+            self.assertIsNone(fwd[1])
+
+    def test_six_screen_remotes_and_unpair_clears_rfid(self):
+        pairs = [(SCREEN, s, 5000 + s, b"100") for s in range(1, 7)]
+        after = [p for p in pairs if p[1] != 3]
+        reqs = [(s, {}) for s in range(1, 7)] + [(3, {"codexSlot": 3, "codexRfid": 5003})]
+        fwd, _ = self._run_case(PATCHED, "100", pairs, reqs, unpair_after=(6, after))
+        for s in range(1, 7):
+            self.assertEqual((fwd[s - 1]["codexSlot"], fwd[s - 1]["codexRfid"]), (s, 5000 + s))
+        self.assertEqual((fwd[6]["codexSlot"], fwd[6]["codexRfid"]), (0, 0))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

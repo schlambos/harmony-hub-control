@@ -24,7 +24,7 @@ HUB=/hub
 rm -rf "$HUB"
 mkdir "$HUB"
 cp -a /rootfs/. "$HUB"/ 2>/dev/null
-for dir in data/resources data/codex/bin pkg/codexactivity pkg/codexmqtt cache \
+for dir in data/resources data/codex/bin pkg/codexactivity pkg/codexmqtt pkg/haautomation cache \
     var/volatile/tmp var/volatile/run var/volatile/log var/volatile/cache proc sys dev; do
   mkdir -p "$HUB/$dir"
 done
@@ -34,6 +34,7 @@ cp -a /seed/. "$HUB"/data/
 cp /src/netservicestarter.lua "$HUB"/opt/luaworks/tasks/connectserver/netservicestarter.lua
 cp /src/codexactivity.lua "$HUB"/pkg/codexactivity/codexactivity.lua
 cp /src/codexmqtt.lua "$HUB"/pkg/codexmqtt/codexmqtt.lua
+cp /src/haautomation.lua "$HUB"/pkg/haautomation/haautomation.lua
 # A stored background fixture for the remote-image probe. A real 240x320
 # 8-bit RGBA PNG, over the 8 KiB read chunk, so the handler has to yield
 # between chunks (#463). The index marks it as an image, as
@@ -43,6 +44,7 @@ if [ -f /seed/bg_engineboot.png ]; then
 fi
 printf '{"plugin":"codexactivity"}\n' > "$HUB"/pkg/codexactivity/manifest.json
 printf '{"plugin":"codexmqtt"}\n' > "$HUB"/pkg/codexmqtt/manifest.json
+printf '{"plugin":"haautomation"}\n' > "$HUB"/pkg/haautomation/manifest.json
 cp /src/codex_hbus "$HUB"/data/codex/bin/codex_hbus
 chmod 755 "$HUB"/data/codex/bin/codex_hbus
 if [ "${WEBUI:-0}" = 1 ]; then
