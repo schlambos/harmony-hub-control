@@ -3725,6 +3725,89 @@ local function stringValues(entry)
   return values
 end
 
+local function validRemoteRfid(raw)
+  local s
+  if type(raw) == "string" then
+    if not string.match(raw, "^[1-9]%d*$") then return nil end
+    s = raw
+  elseif type(raw) == "number" and raw >= 1 and raw <= 4294967295 and raw == math.floor(raw) then
+    s = string.format("%.0f", raw)
+  else
+    return nil
+  end
+  local n = tonumber(s)
+  if not n or n < 1 or n > 4294967295 or n ~= math.floor(n) then return nil end
+  return s, n
+end
+
+local function loadPerRemoteRecord(rfid)
+  if type(system.loadDataFile) ~= "function" then return nil, nil end
+  local ok, text = pcall(system.loadDataFile, "settings.json", "codex/per-remote/" .. rfid)
+  if not ok or type(text) ~= "string" or text == "" or #text > 4096 then
+    return nil, nil
+  end
+  local dok, doc = pcall(json.decode, text)
+  if not dok or type(doc) ~= "table" or doc == json.null or doc.version ~= 1 then
+    return nil, text
+  end
+  return doc, text
+end
+
+local function savePerRemoteRecord(rfid, doc)
+  if type(system.saveDataFile) ~= "function" then return nil, "saveDataFile unavailable" end
+  local out = {
+    rfid = doc.rfid,
+    slot = doc.slot,
+    version = 1,
+    rev = doc.rev or 0,
+    backgroundImage = doc.backgroundImage,
+    userImages = doc.userImages,
+  }
+  if type(doc.values) == "table" and next(doc.values) ~= nil then
+    out.values = doc.values
+  end
+  local okEnc, encoded = pcall(json.encode, out)
+  if not okEnc or type(encoded) ~= "string" or #encoded > 4096 then
+    return nil, "per-remote settings could not be encoded"
+  end
+  local ok, saved, err = pcall(system.saveDataFile, "settings.json", encoded, "codex/per-remote/" .. rfid)
+  if not ok then return nil, tostring(saved) end
+  if not saved then return nil, tostring(err) end
+  return true
+end
+
+local function otherRemoteImages(excludeRfid)
+  local kept = {}
+  local okLfs, lfs = pcall(require, "lfs")
+  if not okLfs or type(lfs) ~= "table" or type(lfs.dir) ~= "function" then
+    return kept, false
+  end
+  local base = (type(system.getDataPath) == "function" and system.getDataPath() or "/data") ..
+    "/codex/per-remote"
+  local okDir, iter, state = pcall(lfs.dir, base)
+  if not okDir then
+    return kept, true
+  end
+  for entry in iter, state do
+    if entry ~= excludeRfid and string.match(entry, "^[1-9]%d*$") then
+      local doc = loadPerRemoteRecord(entry)
+      if doc then
+        if type(doc.backgroundImage) == "table" then
+          for _, v in ipairs(doc.backgroundImage) do
+            if type(v) == "string" then kept[v] = true end
+          end
+        end
+        if type(doc.userImages) == "table" then
+          for _, v in ipairs(doc.userImages) do
+            if type(v) == "string" then kept[v] = true end
+          end
+        end
+      end
+    end
+  end
+  return kept, true
+end
+
 local function commitRemoteBackground(request)
   if not blockerActive() then
     return {
@@ -3739,6 +3822,13 @@ local function commitRemoteBackground(request)
       localOnly = true,
       error = "a Harmony sync is in progress; try again when it finishes"
     }
+  end
+  local targetRfid, targetRfidNum
+  if request.rfid ~= nil and request.rfid ~= "" then
+    targetRfid, targetRfidNum = validRemoteRfid(request.rfid)
+    if not targetRfid then
+      return {ok = false, localOnly = true, error = "invalid remote id"}
+    end
   end
   local snapshot = resourceSnapshot("Settings")
   if not snapshot then
@@ -3756,8 +3846,20 @@ local function commitRemoteBackground(request)
     return {ok = false, localOnly = true, error = "this remote's settings have no background"}
   end
   local originalBackground, originalUserImages = background.Values, userImages.Values
+  local perRemoteDoc, previousText
   local oldBackground = stringValues(background)
   local oldUserImages = stringValues(userImages)
+  if targetRfid then
+    perRemoteDoc, previousText = loadPerRemoteRecord(targetRfid)
+    if perRemoteDoc then
+      if type(perRemoteDoc.backgroundImage) == "table" then
+        oldBackground = stringValues({Values = perRemoteDoc.backgroundImage})
+      end
+      if type(perRemoteDoc.userImages) == "table" then
+        oldUserImages = stringValues({Values = perRemoteDoc.userImages})
+      end
+    end
+  end
   local newBackground, newUserImages = oldBackground, oldUserImages
   local saved
 
@@ -3816,12 +3918,52 @@ local function commitRemoteBackground(request)
   local result = {
     ok = true,
     localOnly = true,
+    rfid = targetRfid,
     saved = saved,
     background = newBackground[1],
     userImages = newUserImages,
     changed = not (sameValue(oldBackground, newBackground) and sameValue(oldUserImages, newUserImages))
   }
   if not result.changed then
+    return result
+  end
+  if targetRfid then
+    local nextDoc = {
+      rfid = targetRfidNum,
+      slot = perRemoteDoc and perRemoteDoc.slot,
+      version = 1,
+      rev = (perRemoteDoc and type(perRemoteDoc.rev) == "number" and perRemoteDoc.rev or 0) + 1,
+      values = perRemoteDoc and type(perRemoteDoc.values) == "table" and perRemoteDoc.values or {},
+      backgroundImage = newBackground,
+      userImages = newUserImages,
+    }
+    local ok, saveError = savePerRemoteRecord(targetRfid, nextDoc)
+    if not ok then
+      local restored = false
+      if previousText then
+        local rok, rsaved = pcall(system.saveDataFile, "settings.json", previousText, "codex/per-remote/" .. targetRfid)
+        restored = rok and rsaved and true or false
+      end
+      if saved then
+        deleteRemoteImage(saved)
+      end
+      return {ok = false, localOnly = true, rolledBack = restored, error = saveError}
+    end
+    local otherKept, canDelete = otherRemoteImages(targetRfid)
+    if canDelete then
+      local kept = otherKept
+      for _, value in ipairs(newUserImages) do kept[value] = true end
+      for _, value in ipairs(stringValues(background)) do kept[value] = true end
+      for _, value in ipairs(stringValues(userImages)) do kept[value] = true end
+      for _, value in ipairs(oldUserImages) do
+        if not kept[value] and string.match(value, REMOTE_IMAGE_NAME) then
+          deleteRemoteImage(value)
+        end
+      end
+    end
+    bumpRevision(true)
+    result.configVersion = digest.configVersion
+    result.contentVersion = digest.contentVersion
     return result
   end
   background.Values = newBackground
@@ -3837,7 +3979,7 @@ local function commitRemoteBackground(request)
     end
     return {ok = false, localOnly = true, rolledBack = restored and true or false, error = saveError}
   end
-  local kept = {}
+  local kept = otherRemoteImages(nil)
   for _, value in ipairs(newUserImages) do
     kept[value] = true
   end
@@ -9222,6 +9364,9 @@ local HOME_REMOTES = {
 -- first load after this plugin starts, keys are left to the engine.
 local engineAccount = nil
 -- The home key pressed last, per EquadID.
+-- Later phase: hal_remotes now stamps params.codexRfid and params.codexSlot
+-- onto forwarded requests, so routeHomeControlKey / lastHomeKey can key by
+-- RFID (with slot) for per-remote rocker memory and alias-map routing.
 local lastHomeKey = {}
 -- The key each rocker was renamed to at its press (false: left as it is),
 -- so its holds and release go to the same key.
