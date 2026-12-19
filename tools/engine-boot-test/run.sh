@@ -160,6 +160,7 @@ PY
 fi
 cp "$REPO_ROOT/payload/activity/codexactivity.lua" "$WORK/src/codexactivity.lua"
 cp "$REPO_ROOT/payload/mqtt/codexmqtt.lua" "$WORK/src/codexmqtt.lua"
+cp "$REPO_ROOT/payload/haautomation/haautomation.lua" "$WORK/src/haautomation.lua"
 cp "$HBUS_BIN" "$WORK/src/codex_hbus"
 if [ "$FW203" -eq 1 ] || [ "$WEDGE" -eq 1 ]; then
   cp "$HERE/fw203/fake_hal.py" "$WORK/src/fake_hal.py"

@@ -39,8 +39,8 @@ code, a Bluetooth key and a Home Assistant action are all ordinary device comman
 - **Server:** one static Zig-built MIPS binary (:8080, fork per request) with the framework-free web
   app compiled in (`harmony_shell_assets.h`) — one page, one script, one stylesheet.
 - **Plugins:** `codexactivity.lua` (single writer: activities/devices/HA/screens), `codexmqtt.lua`
-  (MQTT), `plugin-service` (the network TV plugins, compat :8095/:8096), `netservicestarter.lua` (cloud block,
-  sync, clock).
+  (MQTT), `haautomation.lua` (HA lights/plugs on screen remotes' home-control UI), `plugin-service`
+  (the network TV plugins, compat :8095/:8096), `netservicestarter.lua` (cloud block, sync, clock).
 - **Transactional saves:** validate → back up → write → read back → reload → publish revision;
   failure restores prior files. Backups kept: 5 resource / 3 handoff
   ([INSTALL.md](INSTALL.md#rolling-back-an-update)). The remote *pulls* revisions, answered locally
@@ -96,6 +96,7 @@ rotation; the breadcrumb stays on flash because it is the evidence of why a hub 
 | `/data/codex-backups/webui-handoff-*` | Installers' handoff backups (`create_handoff`, `hub_update.sh` apply) | 3 generations (1 after a low-flash prune), 256 KB of sources | `prune_handoffs` / apply's stamp-ordered prune | Best effort: "handoff discarded" |
 | `/data/codex/.hub-update-result` | `hub_update.sh` apply (the ok-reboot result) | Two short lines, overwritten per update | Temp + rename, best effort | Best effort; the app re-verifies after the reboot |
 | `/data/codexmqtt/config.json` | Installers and the web UI (System → MQTT) | The form's fixed fields | Written whole, atomically (`write_file_atomic_secret`) | Write fails → error reply; old config stays |
+| `/data/codex/ha-automation.json` | `codexactivity.lua` (`HA_FAMILY.automation`) | 128 compact entity specs plus one webhook URL (~24 KB max) | Written whole atomically only when changed; removed when empty | Write fails → rolls back `AutomationConfig` and returns an error |
 | `/data/codex/bt-devices.json` | Web UI (Bluetooth devices and scripts) and the pairing agent (`codex_bt_pair_agent`) | 12 devices × 32 commands × 2 KB scripts | The inventory is capped before every save (the agent's writes go through the same store) | Write fails → error reply |
 | Small config files: `hub_id`, `cloud_blocker.conf`, `timezone.conf`, `ntp_servers.conf` (3 hosts), `activity-restrictions.json` (16 KB), `webui_auth.conf`, `ssh_key_only.conf`, `two_screen.conf`, `multi_remote.conf`, `bthid_target`, `bthid_profile`, `update_state.conf`, `usb_eth.conf` | Web UI routes (including same-hub bundle restore for `bthid_target`, `bthid_profile` and `usb_eth.conf`; `webui_auth.conf` and `ssh_key_only.conf` are never in a bundle), installers, services | Each is one small fixed-shape file (a form or a line) | Written whole from size-checked requests | Write fails → error reply or the install is refused |
 | Flags: `reload_resources`, `repair_remote_maps` | Web UI (`request_resource_reload_names`), installers | A few names / an empty file; consumed and deleted by the engine | Appended by request, then read and removed | The reload is re-asked on the next save |

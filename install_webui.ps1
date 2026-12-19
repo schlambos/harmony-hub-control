@@ -617,7 +617,8 @@ $GateScriptSpecs = @(
     @("/data/codex/recovery_ap.sh", "755", "runtime", "scripts/recovery_ap.sh"),
     @("/data/codex/codex_breadcrumb.sh", "755", "runtime", "scripts/codex_breadcrumb.sh"),
     @("/pkg/codexactivity/codexactivity.lua", "644", "plugin", "activity/codexactivity.lua"),
-    @("/pkg/codexmqtt/codexmqtt.lua", "644", "plugin", "mqtt/codexmqtt.lua")
+    @("/pkg/codexmqtt/codexmqtt.lua", "644", "plugin", "mqtt/codexmqtt.lua"),
+    @("/pkg/haautomation/haautomation.lua", "644", "plugin", "haautomation/haautomation.lua")
 )
 
 # Runs on the hub. Identical to TURN_OFF_SCRIPT in install_webui.py
@@ -664,7 +665,7 @@ USB_ETH_CONF=/data/codex/usb_eth.conf
 WIFI_WAIT=${CODEX_WIFI_WAIT:-15}
 
 BOOTSTRAP_ALWAYS="/etc/init.d/rcS.local /opt/luaworks/tasks/connectserver/netservicestarter.lua"
-BOOTSTRAP_IF_PRESENT="/data/codex/init.sh /data/codex/offline_egress_guard.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /data/codex/matter_usb.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/bundled_plugins.sh /data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /pkg/codexactivity/codexactivity.lua /pkg/codexmqtt/codexmqtt.lua"
+BOOTSTRAP_IF_PRESENT="/data/codex/init.sh /data/codex/offline_egress_guard.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /data/codex/matter_usb.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/bundled_plugins.sh /data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /pkg/codexactivity/codexactivity.lua /pkg/codexmqtt/codexmqtt.lua /pkg/haautomation/haautomation.lua"
 
 die() { echo "error=$*"; exit 1; }
 
@@ -2161,6 +2162,7 @@ function Build-Inventory() {
     }
     Add-Candidate (New-Candidate "/pkg/codexactivity/codexactivity.lua" "644" "plugin" -Local (Join-Path $Payload "activity/codexactivity.lua"))
     Add-Candidate (New-Candidate "/pkg/codexmqtt/codexmqtt.lua" "644" "plugin" -Local (Join-Path $Payload "mqtt/codexmqtt.lua"))
+    Add-Candidate (New-Candidate "/pkg/haautomation/haautomation.lua" "644" "plugin" -Local (Join-Path $Payload "haautomation/haautomation.lua"))
 
     # Configuration: generated only in clean mode or when explicitly supplied.
     if ($CleanInstall -or $HubId) {
@@ -2179,6 +2181,7 @@ function Build-Inventory() {
     Add-Candidate (New-Candidate "/etc/tdeenable" "644" "config" -Text "1`n" -Condition "if-missing")
     Add-Candidate (New-Candidate "/pkg/codexactivity/manifest.json" "644" "config" -Text ('{"plugin":"codexactivity"}' + "`n") -Condition "if-missing")
     Add-Candidate (New-Candidate "/pkg/codexmqtt/manifest.json" "644" "config" -Text ('{"plugin":"codexmqtt"}' + "`n") -Condition "if-missing")
+    Add-Candidate (New-Candidate "/pkg/haautomation/manifest.json" "644" "config" -Text ('{"plugin":"haautomation"}' + "`n") -Condition "if-missing")
     # Multiple remotes of one model: only when asked, either way.
     $halRead = if ($MultiRemote -eq "on" -or (Get-TwoScreenWanted) -eq "on") { Get-RemoteBytes $HalPath } else { [byte[]]@() }
     if ($MultiRemote -eq "on") {
@@ -4198,7 +4201,7 @@ function Invoke-PostWiring() {
     # needs after reboot. A link already pointing at dropbearmulti and a
     # flag already present are left alone. The stock BusyBox has no sync
     # applet, so there is no sync to call. Same wiring as install_webui.py.
-    $post = "mkdir -p /data/codex/bin /data/codex/modules/usb-net /etc/dropbear /home/root/.ssh /data/codexmqtt /pkg/codexactivity /pkg/codexmqtt; " +
+    $post = "mkdir -p /data/codex/bin /data/codex/modules/usb-net /etc/dropbear /home/root/.ssh /data/codexmqtt /pkg/codexactivity /pkg/codexmqtt /pkg/haautomation; " +
         "mkdir -p /data/codex/matter; chmod 700 /data/codex/matter; " +
         "ok=1; " +
         "for d in dropbear dropbearkey; do " +

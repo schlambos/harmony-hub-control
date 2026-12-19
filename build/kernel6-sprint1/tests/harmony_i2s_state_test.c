@@ -252,12 +252,18 @@ int main(void)
 
 	/* ---- close: the rings are handed back before they are freed -------------- */
 	section = "close";
+	host_mbox[0x44 / 4] |= INT_TX;
 	check(hi2s_release(NULL, &tx_f) == 0, "the transmit fd closes");
 	check(!s->tx.open, "the TX ring is closed");
+	check(!s->tx.started, "close clears the TX started flag");
+	check((host_mbox[0x44 / 4] & INT_TX) == 0, "close clears the latched TX interrupt status");
 	check(host_ports.value == 0, "the IR output enables are released");
 	check(host_mbox[0x1c / 4] == DMA_RESUME, "close resumes the engine so it stops on an empty ring");
 	check((s->tx.desc == NULL), "the TX ring memory is freed");
+	host_mbox[0x44 / 4] |= INT_RX;
 	check(hi2s_release(NULL, &rx_f) == 0, "the receive fd closes");
+	check(!s->rx.started, "close clears the RX started flag");
+	check((host_mbox[0x44 / 4] & INT_RX) == 0, "close clears the latched RX interrupt status");
 	check(host_mbox[0x24 / 4] == DMA_RESUME, "close resumes the RX engine so it stops on an empty ring");
 
 	/* ---- open after close: O_RDWR takes the receive ring, as on 2.6.31 ------- */
@@ -276,6 +282,32 @@ int main(void)
 		check(s->tx.open && !s->rx.open, "O_WRONLY took the transmit ring");
 		check(hi2s_release(NULL, &extra_f) == 0, "the O_WRONLY fd closes");
 	}
+
+	/* ---- Harmony-NG port: irq gate, FREQ after close, DRAIN error, enable lock -- */
+	section = "ng port";
+	check(host_int_enable_unlocked == 0, "every MBOX_INT_ENABLE write held irq_lock");
+	extra_f = make_file(FMODE_READ);
+	check(hi2s_open(NULL, &extra_f) == 0, "the receive ring reopens");
+	check(s->rx.open && !s->rx.started, "a reopened receive ring is not started");
+	host_mbox[0x24 / 4] = DMA_PAUSE;
+	host_mbox[0x44 / 4] = INT_RX;
+	hi2s_irq(7, s);
+	check(host_mbox[0x24 / 4] == DMA_PAUSE, "the interrupt does not resume a ring that never started");
+	check(hi2s_read(&extra_f, rxbuf, 192, NULL) == 0, "the first read starts the reopened RX ring");
+	check(s->rx.started, "the reopened RX ring is started by the read");
+	check(hi2s_release(NULL, &extra_f) == 0, "the reopened receive ring closes");
+	host_mbox[0x24 / 4] = DMA_PAUSE;
+	host_mbox[0x1c / 4] = DMA_PAUSE;
+	check(ioctl_on(&extra_f, I2S_FREQ, 0x215999u) == 0, "a clock change after close is accepted");
+	check(host_stereo[0x1c / 4] == 0x215999u, "the clock change after close wrote the divider");
+	check(host_mbox[0x24 / 4] == DMA_PAUSE, "a clock change after close does not resume the closed RX ring");
+	check(host_mbox[0x1c / 4] == DMA_PAUSE, "a clock change after close does not resume the closed TX ring");
+	extra_f = make_file(FMODE_WRITE);
+	check(hi2s_open(NULL, &extra_f) == 0, "the transmit ring reopens for the drain check");
+	host_wait_force_error = -ERESTARTSYS;
+	ret = ioctl_on(&extra_f, I2S_DRAIN, 0);
+	check(ret == -ERESTARTSYS, "I2S_DRAIN returns a signal error instead of a timeout");
+	check(hi2s_release(NULL, &extra_f) == 0, "the drain-check transmit ring closes");
 
 	if (failures) {
 		printf("%d failure(s)\n", failures);

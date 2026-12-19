@@ -38,6 +38,7 @@ const HUB_FILES = {
   "payload/bin/plugin-service": ["/data/codex/bin/plugin-service", "755", 1],
   "payload/activity/codexactivity.lua": ["/pkg/codexactivity/codexactivity.lua", "644", 1],
   "payload/mqtt/codexmqtt.lua": ["/pkg/codexmqtt/codexmqtt.lua", "644", 1],
+  "payload/haautomation/haautomation.lua": ["/pkg/haautomation/haautomation.lua", "644", 1],
   "payload/bin/codex_portal": ["/data/codex/bin/codex_portal", "755", 0],
   "payload/bin/codex_dhcpd": ["/data/codex/bin/codex_dhcpd", "755", 0],
   "payload/scripts/dropbear": ["/usr/sbin/dropbear", "755", 0],

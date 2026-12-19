@@ -43,7 +43,7 @@ The QEMU `budget` gate measures both partitions.
 Instead of flashing a ~1.80 MB two-slot image across `mtd1` + `mtd2` (which
 destroys Logitech's stock 2.6.31 fallback in `mtd2`), `build.sh loader` builds
 a minimal one-slot 6.18 `kexec` trampoline (`out/harmony-hub-loader.uImage`,
-strictly enforced `<= 983,040` B; measured `671,576` B with `311,464` B spare)
+strictly enforced `<= 983,040` B; measured `662,395` B with `320,645` B spare)
 that flashes into **`mtd1` alone**, leaving **`mtd2` completely untouched** so
 U-Boot's `bootm 0x9f010000 ; bootm 0x9f100000` automatic fallback to stock
 2.6.31 remains intact.
@@ -277,8 +277,8 @@ records each pack's ID: **the SHA-256 of the pack file itself**
 | --- | --- |
 | `k6s2-core.sqfs` | `1,662,976 B` (`1,624.0 KiB`) |
 | `k6s2-dongle.sqfs` | `954,368 B` (`932.0 KiB`) |
-| `harmony-hub-k6s2-layout-r.uImage` (stage-2 norescue, as staged on `mtd5`) | `1,391,120 B` (`1,359 KiB`) |
-| `harmony-hub-loader.uImage` | `671,576 B` (the loader needs none of this) |
+| `harmony-hub-k6s2-layout-r.uImage` (stage-2 norescue, as staged on `mtd5`) | `1,373,438 B` (`1,342 KiB`) |
+| `harmony-hub-loader.uImage` | `662,395 B` (the loader needs none of this) |
 | `mtd5` clean | `4,480 KiB` free |
 | `mtd5` after stage-2 | `3,088 KiB` free |
 | `mtd5` after `core.sqfs` | `1,428 KiB` free |
@@ -344,6 +344,15 @@ leave 1,428 KiB; adding `dongle.sqfs` leaves **472 KiB free**, still above
 the 448 KiB reserve (D18). Hub 1 `mtd4` measured 1,316 KiB free with the
 payload alone and 492 KiB with the bundled plugins; the gate still fails
 closed on that pre-existing floor only.
+
+Measured again for the Harmony-NG kernel6 port (2026-12-19, `build.sh`
+outputs): LZMA1 `lc=1,lp=2,pb=2` (props `0x6d`) and the config trims shrink
+the two-slot `harmony-hub-k6s2.uImage` from `1,932,092 B` to `1,905,251 B`
+(`-26,841 B`), the Layout R stage-2 from `1,391,120 B` to `1,373,438 B`
+(`-17,682 B`), `harmony-hub-loader.uImage` from `671,576 B` to `662,395 B`
+(`-9,181 B`) and `harmony-hub-recovery.uImage` from `1,618,186 B` to
+`1,598,080 B` (`-20,106 B`), with the AR9330 ath9k patches and the Hub
+driver fixes included. `k6s2-core.sqfs` is unchanged at `1,662,976 B`.
 
 ## Updating the store when the new pack does not fit beside the old one
 
