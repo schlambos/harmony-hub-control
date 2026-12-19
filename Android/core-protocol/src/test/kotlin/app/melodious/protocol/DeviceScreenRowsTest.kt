@@ -33,7 +33,7 @@ class DeviceScreenRowsTest {
     }
 
     private val devices = """{"DevicesWithFeatures":[{"Device":{"Id-":100,"Name":"Amp"},
-        "Commands":[{"Name":"InputTv"},{"Name":"PowerToggle"},{"Name":"DmRewind"},{"Name":"VolumeUp"}]}]}"""
+        "Commands":[{"Name":"InputTv"},{"Name":"PowerToggle"},{"Name":"DmRewind"},{"Name":"VolumeUp"},{"Name":"2"}]}]}"""
 
     private val screen = """
         {"ButtonMapIdentifier":"16417Device100","ButtonMapId-":52944094,
@@ -87,6 +87,25 @@ class DeviceScreenRowsTest {
         assertTrue(body.contains("\"commandName\":\"PowerToggle\",\"text\":\"Power\",\"functionId\":116,\"hidden\":false,\"index\":0"))
         assertTrue(body.contains("\"commandName\":\"InputTv\",\"text\":\"TV\",\"functionId\":88,\"hidden\":false,\"index\":1"))
         assertTrue(body.endsWith("\"commandName\":\"DmRewind\",\"text\":\"Rew\",\"functionId\":131,\"hidden\":true}]}"))
+    }
+
+    @Test
+    fun `keeps number-pad digits and the 123 client row out of ordinary row editing`() {
+        val padded = """
+            {"ButtonMapIdentifier":"16417Device100","ButtonMapId-":52944094,
+             "MelodiousDeviceHiddenRows":{"2":{"hidden":true,"pad":1}},
+             "Buttons":[
+                {"__type":"SoftRemoteButton","FunctionGroupType":0,"TextOnRemote":"TV",
+                 "MenuItem":{"IndexInMenu":0},"ButtonAction":{"CommandName":"InputTv","FunctionId-":88}},
+                {"__type":"SoftRemoteButton","FunctionGroupType":2,"TextOnRemote":"1",
+                 "MenuItem":{"IndexInMenu":0},"ButtonAction":{"CommandName":"1","FunctionId-":20}},
+                {"__type":"SoftRemoteButton","FunctionGroupType":36,"TextOnRemote":"123",
+                 "MenuItem":{"IndexInMenu":1},"ButtonAction":{"__type":"ButtonClientAction","ActionName":"Numpad"}},
+                {"__type":"SoftRemoteButton","FunctionGroupType":0,"TextOnRemote":"Power",
+                 "MenuItem":{"IndexInMenu":2},"ButtonAction":{"CommandName":"PowerToggle","FunctionId-":116}}]}
+        """.trimIndent()
+        val rows = DeviceTouchScreens.rows(snapshot(listOf(padded), devices), "100")
+        assertEquals(listOf("InputTv" to 0, "PowerToggle" to 2), rows.map { it.commandName to it.index })
     }
 
     @Test
