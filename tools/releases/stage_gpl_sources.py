@@ -94,7 +94,9 @@ def collect_pins() -> tuple[list[dict], list[str]]:
         f"wolfssl-{kpins['WOLFVER']}.tar.gz": (f"https://codeload.github.com/wolfSSL/wolfssl/tar.gz/refs/tags/v{kpins['WOLFVER']}-stable", "GPL-3.0-only"),
     }
     for asset, digest in k6.items():
-        url, licence = urls[asset]
+        # The recovery image's BusyBox tarball (build.sh BBVER) is a
+        # busybox.net download like the hub BusyBox, under its own pin.
+        url, licence = urls.get(asset) or (f"https://busybox.net/downloads/{asset}", "GPL-2.0-only")
         pins.append({"name": asset, "url": url, "sha256": digest, "licence": licence,
                      "pinned_in": f"{build_rel} (cross-checked against {wolf_rel})", "release_asset": True})
 
@@ -182,7 +184,7 @@ def do_list(pins: list[dict], build_text: str) -> None:
     for p in pins:
         kind = "release asset" if p["release_asset"] else "repo pin only"
         print(f"{p['name']}\t{p['sha256']}\t{p['licence']}\t[{kind}; pinned in {p['pinned_in']}]\t{p['url']}")
-    print("# firmware licences (only with k6s2-dongle-modules.tar; pinned commits in build.sh):")
+    print("# firmware licences (only with a dongle set, k6s2-dongle-modules.tar or k6s2-dongle.sqfs; pinned commits in build.sh):")
     for f in firmware_licences(build_text):
         print(f"{f['name']}\t(no digest pin)\t{f['url']}")
 
@@ -198,7 +200,7 @@ def do_verify(pins: list[dict], folder: Path | None) -> list[str]:
                 problems.append(f"{p['name']}: missing from {folder} (release asset; pinned in {p['pinned_in']})")
             elif sha256_file(path) != p["sha256"]:
                 problems.append(f"{p['name']}: SHA-256 in {folder} differs from pin {p['sha256']}")
-        if (folder / "k6s2-dongle-modules.tar").is_file():
+        if (folder / "k6s2-dongle-modules.tar").is_file() or (folder / "k6s2-dongle.sqfs").is_file():
             for name in release.KERNEL6_FIRMWARE_LICENCES:
                 if not (folder / name).is_file():
                     problems.append(f"{name}: dongle firmware licence missing from {folder}")
