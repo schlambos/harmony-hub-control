@@ -149,6 +149,7 @@ static void handle_client(int client) {
     } else if (strcmp(req.method, "POST") == 0 &&
         (path_is(req.path, "/api/plugins/v1/devices") || path_is(req.path, "/api/plugins/v1/pair") ||
          path_is(req.path, "/api/plugins/v1/inspect") || path_is(req.path, "/api/plugins/v1/install") ||
+         path_is(req.path, "/api/plugins/v1/install-from-repo") ||
          path_is(req.path, "/api/plugins/v1/rollback") || path_is(req.path, "/api/plugins/v1/remove"))) {
         render_plugins(client, &req);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/activity-config") == 0) {

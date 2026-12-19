@@ -11,10 +11,16 @@ A release is a GitHub release `v<version>` ("Melodious <major.minor>") with:
 - the GPL-2.0 hub kernel source archive, `Harmony.hub.4.3.48.mips-linux-2.6.31.tar.zip` (hub releases shipping `asix.ko`; see `third_party/linux-2.6.31-harmony/README.md`);
 - for a 3.0 / Linux 6.18 release (`--kernel6`): `harmony-hub-loader.uImage` (one-slot
   mtd1 loader), `k6s2-stage2.tar` (stage-2 kernel bundle), `k6s2-modules.tar` (core
-  module set + wolfSSL `wpa_supplicant`), optionally `k6s2-dongle-modules.tar` and
-  `k6s2-staging-tools.tar`, and — when the dongle set ships — its firmware licences
+  module set + wolfSSL `wpa_supplicant`), the Layout R assets
+  `harmony-hub-loader-layout-r.uImage` (Layout R mtd1 loader),
+  `harmony-hub-recovery.uImage` (RAM recovery), `k6s2-layout-r-stage2.tar` and
+  `k6s2-core.sqfs`, optionally `k6s2-dongle-modules.tar`, `k6s2-dongle.sqfs` and
+  `k6s2-staging-tools.tar`, and — when a dongle set ships — its firmware licences
   `LICENCE.mediatek`, `LICENCE.rtlwifi_firmware.txt`, `LICENSE.wireless-regdb`
-  alongside it;
+  alongside it. `slim-root-extra.sqfs` is never a release asset: it contains
+  Logitech's binaries, so the installer builds it on the owner's PC from their
+  own backed-up `mtd3.bin` (`build/kernel6-sprint1/tools/build_slim_root.py`),
+  and `release.py` refuses a release that tries to publish it;
 - for a 6.18 release, every GPL upstream tarball those binaries need, each pinned
   twice (the zip's `third_party` README and `build/kernel6-sprint1/build.sh`) and
   checked by `release.py`: `wolfssl-5.9.4.tar.gz` (GPLv3 — `wpa_supplicant` is not
@@ -113,10 +119,14 @@ APK's own versionCode, and the rc2 APK's file name.
      pinned SHA-256 are in `third_party/linux-2.6.31-harmony/README.md`), so
      the complete corresponding kernel source is attached beside the binary;
    - for a 3.0 release, the 6.18 assets `harmony-hub-loader.uImage`,
-     `k6s2-stage2.tar` and `k6s2-modules.tar` from `build/kernel6-sprint1/out/`
-     (plus the optional `k6s2-dongle-modules.tar` / `k6s2-staging-tools.tar`),
-     the five pinned tarballs above, and, with the dongle set, the three
-     firmware licences. Stage them with the helper (it lists every pin and
+     `k6s2-stage2.tar` and `k6s2-modules.tar` from `build/kernel6-sprint1/out/`,
+     the Layout R assets `harmony-hub-loader-layout-r.uImage`,
+     `harmony-hub-recovery.uImage`, `k6s2-layout-r-stage2.tar` and
+     `k6s2-core.sqfs` (plus the optional `k6s2-dongle-modules.tar` /
+     `k6s2-dongle.sqfs` / `k6s2-staging-tools.tar`), the pinned tarballs
+     above (including the recovery image's own BusyBox tarball,
+     `busybox-<BBVER>.tar.bz2` from `build/kernel6-sprint1/build.sh`), and,
+     with a dongle set, the three firmware licences. Stage them with the helper (it lists every pin and
      URL from the repo, offline, and can download + checksum the tarballs):
      `python3 tools/releases/stage_gpl_sources.py` /
      `... verify <folder>` / `... download <folder>`;
@@ -312,10 +322,13 @@ For a `desktop-v<v>` release, add `--series desktop --commit <sha>` in step 2.
 1. Build the hub zip from the release commit with
    `stage_gpl_sources.py hub-zip-files --kernel6` as the `git archive` path
    list (wolfSSL notices + `build/kernel6-sprint1/` included).
-2. Copy `harmony-hub-loader.uImage`, `k6s2-stage2.tar`, `k6s2-modules.tar`
-   (and optionally `k6s2-dongle-modules.tar`, `k6s2-staging-tools.tar` with
-   the dongle firmware licences) from `build/kernel6-sprint1/out/` into the
-   folder.
+2. Copy `harmony-hub-loader.uImage`, `k6s2-stage2.tar`, `k6s2-modules.tar`,
+   `harmony-hub-loader-layout-r.uImage`, `harmony-hub-recovery.uImage`,
+   `k6s2-layout-r-stage2.tar` and `k6s2-core.sqfs` (and optionally
+   `k6s2-dongle-modules.tar`, `k6s2-dongle.sqfs`, `k6s2-staging-tools.tar`
+   with the dongle firmware licences) from `build/kernel6-sprint1/out/` into
+   the folder. Never copy `slim-root-extra.sqfs` into the folder: it is built
+   on each owner's PC at migration time, and `release.py` refuses it.
 3. Stage the GPL tarballs: `stage_gpl_sources.py download <folder>` (or by
    hand from its `list` output), then `stage_gpl_sources.py verify <folder>`.
 4. `release.py manifest <folder> --version <v> --kernel6 --min-hub <...>`,
