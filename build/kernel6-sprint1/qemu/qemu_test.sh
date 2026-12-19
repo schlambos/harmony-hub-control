@@ -1580,7 +1580,7 @@ PY
             tar -C "$dir/fixture/stage2" -xf "$hub_stage2_tar"
             # This PR's payload (the update's mtd4 footprint: every binary,
             # script and Lua file the installer writes into the overlay
-            # upper) and the plugin waves the budget measures after.
+            # upper), plus any explicit on-demand plugin fixtures.
             mkdir -p "$dir/fixture/payload-bin"
             for b in codex_ble codex_bt_pair_agent codex_bthid_keyboard codex_dhcpd \
                      codex_hal_ltcp codex_hbus codex_hubd codex_portal codex_usbeth \
@@ -1594,7 +1594,6 @@ PY
                 cp "$OUT_DIR/$s" "$dir/fixture/payload/$s"
             done
             mkdir -p "$dir/fixture/plugins1" "$dir/fixture/plugins2" "$dir/fixture/plugins3"
-            cp "$OUT_DIR"/plugins-budget-bundled/*.mpk "$dir/fixture/plugins1/" 2>/dev/null || true
             if [ -d "$OUT_DIR/plugins-budget-extra" ]; then
                 # Largest pair first (the reported worst pair), the rest last.
                 local mpk n=0
@@ -1849,8 +1848,9 @@ PY
     else
         echo "layout-r: no dongle-reserve result in $R/lr-budget-hub1.log" >&2; return 1
     fi
-    # The mtd4 floor (1,536 KiB) on the last plugin wave: the worst measured
-    # case must stay above it. The gate fails loudly when no wave reported.
+    # The mtd4 floor (1,536 KiB) on the last payload or explicit-install wave:
+    # the worst measured case must stay above it. The gate fails loudly when no
+    # wave reported.
     local last_avail
     last_avail=$(sed -n 's/^RESULT hub1_lr_mtd4_avail_p[0-9]_kib=\([0-9]*\).*$/\1/p' "$R/lr-budget-hub1.log" | tail -1)
     [ -n "$last_avail" ] || { echo "layout-r: no mtd4 budget wave in $R/lr-budget-hub1.log" >&2; return 1; }
@@ -1870,9 +1870,9 @@ mtd3_used = os.path.getsize(root)
 mtd6_used = os.path.getsize(os.path.join(b1, 'mtd6.bin'))
 WAVES = [
     ('p0', 'payload only'),
-    ('p1', '+ bundled plugins'),
-    ('p2', '+ 2 largest TV plugins'),
-    ('p3', '+ all TV plugins'),
+    ('p1', 'update adds no plugins'),
+    ('p2', '+ 2 largest on-demand plugins'),
+    ('p3', '+ all on-demand plugins'),
 ]
 print("=== Layout R Full Hub 1 Free-Space Budget (all 7 partitions) ===")
 print(f"mtd0 u-boot    64 KiB (0x000000): {mtd0_used:7d} B used, {65536 - mtd0_used:7d} B free (stock ro)")

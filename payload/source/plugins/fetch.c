@@ -560,7 +560,9 @@ int plugin_fetch_main(int argc, char **argv, const char *root, int memory_ok)
 {
     struct fetch_url entry;
     unsigned char want_sha[32];
-    if (argc != 5 || geteuid() != 0) return fail("invalid_operation");
+    if ((argc != 5 && argc != 6) || geteuid() != 0) return fail("invalid_operation");
+    int ensuring = argc == 6;
+    if (ensuring && strcmp(argv[5], "--ensure")) return fail("invalid_operation");
     char *end = NULL;
     unsigned long size = strtoul(argv[4], &end, 10);
     if (!argv[4][0] || *end || size < 8 || size > PLUGIN_PACKAGE_MAX || !hex_digest(argv[3], want_sha))
@@ -606,7 +608,7 @@ int plugin_fetch_main(int argc, char **argv, const char *root, int memory_ok)
     if (error) {
         rc = fail(error);
     } else {
-        char *install_argv[] = {argv[0], "--install", stage, NULL};
+        char *install_argv[] = {argv[0], ensuring ? "--ensure" : "--install", stage, NULL};
         rc = plugin_package_main(3, install_argv, root, memory_ok);
     }
     unlink(stage);

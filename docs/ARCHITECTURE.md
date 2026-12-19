@@ -132,6 +132,8 @@ web app adds or pairs one, with no restart.
 | `codex_webui` | Always | 300 kB | The web UI and API, with its Touch sync probe child |
 | `dropbear` | Always | 208 kB | SSH: every install and update arrives over it |
 | `plugin-service` | On every hub with at least 48 MB of RAM (it leaves with exit 3 below that) | Not measured | 3.0 only: runs the device plugins (network Android/Google TVs, LG webOS, Roku, Samsung, Fire TV, Xbox, Denon/HEOS) and their workers, and keeps the compatibility ports 8095 and 8096 the engine sends to. It replaces the two TV services of 2.x |
+| `androidtv_service.sh` | Only while its legacy TV is unconverted | Not measured | Keeps the 2.x Android/Google TV daemon working when the repository is offline. Stops after the plugin install |
+| `webos_service.sh` | Only while its legacy TV is unconverted | Not measured | Keeps the 2.x LG webOS daemon working when the repository is offline. Stops after the plugin install |
 | `hubd_service.sh` with `codex_hubd` | On 3.0 hubs with at least 40,000 kB of RAM (`init.sh` checks) | Not measured | The engine and hal connection broker. Below the floor `codex_webui` keeps its in-process client |
 | `ble_service.sh` with `codex_ble` | Only on Linux 6.18 with `usb_ble_dongle.conf` `ENABLED=1` | Not measured | BLE on the USB dongle. The script leaves at once anywhere else |
 | `codex_bthid_keyboard` | Only with a Bluetooth keyboard target | 100 kB | Exact typing for the hub's Bluetooth keyboard. The setup has a target when `bthid_target` or `bthid_profile` is saved, or `bt-devices.json` has a device |
@@ -150,16 +152,16 @@ Logitech's and not Melodious's to gate.
   above (`plugin-service`, `hubd_service.sh`, `ble_service.sh`) carry their own gate: a RAM floor, or
   Linux 6.18 with the dongle switched on, and `tools/ci/check_idle_budget.py` fails when the marker
   that makes them leave goes missing. The network TV workers are plugin workers, started and kept
-  by `plugin-service`, not by a service script.
+  by `plugin-service`; only an unconverted legacy TV uses its 2.x service script.
 - **After an install or update**, the three installers' restart step follows the same rule, and
   `codex_webui` starts the Bluetooth helpers only when `bt_keyboard_configured()` says so.
 - **When a device is added**, with no restart: `codex_webui` starts both Bluetooth helpers when a
-  keyboard is paired or connected, and the typing helper when text is sent. A network TV needs no
-  start: its plugin worker is already under `plugin-service`. Restoring a backup starts whatever
+  keyboard is paired or connected, and the typing helper when text is sent. A converted network TV
+  needs no start: its plugin worker is already under `plugin-service`. Restoring a backup starts whatever
   the restored setup uses.
 - **The status polls start nothing.** The apps ask `/api/bt-text-status` on every hub; on a hub
   with no keyboard target it is answered idle (`"state":"no_target"`). `/api/androidtv/status` and
-  `/api/webos/status` go to the plugin worker, which is always there on 3.0.
+  `/api/webos/status` go to the plugin worker after conversion; an unconverted legacy TV keeps its 2.x service.
 - **Removing the last such device does not stop its service at once.** It stops at the next boot or
   update. Stopping it at once would race the common fix of forgetting a TV and pairing it again,
   and the RAM matters at steady state, which the next boot reaches.

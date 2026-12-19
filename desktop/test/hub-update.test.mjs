@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { createFakeHubEnv } from "./helpers/fake-ssh.mjs";
 
 const require = createRequire(import.meta.url);
-const { DROPBEAR_BUILDS, DROPBEAR_DEST, DROPBEAR_SHA256, FLASH_PROBE, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HUB_PLUGIN_PACKAGES, HubUpdateError, changedFiles, defaultSshPath, fetchDropbear, findHubKey, flashEstimate, planBatches, readHubPayload, readLocalHubZip, unzipCommand, updateHub: realUpdateHub } = require("../src/hub-update.js");
+const { DROPBEAR_BUILDS, DROPBEAR_DEST, DROPBEAR_SHA256, FLASH_PROBE, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HubUpdateError, changedFiles, defaultSshPath, fetchDropbear, findHubKey, flashEstimate, planBatches, readHubPayload, readLocalHubZip, unzipCommand, updateHub: realUpdateHub } = require("../src/hub-update.js");
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const mac = process.platform === "darwin";
 const win = process.platform === "win32";
@@ -29,7 +29,7 @@ const { tmp, seedHubRoot, writeKey, writeMd5Helper, writeFakeSshScript, writeHub
 /** A hub zip like the release's: melodious-hub-<v>/payload/... plus MANIFEST.txt. */
 function makeHubZip(dir, version, { extra = {}, badManifest = false, folder = `melodious-hub-${version}`, omit = [] } = {}) {
   const top = path.join(dir, folder);
-  const files = { ...Object.fromEntries([...Object.keys(HUB_FILES), ...HUB_PLUGIN_PACKAGES].map((rel) => [rel, Buffer.from(`${rel} ${version}\n`)])), ...extra };
+  const files = { ...Object.fromEntries(Object.keys(HUB_FILES).map((rel) => [rel, Buffer.from(`${rel} ${version}\n`)])), ...extra };
   for (const rel of omit) delete files[rel];
   writeHubTree(top, files, { badManifest });
   fs.writeFileSync(path.join(top, "install_webui.py"), "# installer\n");
@@ -94,6 +94,24 @@ test("the hub zip no longer carries Dropbear", async () => {
     const payload = await readLocalHubZip(makeHubZip(dir, "9.5.0"));
     assert.ok(payload.files.every((f) => f.rel !== "payload/bin/dropbearmulti"));
     assert.equal(payload.dropbear, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a hub zip carries no MPKs and older plugin artifacts stay inert", async () => {
+  const dir = tmp();
+  try {
+    const current = await readLocalHubZip(makeHubZip(dir, "9.5.0"));
+    assert.ok(current.files.every((f) => !f.rel.endsWith(".mpk")));
+    assert.equal(current.plugins, undefined);
+    const older = await readLocalHubZip(makeHubZip(dir, "9.4.0", { extra: {
+      "payload/plugins/com.melodious.webos.mpk": Buffer.from("old package"),
+      "payload/plugins/com.melodious.webos.stamp": Buffer.from("old stamp"),
+      "payload/plugins/com.melodious.webos/manifest.json": Buffer.from("{}"),
+    } }));
+    assert.ok(older.files.every((f) => !f.rel.startsWith("payload/plugins/")));
+    assert.equal(older.plugins, undefined);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -533,6 +551,8 @@ test("repairs from a chosen zip with no download: nothing to do, a declined chan
     assert.equal(asked.length, 0);
     assert.ok(!hub.commands().includes("/files/"));
     assert.equal(fs.existsSync(hub.realStage), false);
+    assert.ok(hub.commands().includes("bundled_plugins.sh convert"), "an already-current hub retries conversion");
+    assert.ok(hub.commands().includes("bundled_plugins.sh retire"), "only installed replacements are retired");
 
     // One file on the hub differs and the user says no: nothing is sent.
     const webui = payload.files.find((f) => f.dest.endsWith("/codex_webui"));
@@ -548,8 +568,8 @@ test("repairs from a chosen zip with no download: nothing to do, a declined chan
     const repaired = await updateHub(common);
     assert.deepEqual({ ok: repaired.ok, replaced: repaired.replaced, version: repaired.version }, { ok: true, replaced: 1, version: "9.2.0" });
     assert.equal(fs.existsSync(hub.realStage), false);
-    // The plugin stamp is unchanged, so the hub's first-party plugin packages are not sent.
-    assert.ok(!hub.commands().includes("codex-update-1700000000/plugins"), "no plugin package travels with an update that leaves the stamp alone");
+    // No MPK is staged or sent; conversion fetches only a needed legacy TV plugin on the hub.
+    assert.ok(!hub.commands().includes("codex-update-1700000000/plugins"), "no plugin package travels with the update");
 
     // Reinstall All Files sends every file, byte for byte, codex_webui last.
     hub.put(payload.files);
@@ -562,11 +582,7 @@ test("repairs from a chosen zip with no download: nothing to do, a declined chan
         steps.push(s);
         if (s.startsWith("Installing")) {
           for (const f of payload.files) assert.ok(fs.readFileSync(path.join(hub.realStage, "files", f.name)).equals(f.body), f.name);
-          // A changed stamp sends the first-party plugin packages to the staging folder (RAM), never as plan files.
-          for (const p of payload.plugins) {
-            assert.ok(fs.readFileSync(path.join(hub.realStage, "plugins", p.name)).equals(p.body), p.name);
-            assert.ok(!fs.readFileSync(path.join(hub.realStage, "plan"), "utf8").includes(p.name), `${p.name} is not a plan file`);
-          }
+          assert.equal(fs.existsSync(path.join(hub.realStage, "plugins")), false, "no MPK is staged");
           sent.push(...fs.readFileSync(path.join(hub.realStage, "plan"), "utf8").trim().split("\n"));
         }
       },

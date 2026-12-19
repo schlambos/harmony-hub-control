@@ -146,18 +146,16 @@ source isn't in the repository: download
 `https://www.bearssl.org/bearssl-0.6.tar.gz` (SHA-256
 `6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14`; bearssl.org
 publishes no checksum, this is the tarball as downloaded on 2026-11-07) and
-unpack it in `build/tmp/`. One script holds the recipe, and
-`tools/repin.sh androidtv-worker` and `build/build_harmony_tools_kali.sh` both run it:
+unpack it in `build/tmp/`. One script holds the recipe:
 
 ```sh
 OFFICIAL_ZIG=/path/to/zig sh tools/plugins/build_androidtv_plugin.sh \
-  build/tmp/bearssl-0.6 payload/plugins/com.melodious.androidtv.mpk
+  build/tmp/bearssl-0.6 build/output/com.melodious.androidtv.mpk
 ```
 
-The package must match `build/pins/androidtv-worker`, and
-`payload/plugins/com.melodious.androidtv.stamp` (its MD5) is what an update compares.
-The package is never installed as a file: the installers and the app update send it
-to the hub's RAM and `plugin-service --ensure` installs it.
+The output stays outside `payload/`. The plugin repository validates and publishes
+the package; a Melodious release does not carry it. Legacy conversion fetches the
+published package with `--ensure`, while a user install uses `--install`.
 
 To run the worker on this host against the fake TV, build it the same way with your
 host's target (the test script does this):
@@ -169,18 +167,16 @@ Hub-native LAN control for LG webOS TVs ([WEBOS_TV.md](WEBOS_TV.md)), shipped as
 device plugin ([PLUGINS.md](PLUGINS.md)): `payload/source/webos_worker.c` linked
 with the same BearSSL 0.6 tarball and Official Zig 0.16.0 invocation as the
 Android TV worker, then packed with `payload/plugins/com.melodious.webos/manifest.json`
-into an `MPK1`. One script holds the recipe, and `tools/repin.sh webos-worker` and
-`build/build_harmony_tools_kali.sh` both run it:
+into an `MPK1`. One script holds the recipe:
 
 ```sh
 OFFICIAL_ZIG=/path/to/zig sh tools/plugins/build_webos_plugin.sh \
-  build/tmp/bearssl-0.6 payload/plugins/com.melodious.webos.mpk
+  build/tmp/bearssl-0.6 build/output/com.melodious.webos.mpk
 ```
 
-The package must match `build/pins/webos-worker`, and
-`payload/plugins/com.melodious.webos.stamp` (its MD5) is what an update compares.
-The package is never installed as a file: the installers and the app update send it
-to the hub's RAM and `plugin-service --ensure` installs it.
+The output stays outside `payload/`. The plugin repository validates and publishes
+the package; a Melodious release does not carry it. Legacy conversion fetches the
+published package with `--ensure`, while a user install uses `--install`.
 
 ### codex_ble (Official Zig, Apache Mynewt NimBLE 1.8.0 + TinyCrypt)
 

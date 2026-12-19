@@ -96,21 +96,6 @@ HUB_FILES = {
     "payload/scripts/usb_port_service.sh": ("/data/codex/usb_port_service.sh", "755", 3),
     "payload/scripts/matter_usb.sh": ("/data/codex/matter_usb.sh", "755", 3),
     "payload/scripts/bundled_plugins.sh": ("/data/codex/bundled_plugins.sh", "755", 3),
-    # The stamp says which first-party plugin package this hub has installed. When it
-    # differs, the update also sends the package(s) in HUB_PLUGIN_PACKAGES to the hub's
-    # RAM staging folder and runs bundled_plugins.sh; nothing keeps a copy on flash.
-    "payload/plugins/com.melodious.webos.stamp": ("/data/codex/plugins/bundled/com.melodious.webos.stamp", "644", 3),
-    "payload/plugins/com.melodious.androidtv.stamp": ("/data/codex/plugins/bundled/com.melodious.androidtv.stamp", "644", 3),
-    "payload/plugins/com.melodious.roku.stamp": ("/data/codex/plugins/bundled/com.melodious.roku.stamp", "644", 3),
-    "payload/plugins/com.melodious.samsung.stamp": ("/data/codex/plugins/bundled/com.melodious.samsung.stamp", "644", 3),
-    "payload/plugins/com.melodious.firetv.stamp": ("/data/codex/plugins/bundled/com.melodious.firetv.stamp", "644", 3),
-    "payload/plugins/com.melodious.sonos.stamp": ("/data/codex/plugins/bundled/com.melodious.sonos.stamp", "644", 3),
-    "payload/plugins/com.melodious.sony.stamp": ("/data/codex/plugins/bundled/com.melodious.sony.stamp", "644", 3),
-    "payload/plugins/com.melodious.enigma2.stamp": ("/data/codex/plugins/bundled/com.melodious.enigma2.stamp", "644", 3),
-    "payload/plugins/com.melodious.denon.stamp": ("/data/codex/plugins/bundled/com.melodious.denon.stamp", "644", 3),
-    "payload/plugins/com.melodious.xbox.stamp": ("/data/codex/plugins/bundled/com.melodious.xbox.stamp", "644", 3),
-    "payload/plugins/com.melodious.wii.stamp": ("/data/codex/plugins/bundled/com.melodious.wii.stamp", "644", 3),
-    "payload/plugins/com.melodious.http.stamp": ("/data/codex/plugins/bundled/com.melodious.http.stamp", "644", 3),
     "payload/androidtv/input-presets.json": ("/data/codex/androidtv-input-presets.json", "644", 3),
     "payload/scripts/usb_eth_service.sh": ("/data/codex/usb_eth_service.sh", "755", 3),
     "payload/modules/usb-net/r8152.ko": ("/data/codex/modules/usb-net/r8152.ko", "644", 3),
@@ -127,20 +112,6 @@ HUB_INVENTORY_FILES = {"payload/bin/MANIFEST.txt", "payload/bin/FILES"}
 # Run by the installers from the hub's RAM staging folder; never installed,
 # so no app update ships them.
 HUB_INSTALLER_HELPERS = {"payload/helpers/codex_flash_free"}
-# First-party device plugins (MPK1). Staged in the hub's RAM, installed by
-# plugin-service --ensure through bundled_plugins.sh, never installed as files.
-HUB_PLUGIN_PACKAGES = {"payload/plugins/com.melodious.webos.mpk",
-                        "payload/plugins/com.melodious.androidtv.mpk",
-                        "payload/plugins/com.melodious.roku.mpk",
-                        "payload/plugins/com.melodious.samsung.mpk",
-                        "payload/plugins/com.melodious.firetv.mpk",
-                        "payload/plugins/com.melodious.sonos.mpk",
-                        "payload/plugins/com.melodious.sony.mpk",
-                        "payload/plugins/com.melodious.enigma2.mpk",
-                        "payload/plugins/com.melodious.denon.mpk",
-                        "payload/plugins/com.melodious.xbox.mpk",
-                        "payload/plugins/com.melodious.wii.mpk",
-                        "payload/plugins/com.melodious.http.mpk"}
 # Read by install_webui.py when it starts (the hal edits for --multi-remote
 # and --two-screen); never installed. Hub zips carry them from 2.5.0.
 HUB_PATCH_INPUTS = {"payload/helpers/hal_multiremote_patch.json", "payload/helpers/hal_remotes_patch.json"}
@@ -153,9 +124,6 @@ HUB_GPL_SOURCE = {"LICENSE", "build/build_harmony_tools_kali.sh", "build/busybox
                   "build/busybox-zig-ar.sh", "build/discard-mips-pdr.ld"}
 BUSYBOX_SOURCE_DIR = re.compile(r"^third_party/busybox-[0-9.]+/")
 BUSYBOX_SOURCE_FILES = ("LICENSE", "README.md", "busybox.config", "applets.txt", "busybox")
-# A plugin package's source manifest (payload/plugins/<id>/manifest.json)
-# rides in the zip beside its .mpk; it is not an installed payload file.
-HUB_PLUGIN_MANIFEST_RE = re.compile(r"^payload/plugins/[^/]+/manifest\.json$")
 # The upstream tarball itself is a release asset beside the hub zip, so the
 # complete source comes from where the binary does (GPLv2 section 3(a)). The
 # README names it and pins its SHA-256.
@@ -552,7 +520,7 @@ def hub_zip_archive_paths(kernel6: bool = False, root: Path = ROOT) -> list[str]
     paths = [
         "Install_Harmony_Control.cmd", "install_webui.py", "install_webui.ps1", "dropbear_source.py",
         "payload/bin", "payload/helpers", "payload/activity", "payload/mqtt",
-        "payload/scripts", "payload/androidtv", "payload/modules", "payload/plugins",
+        "payload/scripts", "payload/androidtv", "payload/modules",
         "LICENSE",
         f"third_party/{one('third_party/busybox-*', 'BusyBox third_party directory')}",
         HARMONY_KERNEL_DIR,
@@ -565,11 +533,6 @@ def hub_zip_archive_paths(kernel6: bool = False, root: Path = ROOT) -> list[str]
                   KERNEL6_SOURCE_DIR]
     # Dropbear is the release's own asset, never inside the zip.
     paths.append(f":(exclude){DROPBEAR_INSIDE[0]}")
-    # Apple TV is not release-ready: its package and stamp stay out of the
-    # hub zip until the plugin ships (the other plugins' lists in this file,
-    # install_webui.py/.ps1 and hub-update.js gain it then, together).
-    paths.append(":(exclude)payload/plugins/com.melodious.appletv.mpk")
-    paths.append(":(exclude)payload/plugins/com.melodious.appletv.stamp")
     return paths
 
 
@@ -593,6 +556,11 @@ def hub_zip_files(zip_path: Path, version: str, kernel6: bool = False) -> tuple[
             if not info.filename.startswith(top):
                 raise ReleaseError(f"{zip_path.name}: {info.filename} is outside {top}")
             rel = info.filename[len(top):]
+            if rel.startswith("payload/plugins/"):
+                raise ReleaseError(
+                    f"{zip_path.name}: {rel} is bundled. Plugins come from schlambos/melodious-plugins, "
+                    "not a Melodious release"
+                )
             if rel in DROPBEAR_INSIDE:
                 raise ReleaseError(
                     f"{zip_path.name}: {rel} is inside this download. Dropbear must be attached as "
@@ -605,10 +573,6 @@ def hub_zip_files(zip_path: Path, version: str, kernel6: bool = False) -> tuple[
                     "Logitech's binaries and must never be published: the installer builds it "
                     "on the owner's PC from their own backed-up mtd3."
                 )
-            if HUB_PLUGIN_MANIFEST_RE.match(rel):
-                if not info.is_dir():
-                    contents[rel] = z.read(info)
-                continue
             if not info.is_dir() and (rel in HUB_GPL_SOURCE or rel in HUB_NOTICE_FILES
                                       or BUSYBOX_SOURCE_DIR.match(rel)
                                       or rel.startswith(HARMONY_KERNEL_DIR + "/")
@@ -620,7 +584,7 @@ def hub_zip_files(zip_path: Path, version: str, kernel6: bool = False) -> tuple[
                 continue
             data = z.read(info)
             contents[rel] = data
-            if rel in HUB_INVENTORY_FILES or rel in HUB_INSTALLER_HELPERS or rel in HUB_PATCH_INPUTS or rel in HUB_PLUGIN_PACKAGES:
+            if rel in HUB_INVENTORY_FILES or rel in HUB_INSTALLER_HELPERS or rel in HUB_PATCH_INPUTS:
                 continue
             if rel not in HUB_FILES:
                 raise ReleaseError(
@@ -636,8 +600,7 @@ def hub_zip_files(zip_path: Path, version: str, kernel6: bool = False) -> tuple[
     required = set(HUB_FILES)
     if base_version < (2, 6, 0):
         required.remove(HUB_BREADCRUMB)
-    missing = (sorted(required - seen) + sorted(HUB_INSTALLER_HELPERS - set(contents)) +
-               sorted(HUB_PLUGIN_PACKAGES - set(contents)))
+    missing = sorted(required - seen) + sorted(HUB_INSTALLER_HELPERS - set(contents))
     if base_version >= (2, 5, 0):
         missing.extend(sorted(HUB_PATCH_INPUTS - contents.keys()))
     if missing:

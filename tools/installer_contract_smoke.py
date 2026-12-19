@@ -114,6 +114,25 @@ def load_installer_module():
 INST = load_installer_module()
 INST_SOURCE = INSTALLER_PY.read_text(encoding="utf-8")
 
+CONVERSION_PLUGIN_IDS = ("com.melodious.webos", "com.melodious.androidtv")
+CONVERSION_SOURCE_COMMIT = "fca4a3b0c716b7039fdba8556eb38d5a0e00304b"
+CONVERSION_LEGACY_PATHS = {
+    "com.melodious.webos": ("/data/codex/bin/codex_webos", "/data/codex/webos_service.sh"),
+    "com.melodious.androidtv": ("/data/codex/bin/codex_androidtv", "/data/codex/androidtv_service.sh"),
+}
+_CONVERSION_PACKAGES: dict[str, bytes] = {}
+
+
+def conversion_package(plugin: str) -> bytes:
+    """The repository MPK from its pinned source commit, not a bundled payload file."""
+    if plugin not in _CONVERSION_PACKAGES:
+        rel = f"payload/plugins/{plugin}.mpk"
+        _CONVERSION_PACKAGES[plugin] = subprocess.run(
+            ["git", "show", f"{CONVERSION_SOURCE_COMMIT}:{rel}"],
+            cwd=REPO_ROOT, check=True, capture_output=True,
+        ).stdout
+    return _CONVERSION_PACKAGES[plugin]
+
 
 def md5_bytes(data: bytes) -> str:
     return hashlib.md5(data).hexdigest()
@@ -263,16 +282,15 @@ class FakeHub:
         self.ng_extra: list[tuple[str, str]] = []
         # The backup+remove command fails before removing anything.
         self.fail_ng_backup = False
-        # First-party device plugins (bundled_plugins.sh): the staged packages,
-        # whether plugin-service refuses one, and what the hub did with them.
-        self.plugin_ensure_fail = False
-        self.plugins_installed = False
+        # Legacy TV conversion: needed signals come from the fake filesystem,
+        # fetch failures are per plugin, and installed plugins are never removed.
+        self.plugin_convert_fail: set[str] = set()
+        self.installed_plugins: set[str] = set()
+        self.conversion_fetches: list[str] = []
         self.legacy_retired = False
-        # Model plugin-service --ensure's flash rule: a bundled package that replaces a
-        # legacy daemon needs its own size plus a 128 KiB margin, charges the flash the
-        # installed copy takes, and retire gives the daemon's files back.
+        self.retired_plugins: set[str] = set()
+        # Model --ensure's conversion-only swap margin and the flash it charges.
         self.plugin_flash_model = False
-        self.legacy_daemon_paths: list[str] = []
         self.ensure_replies: list[str] = []
 
     # ------------------------------------------------------------- fs model
@@ -356,6 +374,83 @@ class FakeHub:
                     (cache_dir / Path(p).name).touch()
             return run_probe_against_fixture(INST.CACHE_OTA_PROBE, {"/cache": str(cache_dir)})
 
+    def plugin_needed(self, plugin: str) -> bool:
+        if plugin == "com.melodious.webos" and "/data/codex/webos/tvs.tsv" in self.fs:
+            return True
+        if plugin == "com.melodious.androidtv" and any(
+            path.startswith("/data/codex/androidtv/") for path in self.fs
+        ):
+            return True
+        if any(path.startswith(f"/data/codex/plugins/state/{plugin}/") for path in self.fs):
+            return True
+        device = self.fs.get("/data/resources/DeviceList.json")
+        if not device:
+            return False
+        tag = b"melodious-webos-" if plugin == "com.melodious.webos" else b"melodious-androidtv-"
+        return tag in device["data"]
+
+    def migrate_legacy_store(self, plugin: str) -> None:
+        if plugin == "com.melodious.webos":
+            source = self.fs.get("/data/codex/webos/tvs.tsv")
+            if source:
+                self.set_file(f"/data/codex/plugins/state/{plugin}/vault/tvs.tsv", source["data"], "600")
+        else:
+            for path, source in list(self.fs.items()):
+                if not path.startswith("/data/codex/androidtv/"):
+                    continue
+                name = path.rsplit("/", 1)[-1]
+                if not (name in ("client.key.der", "client.crt.der", "tvs.tsv")
+                        or (name.startswith("tv-") and name.endswith(".crt.der"))
+                        or (name.startswith("inputs-") and name.endswith(".tsv"))):
+                    continue
+                self.set_file(f"/data/codex/plugins/state/{plugin}/vault/{name}", source["data"], "600")
+        self.set_file(f"/data/codex/plugins/state/{plugin}/migrated.v1", b"1\n", "600")
+
+    def convert_plugins(self) -> tuple[int, str, str]:
+        out = []
+        failed = False
+        for plugin in CONVERSION_PLUGIN_IDS:
+            if plugin in self.installed_plugins:
+                out.append(f"unchanged={plugin}")
+                continue
+            if not self.plugin_needed(plugin):
+                out.append(f"not-needed={plugin}")
+                continue
+            self.conversion_fetches.append(plugin)
+            if plugin in self.plugin_convert_fail:
+                out.append(f"kept={plugin} refused={{\"ok\":false,\"error\":\"offline\"}}")
+                failed = True
+                continue
+            if self.plugin_flash_model:
+                package = conversion_package(plugin)
+                need = len(package) + 128 * 1024
+                if self.available_bytes < need:
+                    reply = (f"{{\"ok\":false,\"error\":\"low_flash\",\"required\":{need},"
+                             f"\"available\":{self.available_bytes}}}")
+                    self.ensure_replies.append(reply)
+                    out.append(f"kept={plugin} refused={reply}")
+                    failed = True
+                    continue
+                self.available_bytes -= INST.flash_estimate(package, "worker")
+            self.installed_plugins.add(plugin)
+            self.migrate_legacy_store(plugin)
+            out.append(f"plugin={plugin}.mpk {{\"ok\":true}}")
+        return (1 if failed else 0), "\n".join(out) + "\n", ""
+
+    def retire_plugins(self) -> tuple[int, str, str]:
+        out = []
+        for plugin in CONVERSION_PLUGIN_IDS:
+            daemon = f"codex_{plugin.rsplit('.', 1)[-1]}"
+            if plugin not in self.installed_plugins:
+                out.append(f"kept={daemon} (the plugin is not installed)")
+                continue
+            for path in CONVERSION_LEGACY_PATHS[plugin]:
+                self.remove_file(path)
+            self.retired_plugins.add(plugin)
+            self.legacy_retired = True
+            out.append(f"retired={daemon}")
+        return 0, "\n".join(out) + "\n", ""
+
     # ------------------------------------------------------------ dispatch
 
     def dispatch(self, command: str, input_bytes: bytes | None = None) -> tuple[int, str, str]:
@@ -424,9 +519,6 @@ class FakeHub:
 
         if c.startswith("mkdir " + INST.STAGE_PREFIX):
             path = shlex.split(c)[1]
-            if path == self.stage + "/plugins":
-                self.events.append(("plugins_dir", path))
-                return 0, "", ""
             if path != self.stage:
                 raise AssertionError(f"unexpected staging path {path!r}")
             self.events.append(("staging_create", path, "700"))
@@ -435,38 +527,14 @@ class FakeHub:
         if c.startswith("sh /data/codex/bundled_plugins.sh "):
             action = shlex.split(c)[2]
             self.events.append(("bundled_plugins", action))
-            if action == "ensure":
-                if self.plugin_ensure_fail:
-                    return 1, 'plugin=com.melodious.webos.mpk refused={"ok":false,"error":"low_flash"}\n', ""
-                if self.plugin_flash_model:
-                    package = INST.BUNDLED_PLUGIN_PACKAGES[0].read_bytes()
-                    need = len(package) + 128 * 1024
-                    if self.available_bytes < need:
-                        reply = ('plugin=com.melodious.webos.mpk refused={"ok":false,"error":"low_flash",'
-                                 f'"required":{need},"available":{self.available_bytes}}}\n')
-                        self.ensure_replies.append(reply)
-                        return 1, reply, ""
-                    self.available_bytes -= INST.flash_estimate(package, "worker")
-                self.plugins_installed = True
-                return 0, 'plugin=com.melodious.webos.mpk {"ok":true}\n', ""
+            if action == "convert":
+                return self.convert_plugins()
             if action == "retire":
-                if self.plugins_installed:
-                    for legacy in self.legacy_daemon_paths:
-                        self.remove_file(legacy)
-                self.legacy_retired = self.plugins_installed
-                if not self.plugins_installed:
-                    return 0, "kept=codex_webos\nkept=codex_androidtv\n", ""
-                return 0, "retired=codex_webos\nretired=codex_androidtv\n", ""
-            if action == "undo":
-                self.plugins_installed = False
-                return 0, "", ""
+                return self.retire_plugins()
             raise AssertionError(f"unexpected bundled_plugins.sh action {action!r}")
 
         if c.startswith("mkdir " + INST.CACHE_STAGE_PREFIX):
             path = shlex.split(c)[1]
-            if self.cache_stage and path == self.cache_stage + "/plugins":
-                self.events.append(("plugins_dir", path))
-                return 0, "", ""
             if self.cache_available_bytes is None:
                 return 1, "", "mkdir: can't create directory: Read-only file system"
             self.cache_stage = path
@@ -1684,54 +1752,87 @@ class PythonInstallerMutating(unittest.TestCase):
         self.assertEqual(self.hub.paths_under_stage(), [])
         self.assertFalse(any(e[0] == "service" for e in self.hub.events))
 
-    def test_first_party_plugins_install_before_restart_and_retire_last(self):
-        """[PYTHON BEHAVIORAL] the LG webOS plugin package goes to the hub's RAM
-        staging folder (never to flash), is installed after the files are in place
-        and before services restart, and the daemon it replaces is retired only
-        after the web UI has answered the smoke test."""
+    def test_no_legacy_tv_fetches_nothing_and_an_installed_plugin_is_left_alone(self):
+        """[PYTHON BEHAVIORAL] no signals means no install; an existing plugin
+        is not removed or fetched even when its devices are gone."""
+        self.hub.installed_plugins = {"com.melodious.webos"}
         code, stdout, stderr = self.harness.run(self.harness.base_argv())
         self.assertEqual(code, 0, stderr or stdout)
-        for plugin in ("webos", "androidtv"):
-            mpk = f"{self.hub.stage}/plugins/com.melodious.{plugin}.mpk"
-            self.assertIn(("staged_upload", mpk, "600"), self.hub.events)
-            self.assertNotIn(f"/data/codex/plugins/bundled/com.melodious.{plugin}.mpk", self.hub.fs,
-                             "the package must not be kept on flash")
-            self.assertIn(f"/data/codex/plugins/bundled/com.melodious.{plugin}.stamp", self.hub.fs)
-        ensure = self.hub.first_index(lambda e: e == ("bundled_plugins", "ensure"))
+        self.assertEqual(self.hub.conversion_fetches, [])
+        self.assertEqual(self.hub.installed_plugins, {"com.melodious.webos"})
+        self.assertNotIn("com.melodious.androidtv", self.hub.installed_plugins)
+        self.assertFalse(any(e[0] == "staged_upload" and e[1].endswith(".mpk") for e in self.hub.events))
+
+    def test_legacy_tv_conversion_installs_before_restart_and_retires_last(self):
+        """[PYTHON BEHAVIORAL] both legacy TV stores convert before services restart;
+        credentials migrate and only then are the old daemons retired."""
+        credentials = {
+            "com.melodious.webos": b"webos-tv\tsecret\n",
+            "com.melodious.androidtv": b"androidtv-tv\tsecret\n",
+        }
+        for plugin, secret in credentials.items():
+            store = "/data/codex/webos/tvs.tsv" if plugin.endswith("webos") else "/data/codex/androidtv/tvs.tsv"
+            self.hub.fs[store] = {"data": secret, "mode": "600"}
+            for path in CONVERSION_LEGACY_PATHS[plugin]:
+                self.hub.fs[path] = {"data": b"legacy daemon\n", "mode": "755"}
+        code, stdout, stderr = self.harness.run(self.harness.base_argv())
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(set(self.hub.conversion_fetches), set(CONVERSION_PLUGIN_IDS))
+        self.assertFalse(any(e[0] == "staged_upload" and e[1].endswith(".mpk") for e in self.hub.events))
+        self.assertFalse(any(path.endswith(".stamp") for path in self.hub.fs))
+        convert = self.hub.first_index(lambda e: e == ("bundled_plugins", "convert"))
         retire = self.hub.first_index(lambda e: e == ("bundled_plugins", "retire"))
         first_service = self.hub.first_index(lambda e: e[0] == "service")
         last_install = max(self.hub.indices(lambda e: e[0] == "install_file"))
-        self.assertLess(last_install, ensure, "plugins are installed once every file is in place")
-        self.assertLess(ensure, first_service, "and before the services restart")
-        self.assertLess(first_service, retire, "the old daemon is retired after the restart")
-        self.assertTrue(self.hub.legacy_retired)
+        self.assertLess(last_install, convert)
+        self.assertLess(convert, first_service)
+        self.assertLess(first_service, retire)
+        self.assertEqual(self.hub.installed_plugins, set(CONVERSION_PLUGIN_IDS))
+        self.assertEqual(self.hub.retired_plugins, set(CONVERSION_PLUGIN_IDS))
+        for plugin, secret in credentials.items():
+            for path in CONVERSION_LEGACY_PATHS[plugin]:
+                self.assertNotIn(path, self.hub.fs)
+            vault = f"/data/codex/plugins/state/{plugin}/vault/tvs.tsv"
+            self.assertEqual(self.hub.fs[vault]["data"], secret)
+        self.assertEqual(self.hub.fs["/data/codex/webos/tvs.tsv"]["data"], credentials["com.melodious.webos"])
+        self.assertEqual(self.hub.fs["/data/codex/androidtv/tvs.tsv"]["data"], credentials["com.melodious.androidtv"])
         self.assertEqual(self.hub.paths_under_stage(), [])
 
-    def test_plugin_refusal_rolls_back_and_never_retires_the_old_daemon(self):
-        """[PYTHON BEHAVIORAL] plugin-service refusing the package (no flash, a
-        worker that will not start) puts every previous file back and leaves the
-        old TV daemon alone: it is never asked to retire."""
-        self.hub.plugin_ensure_fail = True
-        code, _stdout, stderr = self.harness.run(self.harness.base_argv())
-        self.assertEqual(code, 1, stderr)
-        self.assertIn("post-install wiring/start failed and changes were rolled back", stderr)
-        self.assertIn("the old software and the old TV daemon are untouched", stderr)
-        self.assert_originals_restored({"/data/codex/init.sh": "600"})
-        self.assertNotIn(("bundled_plugins", "retire"), self.hub.events)
+    def test_conversion_refusal_keeps_the_update_and_legacy_daemon(self):
+        """[PYTHON BEHAVIORAL] an unreachable repository does not roll back the
+        update or retire the only working TV integration."""
+        plugin = "com.melodious.webos"
+        self.hub.fs["/data/codex/webos/tvs.tsv"] = {"data": b"webos-tv\tsecret\n", "mode": "600"}
+        for path in CONVERSION_LEGACY_PATHS[plugin]:
+            self.hub.fs[path] = {"data": b"legacy daemon\n", "mode": "755"}
+        self.hub.plugin_convert_fail = {plugin}
+        code, stdout, stderr = self.harness.run(self.harness.base_argv())
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertIn("legacy TV conversion is incomplete", stdout)
+        self.assertIn(("bundled_plugins", "convert"), self.hub.events)
+        self.assertIn(("bundled_plugins", "retire"), self.hub.events)
+        self.assertNotIn(plugin, self.hub.installed_plugins)
         self.assertFalse(self.hub.legacy_retired)
+        for path in CONVERSION_LEGACY_PATHS[plugin]:
+            self.assertIn(path, self.hub.fs)
         self.assertEqual(self.hub.paths_under_stage(), [])
 
-    def test_smoke_failure_after_plugin_install_undoes_it_before_the_rollback(self):
-        """[PYTHON BEHAVIORAL] a restart that then fails removes what the plugin
-        step installed before the old files come back, and the daemon is kept."""
+    def test_smoke_failure_never_removes_an_installed_plugin_or_retires_the_daemon(self):
+        """[PYTHON BEHAVIORAL] rollback leaves a converted plugin installed and
+        does not retire the old daemon before the smoke test passed."""
+        plugin = "com.melodious.webos"
+        self.hub.fs["/data/codex/webos/tvs.tsv"] = {"data": b"webos-tv\tsecret\n", "mode": "600"}
+        for path in CONVERSION_LEGACY_PATHS[plugin]:
+            self.hub.fs[path] = {"data": b"legacy daemon\n", "mode": "755"}
         self.hub.smoke_fail = True
         code, _stdout, stderr = self.harness.run(self.harness.base_argv())
         self.assertEqual(code, 1, stderr)
-        undo = self.hub.first_index(lambda e: e == ("bundled_plugins", "undo"))
-        restore = min(self.hub.indices(lambda e: e[0] == "install_file" and e[2] is True))
-        self.assertLess(undo, restore)
+        self.assertIn(plugin, self.hub.installed_plugins, "a plugin is never auto-removed")
+        self.assertNotIn(("bundled_plugins", "undo"), self.hub.events)
         self.assertNotIn(("bundled_plugins", "retire"), self.hub.events)
-        self.assertFalse(self.hub.plugins_installed)
+        self.assertFalse(self.hub.legacy_retired)
+        for path in CONVERSION_LEGACY_PATHS[plugin]:
+            self.assertIn(path, self.hub.fs)
 
     def test_wiring_failure_rolls_back_and_restarts(self):
         """[PYTHON BEHAVIORAL] post-install wiring failure reverses every
@@ -1868,24 +1969,22 @@ class PythonInstallerMutating(unittest.TestCase):
         self.assertIn("engine loads the updated plugins", stdout)
 
 
-class PythonInstallerBundledPluginFlash(unittest.TestCase):
-    """[PYTHON BEHAVIORAL] the LG webOS plugin replaces the codex_webos daemon, a swap that shrinks flash.
-    A hub with about 1,272 KiB free (the owner's daily hub) must take the update; a hub with no room
-    for even the transient must refuse it, roll everything back and keep the old daemon."""
+class PythonInstallerConversionFlash(unittest.TestCase):
+    """[PYTHON BEHAVIORAL] conversion keeps the legacy swap margin. A tight hub
+    updates without the plugin when the transient does not fit and keeps its daemon."""
 
-    LEGACY = ("/data/codex/bin/codex_webos", "/data/codex/webos_service.sh")
+    PLUGIN = "com.melodious.webos"
+    LEGACY = CONVERSION_LEGACY_PATHS[PLUGIN]
 
     def setUp(self):
         self.hub = FakeHub()
         prime_current_hub(self.hub)
-        # A hub one release behind: the plugin stamp and the script that installs plugins are new.
-        for gone in (*INST.BUNDLED_PLUGIN_STAMPS, "/data/codex/bundled_plugins.sh"):
-            del self.hub.fs[gone]
-        package = INST.BUNDLED_PLUGIN_PACKAGES[0].read_bytes()
+        self.hub.fs.pop("/data/codex/bundled_plugins.sh", None)
+        package = conversion_package(self.PLUGIN)
         daemon = (package * 2)[:218_600]  # the old daemon's size, as compressible as an ELF
         self.hub.fs[self.LEGACY[0]] = {"data": daemon, "mode": "755"}
         self.hub.fs[self.LEGACY[1]] = {"data": b"#!/bin/sh\n# legacy service loop\n" * 8, "mode": "755"}
-        self.hub.legacy_daemon_paths = list(self.LEGACY)
+        self.hub.fs["/data/codex/webos/tvs.tsv"] = {"data": b"webos-tv\tsecret\n", "mode": "600"}
         self.hub.plugin_flash_model = True
         self.harness = InstallerHarness(self.hub)
         self.addCleanup(self.harness.close)
@@ -1898,34 +1997,32 @@ class PythonInstallerBundledPluginFlash(unittest.TestCase):
         before = self.hub.available_bytes
         code, stdout, stderr = self.harness.run(self.harness.base_argv())
         self.assertEqual(code, 0, stderr or stdout)
-        self.assertIn(("bundled_plugins", "ensure"), self.hub.events)
+        self.assertIn(("bundled_plugins", "convert"), self.hub.events)
         self.assertTrue(self.hub.legacy_retired)
         for legacy in self.LEGACY:
             self.assertNotIn(legacy, self.hub.fs, f"{legacy} must be gone after the swap")
-        self.assertTrue(all(stamp in self.hub.fs for stamp in INST.BUNDLED_PLUGIN_STAMPS))
+        self.assertFalse(any(path.endswith(".stamp") for path in self.hub.fs))
         net_used = before - self.hub.available_bytes
         print(f"\n  [measured] 1,272 KiB hub: net flash change of the whole update = {-net_used:+d} bytes "
               f"(free {before} -> {self.hub.available_bytes})")
         self.assertLess(net_used, 0, "the swap is net-negative on flash")
 
-    def test_hub_with_no_room_for_the_transient_refuses_and_keeps_the_old_daemon(self):
-        need = INST.BUNDLED_PLUGIN_PACKAGES[0].stat().st_size + 128 * 1024
+    def test_hub_below_the_transient_updates_unconverted_and_keeps_the_old_daemon(self):
+        need = len(conversion_package(self.PLUGIN)) + 128 * 1024
         self.hub.available_bytes = need - 4096
         code, stdout, stderr = self.harness.run(self.harness.base_argv())
-        self.assertEqual(code, 1, stderr)
-        self.assertIn("the old software and the old TV daemon are untouched", stderr)
-        self.assertIn("rolled back", stderr)
+        self.assertEqual(code, 0, stderr or stdout)
         self.assertTrue(self.hub.ensure_replies and '"error":"low_flash"' in self.hub.ensure_replies[0])
-        self.assertNotIn(("bundled_plugins", "retire"), self.hub.events)
+        self.assertIn(("bundled_plugins", "retire"), self.hub.events)
         self.assertFalse(self.hub.legacy_retired)
+        self.assertNotIn(self.PLUGIN, self.hub.installed_plugins)
         for legacy in self.LEGACY:
             self.assertIn(legacy, self.hub.fs, f"{legacy} must still be there")
-        self.assertTrue(all(stamp not in self.hub.fs for stamp in INST.BUNDLED_PLUGIN_STAMPS),
-                        "the stamps are rolled back with everything else")
+        self.assertFalse(any(path.endswith(".stamp") for path in self.hub.fs))
         self.assertEqual(self.hub.paths_under_stage(), [])
 
     def test_the_boundary_is_package_plus_margin(self):
-        need = INST.BUNDLED_PLUGIN_PACKAGES[0].stat().st_size + 128 * 1024
+        need = len(conversion_package(self.PLUGIN)) + 128 * 1024
         self.hub.available_bytes = need + 64 * 1024  # room for the transient and the installer's own small files
         code, stdout, stderr = self.harness.run(self.harness.base_argv())
         self.assertEqual(code, 0, stderr or stdout)

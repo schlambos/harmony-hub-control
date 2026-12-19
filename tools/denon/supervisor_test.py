@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The Denon plugin under the real supervisor: install the shipped MPK
+"""The Denon plugin under the real supervisor: install a built MPK
 through plugin-service (manifest validation via plugin_id_valid, slot
 staging, install-time health probe of the MIPS worker), pair AVR + HEOS
 and send through its control socket, fire the engine ingress, and check

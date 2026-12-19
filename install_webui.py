@@ -379,35 +379,9 @@ BACKUP_ROOTS = [RESOURCE_BACKUP_ROOT, HANDOFF_ROOT, "/data/codex/update-backups"
 MANAGED_BIN_FILES = {"dropbear", "dropbearkey", "dropbearmulti", "hal_multiremote", "hal_remotes", "MANIFEST.txt",
                      # No longer shipped (the first-party plugins replaced them) but never swept as
                      # dead data: bundled_plugins.sh removes each once its plugin has taken over, and
-                     # not before, so a plugin that does not install leaves the TV controlled as it was.
+                     # not before, so an unconverted hub leaves the TV controlled as it was.
                      "codex_webos", "codex_androidtv"}
 BIN_DIR = "/data/codex/bin"
-# First-party device plugins ride in the staging folder (RAM) and are installed by
-# bundled_plugins.sh; this stamp (the MD5 of the package) says which one the hub has.
-BUNDLED_PLUGIN_STAMPS = ["/data/codex/plugins/bundled/com.melodious.webos.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.androidtv.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.roku.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.samsung.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.firetv.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.sonos.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.sony.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.enigma2.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.denon.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.xbox.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.wii.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.http.stamp"]
-BUNDLED_PLUGIN_PACKAGES = [PAYLOAD / "plugins" / "com.melodious.webos.mpk",
-                           PAYLOAD / "plugins" / "com.melodious.androidtv.mpk",
-                           PAYLOAD / "plugins" / "com.melodious.roku.mpk",
-                           PAYLOAD / "plugins" / "com.melodious.samsung.mpk",
-                           PAYLOAD / "plugins" / "com.melodious.firetv.mpk",
-                           PAYLOAD / "plugins" / "com.melodious.sonos.mpk",
-                           PAYLOAD / "plugins" / "com.melodious.sony.mpk",
-                           PAYLOAD / "plugins" / "com.melodious.enigma2.mpk",
-                           PAYLOAD / "plugins" / "com.melodious.denon.mpk",
-                           PAYLOAD / "plugins" / "com.melodious.xbox.mpk",
-                           PAYLOAD / "plugins" / "com.melodious.wii.mpk",
-                           PAYLOAD / "plugins" / "com.melodious.http.mpk"]
 # Read-only scan; its VALUE is the parsed stdout, not its exit code. On a freshly
 # erased hub /data/codex/bin is empty, so the `for` glob stays literal and its
 # final `[ -f ]` test is false, making the whole command exit 1. run_remote()
@@ -2562,52 +2536,18 @@ class Installer:
         self.flash_helper = remote
         info(f"staged flash probe {remote} (RAM only, never installed)")
 
-    def bundled_plugins_pending(self) -> bool:
-        """True when this run installs the stamp, i.e. the hub's first-party plugin is not this release's."""
-        return any(c.dest in BUNDLED_PLUGIN_STAMPS for c in self.active_candidates())
-
-    def upload_bundled_plugins(self) -> None:
-        """First-party plugin packages go to the active staging folder only; plugin-service keeps the installed copy."""
-        self.plugins_staged = False
-        if not self.bundled_plugins_pending():
-            return
-        plugin_stage = f"{self.work_root or self.stage}/plugins"
-        self.run_remote(f"mkdir {remote_quote(plugin_stage)} && chmod 700 {remote_quote(plugin_stage)}",
-                        timeout=30, quiet=True)
-        for package in BUNDLED_PLUGIN_PACKAGES:
-            remote = f"{plugin_stage}/{package.name}"
-            self.run_remote(f"cat > {remote_quote(remote)} && chmod 600 {remote_quote(remote)}", package.read_bytes(),
-                            timeout=90, quiet=True)
-            kv(f"staged_plugin={package.name} bytes={package.stat().st_size} (RAM only, never installed as a file)")
-        self.plugins_staged = True
-
-    def install_bundled_plugins(self) -> None:
-        """Install the staged plugin packages. The old daemon they replace keeps serving until retire_legacy_daemons()."""
-        self.plugins_installed = False
-        if not getattr(self, "plugins_staged", False):
-            return
-        plugin_stage = f"{self.work_root or self.stage}/plugins"
-        step("Installing first-party device plugins")
-        code, out, err = self.run_remote_rc(
-            f"sh /data/codex/bundled_plugins.sh ensure {remote_quote(plugin_stage)}", timeout=180)
+    def convert_legacy_plugins(self) -> None:
+        """Fetch only needed, uninstalled legacy TV plugins; failure leaves the old daemon active."""
+        step("Converting legacy TV plugins")
+        code, out, err = self.run_remote_rc("sh /data/codex/bundled_plugins.sh convert", timeout=180)
         for line in (out + err).splitlines():
             if line.strip():
                 info(line.strip())
         if code != 0:
-            raise RuntimeError("a first-party device plugin was refused; the old software and the old TV daemon are untouched")
-        self.plugins_installed = True
-
-    def undo_bundled_plugins(self) -> None:
-        if getattr(self, "plugins_installed", False):
-            plugin_stage = f"{self.work_root or self.stage}/plugins"
-            self.run_remote(f"sh /data/codex/bundled_plugins.sh undo {remote_quote(plugin_stage)}",
-                            timeout=60, quiet=True)
-            self.plugins_installed = False
+            info("legacy TV conversion is incomplete; the legacy daemon remains active")
 
     def retire_legacy_daemons(self) -> None:
-        """Last of all, once the new software has started and answered: the daemon a plugin replaced goes."""
-        if not getattr(self, "plugins_installed", False):
-            return
+        """Last of all, once the new software has started and answered: retire only installed replacements."""
         out = self.run_remote("sh /data/codex/bundled_plugins.sh retire", timeout=60, quiet=True)
         for line in out.splitlines():
             if line.strip():
@@ -2835,54 +2775,6 @@ class Installer:
                 ),
                 Candidate(
                     "/data/codex/bundled_plugins.sh", "755", "runtime", local=PAYLOAD / "scripts" / "bundled_plugins.sh"
-                ),
-                Candidate(
-                    "/data/codex/plugins/bundled/com.melodious.webos.stamp", "644", "runtime",
-                    local=PAYLOAD / "plugins" / "com.melodious.webos.stamp"
-                ),
-                Candidate(
-                    "/data/codex/plugins/bundled/com.melodious.androidtv.stamp", "644", "runtime",
-                    local=PAYLOAD / "plugins" / "com.melodious.androidtv.stamp"
-                ),
-                Candidate(
-                    "/data/codex/plugins/bundled/com.melodious.roku.stamp", "644", "runtime",
-                    local=PAYLOAD / "plugins" / "com.melodious.roku.stamp"
-                ),
-                Candidate(
-                    "/data/codex/plugins/bundled/com.melodious.samsung.stamp", "644", "runtime",
-                    local=PAYLOAD / "plugins" / "com.melodious.samsung.stamp"
-                ),
-                Candidate(
-                    "/data/codex/plugins/bundled/com.melodious.firetv.stamp", "644", "runtime",
-                    local=PAYLOAD / "plugins" / "com.melodious.firetv.stamp"
-                ),
-                Candidate(
-                    "/data/codex/plugins/bundled/com.melodious.sonos.stamp", "644", "runtime",
-                    local=PAYLOAD / "plugins" / "com.melodious.sonos.stamp"
-                ),
-                Candidate(
-                    "/data/codex/plugins/bundled/com.melodious.sony.stamp", "644", "runtime",
-                    local=PAYLOAD / "plugins" / "com.melodious.sony.stamp"
-                ),
-                Candidate(
-                    "/data/codex/plugins/bundled/com.melodious.enigma2.stamp", "644", "runtime",
-                    local=PAYLOAD / "plugins" / "com.melodious.enigma2.stamp"
-                ),
-                Candidate(
-                    "/data/codex/plugins/bundled/com.melodious.denon.stamp", "644", "runtime",
-                    local=PAYLOAD / "plugins" / "com.melodious.denon.stamp"
-                ),
-                Candidate(
-                    "/data/codex/plugins/bundled/com.melodious.xbox.stamp", "644", "runtime",
-                    local=PAYLOAD / "plugins" / "com.melodious.xbox.stamp"
-                ),
-                Candidate(
-                    "/data/codex/plugins/bundled/com.melodious.wii.stamp", "644", "runtime",
-                    local=PAYLOAD / "plugins" / "com.melodious.wii.stamp"
-                ),
-                Candidate(
-                    "/data/codex/plugins/bundled/com.melodious.http.stamp", "644", "runtime",
-                    local=PAYLOAD / "plugins" / "com.melodious.http.stamp"
                 ),
                 Candidate(
                     "/data/codex/ble_service.sh", "755", "runtime", local=PAYLOAD / "scripts" / "ble_service.sh"
@@ -5569,15 +5461,13 @@ class Installer:
 
         try:
             self.post_install_wiring()
-            self.upload_bundled_plugins()
-            self.install_bundled_plugins()
+            self.convert_legacy_plugins()
             step("Restarting services")
             self.start_services()
         except Exception as exc:
             # Wiring/start failures after destinations were replaced must
             # reverse-roll back; the rollback material stays intact.
             try:
-                self.undo_bundled_plugins()
                 self.rollback_changes(f"post-install wiring/start failed: {exc}")
                 self.start_services()
             except RuntimeError as rb_exc:
@@ -5587,7 +5477,6 @@ class Installer:
             wait_for_port(self.args.hub_host, 8080, 60, "Web UI")
         except Exception as exc:
             try:
-                self.undo_bundled_plugins()
                 self.rollback_changes(f"smoke test failed: {exc}")
                 self.start_services()
             except RuntimeError as rb_exc:

@@ -57,6 +57,25 @@ static void send_result(int fd, const char *command, size_t cap)
     send_result_timed(fd, command, cap, 10000);
 }
 
+/* A successful user install also finishes any pending legacy TV conversion.
+ * The script retires only daemons whose plugins are actually installed. Keep
+ * the install's JSON and exit status; retirement output stays out of the reply. */
+static void send_user_install_result(int fd, const char *command, size_t cap, int timeout_ms)
+{
+    static const char suffix[] =
+        "; rc=$?; if [ \"$rc\" -eq 0 ]; then "
+        "sh /data/codex/bundled_plugins.sh retire >/dev/null 2>&1; fi; exit \"$rc\"";
+    size_t size = strlen(command) + sizeof(suffix);
+    char *wrapped = malloc(size);
+    if (!wrapped) {
+        failure(fd, "503 Service Unavailable", "out_of_memory");
+        return;
+    }
+    snprintf(wrapped, size, "%s%s", command, suffix);
+    send_result_timed(fd, wrapped, cap, timeout_ms);
+    free(wrapped);
+}
+
 static void upload(int fd, const struct request *req, int inspect)
 {
     if (strcmp(req->content_type, PLUGIN_UPLOAD_TYPE)) {
@@ -85,7 +104,8 @@ static void upload(int fd, const struct request *req, int inspect)
     } else {
         char command[128];
         snprintf(command, sizeof(command), "%s %s %s", PLUGIN_TOOL, inspect ? "--inspect" : "--install", stage);
-        send_result(fd, command, PLUGIN_MANIFEST_MAX + 128);
+        if (inspect) send_result(fd, command, PLUGIN_MANIFEST_MAX + 128);
+        else send_user_install_result(fd, command, PLUGIN_MANIFEST_MAX + 128, 10000);
     }
     unlink(stage);
 }
@@ -113,7 +133,7 @@ static void install_from_repo(int fd, const struct request *req)
        from the client out of the shell's grammar. */
     char command[2048 + 256];
     snprintf(command, sizeof(command), "%s --fetch '%s' '%s' %d", PLUGIN_TOOL, url, sha256, size);
-    send_result_timed(fd, command, PLUGIN_MANIFEST_MAX + 128, 75000);
+    send_user_install_result(fd, command, PLUGIN_MANIFEST_MAX + 128, 75000);
 }
 
 static void health(int fd)

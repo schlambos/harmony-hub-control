@@ -77,6 +77,9 @@ RESIDENTS = {
     "plugin-service": dict(kind=K6_ONLY),
     "hubd_service.sh": dict(kind=K6_ONLY),
     "ble_service.sh": dict(kind=K6_ONLY),
+    # Only while a legacy TV is unconverted; plugin-service takes over after install.
+    "androidtv_service.sh": dict(kind=ON_DEMAND, gate="legacy_tv_needed"),
+    "webos_service.sh": dict(kind=ON_DEMAND, gate="legacy_tv_needed"),
     # Only when recovery_ap.sh's monitor, which normally runs the flush, is not there.
     "codex_breadcrumb.sh loop": dict(kind=ON_DEMAND, gate="codex-recovery-monitor.pid"),
     "codex_breadcrumb.sh boot": dict(kind=ONE_SHOT),

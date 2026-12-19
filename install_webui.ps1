@@ -413,23 +413,6 @@ $BinDir = "/data/codex/bin"
 # codex_webos is no longer shipped (the LG webOS plugin replaced it) but is never swept as dead data:
 # bundled_plugins.sh removes it once the plugin has taken over, and not before.
 $ManagedBinFiles = @("dropbear", "dropbearkey", "dropbearmulti", "hal_multiremote", "hal_remotes", "MANIFEST.txt", "codex_webos", "codex_androidtv")
-# First-party device plugins ride in the staging folder (RAM) and are installed by bundled_plugins.sh;
-# this stamp (the MD5 of the package) says which one the hub has.
-$BundledPluginStamps = @("/data/codex/plugins/bundled/com.melodious.webos.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.androidtv.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.roku.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.samsung.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.firetv.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.sonos.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.sony.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.enigma2.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.denon.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.xbox.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.wii.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.http.stamp")
-$BundledPluginPackages = @("plugins/com.melodious.webos.mpk", "plugins/com.melodious.androidtv.mpk", "plugins/com.melodious.roku.mpk", "plugins/com.melodious.samsung.mpk", "plugins/com.melodious.firetv.mpk", "plugins/com.melodious.sonos.mpk", "plugins/com.melodious.sony.mpk", "plugins/com.melodious.enigma2.mpk", "plugins/com.melodious.denon.mpk", "plugins/com.melodious.xbox.mpk", "plugins/com.melodious.wii.mpk", "plugins/com.melodious.http.mpk")
-$script:PluginsStaged = $false
-$script:PluginsInstalled = $false
 $BinDirScan = @'
 ls -l /data/codex/bin 2>/dev/null | awk '/^-/ {print "bin_file bytes="$5" name="$NF}'; awk '$1 ~ /^[0-9a-f][0-9a-f][0-9a-f][0-9a-f]/ && length($1) == 32 {print "old_manifest md5="$1" name="$2}' /data/codex/bin/MANIFEST.txt 2>/dev/null; for f in /data/codex/bin/*; do [ -f "$f" ] && [ ! -L "$f" ] && md5sum "$f"; done; :
 '@
@@ -2155,18 +2138,6 @@ function Build-Inventory() {
     Add-Candidate (New-Candidate "/data/codex/recovery_ap.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/recovery_ap.sh"))
     Add-Candidate (New-Candidate "/data/codex/codex_breadcrumb.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/codex_breadcrumb.sh"))
     Add-Candidate (New-Candidate "/data/codex/bundled_plugins.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/bundled_plugins.sh"))
-    Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.webos.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.webos.stamp"))
-    Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.androidtv.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.androidtv.stamp"))
-    Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.roku.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.roku.stamp"))
-    Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.samsung.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.samsung.stamp"))
-    Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.firetv.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.firetv.stamp"))
-    Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.sonos.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.sonos.stamp"))
-    Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.sony.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.sony.stamp"))
-    Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.enigma2.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.enigma2.stamp"))
-    Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.denon.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.denon.stamp"))
-    Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.xbox.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.xbox.stamp"))
-    Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.wii.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.wii.stamp"))
-    Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.http.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.http.stamp"))
     Add-Candidate (New-Candidate "/data/codex/ble_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/ble_service.sh"))
     Add-Candidate (New-Candidate "/data/codex/hubd_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/hubd_service.sh"))
     Add-Candidate (New-Candidate "/data/codex/androidtv-input-presets.json" "644" "runtime" -Local (Join-Path $Payload "androidtv/input-presets.json"))
@@ -2514,51 +2485,18 @@ function Send-FlashHelper() {
     Info "staged flash probe $remote (RAM only, never installed)"
 }
 
-function Test-BundledPluginsPending() {
-    # True when this run installs the stamp: the hub's first-party plugin is not this release's.
-    return [bool](Get-ActiveCandidates | Where-Object { $BundledPluginStamps -contains $_.Dest })
-}
-
-function Send-BundledPlugins() {
-    # First-party plugin packages go to the active staging folder only; plugin-service keeps the installed copy.
-    $script:PluginsStaged = $false
-    if (-not (Test-BundledPluginsPending)) { return }
-    $pluginStage = "$(if ($WorkRoot) { $WorkRoot } else { $Stage })/plugins"
-    Invoke-Remote "mkdir $(Remote-Quote $pluginStage) && chmod 700 $(Remote-Quote $pluginStage)" $null 30000 | Out-Null
-    foreach ($rel in $BundledPluginPackages) {
-        $local = Join-Path $Payload $rel
-        $name = Split-Path -Leaf $rel
-        $remote = "$pluginStage/$name"
-        Invoke-Remote "cat > $(Remote-Quote $remote) && chmod 600 $(Remote-Quote $remote)" ([IO.File]::ReadAllBytes($local)) 90000 | Out-Null
-        KV "staged_plugin=$name bytes=$((Get-Item -LiteralPath $local).Length) (RAM only, never installed as a file)"
-    }
-    $script:PluginsStaged = $true
-}
-
-function Install-BundledPlugins() {
-    # The old daemon a plugin replaces keeps serving until Remove-LegacyDaemons.
-    $script:PluginsInstalled = $false
-    if (-not $script:PluginsStaged) { return }
-    $pluginStage = "$(if ($WorkRoot) { $WorkRoot } else { $Stage })/plugins"
-    Step "Installing first-party device plugins"
-    $r = Invoke-RemoteRc "sh /data/codex/bundled_plugins.sh ensure $(Remote-Quote $pluginStage)" $null 180000
+function Convert-LegacyPlugins() {
+    # Fetch only needed, uninstalled legacy TV plugins; failure leaves the old daemon active.
+    Step "Converting legacy TV plugins"
+    $r = Invoke-RemoteRc "sh /data/codex/bundled_plugins.sh convert" $null 180000
     foreach ($line in (($r.Out + $r.Err) -split "`n")) { if ($line.Trim()) { Info $line.Trim() } }
     if ($r.Code -ne 0) {
-        throw "a first-party device plugin was refused; the old software and the old TV daemon are untouched"
+        Info "legacy TV conversion is incomplete; the legacy daemon remains active"
     }
-    $script:PluginsInstalled = $true
-}
-
-function Undo-BundledPlugins() {
-    if (-not $script:PluginsInstalled) { return }
-    $pluginStage = "$(if ($WorkRoot) { $WorkRoot } else { $Stage })/plugins"
-    Invoke-Remote "sh /data/codex/bundled_plugins.sh undo $(Remote-Quote $pluginStage)" $null 60000 | Out-Null
-    $script:PluginsInstalled = $false
 }
 
 function Remove-LegacyDaemons() {
-    # Last of all, once the new software has started and answered: the daemon a plugin replaced goes.
-    if (-not $script:PluginsInstalled) { return }
+    # Last of all, once the new software has started and answered: retire only installed replacements.
     $out = Invoke-Remote "sh /data/codex/bundled_plugins.sh retire" $null 60000
     foreach ($line in ($out -split "`n")) { if ($line.Trim()) { Info $line.Trim() } }
 }
@@ -4996,8 +4934,7 @@ try {
 
 try {
     Invoke-PostWiring
-    Send-BundledPlugins
-    Install-BundledPlugins
+    Convert-LegacyPlugins
     Step "Restarting services"
     Start-Services
 } catch {
@@ -5005,7 +4942,6 @@ try {
     # reverse-roll back; the rollback material stays intact.
     $err = $_.Exception.Message
     try {
-        Undo-BundledPlugins
         Invoke-Rollback "post-install wiring/start failed: $err"
         Start-Services
     } catch {
@@ -5018,7 +4954,6 @@ try {
 } catch {
     $err = $_.Exception.Message
     try {
-        Undo-BundledPlugins
         Invoke-Rollback "smoke test failed: $err"
         Start-Services
     } catch {

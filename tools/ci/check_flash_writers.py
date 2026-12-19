@@ -177,8 +177,8 @@ FLASH_WRITERS: dict[str, tuple[str, str, str]] = {
         "reserve fails -> the update is refused before anything is installed",
     ),
     "/data/codex/update_state.conf": (
-        "a small state file from the retired Android TV service: removed with it, never written on 3.0",
-        "bundled_plugins.sh retires the service that wrote it",
+        "a small state file from the legacy Android TV service: removed only after its plugin takes over",
+        "bundled_plugins.sh retires the service after conversion; an unconverted hub keeps it",
         "nothing new is written",
     ),
     "/data/codex/bin/": (
@@ -224,13 +224,13 @@ FLASH_WRITERS: dict[str, tuple[str, str, str]] = {
         "refused or rolled back",
     ),
     "/data/codex/androidtv_service.sh": (
-        "retired in 3.0 (the Android TV plugin replaced it): removed, never written",
-        "bundled_plugins.sh removes it once the plugin has taken over",
+        "removed only after the Android TV plugin takes over; an unconverted legacy TV keeps it",
+        "bundled_plugins.sh removes it after conversion; init.sh starts it while unconverted",
         "nothing new is written",
     ),
     "/data/codex/webos_service.sh": (
-        "retired in 3.0 (the LG webOS plugin replaced it): removed, never written",
-        "bundled_plugins.sh removes it once the plugin has taken over",
+        "removed only after the LG webOS plugin takes over; an unconverted legacy TV keeps it",
+        "bundled_plugins.sh removes it after conversion; init.sh starts it while unconverted",
         "nothing new is written",
     ),
     "/data/codex/usb_eth.conf": (

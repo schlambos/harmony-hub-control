@@ -93,7 +93,6 @@ def write_hub_zip(path: Path, extra: dict | None = None, bad_md5: bool = False, 
         files.update({rel: b"{}" for rel in release.HUB_PATCH_INPUTS})
     if helpers:
         files.update({rel: f"helper {rel}\n".encode() for rel in release.HUB_INSTALLER_HELPERS})
-    files.update({rel: f"plugin {rel}\n".encode() for rel in release.HUB_PLUGIN_PACKAGES})
     files.update(extra or {})
     manifest = "".join(
         f"{hashlib.md5(data).hexdigest() if not bad_md5 else '0' * 32}  {rel.split('/')[-1]}\n"
@@ -416,6 +415,18 @@ class ReleaseToolTest(unittest.TestCase):
     def test_unknown_payload_file_is_rejected(self):
         with self.assertRaisesRegex(release.ReleaseError, "no install destination"):
             self.make_release(extra={"payload/bin/codex_new_daemon": b"new"})
+
+    def test_hub_release_carries_no_plugin_packages(self):
+        self.make_release()
+        hub_zip = next(self.dir.glob("melodious-hub-*.zip"))
+        with zipfile.ZipFile(hub_zip) as z:
+            names = z.namelist()
+        self.assertFalse(any(name.endswith(".mpk") for name in names), names)
+        self.assertFalse(any("/payload/plugins/" in name for name in names), names)
+
+    def test_hub_release_rejects_a_plugin_package(self):
+        with self.assertRaisesRegex(release.ReleaseError, "bundled"):
+            self.make_release(extra={"payload/plugins/com.melodious.webos.mpk": b"MPK1 fixture"})
 
     def test_installer_helpers_ship_but_are_not_installed(self):
         manifest = self.make_release()
@@ -799,28 +810,15 @@ class HubFilesDriftTest(unittest.TestCase):
         for rel in release.HUB_FILES:
             self.assertTrue((self.root / rel).is_file(), f"HUB_FILES lists {rel}, not in the repo")
 
-    def test_payload_plugins_match_release_lists(self):
-        # Every file git archive puts in the hub zip from payload/plugins/
-        # is one release.py knows: an installed stamp, a plugin package, or
-        # a package source manifest. Apple TV is held out of the zip for
-        # now (hub_zip_archive_paths excludes it), so a zip built from this
-        # repo passes release.py manifest instead of failing on drift.
+    def test_payload_plugins_are_not_bundled(self):
         paths = release.hub_zip_archive_paths(kernel6=True)
+        self.assertNotIn("payload/plugins", paths)
         plugins = self.root / "payload/plugins"
+        self.assertEqual(list(plugins.glob("*.mpk")), [])
+        self.assertEqual(list(plugins.glob("*.stamp")), [])
         for path in sorted(plugins.rglob("*")):
-            if not path.is_file():
-                continue
-            rel = path.relative_to(self.root).as_posix()
-            if rel in ("payload/plugins/com.melodious.appletv.mpk",
-                       "payload/plugins/com.melodious.appletv.stamp"):
-                self.assertIn(f":(exclude){rel}", paths, rel)
-                continue
-            self.assertTrue(
-                rel in release.HUB_FILES or rel in release.HUB_PLUGIN_PACKAGES
-                or release.HUB_PLUGIN_MANIFEST_RE.match(rel),
-                f"{rel} would fail release.py hub_zip_files")
-        for rel in release.HUB_PLUGIN_PACKAGES:
-            self.assertTrue((self.root / rel).is_file(), rel)
+            if path.is_file():
+                self.assertEqual(path.suffix, ".json", f"{path} is not a retained source manifest")
 
     def test_inventory_bins_match_hub_files(self):
         inv = set(self.inventory_install_names())
@@ -901,7 +899,7 @@ class StageGplSourcesTest(unittest.TestCase):
         self.assertIn("third_party/nimble-1.8.0", plain)
         self.assertNotIn("build/kernel6-sprint1", plain)
         for p in (plain, release.hub_zip_archive_paths(kernel6=True)):
-            self.assertIn("payload/plugins", p)
+            self.assertNotIn("payload/plugins", p)
             self.assertIn("dropbear_source.py", p)
             self.assertIn(":(exclude)payload/bin/dropbearmulti", p)
         k6 = release.hub_zip_archive_paths(kernel6=True)
