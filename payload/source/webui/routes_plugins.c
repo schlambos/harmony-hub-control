@@ -31,14 +31,14 @@ static void status_reply(int fd, const char *json)
     fclose(out);
 }
 
-static void send_result(int fd, const char *command, size_t cap)
+static void send_result_timed(int fd, const char *command, size_t cap, int timeout_ms)
 {
     char *buf = malloc(cap);
     if (!buf) {
         failure(fd, "503 Service Unavailable", "out_of_memory");
         return;
     }
-    int rc = run_cmd_timed(command, buf, cap, 10000);
+    int rc = run_cmd_timed(command, buf, cap, timeout_ms);
     size_t len = strlen(buf);
     if (rc < 0 || !len || len == cap - 1 || buf[0] != '{' || buf[len - 1] != '\n') {
         failure(fd, "503 Service Unavailable", "plugin_service_unavailable");
@@ -50,6 +50,11 @@ static void send_result(int fd, const char *command, size_t cap)
         }
     }
     free(buf);
+}
+
+static void send_result(int fd, const char *command, size_t cap)
+{
+    send_result_timed(fd, command, cap, 10000);
 }
 
 static void upload(int fd, const struct request *req, int inspect)
@@ -83,6 +88,32 @@ static void upload(int fd, const struct request *req, int inspect)
         send_result(fd, command, PLUGIN_MANIFEST_MAX + 128);
     }
     unlink(stage);
+}
+
+/* The app fetched index.json and posts one entry; the hub downloads the package
+ * itself (plugin-service --fetch) and checks size and SHA-256 before it installs.
+ * Fields beyond url, sha256 and size are ignored. */
+static void install_from_repo(int fd, const struct request *req)
+{
+    if (!request_same_origin_json(req)) {
+        send_cross_site_refused(fd);
+        return;
+    }
+    char url[2048], sha256[65];
+    int size = req->body_len <= 4096 ? json_top_int(req->body, "size", -1) : -1;
+    if (req->body_len > 4096 || json_top_string(req->body, "url", url, sizeof(url)) != 1 ||
+        json_top_string(req->body, "sha256", sha256, sizeof(sha256)) != 1 ||
+        strlen(sha256) != 64 || strspn(sha256, "0123456789abcdefABCDEF") != 64 ||
+        size < 8 || size > PLUGIN_PACKAGE_MAX ||
+        !url[0] || strspn(url, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~:/?&=%+") != strlen(url)) {
+        failure(fd, "400 Bad Request", "invalid_repository_entry");
+        return;
+    }
+    /* The tool validates the host and path again; quoting keeps the values
+       from the client out of the shell's grammar. */
+    char command[2048 + 256];
+    snprintf(command, sizeof(command), "%s --fetch '%s' '%s' %d", PLUGIN_TOOL, url, sha256, size);
+    send_result_timed(fd, command, PLUGIN_MANIFEST_MAX + 128, 75000);
 }
 
 static void health(int fd)
@@ -208,6 +239,8 @@ void render_plugins(int fd, const struct request *req)
         upload(fd, req, 1);
     } else if (post && !strcmp(req->path, "/api/plugins/v1/install")) {
         upload(fd, req, 0);
+    } else if (post && !strcmp(req->path, "/api/plugins/v1/install-from-repo")) {
+        install_from_repo(fd, req);
     } else if (post && !strcmp(req->path, "/api/plugins/v1/rollback")) {
         mutate(fd, req, 1);
     } else if (post && !strcmp(req->path, "/api/plugins/v1/remove")) {

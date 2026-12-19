@@ -369,14 +369,21 @@ build_one() {
       ;;
     plugin-service)
       resolve_zig
+      ensure_bearssl
       echo "repin: building plugin-service..."
+      # BearSSL is the repository fetch's TLS client (plugins/fetch.c).
+      # shellcheck disable=SC2046
       "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$_pdr" \
         -ffunction-sections -fdata-sections -Wl,--gc-sections \
         -DSEMANTIC_JSON_MAX_NODES=2048 -DSEMANTIC_JSON_MAX_DEPTH=16 \
-        -I payload/source -I payload/source/webui -o payload/bin/plugin-service \
+        -I payload/source -I payload/source/webui \
+        -I "build/tmp/bearssl-$BEARSSL_VERSION/inc" -I "build/tmp/bearssl-$BEARSSL_VERSION/src" \
+        -o payload/bin/plugin-service \
         payload/source/plugins/ingress.c payload/source/plugins/supervisor.c payload/source/plugins/package.c \
         payload/source/plugins/wire.c payload/source/plugins/store.c payload/source/plugins/proto.c \
-        payload/source/plugins/vault.c payload/source/plugins/broker.c payload/source/webui/semjson.c
+        payload/source/plugins/vault.c payload/source/plugins/broker.c \
+        payload/source/plugins/fetch.c payload/source/plugins/fetch_policy.c payload/source/webui/semjson.c \
+        $(find "build/tmp/bearssl-$BEARSSL_VERSION/src" -name '*.c' | LC_ALL=C sort)
       ;;
     codex_flash_free)
       resolve_zig
