@@ -297,6 +297,13 @@ def main():
     check(10, cfg.get('CONFIG_PSTORE') == 'y' and cfg.get('CONFIG_PSTORE_RAM') == 'y' and
           cfg.get('CONFIG_PSTORE_CONSOLE') == 'y', 'A8.1: pstore/ramoops enabled (DTS reserves ramoops)')
     check(10, 'jitterentropy_rng.ko' not in data, 'A8.5: jitterentropy_rng not in the module set')
+    check(10, 'tcp_bic.ko' not in data and 'tcp_htcp.ko' not in data and 'tcp_westwood.ko' not in data,
+          'size review #6: unused TCP congestion modules not in the core set (Reno is the default)')
+    check(10, 'usb_f_obex.ko' not in data,
+          'size review #6: usb_f_obex not in the core set (g_serial defaults to ACM; use_obex off)')
+    check(10, cfg.get('CONFIG_TCP_CONG_BIC') is None and cfg.get('CONFIG_TCP_CONG_HTCP') is None and
+          cfg.get('CONFIG_TCP_CONG_WESTWOOD') is None and cfg.get('CONFIG_DEFAULT_TCP_CONG') == '"reno"',
+          'size review #6: BIC/HTCP/Westwood off in the stage-2 config, Reno default')
     check(10, cfg.get('CONFIG_USB_CHIPIDEA_HOST') == 'y', 'B: ChipIdea host role built')
     check(10, cfg.get('CONFIG_USB_GADGETFS') == 'm' and 'gadgetfs.ko' in data,
           'A2: gadgetfs in the core set (stock usbhid 046d:c129 on a normal boot)')
@@ -313,6 +320,9 @@ def main():
         check(10, len(draw.get('rtl8761bu_fw.bin', b'')) > 30000, 'F: rtl_bt/rtl8761bu_fw.bin in the dongle set')
         check(10, not any(k in data for k in ('mt76x0u.ko', 'btusb.ko', 'r8152.ko')),
               'G: dongle drivers are not in the core set (the hub boots without them)')
+        check(10, 'selftests.ko' in dnames,
+              'size review #6: selftests.ko stays in the dongle set (NET_SELFTESTS is def_tristate '
+              'from PHYLIB and asix calls net_selftest_* unguarded)')
     else:
         check(10, False, 'dongle module tar exists')
 
@@ -406,6 +416,20 @@ def main():
                     lcfg[m.group(1)] = m.group(2)
         for opt in ('CONFIG_KEXEC', 'CONFIG_MTD_SPI_NOR', 'CONFIG_JFFS2_FS', 'CONFIG_MIPS_CMDLINE_DTB_EXTEND'):
             check(11, lcfg.get(opt) == 'y', f"loader {opt}=y")
+        check(11, lcfg.get('CONFIG_LOG_BUF_SHIFT') == '15',
+              'size review #8: loader printk ring is 32 KiB (LOG_BUF_SHIFT=15)')
+        rcfg = {}
+        rcfg_path = os.path.join(imgdir, 'harmony-hub-recovery.config')
+        if os.path.exists(rcfg_path):
+            for line in open(rcfg_path):
+                m = re.match(r'^(CONFIG_\w+)=(.*)$', line)
+                if m:
+                    rcfg[m.group(1)] = m.group(2)
+            check(11, rcfg.get('CONFIG_LOG_BUF_SHIFT') == '15',
+                  'size review #8: recovery printk ring is 32 KiB (LOG_BUF_SHIFT=15)')
+            check(11, rcfg.get('CONFIG_TCP_CONG_BIC') is None and rcfg.get('CONFIG_TCP_CONG_HTCP') is None and
+                  rcfg.get('CONFIG_TCP_CONG_WESTWOOD') is None,
+                  'size review #6: recovery kernel drops the unused TCP congestion modules')
         check(11, b'k6-loader: ' in lraw, 'loader initramfs embeds k6-loader /init')
         os1_log = os.path.join(out, 'qemu', 'oneslot-boot2.log')
         if os.path.exists(os1_log):

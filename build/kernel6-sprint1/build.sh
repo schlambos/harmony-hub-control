@@ -877,6 +877,12 @@ wanted = wanted.split()
 # and nothing needs it; never ship it in a set.
 wanted = [w for w in wanted if w != 'jitterentropy_rng']
 byname.pop('jitterentropy_rng', None)
+# Size review #6: usb_f_obex.ko is built (USB_G_SERIAL selects it for the recovery
+# serial console) but nothing uses it: g_serial looks its functions up by name and
+# defaults to CDC ACM (use_obex=false), and no symbol dependency pulls it in.
+# Never ship it in a set.
+wanted = [w for w in wanted if w != 'usb_f_obex']
+byname.pop('usb_f_obex', None)
 hub_roots = list(wanted)
 wanted += sorted(set(byname) - set(wanted))
 for w in wanted:
