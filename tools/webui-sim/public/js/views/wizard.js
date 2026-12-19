@@ -58,6 +58,7 @@ import {
   searchDeviceCommands,
   showPressedChip,
 } from "./button-picker.js";
+import { slicesOf } from "./advanced-editor-model.js";
 import { readActivitySequences } from "./touch-model.js";
 
 const SEQUENCES_CHIP = "__sequences__";
@@ -236,10 +237,9 @@ export function createWizardView(section) {
     changed();
   }
 
-  async function assignDevice(roleType, index, deviceId) {
+  function assignDevice(roleType, index, deviceId) {
     const prev = index == null ? null : draft.roles[index];
     if (prev?.deviceId === deviceId) return;
-    const oldId = prev?.deviceId ?? "";
     const others = draft.roles.filter((_, i) => i !== index);
     const sibling = others.find((r) => r.deviceId === deviceId);
     // The device's input and power-on wait come along from its other jobs;
@@ -254,13 +254,11 @@ export function createWizardView(section) {
     if (prev) draft.roles[index] = role;
     else draft.roles.push(role);
     rolesChanged();
-    if (!editId || !oldId || oldId === deviceId) return;
-    const byId = devicesById(), to = byId.get(deviceId);
-    if (!to) return;
-    const fn = (hub.state.config?.functionList?.FunctionMaps ?? []).find((m) => String(m?.["ActivityId-"] ?? "") === String(editId));
-    if (await offerSwapRetarget(openSheet, escapeHtml, { maps: hub.buttonMapsForActivity(editId), fn }, oldId, deviceLabel(byId, oldId), to.name)) {
-      draft.deviceSwaps.push({ fromId: oldId, toId: deviceId });
-    }
+    const fromId = prev?.deviceId;
+    if (!editId || !fromId) return;
+    const byId = devicesById();
+    offerSwapRetarget(openSheet, escapeHtml, slicesOf(hub.state.config, editId), fromId, deviceLabel(byId, fromId), byId.get(deviceId),
+      () => draft.deviceSwaps.push({ fromId, toId: deviceId }));
   }
 
   function removeJob(index) {

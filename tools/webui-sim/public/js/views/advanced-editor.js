@@ -436,7 +436,6 @@ export function createAdvancedEditorView(section) {
       clearInterval(tick);
       saving = false;
     }
-    const reports = result.kind === "saved" ? pendingSwaps.splice(0) : [];
     if (result.kind === "saved") {
       result.at = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       json.load({ force: true });
@@ -455,7 +454,7 @@ export function createAdvancedEditorView(section) {
     }
     setStatus(result);
     renderIssues();
-    if (reports.length) await showSwapLeftovers(confirmDialog, activityName(draft()?.activity), reports, draft());
+    if (result.kind === "saved") await showSwapLeftovers(confirmDialog, activityName(draft()?.activity), pendingSwaps.splice(0), draft());
     return result;
   }
 
@@ -567,21 +566,17 @@ export function createAdvancedEditorView(section) {
     const rf = t.dataset.roleField;
     if (rf && rf !== "delay") {
       const i = Number(t.closest("[data-role]").dataset.role);
-      const oldId = rf === "device" ? text(draft()?.activity.Roles[i]?.["DeviceId-"]) : "";
-      const newId = rf === "device" ? text(t.value) : "";
+      const fromId = rf === "device" && text(draft()?.activity.Roles[i]?.["DeviceId-"]);
       edit((d) => {
         const role = d.activity.Roles[i];
         if (rf === "device") { role["DeviceId-"] = Number(t.value); role.SelectedInput = null; }
         if (rf === "type") role.__type = t.value;
         if (rf === "input") role.SelectedInput = t.value ? { ChannelNumber: null, "Id-": role.SelectedInput?.["Id-"] ?? 0, Name: t.value } : null;
       }, { redraw: rf === "device" });
-      if (rf === "device" && oldId && newId && oldId !== newId) {
-        const to = hub.deviceById(newId), from = deviceLabel(config(), oldId);
-        if (to && await offerSwapRetarget(openSheet, esc, draft(), oldId, from, to.name)) {
-          let unmatched = [];
-          edit((d) => { unmatched = retargetActivitySlices({ maps: d.maps, fn: d.fn, fromId: oldId, toDevice: to }).unmatched; }, { redraw: true });
-          if (unmatched.length) pendingSwaps.push({ fromId: oldId, fromName: from, toName: to.name, unmatched });
-        }
+      if (fromId && t.value && fromId !== t.value) {
+        offerSwapRetarget(openSheet, esc, draft(), fromId, deviceLabel(config(), fromId), hub.deviceById(t.value), (swap) => edit((d) => {
+          pendingSwaps.push(retargetActivitySlices({ ...d, ...swap }));
+        }, { redraw: true }));
       }
     }
     if (t.matches("[data-upload]") && t.files?.[0]) {

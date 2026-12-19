@@ -269,6 +269,21 @@ function wizardDraft(config, activityId) {
 }
 
 describe("device swap retargeting (issue #714)", () => {
+  it("uses the swap result as the editor report and omits commands removed before save", () => {
+    const map = migratedConfig().mapList.ButtonMaps[0];
+    const report = retargetActivitySlices({
+      maps: [map], fromId: LG_IR_ID, fromName: "IR TV", toName: "WebOS TV",
+      toDevice: { Device: { "Id-": LG_WEBOS_ID }, Commands: [cmd("VOLUMEUP", 201), cmd("VolumeUp", 202)] },
+    });
+    assert.equal(map.Buttons[0].ButtonAction["FunctionId-"], 201);
+    map.Sequences = [];
+    const text = formatSwapLeftovers("Watch", [report], { maps: [map] });
+    assert.match(text, /IR TV/);
+    assert.match(text, /WebOS TV/);
+    assert.match(text, /EnergySaving/);
+    assert.doesNotMatch(text, /PictureMode|VolumeUp/i);
+  });
+
   it("moves press, long-press, double-press, soft buttons, sequences, and control groups on IR TV -> WebOS TV swap and reports unmatched leftovers", () => {
     const config = migratedConfig({ includeUnmatched: true });
     const draft = wizardDraft(config, WATCH_TV_ID);

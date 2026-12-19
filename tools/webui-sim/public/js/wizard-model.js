@@ -1345,70 +1345,64 @@ function ensureRootMaps({ buttonMaps, activity, alloc, config = null }) {
   }
 }
 
-function walkDevActions({ maps, fn }, id, visit) {
-  const t = String(id ?? "");
-  if (!t) return;
-  const hit = (a, fb) => { if (String(a?.["DeviceId-"]) === t) visit(a, a.CommandName || (fb && a.Name) || "", fb); };
+export function remainingDeviceCommands({ maps, fn }, fromId, move) {
+  const id = String(fromId ?? ""), kept = new Set();
+  if (!id) return kept;
+  const hit = (a, group) => {
+    if (String(a?.["DeviceId-"]) !== id) return;
+    const name = a.CommandName || (group && a.Name);
+    if (name && !move?.(a, name, group)) kept.add(name);
+  };
   for (const m of maps ?? []) {
     for (const b of m?.Buttons ?? []) for (const f of ACTION_FIELDS) hit(b?.[f]);
     for (const s of m?.Sequences ?? []) for (const a of s?.Actions ?? []) hit(a);
   }
   for (const g of fn?.FunctionGroups ?? []) for (const f of g?.Functions ?? []) hit(f, 1);
-}
-
-export function remainingDeviceCommands(slices, deviceId) {
-  const out = new Set();
-  walkDevActions(slices, deviceId, (_, n) => n && out.add(n));
-  return out;
+  return kept;
 }
 
 export const hasActivityDeviceReferences = (slices, id) => remainingDeviceCommands(slices, id).size > 0;
 
-export function retargetActivitySlices({ maps, fn, fromId, toDevice }) {
-  const toId = Number(toDevice?.id ?? toDevice?.Device?.["Id-"]), cmds = new Map(), unmatched = new Set();
-  for (const c of toDevice?.commands ?? toDevice?.Commands ?? []) {
-    const n = c?.name ?? c?.Name, k = n && String(n).toLowerCase();
-    if (k && !cmds.has(k)) cmds.set(k, { name: String(n), functionId: Number(c.functionId ?? c["FunctionId-"] ?? 0) });
-  }
+export function retargetActivitySlices(slices) {
+  const { fromId, toDevice, fromName, toName } = slices;
   let moved = 0;
-  walkDevActions({ maps, fn }, fromId, (a, n, fb) => {
-    const h = n && cmds.get(n.toLowerCase());
-    if (!h) { if (n) unmatched.add(n); return; }
-    a["DeviceId-"] = toId;
-    if ("CommandName" in a) a.CommandName = h.name;
-    if (fb && "Name" in a && (!a.CommandName || a.Name === n)) a.Name = h.name;
-    if ("FunctionId-" in a) a["FunctionId-"] = h.functionId;
+  const kept = remainingDeviceCommands(slices, fromId, (a, name, group) => {
+    const key = name.toLowerCase();
+    const c = toDevice?.Commands?.find((cmd) => cmd?.Name?.toLowerCase() === key);
+    if (!c) return;
+    a["DeviceId-"] = Number(toDevice.Device["Id-"]);
+    if ("CommandName" in a) a.CommandName = c.Name;
+    if (group && "Name" in a && (!a.CommandName || a.Name === name)) a.Name = c.Name;
+    if ("FunctionId-" in a) a["FunctionId-"] = Number(c["FunctionId-"] ?? 0);
     moved++;
+    return true;
   });
-  return { moved, unmatched: [...unmatched] };
+  return { fromId, fromName, toName, moved, unmatched: [...kept] };
 }
 
 export function formatSwapLeftovers(name, reports, slices) {
-  const list = (reports ?? []).map((r) => {
-    const s = slices && remainingDeviceCommands(slices, r.fromId);
-    const u = s ? r.unmatched.filter((n) => s.has(n)) : r.unmatched;
-    return u?.length ? `Left on ${r.fromName} (not on ${r.toName}): ${u.join(", ")}.` : "";
-  }).filter(Boolean);
-  return list.length ? `Saved “${name}”. ${list.join(" ")}` : "";
+  let text = "";
+  for (const { fromId, fromName, toName, unmatched } of reports ?? []) {
+    const kept = slices && remainingDeviceCommands(slices, fromId);
+    const names = kept ? unmatched.filter((n) => kept.has(n)) : unmatched;
+    if (names.length) text += ` Kept on ${fromName} (not on ${toName}): ${names.join(", ")}.`;
+  }
+  return text && `Saved “${name}”.${text}`;
 }
 
-export async function showSwapLeftovers(confirmDialog, name, reports, slices) {
+export function showSwapLeftovers(confirmDialog, name, reports, slices) {
   const text = formatSwapLeftovers(name, reports, slices);
-  if (text) await confirmDialog({ title: "Commands kept on old device", text, confirmLabel: "OK", cancel: false });
+  if (text) return confirmDialog({ title: "Commands kept", text, confirmLabel: "OK", cancel: false });
 }
 
-export function offerSwapRetarget(openSheet, esc, slices, fromId, fromName, toName) {
-  if (!hasActivityDeviceReferences(slices, fromId)) return Promise.resolve(false);
-  return new Promise((r) => {
-    let ok = false;
-    openSheet({
-      label: "Move mappings",
-      render(el, close) {
-        el.innerHTML = `<h2 class="sheet-title">Move mappings to ${esc(toName)}?</h2><p class="sheet-text">Move matching commands from ${esc(fromName)} to ${esc(toName)} on save? Unmatched stay on ${esc(fromName)}.</p><div class="m-dialog-actions"><button class="btn btn-text" data-a="">Keep</button><button class="btn btn-filled" data-a="1" autofocus>Move</button></div>`;
-        el.onclick = (e) => { const b = e.target.closest("[data-a]"); if (b) { ok = !!b.dataset.a; close(); } };
-      },
-      onClose: () => r(ok),
-    });
+export function offerSwapRetarget(openSheet, esc, slices, fromId, fromName, to, move) {
+  if (!to || !hasActivityDeviceReferences(slices, fromId)) return;
+  const { dialog } = openSheet({
+    label: "Move mappings",
+    render(el) {
+      el.innerHTML = `<p class="sheet-text">Move matching commands to ${esc(to.name)} on save? Others stay on ${esc(fromName)}.</p><form method="dialog" class="m-dialog-actions"><button class="btn btn-text">Keep</button><button class="btn btn-filled" value="1" autofocus>Move</button></form>`;
+    },
+    onClose() { if (dialog.returnValue) move({ fromId, fromName, toDevice: to.entry, toName: to.name }); },
   });
 }
 
@@ -1519,20 +1513,14 @@ export function buildActivityGraph({ config, draft, editId, remotes = [] }) {
   }
   /* Existing ActivityFunctionMap is left untouched (wizard does not own its groups). */
 
-  const retargetReports = [];
-  if (editId && draft.deviceSwaps?.length) {
-    const actMaps = mergedMaps.filter((m) => String(m?.["ActivityId-"] ?? "") === String(activityId));
-    for (const s of draft.deviceSwaps) {
-      const to = deviceEntryFromConfig(config, s.toId);
-      const r = retargetActivitySlices({ maps: actMaps, fn: existingFunction, fromId: s.fromId, toDevice: to });
-      retargetReports.push({
-        fromId: String(s.fromId),
-        fromName: deviceEntryFromConfig(config, s.fromId)?.Device?.Name || `Device ${s.fromId}`,
-        toName: to?.Device?.Name || `Device ${s.toId}`,
-        unmatched: r.unmatched,
-      });
-    }
-  }
+  const retargetReports = (editId && draft.deviceSwaps || []).map(({ fromId, toId }) => {
+    const maps = mergedMaps.filter((m) => String(m?.["ActivityId-"]) === String(activityId));
+    const label = (id) => deviceEntryFromConfig(config, id)?.Device?.Name || `Device ${id}`;
+    return retargetActivitySlices({
+      maps, fn: existingFunction, fromId, toDevice: deviceEntryFromConfig(config, toId),
+      fromName: label(fromId), toName: label(toId),
+    });
+  });
 
   return {
     activityId: String(activityId),
