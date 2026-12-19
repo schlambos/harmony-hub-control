@@ -59,6 +59,45 @@ class HelperTests(unittest.TestCase):
         self.assertTrue(run_matrix.expect("moosehead", {**base, "extender_reported": True})[0])
         self.assertTrue(run_matrix.expect("nglink", {**base, "ng_link_reported": True})[0])
 
+    def test_flash_expectation_counts_cleanup_credits(self):
+        # Hub 1 2.6.0 gate shape: 5 generations (554323 + 544876 raw old backups
+        # -> 137399 credit at 1/8), 253952 free, 446743 required.
+        base = {
+            "python_verdict": "ALLOWED",
+            "flash_required_bytes": 446743,
+            "flash_free_bytes": 253952,
+            "legacy_credit_bytes": 137399,
+            "low_flash_prune_credit_bytes": 0,
+        }
+        # Still short after corrected legacy credit (391351 < 446743): must BLOCK.
+        self.assertFalse(run_matrix.expect("flash", base)[0])
+        self.assertTrue(run_matrix.expect("flash", {**base, "python_verdict": "BLOCKED_CAPACITY"})[0])
+        # Fitting via legacy credit alone (391351 == 391351): must ALLOW.
+        fit_legacy = {**base, "flash_required_bytes": 391351}
+        self.assertTrue(run_matrix.expect("flash", fit_legacy)[0])
+        self.assertFalse(run_matrix.expect("flash", {**fit_legacy, "python_verdict": "BLOCKED_CAPACITY"})[0])
+        # Fitting via legacy + prune-to-one credit (253952 + 137399 + 136218 = 527569 >= 446743): must ALLOW.
+        fit_prune = {**base, "low_flash_prune_credit_bytes": 136218}
+        self.assertTrue(run_matrix.expect("flash", fit_prune)[0])
+        self.assertFalse(run_matrix.expect("flash", {**fit_prune, "python_verdict": "BLOCKED_CAPACITY"})[0])
+
+    def test_run_checks_parses_cleanup_credits(self):
+        from unittest import mock
+
+        sample = (
+            "flash_required_bytes=446743\n"
+            "flash_free_bytes=253952\n"
+            "legacy_credit_bytes=137399\n"
+            "low_flash_prune_credit_bytes=136218\n"
+            "verdict=ALLOWED\n"
+        )
+        with mock.patch.object(run_matrix, "python_preflight", return_value=sample), \
+             mock.patch.object(run_matrix, "desktop_status", return_value="hub_id yes\nmemfree_kb 25000\n"):
+            res = run_matrix.run_checks(None, "flash", ROOT, "15390924")
+        self.assertEqual(res["legacy_credit_bytes"], 137399)
+        self.assertEqual(res["low_flash_prune_credit_bytes"], 136218)
+        self.assertTrue(run_matrix.expect("flash", res)[0])
+
     def test_hub_version_reads_the_header(self):
         self.assertRegex(run_matrix.hub_version(), r"^\d+\.\d+\.\d+")
 

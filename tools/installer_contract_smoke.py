@@ -3883,6 +3883,92 @@ class PythonInstallerLegacyCleanup(unittest.TestCase):
         self.assertNotIn(INST.ROOT_TOOL_DROPBEAR, self.hub.fs)
         self.assertIn(INST.DROPBEAR_DEST, self.hub.fs)
 
+    def _seed_five_compressible_resource_gens(self) -> tuple[int, int]:
+        """Seed 5 compressible JSON-like resource backups (~15% jffs2 size)
+        matching Hub 1's 2.6.0 gate sizes. Returns (oldest_two_raw, all_four_old_jffs)."""
+        sizes = [554323, 544876, 544876, 544876, 544876]
+        names = [
+            "20261217_205727", "20261218_093305", "20261218_120000",
+            "20261219_090000", "20261219_093000",
+        ]
+        oldest_two_raw = 0
+        all_four_jffs = 0
+        for idx, (name, size) in enumerate(zip(names, sizes)):
+            data = _sized_bytes(2000 + idx, size)
+            self.hub.fs[f"/data/codex/resource-backups/{name}/DeviceList.json"] = {
+                "data": data, "mode": "644"}
+            if idx < 2:
+                oldest_two_raw += size
+            if idx < 4:
+                all_four_jffs += INST.flash_estimate(data, "DeviceList.json")
+        return oldest_two_raw, all_four_jffs
+
+    def test_preflight_blocks_when_real_backup_recovery_is_short(self):
+        """[PYTHON BEHAVIORAL] a low-flash hub with 5 compressible JSON
+        resource backups whose real recovery falls short must be refused at
+        --preflight-only (60% credit and double-counting used to allow it)."""
+        prime_current_hub(self.hub)
+        self.hub.fs[INST.WEBUI_DEST] = {"data": b"hub1 older codex_webui\n", "mode": "755"}
+        oldest_two_raw, all_four_jffs = self._seed_five_compressible_resource_gens()
+        self.hub.available_bytes = 253952
+        code, stdout, _ = self.run_install("--preflight-only")
+        real_required = int(kv_value(stdout, "flash_required_bytes"))
+        # Place free flash so real recovery of all 4 prunable gens is still short.
+        self.hub.available_bytes = max(0, real_required - all_four_jffs - 10_000)
+        code, stdout, _ = self.run_install("--preflight-only")
+        self.assertEqual(code, 2, stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_CAPACITY)
+        credit = int(kv_value(stdout, "legacy_credit_bytes"))
+        self.assertLessEqual(credit, oldest_two_raw // 8)
+        # Double-counting the oldest 2 gens would exceed 1/8 of all 4 prunable gens.
+        prune_credit = int(kv_value(stdout, "low_flash_prune_credit_bytes") or 0)
+        self.assertLessEqual(credit + prune_credit, all_four_jffs)
+
+    def test_preflight_hub1_gate_shape_avoids_false_two_phase(self):
+        """[PYTHON BEHAVIORAL] Hub 1's 2.6.0 gate shape (5 compressible JSON
+        backups, 253952 free, --clean-install --preflight-only): corrected
+        1/8 credit (137399) does not cover two-phase (446741), so preflight
+        selects sequential/ram (131419) and ALLOWs with real recovery room."""
+        prime_current_hub(self.hub)
+        inst = INST.Installer.__new__(INST.Installer)
+        inst.args = INST.parse_args(["--hub-host", FAKE_HUB_HOST, "--hub-id", FAKE_HUB_ID])
+        inst.hub_id = FAKE_HUB_ID
+        inst.build_inventory()
+        for cand in inst.candidates:
+            if cand.local is None and cand.dest != INST.DROPBEAR_DEST:
+                self.hub.fs[cand.dest] = {"data": cand.data(), "mode": cand.mode}
+        self.hub.fs["/data/codexmqtt/config.json"] = {"data": b"x" * 254, "mode": "600"}
+        oldest_two_raw, _all_four_jffs = self._seed_five_compressible_resource_gens()
+        self.hub.available_bytes = 253952
+        code, stdout, stderr = self.run_install("--preflight-only", "--clean-install")
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ALLOWED)
+        self.assertEqual(kv_value(stdout, "changed_count"), "1")
+        self.assertEqual(kv_value(stdout, "install_mode"), "sequential")
+        self.assertEqual(kv_value(stdout, "handoff_placement"), "ram")
+        self.assertEqual(kv_value(stdout, "flash_required_bytes"), "131419")
+        self.assertEqual(int(kv_value(stdout, "legacy_credit_bytes")), 554323 // 8 + 544876 // 8)
+        self.assertLessEqual(int(kv_value(stdout, "legacy_credit_bytes")), oldest_two_raw // 8)
+
+    def test_preflight_allows_when_real_backup_recovery_fits(self):
+        """[PYTHON BEHAVIORAL] a low-flash hub with 5 compressible JSON
+        resource backups whose real recovery fits (even after pruning past 3)
+        is ALLOWED at --preflight-only with no double-counted credit."""
+        prime_current_hub(self.hub)
+        self.hub.fs[INST.WEBUI_DEST] = {"data": b"hub1 older codex_webui\n", "mode": "755"}
+        _oldest_two_raw, all_four_jffs = self._seed_five_compressible_resource_gens()
+        self.hub.available_bytes = 253952
+        _code, probe_out, _ = self.run_install("--preflight-only")
+        req = int(kv_value(probe_out, "flash_required_bytes"))
+        # Need slightly less than the conservative 1/8 credit across 4 prunable gens.
+        self.hub.available_bytes = req - (554323 // 8 + 3 * (544876 // 8)) + 1024
+        code, stdout, stderr = self.run_install("--preflight-only")
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ALLOWED)
+        credit = int(kv_value(stdout, "legacy_credit_bytes"))
+        prune_credit = int(kv_value(stdout, "low_flash_prune_credit_bytes") or 0)
+        self.assertLessEqual(credit + prune_credit, all_four_jffs)
+
 
 class PythonInstallerFileStatus(unittest.TestCase):
     """[PYTHON BEHAVIORAL] the BusyBox ls/md5sum probe powers discovery and
