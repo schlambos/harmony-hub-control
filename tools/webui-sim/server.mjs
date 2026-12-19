@@ -508,6 +508,7 @@ function handleActivityRun(res, params) {
   }
   const previousActivityId = String(state.currentActivityId);
   state.currentActivityId = activityId;
+  if (activityId === "-1") simSleep.id = -1;
   logEvent({ kind: "activity-run", activityId });
   // Simulate activity power-on sequencing firing Switch 2 wake bursts.
   if (activityId !== "-1" && activityId !== previousActivityId) {
@@ -1922,6 +1923,58 @@ function jsonTopToken(raw, key) {
     }
   }
   return null;
+}
+
+/* The stock sleep timer, like codex_webui's /api/sleep-timer. The engine keeps one timer
+   for the running activity: ending the activity cancels it, a new one replaces it, and it
+   ends the activity when it runs out. The end is on the hub's clock. */
+const simSleep = { id: -1, endSec: 0 };
+
+function simSleepExpire() {
+  if (simSleep.id === -1 || Math.floor(Date.now() / 1000) < simSleep.endSec) return;
+  simSleep.id = -1;
+  state.currentActivityId = "-1";
+  logEvent({ kind: "sleep-timer", message: "Sleep timer ended the activity" });
+}
+
+function simSleepState() {
+  simSleepExpire();
+  if (simSleep.id === -1 || state.currentActivityId === "-1") return { ok: true, state: "off" };
+  return {
+    ok: true, state: "on", timerId: simSleep.id,
+    remainingSeconds: simSleep.endSec - Math.floor(Date.now() / 1000),
+  };
+}
+
+function handleSleepTimerGet(res) {
+  sendJson(res, 200, simSleepState());
+}
+
+/* POST {"minutes": 1..240} sets it, DELETE cancels it; the answer is the state read back. */
+function handleSleepTimerSet(req, res, params) {
+  simSleepExpire();
+  if (state.currentActivityId === "-1") {
+    sendError(res, 409, "Activity is not running.");
+    return;
+  }
+  if (req.method === "DELETE") {
+    if (simSleep.id === -1) {
+      sendError(res, 409, "Timer is not set.");
+      return;
+    }
+    simSleep.id = -1;
+    logEvent({ kind: "sleep-timer", message: "Sleep timer off" });
+  } else {
+    const minutes = params.minutes;
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 240) {
+      sendError(res, 400, 'body must be {"minutes": a whole number from 1 to 240}');
+      return;
+    }
+    simSleep.id = simSleep.id === -1 ? 1 : simSleep.id + 2;
+    simSleep.endSec = Math.floor(Date.now() / 1000) + minutes * 60;
+    logEvent({ kind: "sleep-timer", message: `Sleep timer ${minutes} min` });
+  }
+  sendJson(res, 200, simSleepState());
 }
 
 /* GET /api/multi-remote, like codex_webui's render_multi_remote_json(). */
@@ -4886,6 +4939,7 @@ function handleExport(res, pathname) {
 const SAME_ORIGIN_JSON_ROUTES = new Set([
   "POST /api/import",
   "POST /api/multi-remote", "POST /api/remote-unpair", "POST /api/remotes/diagnostics", "POST /api/remote-background", "POST /api/usb-eth", "POST /api/night-mode", "POST /api/usb-wifi",
+  "POST /api/sleep-timer", "DELETE /api/sleep-timer",
   "POST /api/remote-images", "POST /api/activity-icon", "POST /api/favorites",
   "POST /api/activity-restrictions",
   // Pairing and the network TV and Switch 2 device sets.
@@ -5094,6 +5148,7 @@ async function handleApi(req, res, pathname, url) {
         resetSimRemotes();
         resetSimBackground();
         simSaveFaults = [];
+        simSleep.id = -1;
         simImages.clear();
         simIconNext = 1;
         resetSimFavorites();
@@ -5868,6 +5923,13 @@ async function handleApi(req, res, pathname, url) {
       sendJson(res, 200, { ok: true, changed: true, devices: (params.devices || []).map((d) => ({ entity: d.entity, name: d.name })) });
       return;
     }
+    case "GET /api/sleep-timer":
+      handleSleepTimerGet(res);
+      return;
+    case "POST /api/sleep-timer":
+    case "DELETE /api/sleep-timer":
+      handleSleepTimerSet(req, res, params);
+      return;
     case "GET /api/night-mode":
       sendJson(res, 200, simNightState());
       return;

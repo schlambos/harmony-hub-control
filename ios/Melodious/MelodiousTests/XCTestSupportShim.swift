@@ -177,5 +177,22 @@ struct MelodiousCLTSuiteRunner {
     @Test func testHBusControlButtonAndStateDigestParsing() throws {
         try RemoteKeyMappingAndHBusTests().testHBusControlButtonAndStateDigestParsing()
     }
+
+    @Test func testSleepTimerFrame() throws {
+        try RemoteKeyMappingAndHBusTests().testSleepTimerFrame()
+    }
+
+    @Test func testSleepTimerReadFromDigest() throws {
+        try RemoteKeyMappingAndHBusTests().testSleepTimerReadFromDigest()
+    }
+
+    @Test func testSleepTimerReplyParsing() {
+        RemoteKeyMappingAndHBusTests().testSleepTimerReplyParsing()
+    }
+
+    @MainActor
+    @Test func testSleepTimerNeedsAConnection() async {
+        await RemoteKeyMappingAndHBusTests().testSleepTimerNeedsAConnection()
+    }
 }
 #endif

@@ -123,4 +123,75 @@ final class RemoteKeyMappingAndHBusTests: XCTestCase {
         XCTAssertEqual(event.activityStatus, 2)
         XCTAssertEqual(event.stateVersion, 19)
     }
+
+    func testSleepTimerFrame() throws {
+        let set = HBusFrameBuilder.makeSleepTimerFrame(hubId: "15390924", requestId: "301", seconds: 1800)
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(set.utf8)) as? [String: Any])
+        XCTAssertEqual(root["hubId"] as? String, "15390924")
+        let hbus = try XCTUnwrap(root["hbus"] as? [String: Any])
+        XCTAssertEqual(hbus["cmd"] as? String, "harmony.engine?setsleeptimer")
+        XCTAssertEqual(hbus["id"] as? String, "301")
+        let params = try XCTUnwrap(hbus["params"] as? [String: Any])
+        XCTAssertEqual(params["interval"] as? Int, 1800)
+
+        let cancel = HBusFrameBuilder.makeSleepTimerFrame(hubId: "", requestId: "302", seconds: -1)
+        let cancelRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(cancel.utf8)) as? [String: Any])
+        XCTAssertEqual(cancelRoot["hubId"] as? String, "0")
+        let cancelParams = try XCTUnwrap((cancelRoot["hbus"] as? [String: Any])?["params"] as? [String: Any])
+        XCTAssertEqual(cancelParams["interval"] as? Int, -1)
+    }
+
+    func testSleepTimerReadFromDigest() throws {
+        let running = #"{"data":{"activityId":"7","activityStatus":2,"stateVersion":19,"sleepTimerId":3,"sleepTimerValue":"1792580000","time":"1792578200"}}"#
+        let event = try XCTUnwrap(HBusStateDigestEvent.parse(from: running))
+        XCTAssertEqual(event.sleepTimer, HBusSleepTimer(timerId: 3, secondsRemaining: 1800))
+        XCTAssertEqual(event.sleepTimer?.isRunning, true)
+
+        let numeric = #"{"data":{"activityId":"7","sleepTimerId":3,"sleepTimerValue":1792580000,"time":1792578200}}"#
+        XCTAssertEqual(HBusStateDigestEvent.parse(from: numeric)?.sleepTimer?.secondsRemaining, 1800)
+
+        let off = #"{"data":{"activityId":"7","sleepTimerId":-1,"time":"1792578200"}}"#
+        let offEvent = try XCTUnwrap(HBusStateDigestEvent.parse(from: off))
+        XCTAssertEqual(offEvent.sleepTimer, HBusSleepTimer(timerId: -1, secondsRemaining: 0))
+        XCTAssertEqual(offEvent.sleepTimer?.isRunning, false)
+
+        let past = #"{"data":{"activityId":"7","sleepTimerId":5,"sleepTimerValue":"1792578000","time":"1792578200"}}"#
+        let pastEvent = try XCTUnwrap(HBusStateDigestEvent.parse(from: past))
+        XCTAssertEqual(pastEvent.sleepTimer?.secondsRemaining, 0)
+        XCTAssertEqual(pastEvent.sleepTimer?.isRunning, false)
+
+        let noEnd = #"{"data":{"activityId":"7","sleepTimerId":5,"time":"1792578200"}}"#
+        XCTAssertNil(HBusStateDigestEvent.parse(from: noEnd)?.sleepTimer)
+
+        let noTimerFields = #"{"data":{"activityId":"7","activityStatus":2}}"#
+        XCTAssertNil(HBusStateDigestEvent.parse(from: noTimerFields)?.sleepTimer)
+    }
+
+    func testSleepTimerReplyParsing() {
+        XCTAssertEqual(
+            HBusSleepTimerResult.parse(reply: ["code": 200, "msg": "OK", "data": ["timerId": 3]]),
+            .accepted
+        )
+        XCTAssertEqual(
+            HBusSleepTimerResult.parse(reply: ["code": 200, "data": ["timerId": -1, "error": ["code": "412", "msg": "Activity is not running"]]]),
+            .refused("Activity is not running")
+        )
+        XCTAssertEqual(
+            HBusSleepTimerResult.parse(reply: ["code": "504", "msg": "Insufficient arguments"]),
+            .refused("Insufficient arguments")
+        )
+        XCTAssertEqual(
+            HBusSleepTimerResult.parse(reply: ["code": 500]),
+            .refused("The hub refused the sleep timer (code 500)")
+        )
+    }
+
+    @MainActor
+    func testSleepTimerNeedsAConnection() async {
+        let client = HBusWebSocketClient()
+        let set = await client.setSleepTimer(minutes: 30)
+        XCTAssertEqual(set, .noAnswer)
+        let cancel = await client.cancelSleepTimer()
+        XCTAssertEqual(cancel, .noAnswer)
+    }
 }

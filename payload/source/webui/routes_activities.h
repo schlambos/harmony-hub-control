@@ -18,5 +18,7 @@ int import_restrictions(const char *payload, int save, char *msg, size_t msglen)
 void render_activity_restrictions_json(int fd);
 void render_activity_restrictions_set_json(int fd, const struct request *req);
 void render_state_json(int fd, const struct request *req);
+void render_sleep_timer_json(int fd);
+void render_sleep_timer_set_json(int fd, const struct request *req);
 
 #endif /* WEBUI_ROUTES_ACTIVITIES_H */

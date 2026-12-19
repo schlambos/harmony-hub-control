@@ -1373,3 +1373,207 @@ void render_state_json(int fd, const struct request *req) {
     fclose(f);
 }
 
+
+/* The stock sleep timer.  The engine keeps it (harmony.engine?setsleeptimer,
+ * interval in seconds, -1 to cancel) and publishes it in the state digest as
+ * sleepTimerId (-1 when none), sleepTimerValue (the end, on the hub's clock)
+ * and time (the hub's clock when the digest was made).  The browser can't send
+ * the Origin header the engine's :8088 socket wants, so this relays it, the
+ * same way /api/activity-run relays startactivity.  The engine owns the rules:
+ * it refuses while no activity is running, and ending an activity cancels it. */
+#define SLEEP_TIMER_MAX_MINUTES 240
+
+struct sleep_digest {
+    int have_id, have_value, have_time, have_activity;
+    long long timer_id, value, now, activity_id;
+};
+
+/* A digest number the engine may write as 5, "5" or 5.0. */
+static int digest_number(const char *obj, const char *key, long long *out) {
+    const char *v = json_top_member(obj, key);
+    char *end;
+    double d;
+    if (!v) return 0;
+    if (*v == '"') v++;
+    if (*v != '-' && !isdigit((unsigned char)*v)) return 0;
+    errno = 0;
+    d = strtod(v, &end);
+    if (end == v || errno != 0 || d > 4e18 || d < -4e18) return 0;
+    *out = (long long)d;
+    return 1;
+}
+
+/* The reply text's "data" object, or NULL. */
+static const char *reply_data(const char *reply) {
+    const char *data = NULL;
+    size_t len = 0;
+    if (json_object_value_span(reply, "data", &data, &len) != 0) return NULL;
+    return data;
+}
+
+/* 1 when reply is the engine's 200 for a digest read, with d filled in from
+ * whatever fields it carries. */
+static int sleep_digest_parse(const char *reply, struct sleep_digest *d) {
+    const char *data;
+    memset(d, 0, sizeof(*d));
+    if (engine_reply_code_or(reply, -1) != 200) return 0;
+    data = reply_data(reply);
+    if (!data) return 0;
+    d->have_id = digest_number(data, "sleepTimerId", &d->timer_id);
+    d->have_value = digest_number(data, "sleepTimerValue", &d->value);
+    d->have_time = digest_number(data, "time", &d->now);
+    d->have_activity = digest_number(data, "activityId", &d->activity_id);
+    return 1;
+}
+
+/* What the timer is: "off", "on" (remaining set) or "unknown".  An end time is
+ * only ever compared with the digest's own time, both on the hub's clock, never
+ * with the caller's.  A timer id with no end time to read is "unknown", not off. */
+static const char *sleep_timer_state(const struct sleep_digest *d, long long *remaining) {
+    *remaining = 0;
+    if (!d->have_id) return "unknown";
+    if (d->have_activity && d->activity_id == -1) return "off";
+    if (d->timer_id == -1) return "off";
+    if (!d->have_value || !d->have_time) return "unknown";
+    *remaining = d->value - d->now;
+    if (*remaining <= 0) {
+        *remaining = 0;
+        return "off";
+    }
+    return "on";
+}
+
+static void send_sleep_timer_error(int fd, const char *status, const char *error) {
+    FILE *f = send_json_start(fd, status);
+    if (!f) return;
+    fputs("{\"ok\":false,\"error\":", f);
+    json_write_string(f, error);
+    fputs("}\n", f);
+    fclose(f);
+}
+
+static void send_sleep_timer_state(int fd, const struct sleep_digest *d) {
+    long long remaining;
+    const char *state = sleep_timer_state(d, &remaining);
+    FILE *f = send_json_start(fd, "200 OK");
+    if (!f) return;
+    fprintf(f, "{\"ok\":true,\"state\":\"%s\"", state);
+    if (strcmp(state, "on") == 0) {
+        fprintf(f, ",\"remainingSeconds\":%lld,\"timerId\":%lld", remaining, d->timer_id);
+    }
+    fputs("}\n", f);
+    fclose(f);
+}
+
+/* A failed engine call.  A request that went out and got no answer may have
+ * been applied, and is never sent again. */
+static void send_sleep_timer_engine_down(int fd, const char *reply, int changing) {
+    if (strncmp(reply, "outcome unknown", 15) == 0) {
+        send_sleep_timer_error(fd, "502 Bad Gateway", changing ?
+            "The hub didn't answer, so the sleep timer may or may not have changed. Check it before trying again." :
+            "The hub didn't answer.");
+        return;
+    }
+    send_sleep_timer_error(fd, "502 Bad Gateway", "The hub's activity engine isn't answering.");
+}
+
+/* The engine's own refusal text, as a sentence. */
+static void sleep_timer_refusal(const char *msg, char *out, size_t outlen) {
+    size_t n;
+    snprintf(out, outlen, "%s", msg[0] ? msg : "The hub refused the sleep timer");
+    if (out[0] >= 'a' && out[0] <= 'z') out[0] = (char)(out[0] - 'a' + 'A');
+    n = strlen(out);
+    if (n && n + 1 < outlen && out[n - 1] != '.') {
+        out[n] = '.';
+        out[n + 1] = 0;
+    }
+}
+
+/* One read of the digest.  0: parsed into d.  -1: the engine didn't answer.
+ * 1: it answered with something that isn't a digest. */
+static int sleep_digest_read(struct sleep_digest *d, char *reply, size_t reply_len) {
+    int rc = harmony_hbus_call("connect.statedigest?get",
+        "{\"current_version\":\"-1\",\"format\":\"json\"}", reply, reply_len);
+    if (rc != 0) return -1;
+    return sleep_digest_parse(reply, d) ? 0 : 1;
+}
+
+void render_sleep_timer_json(int fd) {
+    char reply[16384];
+    struct sleep_digest d;
+    int rc = sleep_digest_read(&d, reply, sizeof(reply));
+    if (rc < 0) {
+        send_sleep_timer_engine_down(fd, reply, 0);
+        return;
+    }
+    if (rc > 0) {
+        send_sleep_timer_error(fd, "502 Bad Gateway", "The hub didn't give its state.");
+        return;
+    }
+    send_sleep_timer_state(fd, &d);
+}
+
+/* POST {"minutes": 1..240} sets the timer, DELETE cancels it.  The engine's
+ * answer is read, then the digest is read back, so what is reported is what
+ * the hub now publishes. */
+void render_sleep_timer_set_json(int fd, const struct request *req) {
+    char params[48], reply[16384], text[256], msg[160];
+    struct sleep_digest d;
+    const char *data, *err;
+    long long timer_id = -1;
+    int minutes = 0, seconds = -1, code, rc, confirmed;
+    if (strcmp(req->method, "POST") == 0) {
+        minutes = req->body ? json_top_int(req->body, "minutes", -1) : -1;
+        if (minutes < 1 || minutes > SLEEP_TIMER_MAX_MINUTES) {
+            send_sleep_timer_error(fd, "400 Bad Request",
+                "body must be {\"minutes\": a whole number from 1 to 240}");
+            return;
+        }
+        seconds = minutes * 60;
+    }
+    snprintf(params, sizeof(params), "{\"interval\":%d}", seconds);
+    rc = harmony_hbus_call("harmony.engine?setsleeptimer", params, reply, sizeof(reply));
+    if (rc != 0) {
+        send_sleep_timer_engine_down(fd, reply, 1);
+        return;
+    }
+    code = engine_reply_code_or(reply, -1);
+    if (code != 200) {
+        if (json_top_string(reply, "msg", msg, sizeof(msg)) != 1 || !msg[0]) {
+            snprintf(msg, sizeof(msg), "The hub's activity engine returned code %d", code);
+        }
+        sleep_timer_refusal(msg, text, sizeof(text));
+        send_sleep_timer_error(fd, "502 Bad Gateway", text);
+        return;
+    }
+    data = reply_data(reply);
+    err = data ? json_top_member(data, "error") : NULL;
+    if (err && *err == '{') {
+        /* "Activity is not running", "Timer is not set": the engine answers
+           200 and says so inside data. */
+        if (json_top_string(err, "msg", msg, sizeof(msg)) != 1) msg[0] = 0;
+        sleep_timer_refusal(msg, text, sizeof(text));
+        send_sleep_timer_error(fd, "409 Conflict", text);
+        return;
+    }
+    if (data && seconds >= 0) {
+        if (!digest_number(data, "timerId", &timer_id)) timer_id = -1;
+    }
+    rc = sleep_digest_read(&d, reply, sizeof(reply));
+    if (rc != 0) {
+        /* The engine took it but its state can't be read right now. */
+        FILE *f = send_json_start(fd, "200 OK");
+        if (!f) return;
+        fputs("{\"ok\":true,\"state\":\"unknown\"}\n", f);
+        fclose(f);
+        return;
+    }
+    if (seconds >= 0) confirmed = d.have_id && timer_id >= 0 && d.timer_id == timer_id;
+    else confirmed = d.have_id && (d.timer_id == -1 || (d.have_activity && d.activity_id == -1));
+    if (!confirmed) {
+        send_sleep_timer_error(fd, "502 Bad Gateway",
+            "The hub accepted the request, but its state doesn't match. Check the sleep timer again.");
+        return;
+    }
+    send_sleep_timer_state(fd, &d);
+}

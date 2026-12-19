@@ -2405,6 +2405,41 @@ interval and only re-reads the full activity state
 (`/api/activity-state`) when `changed` is true. See `PROTOCOLS.md` for
 the underlying `connect.statedigest?get`.
 
+### Sleep timer
+
+The stock sleep timer, for browsers (the engine's `:8088` socket wants an
+`Origin` header a browser can't send). The hub relays
+`harmony.engine?setsleeptimer` and reads the timer from the engine's state
+digest (`sleepTimerId`, `sleepTimerValue`, `time`). Native apps can use
+`:8088` directly instead.
+
+```text
+GET    /api/sleep-timer
+POST   /api/sleep-timer   {"minutes": 1..240}
+DELETE /api/sleep-timer
+```
+
+```json
+{ "ok": true, "state": "on", "remainingSeconds": 1800, "timerId": 3 }
+```
+
+- `state` is `on`, `off` or `unknown`. `remainingSeconds` and `timerId` come
+  only with `on`. The time left is the digest's end time minus the digest's own
+  `time`, both on the hub's clock, never this request's clock. A timer id with
+  no end time to read is `unknown`, not `off`.
+- POST and DELETE take `Content-Type: application/json` and refuse another
+  site's `Origin` (403), like the hub's other changes. GET needs only sign-in
+  when it is on.
+- The engine owns the rules: it refuses while no activity is running (409,
+  "Activity is not running.") and a cancel with nothing set (409, "Timer is not
+  set."). A new set replaces a running timer. Ending the activity cancels it.
+- After the engine accepts a change, the hub reads the digest back and
+  answers with that. If the digest doesn't show what was asked, the answer is
+  502 ("doesn't match"). If the digest can't be read, it is `state: unknown`.
+- The engine not answering is 502. A change that went out and got no answer
+  says it may or may not have changed, and is never sent again.
+- A body other than a whole number of minutes from 1 to 240 is 400.
+
 ## Exports
 
 Every export is a GET handled by `send_file_download()`,
@@ -2693,6 +2728,7 @@ carries.
 | POST | `/api/activity-sync` | `render_activity_sync_json()` |
 | GET | `/api/inventory` | `render_inventory_json()` |
 | GET | `/api/state` | `render_state_json()` |
+| GET, POST, DELETE | `/api/sleep-timer` | `render_sleep_timer_json()`, `render_sleep_timer_set_json()` |
 | GET | `/api/config-ready` | `render_config_ready_json()` |
 | GET | `/api/system-status` | `render_system_status_json()` |
 | GET, POST | `/api/device-commands` | `render_device_commands_json()` |
