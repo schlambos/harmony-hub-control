@@ -2916,6 +2916,9 @@ function Get-LegacyCredit() {
             $stages = [long]0
             foreach ($s in $RootToolStages) { $stages += [long][Math]::Floor($s.Bytes * 3 / 5) }
             $credit += (Get-LeftoverCredit) - $stages
+        } elseif ($item.Class -eq "old_backup") {
+            # Measured Hub 1 jffs2 recovery for JSON backups is ~14.5-17.5%.
+            $credit += [long][Math]::Floor([long]$item.Bytes / 8)
         } else {
             $credit += [long][Math]::Floor([long]$item.Bytes * 3 / 5)
         }
@@ -2937,10 +2940,17 @@ function Get-PruneToOneItems() {
 
 function Get-PruneToOneCredit() {
     # Estimated flash pruning backups to the newest generation frees; same
-    # conservative three-fifths-of-raw estimate as Get-LegacyCredit. A real
+    # conservative one-eighth-of-raw estimate as Get-LegacyCredit for
+    # old_backup, excluding paths already counted by Get-LegacyCredit. A real
     # run re-measures flash after removing them.
+    $legacyPaths = @{}
+    foreach ($item in @($LegacyItems)) { $legacyPaths[[string]$item.Path] = $true }
     $credit = [long]0
-    foreach ($item in @(Get-PruneToOneItems)) { $credit += [long][Math]::Floor([long]$item.Bytes * 3 / 5) }
+    foreach ($item in @(Get-PruneToOneItems)) {
+        if (-not $legacyPaths.ContainsKey([string]$item.Path)) {
+            $credit += [long][Math]::Floor([long]$item.Bytes / 8)
+        }
+    }
     return $credit
 }
 
@@ -3403,6 +3413,7 @@ function Show-PreflightReport() {
     if ($PlacementShortfall -gt 0) { KV "placement_shortfall_bytes=$PlacementShortfall" }
     KV "ram_required_bytes=$RamRequiredBytes"
     KV "flash_required_bytes=$FlashRequired"
+    KV "legacy_credit_bytes=$(Get-LegacyCredit)"
     KV "install_mode=$InstallMode"
     $placement = "flash"
     if (-not $HandoffOnFlash) { $placement = "ram" }

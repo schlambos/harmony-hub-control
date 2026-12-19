@@ -3195,6 +3195,9 @@ class Installer:
             elif item["class"] == "root_tool_dropbear":
                 credit += self.leftover_credit() - sum(
                     int(s["bytes"]) * 3 // 5 for s in self.root_tool_stages)
+            elif item["class"] == "old_backup":
+                # Measured Hub 1 jffs2 recovery for JSON backups is ~14.5-17.5%.
+                credit += int(item["bytes"]) // 8
             else:
                 credit += int(item["bytes"]) * 3 // 5
         return credit
@@ -3210,10 +3213,16 @@ class Installer:
     def prune_to_one_credit(self) -> int:
         """Estimated flash pruning backups to the newest generation frees.
 
-        Same conservative three-fifths-of-raw estimate as legacy_credit();
-        a real run re-measures flash after removing them.
+        Same conservative one-eighth-of-raw estimate as legacy_credit() for
+        old_backup; excludes paths already counted by legacy_credit(). A real
+        run re-measures flash after removing them.
         """
-        return sum(int(i["bytes"]) * 3 // 5 for i in self.prune_to_one_items())
+        legacy_paths = {str(i["path"]) for i in self.legacy_items}
+        return sum(
+            int(i["bytes"]) // 8
+            for i in self.prune_to_one_items()
+            if str(i["path"]) not in legacy_paths
+        )
 
     def prune_backups_to_one(self) -> int:
         """Remove every backup generation but the newest of each kind.
@@ -3722,6 +3731,7 @@ class Installer:
         if self.placement_shortfall:
             kv(f"placement_shortfall_bytes={self.placement_shortfall}")
         kv(f"flash_required_bytes={self.flash_required}")
+        kv(f"legacy_credit_bytes={self.legacy_credit()}")
         kv(f"install_mode={self.install_mode}")
         kv(f"handoff_placement={'flash' if self.handoff_on_flash else 'ram'}")
         if self.tier2_dests:
