@@ -52,6 +52,46 @@ local function resetHub(state) hub = F.reset(state) end
 local plugin, processRequest = F.plugin, F.processRequest
 local digest = F.digest
 
+local perRemoteFiles = {}
+local failPerRemote = false
+local sysMod = package.loaded["system"] or require("system")
+sysMod.getDataPath = function() return "/data" end
+sysMod.saveDataFile = function(file, data, folder)
+  if failPerRemote then
+    failPerRemote = false
+    return nil, "disk full"
+  end
+  perRemoteFiles[tostring(folder or "") .. "/" .. tostring(file or "")] = data
+  return true, #data
+end
+sysMod.loadDataFile = function(file, folder)
+  local data = perRemoteFiles[tostring(folder or "") .. "/" .. tostring(file or "")]
+  if not data then return nil, "missing" end
+  return data
+end
+package.preload["lfs"] = function()
+  return {
+    dir = function(path)
+      local seen, list = {}, {}
+      local prefix = "codex/per-remote/"
+      if path == "/data/codex/per-remote" then
+        for key in pairs(perRemoteFiles) do
+          local rfid = key:match("^codex/per%-remote/([1-9]%d*)/settings%.json$")
+          if rfid and not seen[rfid] then
+            seen[rfid] = true
+            list[#list + 1] = rfid
+          end
+        end
+      end
+      local i = 0
+      return function()
+        i = i + 1
+        return list[i]
+      end
+    end,
+  }
+end
+
 local check, stats = H.newReporter()
 
 local requestCounter = 0
@@ -235,6 +275,106 @@ stage(png(240, 320), png(60, 80))
 r = background({ action = "upload" })
 check("no account id: named <uuid>.png",
   r.ok and r.saved:match("^%x+%-%x+%-%x+%-%x+%-%x+%.png$") ~= nil, tostring(r.saved))
+
+check("no account id: named <uuid>.png",
+  r.ok and r.saved:match("^%x+%-%x+%-%x+%-%x+%-%x+%.png$") ~= nil, tostring(r.saved))
+
+-- Per-remote background selection (v1): keyed by rfid, stored in
+-- codex/per-remote/<rfid>/settings.json, leaving shared Settings untouched.
+F.account = "12345678"
+perRemoteFiles = {}
+failPerRemote = false
+perRemoteFiles["codex/per-remote/1001/settings.json"] = encodeJson({
+  rfid = 1001, slot = 2, version = 1, rev = 3,
+  values = { ScreenBrightness = "40", TwelveHourClock = "false" },
+})
+resetHub({ Settings = eliteSettings({ "base_1.png", "base_2.png" }, { "base_1.png" }) })
+stage(png(240, 320, "a-full"), png(60, 80, "a-small"))
+contentBefore = tonumber(digest.contentVersion) or 0
+r = background({ action = "upload", rfid = "1001" })
+local recA = perRemoteFiles["codex/per-remote/1001/settings.json"] and
+  decodeJson(perRemoteFiles["codex/per-remote/1001/settings.json"])
+check("per-remote upload: saved in 1001 record, preserves values/slot, base untouched",
+  r.ok == true and r.changed == true and r.rfid == "1001" and recA ~= nil and
+  recA.backgroundImage[1] == r.saved and recA.userImages[1] == r.saved and
+  recA.userImages[2] == "base_1.png" and recA.userImages[3] == "base_2.png" and
+  recA.values.ScreenBrightness == "40" and recA.values.TwelveHourClock == "false" and
+  recA.slot == 2 and recA.rev == 4 and
+  setting("BackgroundImage")[1] == "base_1.png" and
+  digest.contentVersion == contentBefore + 1,
+  encodeJson({ r = r, recA = recA }))
+
+-- Per-remote select and default do not alter base Settings or remote 2002.
+perRemoteFiles["codex/per-remote/2002/settings.json"] = encodeJson({
+  rfid = 2002, slot = 3, version = 1, rev = 1,
+  values = { ScreenBrightness = "90" },
+  backgroundImage = { "other_bg.png" },
+  userImages = { "other_bg.png" },
+})
+r = background({ action = "select", rfid = "1001", image = "base_2.png" })
+recA = decodeJson(perRemoteFiles["codex/per-remote/1001/settings.json"])
+local recB = decodeJson(perRemoteFiles["codex/per-remote/2002/settings.json"])
+check("per-remote select: updates 1001 only, base and 2002 untouched",
+  r.ok == true and r.changed == true and recA.backgroundImage[1] == "base_2.png" and
+  recB.backgroundImage[1] == "other_bg.png" and setting("BackgroundImage")[1] == "base_1.png",
+  encodeJson({ r = r, recA = recA, recB = recB }))
+r = background({ action = "default", rfid = "1001" })
+recA = decodeJson(perRemoteFiles["codex/per-remote/1001/settings.json"])
+check("per-remote default: uses base DefaultValue, leaves base and 2002 untouched",
+  r.ok == true and recA.backgroundImage[1] == DEFAULT and
+  setting("BackgroundImage")[1] == "base_1.png" and
+  decodeJson(perRemoteFiles["codex/per-remote/2002/settings.json"]).backgroundImage[1] == "other_bg.png",
+  encodeJson({ r = r, recA = recA }))
+
+-- Dropping a picture still referenced by base or another remote must NOT
+-- delete its PNG files; dropping an unreferenced picture MUST delete them.
+perRemoteFiles = {}
+local fiveA = { "shared_keep.png", "b_keep.png", "a_drop.png", "a_4.png", "a_5.png" }
+for _, fn in ipairs(fiveA) do
+  local b = fn:match("^(.+)%.png$")
+  hub.files[b] = { bytes = "x", etag = '"e"', hetag = "1", image = true }
+  hub.files[b .. "_small"] = { bytes = "x", etag = '"e"', hetag = "1", image = true }
+end
+perRemoteFiles["codex/per-remote/1001/settings.json"] = encodeJson({
+  rfid = 1001, slot = 2, version = 1, rev = 1,
+  values = {}, backgroundImage = { "shared_keep.png" }, userImages = fiveA,
+})
+perRemoteFiles["codex/per-remote/2002/settings.json"] = encodeJson({
+  rfid = 2002, slot = 3, version = 1, rev = 1,
+  values = {}, backgroundImage = { "a_5.png" }, userImages = { "a_5.png" },
+})
+hub.deleted = {}
+stage(png(240, 320, "new-a"), png(60, 80, "new-a-s"))
+r = background({ action = "upload", rfid = "1001" })
+check("per-remote eviction keeps image still used by remote 2002",
+  r.ok == true and #hub.deleted == 0, encodeJson(hub.deleted))
+perRemoteFiles["codex/per-remote/2002/settings.json"] = encodeJson({
+  rfid = 2002, slot = 3, version = 1, rev = 2,
+  values = {}, backgroundImage = { "b_keep.png" }, userImages = { "b_keep.png" },
+})
+hub.deleted = {}
+stage(png(240, 320, "new-a2"), png(60, 80, "new-a2-s"))
+r = background({ action = "upload", rfid = "1001" })
+check("per-remote eviction deletes image nobody references",
+  r.ok == true and #hub.deleted == 2 and hub.deleted[1] == "a_4" and hub.deleted[2] == "a_4_small",
+  encodeJson(hub.deleted))
+
+-- Invalid rfid refused without touching anything.
+r = background({ action = "default", rfid = "../1001" })
+check("per-remote invalid rfid: refused", r.ok == false and r.error:find("remote id", 1, true) ~= nil, encodeJson(r))
+r = background({ action = "default", rfid = "0" })
+check("per-remote zero rfid: refused", r.ok == false, encodeJson(r))
+
+-- Save failure on per-remote record restores previous JSON and deletes new PNGs.
+local beforeText = perRemoteFiles["codex/per-remote/1001/settings.json"]
+hub.deleted = {}
+failPerRemote = true
+stage(png(240, 320, "fail-a"), png(60, 80, "fail-a-s"))
+r = background({ action = "upload", rfid = "1001" })
+check("per-remote save failure: rolls back record and deletes uploaded PNGs",
+  r.ok == false and r.rolledBack == true and
+  perRemoteFiles["codex/per-remote/1001/settings.json"] == beforeText and #hub.deleted == 2,
+  encodeJson({ r = r, deleted = hub.deleted }))
 
 print(string.format("%d/%d checks passed", stats.count - stats.failures, stats.count))
 os.exit(stats.failures == 0 and 0 or 1)

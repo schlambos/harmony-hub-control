@@ -31,6 +31,7 @@
 	ENTRY	g_handler_wait, ts_handler_wait
 	ENTRY	g_stats, ts_stats
 	ENTRY	g_object_data, ts_object_data
+	ENTRY	g_hbus_hlapi, ts_hbus_hlapi
 
 # A stock function whose first two words now jump to an ENTRY above: its body
 # starts after the three words that compute $gp.
@@ -39,6 +40,7 @@
 	ENTRY	orig_hot_hbus, 0x42a248
 	ENTRY	orig_hot_open, 0x4292f8
 	ENTRY	orig_hot_object_data, 0x42bf04
+	ENTRY	orig_hbus_hlapi, 0x41fc2c
 
 # HOT thread (0x42cfcc), after rf_msg_subscribe succeeded: 0x42d0f8 jumps here
 # with $s0 = context, $s1 = subscriber. Gate off: run the two displaced

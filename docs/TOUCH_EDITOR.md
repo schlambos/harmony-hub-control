@@ -20,6 +20,15 @@ editor produces must pass the validation rules below before it is saved.
   it asks the hub for each resource (`proxy.resource?get`), reads the
   changed files, and commits the staged copy when the sync finishes
   (`proxy.finished`).
+- **Per-remote settings vs shared maps:** When two-screen is on, each screen
+  remote's own `Settings` choices (clock, screen/key brightness, screen
+  timeout, lock flags, accelerometer/time-zone flags) and per-remote
+  background selection are served and saved by remote RFID (with the radio
+  slot carried alongside) under `/data/codex/per-remote/<rfid>/settings.json`,
+  inheriting the existing shared `Settings` until changed and falling back to
+  shared whenever identity is absent or a record is unreadable. Button maps
+  (`MapList`), `ActivityList`, `DeviceList`, favourites and `AutomationConfig`
+  remain shared.
 - **Offline connectivity check:** The Touch's own Sync menu checks for
   internet first by asking the hub for `wifi.status`, which the hub's
   hardware daemon answers by resolving `ping.myharmony.com` and connecting
