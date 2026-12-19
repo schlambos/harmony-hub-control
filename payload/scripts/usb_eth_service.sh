@@ -50,6 +50,7 @@ GATEWAY_STATE=${USBETH_GATEWAY_STATE:-/var/volatile/codex-default-gateway}
 GUARD_PID=${USBETH_GUARD_PID:-/var/run/codex-offline-egress.pid}
 GUARD_CAPS=${USBETH_GUARD_CAPS:-/var/run/codex-offline-egress.caps}
 HAL_LTCP=${USBETH_HAL_LTCP:-/data/codex/bin/codex_hal_ltcp}
+LED_SYSFS=${USBETH_LED_SYSFS:-/sys/class/input/input0/led}
 RESOLV=${USBETH_RESOLV:-/etc/resolv.conf}
 SYS_NET=${USBETH_SYS_NET:-/sys/class/net}
 # The interface carrying local traffic, while it's the cable: the egress
@@ -741,6 +742,7 @@ manage_wifi() {
 LED_FORCE_AT=0
 LED_RETRY_AT=0
 LED_NEXT_ASSERT=0
+LED_RED_RETRY_AT=0
 
 hal_led() {
   _lo=$("$HAL_LTCP" sys.led "{\"action\":\"$1\"}" 3 2>/dev/null)
@@ -758,10 +760,16 @@ led_sync() {
   _lnow=${_lnow:-0}
   _force=0
   [ "$LED_FORCE_AT" -gt 0 ] && [ "$_lnow" -ge "$LED_FORCE_AT" ] && _force=1
+  _red=0
+  if [ "$_want" = 1 ] && [ "$_lnow" -ge "$LED_FORCE_AT" ] && [ "$_lnow" -ge "$LED_RED_RETRY_AT" ] && [ -r "$LED_SYSFS" ]; then
+    _sysled=""
+    read _sysled < "$LED_SYSFS" 2>/dev/null || true
+    [ "$_sysled" = "1" ] && _red=1 && _force=1
+  fi
   if [ "$_want" = "$_have" ] && { [ "$_force" = 0 ] || [ "$_want" = 0 ]; }; then
     [ "$_force" = 1 ] && LED_FORCE_AT=0
     if [ "$_want" = 1 ] && [ "$_lnow" -ge "$LED_NEXT_ASSERT" ] && [ "$_lnow" -ge "$LED_RETRY_AT" ]; then
-      if hal_led extender_mode; then LED_NEXT_ASSERT=$((_lnow + 300)); else LED_RETRY_AT=$((_lnow + 30)); fi
+      if hal_led extender_mode && hal_led fire_command; then LED_NEXT_ASSERT=$((_lnow + 300)); else LED_RETRY_AT=$((_lnow + 30)); fi
     fi
     return 0
   fi
@@ -773,6 +781,7 @@ led_sync() {
     LED_FORCE_AT=0
     LED_RETRY_AT=0
     LED_NEXT_ASSERT=$((_lnow + 300))
+    [ "$_red" = 1 ] && LED_RED_RETRY_AT=$((_lnow + 30))
   else
     LED_RETRY_AT=$((_lnow + 30))
   fi
