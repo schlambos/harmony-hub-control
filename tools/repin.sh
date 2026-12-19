@@ -404,27 +404,22 @@ build_one() {
         "$REPO_ROOT/payload/plugins/com.melodious.androidtv.mpk"
       ;;
     roku-worker)
-      # The Roku device plugin: the worker executable packed with its manifest as
-      # an MPK1 (docs/PLUGINS.md), plus the stamp that tells an update the hub's
-      # copy is current. tools/plugins/build_roku_plugin.sh is the one place it
-      # lives. (Plain HTTP: it links no BearSSL sources, but takes the same
-      # arguments as the other plugin builds.)
+      # The Roku device plugin (plain HTTP + SSDP, no BearSSL). Its recipe is
+      # tools/plugins/build_plugin.sh.
       resolve_zig
-      ensure_bearssl
       echo "repin: building roku-worker..."
       OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
-        sh "$REPO_ROOT/tools/plugins/build_roku_plugin.sh" "$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION" \
-        "$REPO_ROOT/payload/plugins/com.melodious.roku.mpk"
+        sh "$REPO_ROOT/tools/plugins/build_plugin.sh" com.melodious.roku payload/source/roku_worker.c \
+        --http --ssdp "$REPO_ROOT/payload/plugins/com.melodious.roku.mpk"
       ;;
     denon-worker)
-      # The Denon/Marantz + HEOS device plugin (plain TCP, no BearSSL). Its recipe
-      # is tools/plugins/build_denon_plugin.sh.
+      # The Denon/Marantz + HEOS device plugin (plain TCP/HTTP + SSDP, no BearSSL).
+      # Its recipe is tools/plugins/build_plugin.sh.
       resolve_zig
-      ensure_bearssl
       echo "repin: building denon-worker..."
       OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
-        sh "$REPO_ROOT/tools/plugins/build_denon_plugin.sh" "$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION" \
-        "$REPO_ROOT/payload/plugins/com.melodious.denon.mpk"
+        sh "$REPO_ROOT/tools/plugins/build_plugin.sh" com.melodious.denon payload/source/denon_worker.c \
+        --http --ssdp "$REPO_ROOT/payload/plugins/com.melodious.denon.mpk"
       ;;
     samsung-worker)
       # The Samsung Tizen TV device plugin: the worker executable packed with its
@@ -449,37 +444,33 @@ build_one() {
         "$REPO_ROOT/payload/plugins/com.melodious.firetv.mpk"
       ;;
     sonos-worker)
-      # The Sonos device plugin: the worker executable packed with its manifest as
-      # an MPK1 (docs/PLUGINS.md), plus the stamp that tells an update the hub's
-      # copy is current. tools/plugins/build_sonos_plugin.sh is the one place it
-      # lives. (Plain HTTP UPnP: it links no BearSSL sources, but takes the same
-      # arguments as the other plugin builds.)
+      # The Sonos device plugin (plain HTTP UPnP + SSDP, no BearSSL). Its recipe
+      # is tools/plugins/build_plugin.sh.
       resolve_zig
-      ensure_bearssl
       echo "repin: building sonos-worker..."
       OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
-        sh "$REPO_ROOT/tools/plugins/build_sonos_plugin.sh" "$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION" \
-        "$REPO_ROOT/payload/plugins/com.melodious.sonos.mpk"
+        sh "$REPO_ROOT/tools/plugins/build_plugin.sh" com.melodious.sonos payload/source/sonos_worker.c \
+        --http --ssdp "$REPO_ROOT/payload/plugins/com.melodious.sonos.mpk"
       ;;
     sony-worker)
-      # The Sony Bravia device plugin (plain HTTP, no TLS). Its recipe
-      # is tools/plugins/build_sony_plugin.sh.
+      # The Sony Bravia device plugin (plain HTTP + SSDP, no BearSSL). Its recipe
+      # is tools/plugins/build_plugin.sh.
       resolve_zig
-      ensure_bearssl
       echo "repin: building sony-worker..."
       OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
-        sh "$REPO_ROOT/tools/plugins/build_sony_plugin.sh" "$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION" \
-        "$REPO_ROOT/payload/plugins/com.melodious.sony.mpk"
+        sh "$REPO_ROOT/tools/plugins/build_plugin.sh" com.melodious.sony payload/source/sony_worker.c \
+        --http --ssdp "$REPO_ROOT/payload/plugins/com.melodious.sony.mpk"
       ;;
     enigma2-worker)
-      # The Enigma2 receiver device plugin (OpenWebif HTTP/HTTPS). Its recipe
-      # is tools/plugins/build_enigma2_plugin.sh.
+      # The Enigma2 receiver device plugin (OpenWebif HTTP/HTTPS via BearSSL).
+      # Its recipe is tools/plugins/build_plugin.sh.
       resolve_zig
       ensure_bearssl
       echo "repin: building enigma2-worker..."
       OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
-        sh "$REPO_ROOT/tools/plugins/build_enigma2_plugin.sh" "$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION" \
-        "$REPO_ROOT/payload/plugins/com.melodious.enigma2.mpk"
+        BEARSSL_DIR="$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION" \
+        sh "$REPO_ROOT/tools/plugins/build_plugin.sh" com.melodious.enigma2 payload/source/enigma2_worker.c \
+        --bearssl --http "$REPO_ROOT/payload/plugins/com.melodious.enigma2.mpk"
       ;;
     xbox-worker)
       # The Xbox device plugin: the worker executable packed with its manifest
@@ -713,6 +704,11 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
       payload/source/plugins/sdk/*|tools/plugins/build_plugin.sh)
         add_build webos-worker
         add_build xbox-worker
+        add_build roku-worker
+        add_build denon-worker
+        add_build sonos-worker
+        add_build sony-worker
+        add_build enigma2-worker
         ;;
       payload/source/plugins/*|payload/source/webui/semjson.[ch]|payload/source/webui/config_paths.h)
         add_build plugin-service
@@ -770,13 +766,13 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
       payload/source/codex_flash_free.c) add_build codex_flash_free ;;
       payload/source/webos_worker.c|payload/plugins/com.melodious.webos/*|tools/plugins/make_mpk.py|tools/plugins/build_webos_plugin.sh) add_build webos-worker ;;
       payload/source/androidtv_worker.c|payload/plugins/com.melodious.androidtv/*|tools/plugins/build_androidtv_plugin.sh) add_build androidtv-worker ;;
-      payload/source/roku_worker.c|payload/plugins/com.melodious.roku/*|tools/plugins/build_roku_plugin.sh) add_build roku-worker ;;
+      payload/source/roku_worker.c|payload/plugins/com.melodious.roku/*) add_build roku-worker ;;
       payload/source/samsung_worker.c|payload/plugins/com.melodious.samsung/*|tools/plugins/build_samsung_plugin.sh) add_build samsung-worker ;;
       payload/source/firetv_worker.c|payload/plugins/com.melodious.firetv/*|tools/plugins/build_firetv_plugin.sh|third_party/firetv-inject/inject.jar) add_build firetv-worker ;;
-      payload/source/sonos_worker.c|payload/plugins/com.melodious.sonos/*|tools/plugins/build_sonos_plugin.sh) add_build sonos-worker ;;
-      payload/source/sony_worker.c|payload/plugins/com.melodious.sony/*|tools/plugins/build_sony_plugin.sh) add_build sony-worker ;;
-      payload/source/enigma2_worker.c|payload/plugins/com.melodious.enigma2/*|tools/plugins/build_enigma2_plugin.sh) add_build enigma2-worker ;;
-      payload/source/denon_worker.c|payload/plugins/com.melodious.denon/*|tools/plugins/build_denon_plugin.sh) add_build denon-worker ;;
+      payload/source/sonos_worker.c|payload/plugins/com.melodious.sonos/*) add_build sonos-worker ;;
+      payload/source/sony_worker.c|payload/plugins/com.melodious.sony/*) add_build sony-worker ;;
+      payload/source/enigma2_worker.c|payload/plugins/com.melodious.enigma2/*) add_build enigma2-worker ;;
+      payload/source/denon_worker.c|payload/plugins/com.melodious.denon/*) add_build denon-worker ;;
       payload/source/xbox_worker.c|payload/plugins/com.melodious.xbox/*|tools/plugins/build_xbox_plugin.sh) add_build xbox-worker ;;
       payload/source/wii_worker.c|payload/source/wii_radio.c|payload/source/wii_radio.h|payload/source/wii_radio_internal.h|payload/source/wii_linux.c|payload/source/wii_tables.c|payload/source/wii_tables.h|payload/source/wii_store.c|payload/source/wii_store.h|payload/plugins/com.melodious.wii/*|tools/plugins/build_wii_plugin.sh) add_build wii-worker ;;
       payload/source/http_worker.c|payload/plugins/com.melodious.http/*|tools/plugins/build_http_plugin.sh) add_build http-worker ;;

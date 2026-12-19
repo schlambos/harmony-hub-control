@@ -13,6 +13,11 @@ if [ "$(id -u)" != "0" ] || [ -z "$qemu" ]; then
 fi
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT INT TERM
-cc -static -Os -o "$out/sony-worker" "$root/payload/source/sony_worker.c"
+cc -static -Os -I"$root/payload/source" -o "$out/sony-worker" "$root/payload/source/sony_worker.c" \
+  "$root/payload/source/plugins/sdk/worker_util.c" \
+  "$root/payload/source/plugins/sdk/worker_json.c" \
+  "$root/payload/source/plugins/sdk/worker_runtime.c" \
+  "$root/payload/source/plugins/sdk/worker_http.c" \
+  "$root/payload/source/plugins/sdk/worker_ssdp.c"
 python3 -I "$here/sony_jail_test.py" --worker "$out/sony-worker" \
   "$qemu" "$root/payload/bin/plugin-service"
