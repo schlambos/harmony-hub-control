@@ -71,6 +71,10 @@ STOCK_FIRMWARE = {
     "load_modules",
 }
 
+# Present only on an upgraded 2.x hub whose legacy TV is not converted yet.
+# main() allows these names only in payload/scripts/init.sh, nowhere else.
+LEGACY_TV_FALLBACK = {"androidtv_service.sh", "webos_service.sh", "codex_androidtv", "codex_webos"}
+
 # Command-position words that must never appear in the installers' remote
 # shell strings: commands the complete BusyBox 1.37 does not provide (the
 # 1.13 list is on main; 3.0 needs none of it).
@@ -558,7 +562,8 @@ def main(argv: list[str]) -> int:
     allowed = BUSYBOX_APPLETS | ASH_BUILTINS | payload_basenames() | STOCK_FIRMWARE
     for target in argv[1:] or SHELL_TARGETS:
         p = Path(target)
-        check_shell_text(str(p), p.read_text(encoding="utf-8", errors="replace"), allowed, findings,
+        target_allowed = allowed | LEGACY_TV_FALLBACK if p == REPO / "payload/scripts/init.sh" else allowed
+        check_shell_text(str(p), p.read_text(encoding="utf-8", errors="replace"), target_allowed, findings,
                          stock_grep=p.name in STOCK_HUB_SCRIPTS)
     for path in INSTALLER_TARGETS:
         if not path.exists():
