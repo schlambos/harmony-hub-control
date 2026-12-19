@@ -437,7 +437,10 @@ test_migration() {
             floor)
                 migration_fixture floor "$prepared" "$fixture" "${MIGRATION_LOW_KIB:-124}"
                 migration_recovery_boot floor "$fixture"
-                migration_fixture floor "$prepared" "$fixture" "${MIGRATION_FIT_KIB:-136}"
+                # 144, not 136: translating the prepared image's existing
+                # upper/ whiteouts (Hub 2's 44 opaque markers) needs ~12 KiB
+                # of the headroom the fit case must leave.
+                migration_fixture floor "$prepared" "$fixture" "${MIGRATION_FIT_KIB:-144}"
                 migration_normal_boot floor_fit "$fixture" "$mixed"
                 ;;
             cut)
