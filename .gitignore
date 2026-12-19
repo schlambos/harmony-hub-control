@@ -28,6 +28,7 @@ firmware_analysis/
 # Secrets and machine-local SSH material
 *.key
 *.pem
+!payload/source/plugins/fetch_roots.pem
 id_*
 *_ed25519
 *_rsa

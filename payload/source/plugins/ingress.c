@@ -17,6 +17,7 @@
 
 #include "supervisor.h"
 #include "package.h"
+#include "fetch.h"
 
 #define MAX_CLIENTS 32
 #define LISTENER_SLOTS 3
@@ -387,6 +388,8 @@ int main(int argc, char **argv)
         puts("{\"ok\":false,\"error\":\"daemon_unavailable\"}");
         return 1;
     }
+    if (argc > 1 && !strcmp(argv[1], "--fetch"))
+        return plugin_fetch_main(argc, argv, root, enough_memory());
     if (argc > 1 && !strncmp(argv[1], "--", 2))
         return plugin_package_main(argc, argv, root, enough_memory());
     /* A separate build for offline fixtures can point at disposable paths. */
