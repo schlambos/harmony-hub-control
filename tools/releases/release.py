@@ -76,6 +76,7 @@ HUB_FILES = {
     "payload/bin/plugin-service": ("/data/codex/bin/plugin-service", "755", 3),
     "payload/activity/codexactivity.lua": ("/pkg/codexactivity/codexactivity.lua", "644", 2),
     "payload/mqtt/codexmqtt.lua": ("/pkg/codexmqtt/codexmqtt.lua", "644", 2),
+    "payload/haautomation/haautomation.lua": ("/pkg/haautomation/haautomation.lua", "644", 2),
     "payload/bin/codex_portal": ("/data/codex/bin/codex_portal", "755", 3),
     "payload/bin/codex_dhcpd": ("/data/codex/bin/codex_dhcpd", "755", 3),
     # Dropbear is NOT in the hub zip: antivirus products quarantine it there.

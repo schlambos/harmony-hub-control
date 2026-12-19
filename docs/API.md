@@ -544,6 +544,21 @@ GET /api/ha-state?since=<version>
   `changed: false`.
 - `GET /api/activity-config` also includes `haStateVersion` and `haState`
   (`version`, `stale`, `states`).
+- Optional top-level `"automation"` object (`ha-automation` in
+  `GET /api/version`): compact per-entity map keyed by `entity_id` (at most
+  128 entries within the same 64 KiB body cap), carrying
+  `{"on": bool, "brightness254"?: 0..254}` or `{"available": false}`.
+  `POST /api/ha-state` adds `"automationStored"` when present;
+  `GET /api/ha-state` returns `"automation"` (default `{}`).
+- `POST /api/ha-devices` accepts an optional `"automation"` array (up to
+  128 `light`, `switch` or `input_boolean` entries with `entity`, `name`,
+  `type`, `class`, `dimLevel`, `model`) to reconcile the `haautomation`
+  gateway in `AutomationConfig.json` (retaining entries referenced by
+  `maps`, `MapList` buttons, activity steps or triggers) and store the
+  webhook URL in `/data/codex/ha-automation.json`.
+- The `haautomation` plugin posts
+  `{"device":"<entity_id>","command":"automation-set","state":{...}}` to
+  that webhook when a remote changes a lamp or plug.
 
 ## Home control devices added in the Logitech app
 
