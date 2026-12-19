@@ -6,7 +6,7 @@
 
 import * as api from "../api.js";
 import * as hub from "../state.js";
-import { ACTIVITY_TYPES, ROLE_TYPES, parseActivityActions } from "../wizard-model.js";
+import { ACTIVITY_TYPES, ROLE_TYPES, offerSwapRetarget, parseActivityActions, retargetActivitySlices, showSwapLeftovers } from "../wizard-model.js";
 import { buttonPickerSheet, showCurrentRow } from "./button-picker.js";
 import { inputNames } from "./device-settings-model.js";
 import { confirmDialog, escapeHtml as esc, icon, imageTile, openMenu, openSheet, snackbar, spinner } from "../ui/shell.js";
@@ -56,6 +56,7 @@ export function createAdvancedEditorView(section) {
   let loading = false;
   let busyTimer = null;
   let unsubscribe = null;
+  let pendingSwaps = [];
   const icon$ = { glyph: ICON_GLYPHS[0], color: ICON_COLORS[0], busy: false };
 
   section.innerHTML = `<div class="ae" data-ae>
@@ -435,6 +436,7 @@ export function createAdvancedEditorView(section) {
       clearInterval(tick);
       saving = false;
     }
+    const reports = result.kind === "saved" ? pendingSwaps.splice(0) : [];
     if (result.kind === "saved") {
       result.at = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       json.load({ force: true });
@@ -453,6 +455,7 @@ export function createAdvancedEditorView(section) {
     }
     setStatus(result);
     renderIssues();
+    if (reports.length) await showSwapLeftovers(confirmDialog, activityName(draft()?.activity), reports, draft());
     return result;
   }
 
@@ -494,6 +497,7 @@ export function createAdvancedEditorView(section) {
     });
     if (discard) {
       model.discard();
+      pendingSwaps = [];
       markDirty();
     }
     return discard;
@@ -514,6 +518,7 @@ export function createAdvancedEditorView(section) {
 
   function openActivity(id) {
     if (!model.open(id)) return false;
+    pendingSwaps = [];
     autoMapDraft();
     return true;
   }
@@ -562,12 +567,22 @@ export function createAdvancedEditorView(section) {
     const rf = t.dataset.roleField;
     if (rf && rf !== "delay") {
       const i = Number(t.closest("[data-role]").dataset.role);
+      const oldId = rf === "device" ? text(draft()?.activity.Roles[i]?.["DeviceId-"]) : "";
+      const newId = rf === "device" ? text(t.value) : "";
       edit((d) => {
         const role = d.activity.Roles[i];
         if (rf === "device") { role["DeviceId-"] = Number(t.value); role.SelectedInput = null; }
         if (rf === "type") role.__type = t.value;
         if (rf === "input") role.SelectedInput = t.value ? { ChannelNumber: null, "Id-": role.SelectedInput?.["Id-"] ?? 0, Name: t.value } : null;
       }, { redraw: rf === "device" });
+      if (rf === "device" && oldId && newId && oldId !== newId) {
+        const to = hub.deviceById(newId), from = deviceLabel(config(), oldId);
+        if (to && await offerSwapRetarget(openSheet, esc, draft(), oldId, from, to.name)) {
+          let unmatched = [];
+          edit((d) => { unmatched = retargetActivitySlices({ maps: d.maps, fn: d.fn, fromId: oldId, toDevice: to }).unmatched; }, { redraw: true });
+          if (unmatched.length) pendingSwaps.push({ fromId: oldId, fromName: from, toName: to.name, unmatched });
+        }
+      }
     }
     if (t.matches("[data-upload]") && t.files?.[0]) {
       try {
@@ -656,7 +671,7 @@ export function createAdvancedEditorView(section) {
       case "more": return moreMenu(t);
       case "diff": return showDiff();
       case "keepmine": model.keepMine(); return setStatus({ kind: "idle" });
-      case "usehub": if (model.useHub()) autoMapDraft(); json.load({ force: true }); status = { kind: "idle" }; renderRoster(); return renderWork();
+      case "usehub": if (model.useHub()) { pendingSwaps = []; autoMapDraft(); } json.load({ force: true }); status = { kind: "idle" }; renderRoster(); return renderWork();
       default:
     }
   });

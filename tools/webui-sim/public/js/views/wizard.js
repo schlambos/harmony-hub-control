@@ -21,10 +21,12 @@ import {
   holdSupported,
   inputOptions,
   mappingSourceLabel,
+  offerSwapRetarget,
   parseActivityActions,
   preferredDeviceForButtonKey,
   reconcileWizardButtons,
   saveDraftWithRebase,
+  showSwapLeftovers,
   steppedHold,
 } from "../wizard-model.js";
 import {
@@ -82,7 +84,7 @@ const JOB_RANK = new Map(ROLE_TYPES.map((t, i) => [t.type, i]));
 const BACK_NAMES = new Set(REMOTE_BUTTONS.find((b) => b.label === "Back").aliases.split("|").map(commandKey));
 
 function emptyDraft() {
-  return { name: "", type: 1, roles: [], buttons: {}, enterSteps: [], leaveSteps: [] };
+  return { name: "", type: 1, roles: [], buttons: {}, enterSteps: [], leaveSteps: [], deviceSwaps: [] };
 }
 
 /* Power and input commands are not start/end steps: the hub already sends
@@ -234,9 +236,10 @@ export function createWizardView(section) {
     changed();
   }
 
-  function assignDevice(roleType, index, deviceId) {
+  async function assignDevice(roleType, index, deviceId) {
     const prev = index == null ? null : draft.roles[index];
     if (prev?.deviceId === deviceId) return;
+    const oldId = prev?.deviceId ?? "";
     const others = draft.roles.filter((_, i) => i !== index);
     const sibling = others.find((r) => r.deviceId === deviceId);
     // The device's input and power-on wait come along from its other jobs;
@@ -251,6 +254,13 @@ export function createWizardView(section) {
     if (prev) draft.roles[index] = role;
     else draft.roles.push(role);
     rolesChanged();
+    if (!editId || !oldId || oldId === deviceId) return;
+    const byId = devicesById(), to = byId.get(deviceId);
+    if (!to) return;
+    const fn = (hub.state.config?.functionList?.FunctionMaps ?? []).find((m) => String(m?.["ActivityId-"] ?? "") === String(editId));
+    if (await offerSwapRetarget(openSheet, escapeHtml, { maps: hub.buttonMapsForActivity(editId), fn }, oldId, deviceLabel(byId, oldId), to.name)) {
+      draft.deviceSwaps.push({ fromId: oldId, toId: deviceId });
+    }
   }
 
   function removeJob(index) {
@@ -766,6 +776,7 @@ export function createWizardView(section) {
       dirty = false;
       await hub.reloadConfig();
       snackbar(`Saved “${outcome.name}”`);
+      await showSwapLeftovers(confirmDialog, outcome.name, outcome.retargetReports);
       if (!section.hidden) location.hash = "#activities";
     } catch (error) {
       // Reload the latest hub config for inspection, but keep the original

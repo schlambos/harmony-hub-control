@@ -1345,6 +1345,73 @@ function ensureRootMaps({ buttonMaps, activity, alloc, config = null }) {
   }
 }
 
+function walkDevActions({ maps, fn }, id, visit) {
+  const t = String(id ?? "");
+  if (!t) return;
+  const hit = (a, fb) => { if (String(a?.["DeviceId-"]) === t) visit(a, a.CommandName || (fb && a.Name) || "", fb); };
+  for (const m of maps ?? []) {
+    for (const b of m?.Buttons ?? []) for (const f of ACTION_FIELDS) hit(b?.[f]);
+    for (const s of m?.Sequences ?? []) for (const a of s?.Actions ?? []) hit(a);
+  }
+  for (const g of fn?.FunctionGroups ?? []) for (const f of g?.Functions ?? []) hit(f, 1);
+}
+
+export function remainingDeviceCommands(slices, deviceId) {
+  const out = new Set();
+  walkDevActions(slices, deviceId, (_, n) => n && out.add(n));
+  return out;
+}
+
+export const hasActivityDeviceReferences = (slices, id) => remainingDeviceCommands(slices, id).size > 0;
+
+export function retargetActivitySlices({ maps, fn, fromId, toDevice }) {
+  const toId = Number(toDevice?.id ?? toDevice?.Device?.["Id-"]), cmds = new Map(), unmatched = new Set();
+  for (const c of toDevice?.commands ?? toDevice?.Commands ?? []) {
+    const n = c?.name ?? c?.Name, k = n && String(n).toLowerCase();
+    if (k && !cmds.has(k)) cmds.set(k, { name: String(n), functionId: Number(c.functionId ?? c["FunctionId-"] ?? 0) });
+  }
+  let moved = 0;
+  walkDevActions({ maps, fn }, fromId, (a, n, fb) => {
+    const h = n && cmds.get(n.toLowerCase());
+    if (!h) { if (n) unmatched.add(n); return; }
+    a["DeviceId-"] = toId;
+    if ("CommandName" in a) a.CommandName = h.name;
+    if (fb && "Name" in a && (!a.CommandName || a.Name === n)) a.Name = h.name;
+    if ("FunctionId-" in a) a["FunctionId-"] = h.functionId;
+    moved++;
+  });
+  return { moved, unmatched: [...unmatched] };
+}
+
+export function formatSwapLeftovers(name, reports, slices) {
+  const list = (reports ?? []).map((r) => {
+    const s = slices && remainingDeviceCommands(slices, r.fromId);
+    const u = s ? r.unmatched.filter((n) => s.has(n)) : r.unmatched;
+    return u?.length ? `Left on ${r.fromName} (not on ${r.toName}): ${u.join(", ")}.` : "";
+  }).filter(Boolean);
+  return list.length ? `Saved “${name}”. ${list.join(" ")}` : "";
+}
+
+export async function showSwapLeftovers(confirmDialog, name, reports, slices) {
+  const text = formatSwapLeftovers(name, reports, slices);
+  if (text) await confirmDialog({ title: "Commands kept on old device", text, confirmLabel: "OK", cancel: false });
+}
+
+export function offerSwapRetarget(openSheet, esc, slices, fromId, fromName, toName) {
+  if (!hasActivityDeviceReferences(slices, fromId)) return Promise.resolve(false);
+  return new Promise((r) => {
+    let ok = false;
+    openSheet({
+      label: "Move mappings",
+      render(el, close) {
+        el.innerHTML = `<h2 class="sheet-title">Move mappings to ${esc(toName)}?</h2><p class="sheet-text">Move matching commands from ${esc(fromName)} to ${esc(toName)} on save? Unmatched stay on ${esc(fromName)}.</p><div class="m-dialog-actions"><button class="btn btn-text" data-a="">Keep</button><button class="btn btn-filled" data-a="1" autofocus>Move</button></div>`;
+        el.onclick = (e) => { const b = e.target.closest("[data-a]"); if (b) { ok = !!b.dataset.a; close(); } };
+      },
+      onClose: () => r(ok),
+    });
+  });
+}
+
 /* Pure graph builder used by saveDraft and unit tests. Does not touch the network.
    `remotes`: the EquadIDs of the remotes paired with the hub, when known. */
 export function buildActivityGraph({ config, draft, editId, remotes = [] }) {
@@ -1452,12 +1519,28 @@ export function buildActivityGraph({ config, draft, editId, remotes = [] }) {
   }
   /* Existing ActivityFunctionMap is left untouched (wizard does not own its groups). */
 
+  const retargetReports = [];
+  if (editId && draft.deviceSwaps?.length) {
+    const actMaps = mergedMaps.filter((m) => String(m?.["ActivityId-"] ?? "") === String(activityId));
+    for (const s of draft.deviceSwaps) {
+      const to = deviceEntryFromConfig(config, s.toId);
+      const r = retargetActivitySlices({ maps: actMaps, fn: existingFunction, fromId: s.fromId, toDevice: to });
+      retargetReports.push({
+        fromId: String(s.fromId),
+        fromName: deviceEntryFromConfig(config, s.fromId)?.Device?.Name || `Device ${s.fromId}`,
+        toName: to?.Device?.Name || `Device ${s.toId}`,
+        unmatched: r.unmatched,
+      });
+    }
+  }
+
   return {
     activityId: String(activityId),
     name: activity.Name,
     activityList,
     mapList,
     functionList,
+    retargetReports,
   };
 }
 
@@ -1487,7 +1570,7 @@ export async function saveDraft({ config, revision, draft, editId, remotes, save
     functionList: graph.functionList,
   };
   const result = await saveFn(payload);
-  return { result, activityId: graph.activityId, name: graph.name };
+  return { result, activityId: graph.activityId, name: graph.name, retargetReports: graph.retargetReports };
 }
 
 /* Save a wizard draft, automatically rebasing ONCE onto a reloaded hub config
