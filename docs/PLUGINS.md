@@ -347,9 +347,10 @@ Only the two legacy TV integrations convert automatically during an update:
   or repository fetch can finish the conversion without re-pairing.
 - **Flash.** Only this conversion install uses `--ensure` and its legacy swap
   margin: `package size + 128 KiB` while both exist (`PLUGIN_SWAP_MARGIN`), and
-  32 KiB beyond each vault record (`PLUGIN_VAULT_SWAP_MARGIN`). Every user install,
-  including `--install` and an ordinary repository `--fetch`, keeps the 1,536 KiB
-  floor. A refusal reports `{"error":"low_flash","required":N,"available":M}` and
+  32 KiB beyond each record migrated during that install (`PLUGIN_VAULT_SWAP_MARGIN`).
+  Later vault writes and every user install, including `--install` and an ordinary
+  repository `--fetch`, keep the 1,536 KiB floor. A refusal reports
+  `{"error":"low_flash","required":N,"available":M}` and
   leaves the legacy daemon active.
 - **Removing a plugin** stops its worker first (the supervisor is told before the
   state is deleted), then deletes its slots and its state tree: the vault, the

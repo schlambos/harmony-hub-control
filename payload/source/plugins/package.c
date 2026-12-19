@@ -583,7 +583,7 @@ static const char *install(const char *root, const struct paths *paths, struct p
     const char *error = NULL;
     int published = 0;
     int mig_rc = plugin_migrate_legacy(root, p->id,
-        legacy_dir_override[0] ? legacy_dir_override : getenv("MELODIOUS_LEGACY_DIR"));
+        legacy_dir_override[0] ? legacy_dir_override : getenv("MELODIOUS_LEGACY_DIR"), swap);
     if (mig_rc == -ENOSPC) error = "low_flash";
     else if (mig_rc != 0) error = "migration_failed";
     else if (!stage(candidate, p) || !sync_dir(paths->owner)) error = "staging_failed";

@@ -11,8 +11,8 @@
  * growth: the daemon's files go once the plugin is installed, and the daemon always
  * wrote its own store with no floor at all. Such a plugin is held to a transient
  * margin instead of PLUGIN_FLASH_FLOOR: its package size plus PLUGIN_SWAP_MARGIN
- * while both exist at install, and PLUGIN_VAULT_SWAP_MARGIN beyond each record it
- * saves. Third-party plugins keep the floor unchanged. */
+ * while both exist at install, and PLUGIN_VAULT_SWAP_MARGIN beyond each record
+ * migrated during that install. Later writes and every other install keep the floor. */
 #define PLUGIN_SWAP_MARGIN (128ULL * 1024ULL)
 #define PLUGIN_VAULT_SWAP_MARGIN (32ULL * 1024ULL)
 
@@ -29,7 +29,7 @@ int plugin_vault_dir(const char *root, const char *plugin, char *out, size_t cap
 int plugin_vault_get(const char *root, const char *plugin, const char *key,
                      unsigned char *out_buf, size_t cap, size_t *out_len);
 
-/** Atomically write a vault record checking flash floor (>= 1536 KiB) and per-plugin quota. */
+/** Atomically write a vault record checking the 1,536 KiB floor and per-plugin quota. */
 int plugin_vault_set(const char *root, const char *plugin, const char *key,
                      const unsigned char *data, size_t len);
 
@@ -40,8 +40,9 @@ int plugin_vault_delete(const char *root, const char *plugin, const char *key);
 int plugin_vault_list(const char *root, const char *plugin, const char *prefix,
                       char *json_out, size_t cap);
 
-/** Stage legacy store records read-only into `<root>/state/<plugin>/vault/` without altering legacy files. */
-int plugin_migrate_legacy(const char *root, const char *plugin, const char *legacy_root);
+/** Stage legacy store records read-only into `<root>/state/<plugin>/vault/` without altering legacy files.
+ * Only converting --ensure migrations use PLUGIN_VAULT_SWAP_MARGIN; all other writes use PLUGIN_FLASH_FLOOR. */
+int plugin_migrate_legacy(const char *root, const char *plugin, const char *legacy_root, int converting);
 
 /** Check whether `<root>/state/<plugin>/migrated.v1` has already been committed. */
 int plugin_migration_committed(const char *root, const char *plugin);
