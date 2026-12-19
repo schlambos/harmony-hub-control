@@ -26,7 +26,7 @@ EXPECTED_KERNEL = "2.6.31-g89d565c"
 
 # Firmware 4.15.600 hal MD5 identities (from payload/scripts/rcS.local & docs)
 HAL_STOCK_MD5 = "a3fdd823440c43f36e235fe51c45f008"
-HAL_TWO_SCREEN_MD5 = "904560dfaa3dc84a175524c2a80ec240"
+HAL_TWO_SCREEN_MD5 = "b23827aa94da1240f1442bd4821be144"
 HAL_MULTI_REMOTE_MD5 = "cafdd7930309c7d74a6a41a87642f0c1"
 
 

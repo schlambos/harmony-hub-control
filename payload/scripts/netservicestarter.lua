@@ -1565,6 +1565,233 @@ local function recordSusFwCheck(params, isUltimate)
   end
 end
 
+-- Per-remote Settings (v1): keyed by codexRfid with codexSlot as the second
+-- part of the identity stamped by hal_remotes (libhal_hbus_hlapi). Stored
+-- under /data/codex/per-remote/<rfid>/settings.json (~1.5 KB raw worst case,
+-- no persistent RAM). Falls back to shared Settings when identity is absent
+-- or the record is missing/corrupt. Later phases (ContentUser/CD_ favourites,
+-- AutomationConfig HA screens) can branch on identity(params) the same way.
+local perRemoteSettings = {
+  OWN_SETTINGS = {
+    TwelveHourClock = 3,
+    ScreenBrightness = 4,
+    ScreenTimeout = 5,
+    ScreenLockFlag = 11,
+    EditLock = 12,
+    KeyBrightness = 13,
+    AccelFlag = 16,
+    TimeZoneFlag = 17,
+  },
+  OWN_NAMES = {
+    "AccelFlag", "EditLock", "KeyBrightness", "ScreenBrightness",
+    "ScreenLockFlag", "ScreenTimeout", "TimeZoneFlag", "TwelveHourClock",
+  },
+  FILE = "settings.json",
+  MAX_BYTES = 4096,
+}
+
+function perRemoteSettings.identity(params)
+  if type(params) ~= "table" then return nil end
+  local rfid, slot = params.codexRfid, params.codexSlot
+  if type(rfid) ~= "number" or rfid < 1 or rfid > 4294967295 or rfid ~= math.floor(rfid) then
+    return nil
+  end
+  if type(slot) ~= "number" or slot < 1 or slot > 6 or slot ~= math.floor(slot) then
+    return nil
+  end
+  return { rfid = string.format("%.0f", rfid), rfidNum = rfid, slot = slot }
+end
+
+function perRemoteSettings.folder(rfid)
+  return "codex/per-remote/" .. rfid
+end
+
+function perRemoteSettings.usableValue(name, value)
+  if type(value) ~= "string" or value == "" or #value > 64 or string.find(value, "%c") then
+    return nil
+  end
+  if name == "TwelveHourClock" and value ~= "true" and value ~= "false" then
+    return nil
+  end
+  return value
+end
+
+function perRemoteSettings.usableImageList(list)
+  if type(list) ~= "table" then return nil end
+  local n = #list
+  for k, v in pairs(list) do
+    if type(k) ~= "number" or k < 1 or k > n or k ~= math.floor(k) then return nil end
+    if type(v) ~= "string" or v == "" or #v > 128 or string.find(v, "%c") then return nil end
+  end
+  return list
+end
+
+function perRemoteSettings.entryIn(settings, name)
+  if type(settings) ~= "table" or type(settings.Settings) ~= "table" then
+    return nil
+  end
+  local wantId = perRemoteSettings.OWN_SETTINGS[name]
+  for _, entry in ipairs(settings.Settings) do
+    if type(entry) == "table" and entry.Name == name and
+        (wantId == nil or entry.SettingId == nil or tonumber(entry.SettingId) == wantId) then
+      return entry
+    end
+  end
+  return nil
+end
+
+function perRemoteSettings.load(rfid)
+  if type(system.loadDataFile) ~= "function" then return nil end
+  local ok, text = pcall(system.loadDataFile, perRemoteSettings.FILE, perRemoteSettings.folder(rfid))
+  if not ok or type(text) ~= "string" or text == "" or #text > perRemoteSettings.MAX_BYTES then
+    return nil
+  end
+  local dok, doc = pcall(json.decode, text)
+  if not dok or type(doc) ~= "table" or doc == json.null or doc.version ~= 1 then
+    return nil
+  end
+  local values = {}
+  if type(doc.values) == "table" then
+    for name in pairs(perRemoteSettings.OWN_SETTINGS) do
+      local v = perRemoteSettings.usableValue(name, doc.values[name])
+      if v ~= nil then values[name] = v end
+    end
+  end
+  local rev = doc.rev
+  if type(rev) ~= "number" or rev < 0 or rev ~= math.floor(rev) then rev = 0 end
+  local slot = doc.slot
+  if type(slot) ~= "number" or slot < 1 or slot > 6 or slot ~= math.floor(slot) then slot = nil end
+  return {
+    rfid = tonumber(rfid),
+    slot = slot,
+    version = 1,
+    rev = rev,
+    values = values,
+    backgroundImage = perRemoteSettings.usableImageList(doc.backgroundImage),
+    userImages = perRemoteSettings.usableImageList(doc.userImages),
+  }
+end
+
+function perRemoteSettings.save(rfid, doc)
+  if type(system.saveDataFile) ~= "function" then return nil, "saveDataFile unavailable" end
+  local out = {
+    rfid = doc.rfid,
+    slot = doc.slot,
+    version = 1,
+    rev = doc.rev or 0,
+    backgroundImage = doc.backgroundImage,
+    userImages = doc.userImages,
+  }
+  if type(doc.values) == "table" and next(doc.values) ~= nil then
+    out.values = doc.values
+  end
+  local okEnc, encoded = pcall(json.encode, out)
+  if not okEnc or type(encoded) ~= "string" then
+    return nil, "encode failed"
+  end
+  if #encoded > perRemoteSettings.MAX_BYTES then
+    return nil, "per-remote settings exceed size cap"
+  end
+  local ok, saved, err = pcall(system.saveDataFile, perRemoteSettings.FILE, encoded, perRemoteSettings.folder(rfid))
+  if not ok then return nil, tostring(saved) end
+  if not saved then return nil, tostring(err) end
+  return true
+end
+
+function perRemoteSettings.hash(doc)
+  local parts = { "v1" }
+  local values = type(doc.values) == "table" and doc.values or {}
+  for _, name in ipairs(perRemoteSettings.OWN_NAMES) do
+    if values[name] ~= nil then
+      parts[#parts + 1] = name .. "=" .. values[name]
+    end
+  end
+  if type(doc.backgroundImage) == "table" then
+    parts[#parts + 1] = "bg=" .. table.concat(doc.backgroundImage, ",")
+  end
+  if type(doc.userImages) == "table" then
+    parts[#parts + 1] = "ui=" .. table.concat(doc.userImages, ",")
+  end
+  local s = table.concat(parts, "\n")
+  local h = 2166136261
+  for i = 1, #s do
+    h = (h * 131 + string.byte(s, i)) % 4294967296
+  end
+  return h
+end
+
+function perRemoteSettings.tags(baseEtag, baseHetag, id, doc)
+  if not doc then return baseEtag, baseHetag end
+  local hasOverride = doc.backgroundImage ~= nil or doc.userImages ~= nil or
+    (type(doc.values) == "table" and next(doc.values) ~= nil)
+  if not hasOverride then return baseEtag, baseHetag end
+  local suffix = "r" .. id.rfid .. "-" .. string.format("%08x", perRemoteSettings.hash(doc))
+  local inner = tostring(baseEtag or ""):gsub('^"', ""):gsub('"$', "")
+  if inner == "" then inner = "local" end
+  return '"' .. inner .. "-" .. suffix .. '"', tostring(baseHetag or "0") .. "-" .. suffix
+end
+
+function perRemoteSettings.tagsFor(baseEtag, baseHetag, id)
+  return perRemoteSettings.tags(baseEtag, baseHetag, id, perRemoteSettings.load(id.rfid))
+end
+
+function perRemoteSettings.merge(base, doc)
+  if not doc or type(base) ~= "table" or type(base.Settings) ~= "table" then
+    return base
+  end
+  local out = {}
+  for k, v in pairs(base) do out[k] = v end
+  local list, byName = {}, {}
+  for i, entry in ipairs(base.Settings) do
+    list[i] = entry
+    if type(entry) == "table" and type(entry.Name) == "string" then
+      byName[entry.Name] = i
+    end
+  end
+  out.Settings = list
+  local function setEntry(name, newValues, settingId)
+    local idx = byName[name]
+    if idx then
+      local copy = {}
+      for k, v in pairs(list[idx]) do copy[k] = v end
+      copy.Values = newValues
+      list[idx] = copy
+    elseif settingId then
+      list[#list + 1] = {
+        SettingId = settingId,
+        MaxCount = 1,
+        MinCount = 0,
+        Values = newValues,
+        Name = name,
+        DefaultValue = json.null,
+      }
+      byName[name] = #list
+    end
+  end
+  for _, name in ipairs(perRemoteSettings.OWN_NAMES) do
+    local v = doc.values and perRemoteSettings.usableValue(name, doc.values[name])
+    if v ~= nil then
+      setEntry(name, { v }, perRemoteSettings.OWN_SETTINGS[name])
+    end
+  end
+  if doc.backgroundImage ~= nil and byName.BackgroundImage then
+    setEntry("BackgroundImage", doc.backgroundImage)
+  end
+  if doc.userImages ~= nil and byName.UserImages then
+    setEntry("UserImages", doc.userImages)
+  end
+  return out
+end
+
+function perRemoteSettings.serve(resource, etag, hetag, params)
+  local id = perRemoteSettings.identity(params)
+  if not id then return resource, etag, hetag end
+  local doc = perRemoteSettings.load(id.rfid)
+  if not doc then return resource, etag, hetag end
+  local mEtag, mHetag = perRemoteSettings.tags(etag, hetag, id, doc)
+  return perRemoteSettings.merge(resource, doc), mEtag, mHetag
+end
+
 local function offlineResourceGet(cmd, verb, params)
   if not cloudBlockerEnabled() then
     return nativeResourceHandler.processGetResource(cmd, verb, params)
@@ -1649,6 +1876,10 @@ local function offlineResourceGet(cmd, verb, params)
       localOnly = true
     })
   end
+  local hetag = resMgr.getHubEtag(resourceName)
+  if resourceName == "Settings" then
+    resource, etag, hetag = perRemoteSettings.serve(resource, etag, hetag, params)
+  end
   if params.encode then
     resource = json.encode(resource)
   end
@@ -1665,7 +1896,7 @@ local function offlineResourceGet(cmd, verb, params)
     code = "200",
     uri = uri,
     etag = etag,
-    hetag = resMgr.getHubEtag(resourceName),
+    hetag = hetag,
     resource = resource,
     localOnly = true
   })
@@ -1745,45 +1976,17 @@ end
 -- (saveResource would land in the sync's tmp folder). Returns the new etag
 -- and hetag when a stored choice changed.
 local function keepRemoteOwnSettings(params)
-  local ownSettings = {
-    TwelveHourClock = 3,
-    ScreenBrightness = 4,
-    ScreenTimeout = 5,
-    ScreenLockFlag = 11,
-    EditLock = 12,
-    KeyBrightness = 13,
-    AccelFlag = 16,
-    TimeZoneFlag = 17,
-  }
+  local ownSettings = perRemoteSettings.OWN_SETTINGS
   local function ownEntry(settings, name)
-    if type(settings) ~= "table" or type(settings.Settings) ~= "table" then
-      return nil
-    end
-    for _, entry in ipairs(settings.Settings) do
-      if type(entry) == "table" and entry.Name == name and
-          (entry.SettingId == nil or tonumber(entry.SettingId) == ownSettings[name]) then
-        return entry
-      end
-    end
-    return nil
+    return perRemoteSettings.entryIn(settings, name)
   end
   -- The one value a put may set this entry to, or nil when the put holds
-  -- nothing usable for it. The clock stays strict ("true"/"false" only,
-  -- as since #412); the other choices are short plain tokens the remote
-  -- itself wrote, so any printable string of at most 64 bytes is kept.
+  -- nothing usable for it.
   local function usableValue(name, entry)
     if not entry or type(entry.Values) ~= "table" or #entry.Values ~= 1 then
       return nil
     end
-    local value = entry.Values[1]
-    if type(value) ~= "string" or value == "" or #value > 64 or
-        string.find(value, "%c") then
-      return nil
-    end
-    if name == "TwelveHourClock" and value ~= "true" and value ~= "false" then
-      return nil
-    end
-    return value
+    return perRemoteSettings.usableValue(name, entry.Values[1])
   end
   if resMgr.isAnySyncInProgress() then
     return nil
@@ -1796,6 +1999,51 @@ local function keepRemoteOwnSettings(params)
   local status, _, current = resMgr.getResource("Settings")
   if tostring(status or "") ~= "200" then
     return nil
+  end
+  local id = perRemoteSettings.identity(params)
+  if id then
+    local doc = perRemoteSettings.load(id.rfid)
+    local effective = doc and perRemoteSettings.merge(current, doc) or current
+    local nextValues = {}
+    if doc and type(doc.values) == "table" then
+      for k, v in pairs(doc.values) do nextValues[k] = v end
+    end
+    local changed = {}
+    for name in pairs(ownSettings) do
+      local value = usableValue(name, ownEntry(body, name))
+      local curVal = usableValue(name, ownEntry(effective, name))
+      if value ~= nil then
+        if curVal ~= value then
+          nextValues[name] = value
+          changed[#changed + 1] = name
+        elseif doc == nil and nextValues[name] == nil then
+          nextValues[name] = value
+        end
+      elseif doc == nil and curVal ~= nil and nextValues[name] == nil then
+        -- Migrate inherited shared values into this remote's first record.
+        nextValues[name] = curVal
+      end
+    end
+    if #changed == 0 then
+      return nil
+    end
+    local nextDoc = {
+      rfid = id.rfidNum,
+      slot = id.slot,
+      version = 1,
+      rev = (doc and doc.rev or 0) + 1,
+      values = nextValues,
+      backgroundImage = doc and doc.backgroundImage,
+      userImages = doc and doc.userImages,
+    }
+    local ok, detail = perRemoteSettings.save(id.rfid, nextDoc)
+    if not ok then
+      log.notice("codex could not keep per-remote settings:", id.rfid, tostring(detail))
+      return nil
+    end
+    table.sort(changed)
+    log.notice("codex kept per-remote settings", id.rfid, table.concat(changed, ", "))
+    return perRemoteSettings.tags(resMgr.getEtag("Settings"), resMgr.getHubEtag("Settings"), id, nextDoc)
   end
   local changed = {}
   for name in pairs(ownSettings) do
@@ -3003,6 +3251,11 @@ local function offlineResourcePut(cmd, verb, params)
     local keptEtag, keptHetag = keepRemoteOwnSettings(params)
     if keptEtag then
       etag, hetag = keptEtag, keptHetag
+    else
+      local id = perRemoteSettings.identity(params)
+      if id then
+        etag, hetag = perRemoteSettings.tagsFor(etag, hetag, id)
+      end
     end
   end
   log.notice(
