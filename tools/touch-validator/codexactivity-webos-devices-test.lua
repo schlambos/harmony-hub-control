@@ -334,7 +334,8 @@ local res = call({
         apps = {
           { name = "App Netflix", id = "netflix" },
           { name = "App Plex", id = "cdp-30" }
-        }
+        },
+        soundOutputs = {{ name = "SoundOutput TV Speaker", output = "tv_speaker" }}
       }
     }
   }
@@ -378,6 +379,11 @@ for _, cname in ipairs({
 end
 local netflixCmd = hasCmd(tvEntry, "App Netflix")
 check("App Netflix carries app:netflix parameter", netflixCmd and netflixCmd.Parameters[1].Value == "app:netflix")
+local speakerCmd = hasCmd(tvEntry, "SoundOutput TV Speaker")
+check("SoundOutput TV Speaker carries sound:tv_speaker parameter",
+  speakerCmd and speakerCmd.Parameters[1].Value == "sound:tv_speaker")
+check("no sound output commands the TV hasn't reported", hasCmd(tvEntry, "SoundOutput HDMI ARC") == nil)
+local speakerCmdId = speakerCmd and speakerCmd["Id-"]
 
 -- Inputs default to HDMI 1..4
 local inf = featureOf(tvEntry, "InputFeature")
@@ -442,6 +448,8 @@ for _, e in ipairs(dl2.DevicesWithFeatures) do
   if tokenOf(e, "{d}") == "webosdeadbeef" then tv2Entry = e end
 end
 check("omitting apps on update preserves existing App commands", hasCmd(tv1After, "App Netflix") ~= nil)
+check("omitting soundOutputs on update preserves SoundOutput commands",
+  hasCmd(tv1After, "SoundOutput TV Speaker") ~= nil)
 check("TV without MAC omits fake PowerOn", hasCmd(tv2Entry, "PowerOn") == nil)
 check("TV without MAC has PowerOff and PowerToggle", hasCmd(tv2Entry, "PowerOff") ~= nil and hasCmd(tv2Entry, "PowerToggle") ~= nil)
 local pf2 = featureOf(tv2Entry, "PowerFeature")
@@ -449,6 +457,59 @@ check("TV without MAC wires honest toggle PowerFeature",
   pf2 ~= nil and pf2.PowerTypeId == 2 and pf2.PowerToggleActions[1].IRCommandName == "PowerToggle")
 check("TV without MAC stores unset keySlot and empty mac",
   tokenOf(tv2Entry, "{keySlot}") == "unset" and tokenOf(tv2Entry, "{mac}") == "")
+
+-- 2b. Sound outputs are only added: codex_webos forgets what it learned when
+-- it restarts, so a refresh listing only the newest output keeps the others.
+local soundRes = call({
+  id = "webos-sound",
+  op = "CommitWebOsDevices",
+  set = {
+    devices = {
+      {
+        entity = "webos1a2b3c4d",
+        name = "Living Room LG",
+        host = "192.168.1.40",
+        mac = "AA:BB:CC:11:22:33",
+        paired = true,
+        soundOutputs = {
+          { name = "SoundOutput HDMI ARC", output = "external_arc" },
+          { name = "SoundOutput Speaker", output = "tv_speaker" },
+          { name = "SoundOutput HDMI ARC 2", output = "external_arc" },
+          { name = "SoundOutput New Box 2", output = "new_box_2" }
+        }
+      },
+      {
+        entity = "webosdeadbeef",
+        name = "Bedroom LG",
+        host = "192.168.1.41",
+        paired = false
+      }
+    }
+  }
+})
+check("adding a sound output succeeds", soundRes.ok == true, soundRes.error)
+local tv1Sound
+for _, e in ipairs(getResource("DeviceList").DevicesWithFeatures) do
+  if tokenOf(e, "{d}") == "webos1a2b3c4d" then tv1Sound = e end
+end
+local arcCmd = hasCmd(tv1Sound, "SoundOutput HDMI ARC")
+check("new sound output becomes a command", arcCmd and arcCmd.Parameters[1].Value == "sound:external_arc")
+local keptSpeaker = hasCmd(tv1Sound, "SoundOutput TV Speaker")
+check("earlier sound output kept with its name and command id",
+  keptSpeaker and keptSpeaker["Id-"] == speakerCmdId and keptSpeaker.Parameters[1].Value == "sound:tv_speaker")
+local soundCount = 0
+for _, c in ipairs(tv1Sound.Commands) do
+  if c.Parameters[1].Value == "sound:tv_speaker" or c.Parameters[1].Value == "sound:external_arc" then soundCount = soundCount + 1 end
+end
+check("each sound output becomes one command", soundCount == 2)
+check("a renamed duplicate of an existing output is not added", hasCmd(tv1Sound, "SoundOutput Speaker") == nil)
+local boxCmd = hasCmd(tv1Sound, "SoundOutput New Box 2")
+check("each new output keeps the name the app gave it", boxCmd and boxCmd.Parameters[1].Value == "sound:new_box_2")
+
+local function soundCommit(id, outputs)
+  return call({ id = id, op = "CommitWebOsDevices", set = { devices = {{
+    entity = "webos12345678", name = "X", host = "192.168.1.40", soundOutputs = outputs } } } })
+end
 
 -- 3. CommitDeviceSettings works on webOS TV on par with Android TV
 local setRes = call({
@@ -497,6 +558,24 @@ check("refuses plaintext client-key in hub device config", leakKey2.ok == false 
 
 local badApp = call({ id = "bad-6", op = "CommitWebOsDevices", set = { devices = {{ entity = "webos12345678", name = "X", host = "192.168.1.40", apps = {{ name = "Netflix", id = "netflix" }} }} } })
 check("refuses app name missing 'App ' prefix", badApp.ok == false, badApp.error)
+
+-- Anything but a SoundOutput name with a [a-z0-9_] id is skipped, never a command.
+local badSounds = soundCommit("bad-sound", {
+  "lineout", { output = "external_arc" }, { name = "HDMI ARC", output = "external_arc" },
+  { name = "SoundOutput ARC", output = "External ARC" }, { name = "SoundOutput X", output = 'arc","x":"y' },
+  { name = "SoundOutput Long", output = string.rep("a", 33) }, { name = 'SoundOutput "q"', output = "q" },
+  { name = "SoundOutput Line Out", output = "lineout" } })
+check("commit with bad sound output ids still succeeds", badSounds.ok == true, badSounds.error)
+local xEntry
+for _, e in ipairs(getResource("DeviceList").DevicesWithFeatures) do
+  if tokenOf(e, "{d}") == "webos12345678" then xEntry = e end
+end
+local xSounds = {}
+for _, c in ipairs(xEntry.Commands) do
+  if c.Name:find("^SoundOutput ") then xSounds[#xSounds + 1] = c.Name .. "=" .. c.Parameters[1].Value end
+end
+check("only valid sound outputs become commands", #xSounds == 1 and xSounds[1] == "SoundOutput Line Out=sound:lineout",
+  table.concat(xSounds, ", "))
 
 -- 5. Remove webOS TV cleanly removes protocol and Touch screen when unused
 local rmRes = call({ id = "webos-rm", op = "CommitWebOsDevices", set = { devices = {} } })

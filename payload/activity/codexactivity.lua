@@ -5933,6 +5933,7 @@ local function haDeviceSpecFrom(raw, index, family)
         return nil, appsError
       end
       spec.apps = apps
+      spec.soundOutputs = raw.soundOutputs
       if raw.inputDelay ~= nil and raw.inputDelay ~= json.null then
         local delay = tonumber(raw.inputDelay)
         if not delay or delay < 0 or delay > 60000 or delay % 1 ~= 0 then
@@ -6294,18 +6295,24 @@ local function webosResolveInputsAndApps(spec, family, old)
   if spec.inputDelay == nil and feature then
     spec.inputDelay = tonumber(feature.InputDelay)
   end
-  if spec.apps == nil and old then
+  local snd, keepApps = {}, spec.apps == nil and old
+  if keepApps then
     spec.apps = {}
-    for _, command in ipairs(type(old.Commands) == "table" and old.Commands or {}) do
-      if type(command) == "table" and type(command.Name) == "string" and string.sub(command.Name, 1, 4) == "App " then
-        local val = command.Name
-        for _, p in ipairs(type(command.Parameters) == "table" and command.Parameters or {}) do
-          if type(p) == "table" and p.Key == "{c}" and type(p.Value) == "string" and p.Value ~= "" then
-            val = p.Value
-            break
-          end
+  end
+  for _, command in ipairs(old and type(old.Commands) == "table" and old.Commands or {}) do
+    if type(command) == "table" and type(command.Name) == "string" then
+      local val = command.Name
+      for _, p in ipairs(type(command.Parameters) == "table" and command.Parameters or {}) do
+        if type(p) == "table" and p.Key == "{c}" and type(p.Value) == "string" and p.Value ~= "" then
+          val = p.Value
+          break
         end
+      end
+      if keepApps and string.sub(command.Name, 1, 4) == "App " then
         spec.apps[#spec.apps + 1] = {name = command.Name, value = val}
+      end
+      if string.match(val, "^sound:") then
+        snd[#snd + 1] = {command.Name, val}
       end
     end
   end
@@ -6323,6 +6330,21 @@ local function webosResolveInputsAndApps(spec, family, old)
     if not have[string.lower(app.name)] and #spec.commands < HA_MAX_COMMANDS then
       spec.commands[#spec.commands + 1] = {name = app.name, value = app.value}
       have[string.lower(app.name)] = true
+    end
+  end
+  for _, s in ipairs(type(spec.soundOutputs) == "table" and spec.soundOutputs or {}) do
+    if type(s) == "table" and type(s.output) == "string" then
+      snd[#snd + 1] = {s.name, "sound:" .. s.output}
+    end
+  end
+  local known = {}
+  for _, s in ipairs(snd) do
+    local name, value = s[1], s[2]
+    if type(name) == "string" and #name < 49 and string.match(name, "^SoundOutput %w[%w _%.%+%-]*$") and
+        #value < 39 and string.match(value, "^sound:[a-z0-9_]+$") and not have[string.lower(name)] and
+        not known[value] and #spec.commands < HA_MAX_COMMANDS then
+      spec.commands[#spec.commands + 1] = {name = name, value = value}
+      have[string.lower(name)], known[value] = true, true
     end
   end
 end

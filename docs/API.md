@@ -674,7 +674,7 @@ and same-origin JSON (`Origin`/`Host` + `application/json`). Pairing
 
 | Method | Path | Body | Answer |
 | --- | --- | --- | --- |
-| GET | `/api/webos/status` | | `tvs`: each `id`, `name`, `host`, `mac`, `proto`, `paired`, `connected`, `pointerReady`, `volume`, `muted`, `activeInput`, `inputs`, `apps`, `error` |
+| GET | `/api/webos/status` | | `tvs`: each `id`, `name`, `host`, `mac`, `proto`, `paired`, `connected`, `pointerReady`, `volume`, `muted`, `activeInput`, `inputs`, `soundOutput`, `soundOutputs`, `apps`, `error` |
 | POST | `/api/webos/save` | `{"id":"webos1a2b3c4d","name":"Living Room LG","host":"192.168.1.40","mac":"AA:BB:CC:11:22:33"}` | Creates/updates TV config in `codex_webos` without wiping its pairing key |
 | POST | `/api/webos/pair-start` | `{"id":"webos1a2b3c4d","host":"192.168.1.40","name":"Living Room LG","mac":"..."}` | Starts SSAP `register` pairing (`wss:3001`, fallback `ws:3000`); TV shows Accept/Deny prompt |
 | GET | `/api/webos/pair-status` | | `state`: `idle`, `connecting`, `prompt`, `paired`, `denied`, `failed` (+ `tvId`, `paired`, `error`) |

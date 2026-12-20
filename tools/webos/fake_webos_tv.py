@@ -127,6 +127,10 @@ BIG_LAUNCH_POINTS = LAUNCH_POINTS + [
 ]
 
 
+# Outputs this fake TV has (a soundbar on HDMI ARC, no Bluetooth or optical).
+SOUND_OUTPUTS = {"tv_speaker", "external_arc"}
+
+
 def log(event: str, **kw) -> None:
     # Never allow a client-key to appear in logs.
     kw.pop("client_key", None)
@@ -313,7 +317,9 @@ class FakeWebOSTV:
         self.active_input = "HDMI_1"
         self.foreground_app = "com.webos.app.hdmi1"
         self.power_on = True
+        self.sound_output = "tv_speaker"
         self._power_subs: dict[socket.socket, str] = {}
+        self._sound_subs: dict[socket.socket, str] = {}
         self._send_lock = threading.Lock()
         self._active_socks: set[socket.socket] = set()
         self._stop = threading.Event()
@@ -374,6 +380,15 @@ class FakeWebOSTV:
             subs = list(self._power_subs.items())
         for sock, rid in subs:
             self._send_json(sock, {"type": "response", "id": rid, "payload": self._power_payload()})
+
+    def _sound_payload(self) -> dict:
+        return {"returnValue": True, "subscribed": True, "soundOutput": self.sound_output}
+
+    def _push_sound(self) -> None:
+        with self._lock:
+            subs = list(self._sound_subs.items())
+        for sock, rid in subs:
+            self._send_json(sock, {"type": "response", "id": rid, "payload": self._sound_payload()})
 
     def _handle_pointer(self, sock: socket.socket, scheme: str) -> None:
         log("pointer_connected", scheme=scheme)
@@ -485,6 +500,17 @@ class FakeWebOSTV:
                 muted = self.muted
             log("mute", muted=muted)
             ok({"muted": muted})
+            return True
+        if uri == "ssap://com.webos.service.apiadapter/audio/changeSoundOutput":
+            output = payload.get("output")
+            if not isinstance(output, str) or output not in SOUND_OUTPUTS:
+                err(f"400 unsupported sound output: {output}")
+                return True
+            with self._lock:
+                self.sound_output = output
+            log("change_sound_output", output=output)
+            ok()
+            self._push_sound()
             return True
         if uri == "ssap://tv/getExternalInputList":
             log("get_inputs", count=len(DEFAULT_INPUTS))
@@ -671,6 +697,11 @@ class FakeWebOSTV:
                             self._power_subs[sock] = req_id
                         log("subscribe_power")
                         self._send_json(sock, {"type": "response", "id": req_id, "payload": self._power_payload()})
+                    elif msg.get("uri") == "ssap://com.webos.service.apiadapter/audio/getSoundOutput":
+                        with self._lock:
+                            self._sound_subs[sock] = req_id
+                        log("subscribe_sound_output")
+                        self._send_json(sock, {"type": "response", "id": req_id, "payload": self._sound_payload()})
                     else:
                         self._send_json(sock, {"type": "response", "id": req_id, "payload": {"returnValue": True}})
                 elif mtype == "request":
@@ -693,6 +724,7 @@ class FakeWebOSTV:
             self._untrack(sock)
             with self._lock:
                 self._power_subs.pop(sock, None)
+                self._sound_subs.pop(sock, None)
             try:
                 sock.close()
             except OSError:

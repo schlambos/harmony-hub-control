@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { webOsSoundOutputsFromTv } from "../public/js/views/webos-model.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SIM_DIR = path.join(HERE, "..");
@@ -180,5 +181,49 @@ describe("LG webOS TV simulator end-to-end", () => {
     assert.equal(fgt.json.ok, true);
     const stAfter = await reqJson(sim.base, "/api/webos/status");
     assert.deepEqual(stAfter.json.tvs, []);
+  });
+
+  it("adds a SoundOutput command for each output the TV has used, on Refresh", async () => {
+    await reqJson(sim.base, "/api/webos/pair-start", {
+      method: "POST",
+      body: { name: "Den LG", host: "192.168.1.42", mac: "AA:BB:CC:11:22:44" },
+    });
+    const tvId = (await reqJson(sim.base, "/api/webos/pair-status")).json.tvId;
+    const tvNow = async () => (await reqJson(sim.base, "/api/webos/status")).json.tvs.find((t) => t.id === tvId);
+    const commit = (tv) => reqJson(sim.base, "/api/webos/devices", {
+      method: "POST",
+      body: { devices: [{ entity: tvId, name: "Den LG", host: "192.168.1.42", mac: "AA:BB:CC:11:22:44", paired: true, soundOutputs: webOsSoundOutputsFromTv(tv) }] },
+    });
+    const soundCommands = async () => {
+      const cfg = await reqJson(sim.base, "/api/activity-config");
+      const entry = cfg.json.deviceList.DevicesWithFeatures.find((e) => e.Device?.Name === "Den LG");
+      return entry.Commands.filter((c) => c.Name.startsWith("SoundOutput "))
+        .map((c) => [c.Name, c.Parameters.find((p) => p.Key === "{c}").Value]);
+    };
+
+    // A new TV only offers the output it is using now.
+    const first = await tvNow();
+    assert.equal(first.soundOutput, "tv_speaker");
+    assert.deepEqual(first.soundOutputs, ["tv_speaker"]);
+    assert.equal((await commit(first)).status, 200);
+    assert.deepEqual(await soundCommands(), [["SoundOutput TV Speaker", "sound:tv_speaker"]]);
+
+    // The user picks the soundbar once; an output the TV lacks is never learned.
+    assert.equal((await reqJson(sim.base, "/api/webos/cmd", { method: "POST", body: { device: tvId, command: "sound:external_arc" } })).json.ok, true);
+    await reqJson(sim.base, "/api/webos/cmd", { method: "POST", body: { device: tvId, command: "sound:bt_soundbar" } });
+    const bad = await reqJson(sim.base, "/api/webos/cmd", { method: "POST", body: { device: tvId, command: "sound:Bad Value" } });
+    assert.equal(bad.json.ok, false);
+    const learned = await tvNow();
+    assert.equal(learned.soundOutput, "external_arc");
+    assert.deepEqual(learned.soundOutputs, ["tv_speaker", "external_arc"]);
+
+    // Refresh after the plugin forgot TV Speaker (a restart) still keeps it.
+    assert.equal((await commit({ soundOutputs: ["external_arc"] })).status, 200);
+    assert.deepEqual(await soundCommands(), [
+      ["SoundOutput TV Speaker", "sound:tv_speaker"],
+      ["SoundOutput HDMI ARC", "sound:external_arc"],
+    ]);
+    await reqJson(sim.base, "/api/webos/devices", { method: "POST", body: { devices: [] } });
+    await reqJson(sim.base, "/api/webos/forget", { method: "POST", body: { id: tvId } });
   });
 });

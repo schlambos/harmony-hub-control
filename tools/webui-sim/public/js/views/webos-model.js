@@ -151,6 +151,52 @@ export function webOsAppsFromTv(tv) {
   return out;
 }
 
+/* Readable names for the webOS sound output ids seen on LG TVs. */
+const WEBOS_SOUND_OUTPUT_NAMES = {
+  tv_speaker: "TV Speaker",
+  external_arc: "HDMI ARC",
+  external_optical: "Optical",
+  bt_soundbar: "Bluetooth",
+  headphone: "Headphones",
+  lineout: "Line Out",
+  mobile_phone: "Mobile Phone",
+  external_speaker: "External Speaker",
+  tv_external_speaker: "TV and External Speaker",
+  tv_speaker_headphone: "TV Speaker and Headphones",
+};
+
+/** Command name for a webOS sound output id: "external_arc" -> "SoundOutput HDMI ARC". */
+export function webOsSoundOutputName(output) {
+  const known = WEBOS_SOUND_OUTPUT_NAMES[output];
+  if (known) return `SoundOutput ${known}`;
+  const words = String(output).split("_").filter(Boolean);
+  return `SoundOutput ${words.map((w) => (w === "tv" ? "TV" : w[0].toUpperCase() + w.slice(1))).join(" ")}`;
+}
+
+/**
+ * Map the webOS plugin's tv.soundOutputs (the outputs the TV has reported
+ * using) -> CommitWebOsDevices soundOutputs. The hub keeps the device's
+ * existing SoundOutput commands, so this only needs what the TV used lately.
+ */
+export function webOsSoundOutputsFromTv(tv) {
+  const raw = Array.isArray(tv?.soundOutputs) ? tv.soundOutputs : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const output = String(item ?? "");
+    if (!/^[a-z0-9_]{1,32}$/.test(output) || !/[a-z0-9]/.test(output)) continue;
+    // Two ids can read the same ("a_b", "a__b"); the hub refuses a repeated
+    // name, which would fail the whole Refresh, so keep the first.
+    const name = webOsSoundOutputName(output);
+    if (seen.has(output) || seen.has(name.toLowerCase())) continue;
+    seen.add(output);
+    seen.add(name.toLowerCase());
+    out.push({ name, output });
+    if (out.length >= 16) break;
+  }
+  return out;
+}
+
 /** Current native LG webOS TVs on the hub as CommitWebOsDevices specs. */
 export function webOsSpecs(config) {
   const entries = config?.deviceList?.DevicesWithFeatures ?? [];
@@ -184,6 +230,7 @@ export function webOsDeviceSet(config, { add = null, remove = "" } = {}) {
       paired: Boolean(add.paired),
       ...(Array.isArray(add.inputs) ? { inputs: add.inputs } : {}),
       ...(Array.isArray(add.apps) ? { apps: add.apps } : {}),
+      ...(Array.isArray(add.soundOutputs) ? { soundOutputs: add.soundOutputs } : {}),
     };
     if (idx >= 0) devices[idx] = next;
     else devices.push(next);
@@ -205,6 +252,14 @@ export function webOsSendBlocker(tv, command) {
   return tv.standby ? "the TV is off (standby)" : "the TV is off or unreachable";
 }
 
+/** Readable name of the TV's current sound output ("HDMI ARC"), or "". */
+export function webOsSoundOutputLabel(tv) {
+  const output = String(tv?.soundOutput ?? "");
+  return /^[a-z0-9_]{1,32}$/.test(output) && /[a-z0-9]/.test(output)
+    ? webOsSoundOutputName(output).slice("SoundOutput ".length)
+    : "";
+}
+
 /** One-line status summary for an LG webOS TV on its device page. */
 export function webOsStatusText(tv, cfg = null) {
   const host = tv?.host || cfg?.host || "";
@@ -214,8 +269,9 @@ export function webOsStatusText(tv, cfg = null) {
   }
   if (tv?.connected) {
     const vol = Number(tv.volume) >= 0 ? ` · Volume ${tv.volume}${tv.muted ? " (muted)" : ""}` : "";
+    const sound = webOsSoundOutputLabel(tv);
     const ptr = tv.pointerReady ? "" : " · remote keys unavailable";
-    return `Paired · Connected${vol}${ptr}${host ? ` · ${host}` : ""}`;
+    return `Paired · Connected${vol}${sound ? ` · Sound: ${sound}` : ""}${ptr}${host ? ` · ${host}` : ""}`;
   }
   const why = tv?.error ? ` (${tv.error})` : "";
   const wake = (tv?.mac || cfg?.mac)
