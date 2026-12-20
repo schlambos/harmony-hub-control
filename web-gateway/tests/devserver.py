@@ -26,6 +26,9 @@ fake hub the way a physical remote or another app would:
     POST /control/engine            {"cmd": "harmony.engine?holdaction", "code": 403, "msg": "...", "data": {...}}:
                                     the engine answers that command so (null code: normally again)
     POST /control/reset             clear frames, delays, silences and engine answers
+    POST /control/ha-state          Home Assistant's push to the hub: {"states": [...], "stale": bool}, and
+                                    {"api": bool}: false is an older hub without /api/ha-state; true again
+                                    is an updated hub, so its connection restarts
     POST /control/images            activity icons on the fake hub (upstream PR #237 contract):
                                     {"icon": {"activityId", "name" or null, "rgb", "size"}}  the editor's save
                                     {"store": {"<name>": {"rgb", "size"}}}  an image sync (contentVersion only)
@@ -210,8 +213,22 @@ class Dev:
             self.gateway_down = down
             return JSONResponse({"ok": True})
 
+        async def ha_state(request: Request) -> JSONResponse:
+            body = await request.json()
+            if "api" in body:
+                updated = bool(body["api"]) and not hub.ha_api
+                hub.ha_api = bool(body["api"])
+                if updated:
+                    await hub.drop_connections()
+            if "states" in body:
+                hub.push_ha_state(body["states"], stale=bool(body.get("stale")))
+            return JSONResponse({"ok": True, "version": hub.ha_version, "reads": len(hub.ha_requests)})
+
         async def reset(request: Request) -> JSONResponse:
             hub.received.clear()
+            if not hub.ha_api:
+                await hub.drop_connections()  # an updated hub: asked about live state again
+            hub.ha_api, hub.ha_states, hub.ha_stale = True, [], False
             if hub.config_gate is not None:
                 gate, hub.config_gate = hub.config_gate, None
                 gate.set()
@@ -233,6 +250,7 @@ class Dev:
             Route("/control/restart-gateway", restart, methods=["POST"]),
             Route("/control/gateway-down", gateway_down, methods=["POST"]),
             Route("/control/reset", reset, methods=["POST"]),
+            Route("/control/ha-state", ha_state, methods=["POST"]),
             Route("/control/images", images, methods=["POST"]),
             Route("/control/engine", engine, methods=["POST"]),
         ])
