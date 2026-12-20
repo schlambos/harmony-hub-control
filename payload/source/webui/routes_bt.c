@@ -49,6 +49,11 @@ static int bt_harmony_device_type_allowed(const char *type) {
         strcmp(type, "Game Console") == 0;
 }
 
+static const char *bt_hal_profile(const char *type) {
+    if (type && strcmp(type, "btkeyboard-xgimi") == 0) return "btkeyboard";
+    return (type && type[0]) ? type : "btkeyboard";
+}
+
 int load_bt_inventory(struct bt_inventory *inv) {
     char *raw;
     const char *key, *arr, *arr_end, *dpos;
@@ -1612,11 +1617,6 @@ int bt_type_allowed(const char *type) {
         strcmp(type, "wii") == 0;
 }
 
-static const char *bt_hal_profile(const char *type) {
-    if (type && strcmp(type, "btkeyboard-xgimi") == 0) return "btkeyboard";
-    return (type && type[0]) ? type : "btkeyboard";
-}
-
 void read_bthid_profile(char *type, size_t typelen) {
     char raw[128], *value;
     if (!type || typelen == 0) return;
@@ -2287,7 +2287,7 @@ void render_bluetooth_call_json(int fd, const struct request *req) {
     chomp(code);
     chomp(name);
     if (!type[0]) strcpy(type, "btkeyboard");
-    const char *bttype[40] = bt_hal_profile(type);
+    const char *bttype = bt_hal_profile(type);
     if (!name[0]) strcpy(name, "Harmony Keyboard");
     log_bt_route("request", action, type, bdaddr, NULL);
     timeout = atoi(timeout_text);
