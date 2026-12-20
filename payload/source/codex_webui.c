@@ -16979,7 +16979,7 @@ static const struct {
     const char *name;
     const char *key;
 } BT_XGIMI_HARMONY_COMMANDS[] = {
-    {"PowerOn", "tvwake"}, {"PowerOff", "tvsleep"}, {"PowerToggle", "tvpower"},
+    {"PowerOn", "xgimiwake"}, {"PowerOff", "tvsleep"}, {"PowerToggle", "tvpower"},
     {"DirectionUp", "directionup"}, {"DirectionDown", "directiondown"},
     {"DirectionLeft", "directionleft"}, {"DirectionRight", "directionright"},
     {"Select", "enter"}, {"Back", "esc"}, {"Home", "home"}, {"Menu", "application"},
