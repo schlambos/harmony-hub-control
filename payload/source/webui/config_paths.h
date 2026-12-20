@@ -372,6 +372,9 @@ struct request {
     char origin[256];
     char host[256];
     int has_origin;
+    /* Accept-Encoding listed gzip: send_embedded_asset serves the gzip-9
+       assets only to a request that asks for them. */
+    int accepts_gzip;
     int body_truncated;
     int low_memory;
     /* POST /api/import: set when another restore holds the import lock, in

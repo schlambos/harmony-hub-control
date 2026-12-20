@@ -132,7 +132,7 @@ ssh_put() { # $1 remote path; stdin: bytes
         -o StrictHostKeyChecking=no -o UserKnownHostsFile="$KH" root@127.0.0.1 "cat > $1" 2>>"$LOG"
 }
 web_up() {
-    case "$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:$WEB_PORT/" 2>/dev/null)" in
+    case "$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 -H 'Accept-Encoding: gzip' "http://127.0.0.1:$WEB_PORT/" 2>/dev/null)" in
         200|301|302|401|403) return 0 ;;
     esac
     return 1

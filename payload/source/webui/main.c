@@ -131,15 +131,15 @@ static void handle_client(int client) {
         return;
     }
     if (strcmp(req.method, "GET") == 0 && (strcmp(req.path, "/") == 0 || strcmp(req.path, "/index.html") == 0)) {
-        render_harmony_shell(client);
+        render_harmony_shell(client, &req);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/assets/harmony-shell.css") == 0) {
-        send_harmony_shell_css(client);
+        send_harmony_shell_css(client, &req);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/assets/harmony-shell.js") == 0) {
-        send_harmony_shell_js(client);
+        send_harmony_shell_js(client, &req);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/assets/activity-ui.css") == 0) {
-        send_activity_ui_css(client);
+        send_activity_ui_css(client, &req);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/assets/activity-ui.js") == 0) {
-        send_activity_ui_js(client);
+        send_activity_ui_js(client, &req);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/activity-config") == 0) {
         render_activity_config_json(client);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/pairing") == 0) {
