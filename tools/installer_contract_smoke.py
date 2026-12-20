@@ -2529,9 +2529,15 @@ class PythonInstallerFlash(unittest.TestCase):
 
     def test_flash_estimate_models_compression(self):
         """[PYTHON BEHAVIORAL] the jffs2 estimate charges compressed 4 KiB
-        nodes: binaries about half, zeros almost nothing, random bytes raw."""
+        nodes: binaries about half, zeros almost nothing, random bytes raw.
+        codex_webui is no longer "about half": its text assets are stored
+        gzip-9, so jffs2 keeps those pages raw (an ordinary binary is the
+        sample for that bound)."""
         webui = (INST.PAYLOAD / "bin" / "codex_webui").read_bytes()
-        ratio = INST.flash_estimate(webui, "codex_webui") / len(webui)
+        webui_ratio = INST.flash_estimate(webui, "codex_webui") / len(webui)
+        self.assertTrue(0.6 < webui_ratio < 0.7, webui_ratio)
+        binary = (INST.PAYLOAD / "bin" / "codex_bt_pair_agent").read_bytes()
+        ratio = INST.flash_estimate(binary, "codex_bt_pair_agent") / len(binary)
         self.assertTrue(0.35 < ratio < 0.6, ratio)
         self.assertLess(INST.flash_estimate(bytes(65536), "z"), 2048)
         # One page of incompressible bytes is stored raw.
