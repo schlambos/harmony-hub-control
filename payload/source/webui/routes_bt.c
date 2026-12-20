@@ -40,6 +40,15 @@ static void make_bt_device_id(char *out, size_t outlen) {
     snprintf(out, outlen, "bt_%ld_%d", (long)time(NULL), (int)(getpid() % 10000));
 }
 
+static int bt_harmony_device_type_allowed(const char *type) {
+    return !type[0] ||
+        strcmp(type, "Home Appliance") == 0 ||
+        strcmp(type, "Projector") == 0 ||
+        strcmp(type, "Television") == 0 ||
+        strcmp(type, "Media Player") == 0 ||
+        strcmp(type, "Game Console") == 0;
+}
+
 int load_bt_inventory(struct bt_inventory *inv) {
     char *raw;
     const char *key, *arr, *arr_end, *dpos;
@@ -64,6 +73,8 @@ int load_bt_inventory(struct bt_inventory *inv) {
         json_string_range(dpos, dev_end, "type", dev->type, sizeof(dev->type));
         json_string_range(dpos, dev_end, "bdaddr", dev->bdaddr, sizeof(dev->bdaddr));
         dev->harmony = json_bool_range(dpos, dev_end, "harmony", 0);
+        json_string_range(dpos, dev_end, "harmonyType", dev->harmony_type, sizeof(dev->harmony_type));
+        if (!bt_harmony_device_type_allowed(dev->harmony_type)) dev->harmony_type[0] = 0;
         if (!dev->id[0] || !dev->name[0]) {
             dpos = dev_end + 1;
             continue;
@@ -123,6 +134,9 @@ static int save_bt_inventory(const struct bt_inventory *inv) {
         fputs(",\"type\":", f); json_write_string(f, dev->type);
         fputs(",\"bdaddr\":", f); json_write_string(f, dev->bdaddr);
         if (dev->harmony) fputs(",\"harmony\":true", f);
+        if (dev->harmony_type[0]) {
+            fputs(",\"harmonyType\":", f); json_write_string(f, dev->harmony_type);
+        }
         fputs(",\"commands\":[", f);
         for (j = 0; j < dev->command_count; j++) {
             const struct bt_saved_command *cmd = &dev->commands[j];
@@ -1576,7 +1590,7 @@ static int start_bt_pair_agent(const char *type, char *reply, size_t replylen) {
         ">> " BT_PAIR_AGENT_LOG " 2>&1 & "
         "newpid=$!; echo $newpid > " BT_PAIR_AGENT_PID "; "
         "sleep 1; kill -0 \"$newpid\" 2>/dev/null",
-        type);
+        bt_hal_profile(type));
     return run_cmd_timed(cmd, reply, replylen, BT_CMD_TIMEOUT_MS);
 }
 
@@ -1592,9 +1606,15 @@ void stop_bt_pair_agent(void) {
 int bt_type_allowed(const char *type) {
     return strcmp(type, "fire") == 0 ||
         strcmp(type, "btkeyboard") == 0 ||
+        strcmp(type, "btkeyboard-xgimi") == 0 ||
         strcmp(type, "btkeyboard-nexus") == 0 ||
         strcmp(type, "ps3") == 0 ||
         strcmp(type, "wii") == 0;
+}
+
+static const char *bt_hal_profile(const char *type) {
+    if (type && strcmp(type, "btkeyboard-xgimi") == 0) return "btkeyboard";
+    return (type && type[0]) ? type : "btkeyboard";
 }
 
 void read_bthid_profile(char *type, size_t typelen) {
@@ -1719,6 +1739,8 @@ static int bt_key_usage(const char *key) {
     if (strcmp(key, "directiondown") == 0 || strcmp(key, "down") == 0) return 0x51;
     if (strcmp(key, "directionup") == 0 || strcmp(key, "up") == 0) return 0x52;
     if (strcmp(key, "menu") == 0 || strcmp(key, "application") == 0) return 0x65;
+    if (strcmp(key, "kbvolumeup") == 0) return 0x80;
+    if (strcmp(key, "kbvolumedown") == 0) return 0x81;
     return -1;
 }
 
@@ -2265,6 +2287,7 @@ void render_bluetooth_call_json(int fd, const struct request *req) {
     chomp(code);
     chomp(name);
     if (!type[0]) strcpy(type, "btkeyboard");
+    const char *bttype[40] = bt_hal_profile(type);
     if (!name[0]) strcpy(name, "Harmony Keyboard");
     log_bt_route("request", action, type, bdaddr, NULL);
     timeout = atoi(timeout_text);
@@ -2327,7 +2350,7 @@ void render_bluetooth_call_json(int fd, const struct request *req) {
         /* A hub with no keyboard target yet started neither helper at boot:
            pairing is what starts them, with no restart. */
         ensure_bt_keyboard_runtime();
-        snprintf(params, sizeof(params), "{\"type\":\"%s\"}", type);
+        snprintf(params, sizeof(params), "{\"type\":\"%s\"}", bttype);
         profile_reply[0] = 0;
         if (command_rc == 0) {
             command_rc = run_hal_json("bthid.connect", params, 4, profile_reply, sizeof(profile_reply));
@@ -2518,7 +2541,7 @@ void render_bluetooth_call_json(int fd, const struct request *req) {
                 usleep(500000);
             }
         }
-        jt = json_escape_alloc(type);
+        jt = json_escape_alloc(bttype);
         ja = json_escape_alloc(bdaddr);
         jp = json_escape_alloc(pin);
         if (!jt || !ja || !jp) {
@@ -2782,7 +2805,22 @@ static const struct {
     {"4", "number4"}, {"5", "number5"}, {"6", "number6"}, {"7", "number7"},
     {"8", "number8"}, {"9", "number9"},
 };
-#define BT_HARMONY_MODEL "Android TV keyboard"
+static const struct {
+    const char *name;
+    const char *key;
+} BT_XGIMI_HARMONY_COMMANDS[] = {
+    {"PowerOn", "xgimiwake"}, {"PowerOff", "tvsleep"}, {"PowerToggle", "tvpower"},
+    {"DirectionUp", "directionup"}, {"DirectionDown", "directiondown"},
+    {"DirectionLeft", "directionleft"}, {"DirectionRight", "directionright"},
+    {"Select", "enter"}, {"Back", "esc"}, {"Home", "home"}, {"Menu", "application"},
+    {"Settings Menu", "f8"}, {"Game Menu", "application"},
+    {"Autofocus", "f11"}, {"Manual Focus", "f4"},
+    {"Input", "consumer1bc"}, {"Picture", "consumer223"},
+    {"Shortcut 1", "consumer21d"}, {"Shortcut 2", "consumer21f"},
+    {"Shortcut 3", "consumer221"}, {"Shortcut 4", "consumer222"},
+    {"Mute", "consumer1bd"}, {"VolumeUp", "kbvolumeup"}, {"VolumeDown", "kbvolumedown"},
+};
+#define BT_HARMONY_MODEL "Bluetooth keyboard"
 #define BT_HARMONY_MAX_COMMANDS 128
 
 /* Transliterate UTF-8 Latin letters (Latin-1 Supplement + Latin Extended-A)
@@ -2869,6 +2907,9 @@ static int bt_harmony_is_fixed_name(const char *name) {
     size_t i;
     for (i = 0; i < sizeof(BT_HARMONY_COMMANDS) / sizeof(BT_HARMONY_COMMANDS[0]); i++) {
         if (strcasecmp(BT_HARMONY_COMMANDS[i].name, name) == 0) return 1;
+    }
+    for (i = 0; i < sizeof(BT_XGIMI_HARMONY_COMMANDS) / sizeof(BT_XGIMI_HARMONY_COMMANDS[0]); i++) {
+        if (strcasecmp(BT_XGIMI_HARMONY_COMMANDS[i].name, name) == 0) return 1;
     }
     return 0;
 }
@@ -3128,17 +3169,23 @@ static int bt_harmony_cleanup_retained(struct bt_inventory *inv, const char *rep
     return changed;
 }
 
-/* {"devices":[...]} for every saved btkeyboard device marked harmony. */
+static int bt_harmony_can_publish_type(const char *type) {
+    return type && (strcmp(type, "btkeyboard") == 0 || strcmp(type, "btkeyboard-xgimi") == 0);
+}
+
+/* {"devices":[...]} for every saved btkeyboard / btkeyboard-xgimi device marked harmony. */
 static char *bt_harmony_set_json(const struct bt_inventory *inv) {
     char *out;
     char (*used_names)[52];
     size_t cap = 512, used = 0;
     size_t fixed_count = sizeof(BT_HARMONY_COMMANDS) / sizeof(BT_HARMONY_COMMANDS[0]);
+    size_t fixed_count_xgimi = sizeof(BT_XGIMI_HARMONY_COMMANDS) / sizeof(BT_XGIMI_HARMONY_COMMANDS[0]);
     int i, k, first = 1;
     size_t j;
     for (i = 0; i < inv->device_count; i++) {
+        const size_t dev_fixed_count = strcmp(inv->devices[i].type, "btkeyboard-xgimi") == 0 ? fixed_count_xgimi : fixed_count;
         /* escaped id and name (<= 6 bytes per char) plus fixed and saved commands */
-        cap += 2048 + fixed_count * 64 + (size_t)inv->devices[i].command_count * 256;
+        cap += 2048 + dev_fixed_count * 64 + (size_t)inv->devices[i].command_count * 256;
     }
     out = (char *)malloc(cap);
     used_names = (char (*)[52])calloc(BT_HARMONY_MAX_COMMANDS, sizeof(*used_names));
@@ -3152,7 +3199,11 @@ static char *bt_harmony_set_json(const struct bt_inventory *inv) {
         const struct bt_saved_device *dev = &inv->devices[i];
         char *name, *id;
         size_t name_count = 0;
-        if (!dev->harmony || strcmp(dev->type, "btkeyboard") != 0) continue;
+        if (!dev->harmony || !bt_harmony_can_publish_type(dev->type)) continue;
+        const char *dtype;
+        int is_xgimi = strcmp(dev->type, "xgimi-titan-noir") == 0;
+        const size_t dev_fixed_count = is_xgimi == 0 ? fixed_count_xgimi : fixed_count;
+        dtype = dev->harmony_type[0] ? dev->harmony_type : "";
         name = json_escape_alloc(dev->name);
         id = json_escape_alloc(dev->id);
         if (!name || !id) {
@@ -3163,17 +3214,27 @@ static char *bt_harmony_set_json(const struct bt_inventory *inv) {
             return NULL;
         }
         used += (size_t)snprintf(out + used, cap - used,
-            "%s{\"entity\":%s,\"name\":%s,\"model\":\"" BT_HARMONY_MODEL "\","
-            "\"power\":{\"on\":\"PowerOn\",\"off\":\"PowerOff\"},\"commands\":[",
+            "%s{\"entity\":%s,\"name\":%s,\"model\":\"" BT_HARMONY_MODEL "\",",
             first ? "" : ",", id, name);
+        if (dtype[0]) {
+            used += (size_t)snprintf(out + used, cap - used,
+                ",\"deviceType\":\"%s\"", dtype);
+        }
+        used += (size_t)snprintf(out + used, cap - used,
+            ",\"power\":{\"on\":\"PowerOn\",\"off\":\"PowerOff\"},\"commands\":[");
+        
         free(name);
         free(id);
-        for (j = 0; j < fixed_count && name_count < BT_HARMONY_MAX_COMMANDS; j++) {
+        // Add fixed commands
+        for (j = 0; j < dev_fixed_count && name_count < BT_HARMONY_MAX_COMMANDS; j++) {
+            const char *cname = is_xgimi ? BT_XGIMI_HARMONY_COMMANDS[j].name : BT_HARMONY_COMMANDS[j].name;
+            const char *ckey = is_xgimi ? BT_XGIMI_HARMONY_COMMANDS[j].key : BT_HARMONY_COMMANDS[j].key;
             used += (size_t)snprintf(out + used, cap - used,
                 "%s{\"name\":\"%s\",\"value\":\"%s\"}", j ? "," : "",
-                BT_HARMONY_COMMANDS[j].name, BT_HARMONY_COMMANDS[j].key);
-            copy_text(used_names[name_count++], sizeof(used_names[0]), BT_HARMONY_COMMANDS[j].name);
+                cname, ckey);
+            copy_text(used_names[name_count++], sizeof(used_names[0]), cname);
         }
+        // Add custom commands
         for (k = 0; k < dev->command_count && name_count < BT_HARMONY_MAX_COMMANDS; k++) {
             char cmd_name[52], cmd_value[104];
             if (dev->commands[k].retained) continue;
@@ -3239,10 +3300,10 @@ static int bt_harmony_commit(const struct bt_inventory *inv, int dry_run, char *
     return rc;
 }
 
-/* POST /api/bt-harmony-device  deviceId, publish=1|0, dryRun=1|0
+/* POST /api/bt-harmony-device  deviceId, publish=1|0, dryRun=1|0, deviceType=...
    Shows a saved Bluetooth device on the Harmony side (or removes it). */
 void render_bt_harmony_device_json(int fd, const struct request *req) {
-    char device_id[48], publish_text[8], dry_text[8], msg[768];
+    char device_id[48], publish_text[8], dry_text[8], device_type[32], previous_type[32], msg[768];
     char *reply = NULL;
     struct bt_inventory *inv = NULL;
     struct bt_saved_device *dev;
@@ -3252,6 +3313,7 @@ void render_bt_harmony_device_json(int fd, const struct request *req) {
     form_value(req->body, "deviceId", device_id, sizeof(device_id));
     form_value(req->body, "publish", publish_text, sizeof(publish_text));
     form_value(req->body, "dryRun", dry_text, sizeof(dry_text));
+    form_value(req->body, "deviceType", device_type, sizeof(device_type));
     publish = strcmp(publish_text, "1") == 0 || strcmp(publish_text, "true") == 0;
     dry_run = strcmp(dry_text, "1") == 0 || strcmp(dry_text, "true") == 0;
     msg[0] = 0;
@@ -3275,14 +3337,21 @@ void render_bt_harmony_device_json(int fd, const struct request *req) {
         goto fail;
     }
     dev = &inv->devices[idx];
-    if (publish && strcmp(dev->type, "btkeyboard") != 0) {
+    if (publish && !bt_harmony_can_publish_type(dev->type)) {
         status = "400 Bad Request";
         snprintf(msg, sizeof(msg),
-            "Only the Standard keyboard (Android TV / SHIELD) profile can be a Harmony device.");
+            "Only the Standard keyboard (Android TV / SHIELD) and XGIMI profiles can be a Harmony device.");
+        goto fail;
+    }
+    if (device_type[0] && !bt_harmony_device_type_allowed(device_type)) {
+        status = "400 Bad Request";
+        snprintf(msg, sizeof(msg), "Unsupported Harmony device type.");
         goto fail;
     }
     previous = dev->harmony;
     dev->harmony = publish;
+    copy_text(previous_type, sizeof(previous_type), dev->harmony_type);
+    if (device_type[0]) copy_text(dev->harmony_type, sizeof(dev->harmony_type), device_type);
     rc = bt_harmony_commit(inv, dry_run, reply, BT_HARMONY_REPLY, msg, sizeof(msg));
     if (rc == 0 && !dry_run) {
         cleaned = bt_harmony_cleanup_retained(inv, reply);
@@ -3293,7 +3362,7 @@ void render_bt_harmony_device_json(int fd, const struct request *req) {
         if (!msg[0]) snprintf(msg, sizeof(msg), "The Harmony device was not saved.");
         goto fail;
     }
-    if (rc == 0 && !dry_run && (previous != publish || cleaned > 0)) {
+    if (rc == 0 && !dry_run && (previous != publish || strcmp(previous_type, dev->harmony_type) != 0 || cleaned > 0)) {
         backup_settings();
         if (save_bt_inventory(inv) != 0) {
             status = "500 Internal Server Error";

@@ -461,6 +461,7 @@ struct bt_saved_device {
     char type[40];
     char bdaddr[32];
     int harmony;    /* published as a Harmony device (CommitBtDevices) */
+    char harmony_type[32]; /* Harmony DeviceTypeDisplayName (default Home Appliance) */
     int command_count;
     struct bt_saved_command commands[MAX_BT_COMMANDS];
 };
