@@ -650,7 +650,7 @@ local projCommit = commitBt({
       deviceType = "Projector",
       power = { on = "PowerOn", off = "PowerOff" },
       commands = {
-        { name = "PowerOn", value = "tvwake" },
+        { name = "PowerOn", value = "xgimiwake" },
         { name = "PowerOff", value = "tvsleep" },
       },
     },
