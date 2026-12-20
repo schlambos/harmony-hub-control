@@ -23,6 +23,7 @@ void peer_ip_string(int fd, char *out, size_t outlen);
 int peer_is_loopback(int fd);
 void send_embedded_asset(
     int fd,
+    const struct request *req,
     const unsigned char *data,
     unsigned int len,
     const char *content_type
