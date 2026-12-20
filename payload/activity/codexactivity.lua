@@ -2610,14 +2610,6 @@ end
 -- key name codex_webui understands (tvhome, select, volumeup, ...). Unlike
 -- the network TVs, codex_webui sends the command list, so a key's name and
 -- the key it sends can differ (Home -> tvhome).
-local BT_HARMONY_DEVICE_TYPES = {
-  ["Home Appliance"] = {deviceType = 44, typeName = "Home Appliance", icon = 44},
-  ["Projector"] = {deviceType = 7, typeName = "Projector", icon = 7},
-  ["Television"] = {deviceType = 1, typeName = "Television", icon = 1},
-  ["Media Player"] = {deviceType = 22, typeName = "Media Player", icon = 22},
-  ["Game Console"] = {deviceType = 23, typeName = "Game Console", icon = 23}
-}
-
 local BT_FAMILY = {
   label = "Bluetooth keyboard", tag = "melodious-bt-", protocolName = "Melodious Bluetooth keyboard",
   manufacturer = "Melodious Bluetooth", defaultModel = "Bluetooth keyboard target",
@@ -2890,6 +2882,13 @@ local function haDeviceSpecFrom(raw, index, family)
     return nil, label .. ": manufacturer must be 1-64 characters without quotes or backslashes"
   end
   if family.allowDeviceType and raw.deviceType ~= nil and raw.deviceType ~= json.null and raw.deviceType ~= "" then
+    local BT_HARMONY_DEVICE_TYPES = {
+      ["Home Appliance"] = {deviceType = 44, typeName = "Home Appliance", icon = 44},
+      ["Projector"] = {deviceType = 7, typeName = "Projector", icon = 7},
+      ["Television"] = {deviceType = 1, typeName = "Television", icon = 1},
+      ["Media Player"] = {deviceType = 22, typeName = "Media Player", icon = 22},
+      ["Game Console"] = {deviceType = 23, typeName = "Game Console", icon = 23}
+    }
     local info = type(raw.deviceType) == "string" and BT_HARMONY_DEVICE_TYPES[raw.deviceType] or nil
     if not info then
       return nil, label .. ": unsupported deviceType"
