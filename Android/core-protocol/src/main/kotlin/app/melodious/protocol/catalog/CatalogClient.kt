@@ -91,8 +91,16 @@ fun swapHost(address: String, hosts: Set<String>, newHost: String): String {
     return url.newBuilder().host(newHost).build().toString()
 }
 
-fun loadBalancerAddress(address: String): String =
-    swapHost(address, setOf("svcs.myharmony.com", "cf-svcs.myharmony.com"), "lb-svcs.myharmony.com")
+/**
+ * Addresses Discovery hands out are used as given (svcs today); only the
+ * retired lb-svcs host is moved, to svcs (#470). The fallback order for a
+ * dead host is CATALOG_HOSTS, applied by catalogHostCandidates at send time.
+ */
+fun preferredCatalogAddress(address: String): String =
+    swapHost(address, setOf("lb-svcs.myharmony.com"), "svcs.myharmony.com")
+
+/** Legacy name for [preferredCatalogAddress], kept for existing callers. */
+fun loadBalancerAddress(address: String): String = preferredCatalogAddress(address)
 
 data class CatalogOperation(
     val identifier: String,
@@ -100,7 +108,7 @@ data class CatalogOperation(
     val name: String,
 ) {
     fun endpoint(json2: Boolean = false): String {
-        var url = swapHost(address, setOf("svcs.myharmony.com"), "cf-svcs.myharmony.com")
+        var url = address
         if (json2) url = url.replace("/json/", "/json2/")
         return url + name
     }
@@ -178,7 +186,7 @@ class GlobalCatalogClient(
             }
         }
         if (operation == null) throw CatalogError("unknown catalog operation: $identifier")
-        val endpoint = loadBalancerAddress(operation.endpoint(json2))
+        val endpoint = preferredCatalogAddress(operation.endpoint(json2))
         val (status, payload) = http.postJson(endpoint, data, bearer = bearer)
         val message = (payload as? JsonObject)?.let { (it["Message"] as? JsonPrimitive) }
             ?.takeIf { it.isString }?.content
@@ -246,7 +254,7 @@ class GlobalCatalogClient(
     private suspend fun accountCall(identifier: String, body: JsonElement? = null): JsonElement? {
         val operation = operations()[identifier]
             ?: throw CatalogError("Logitech's service list has no $identifier for this sign-in")
-        val endpoint = loadBalancerAddress(
+        val endpoint = preferredCatalogAddress(
             operation.endpoint(json2 = true)
                 .replace(Regex("\\{accountId\\}|%7BaccountId%7D", RegexOption.IGNORE_CASE), accountId())
         )
@@ -346,7 +354,7 @@ suspend fun checkDeviceModel(
         throw CatalogError("manufacturer and model are required")
     }
     val base = SEARCH_DEVICE_BASE_URL.toHttpUrlOrNull()
-        ?: throw CatalogError("Logitech's model check is unavailable; try again")
+        ?: throw CatalogError("Logitech's model check is unavailable: $SERVICE_GONE_MESSAGE")
     val url = base.newBuilder()
         .addPathSegment("manf")
         .addPathSegment(mfr)
@@ -359,7 +367,7 @@ suspend fun checkDeviceModel(
     val (status, payload) = http.get(url)
     val obj = payload as? JsonObject
     if (status != 200 || obj == null) {
-        throw CatalogError("Logitech's model check is unavailable; try again")
+        throw CatalogError("Logitech's model check is unavailable: $SERVICE_GONE_MESSAGE")
     }
     val devices = (obj["devices"] as? JsonArray)
         ?: ((obj["SearchDeviceResult"] as? JsonObject)?.get("devices") as? JsonArray)

@@ -1,0 +1,1 @@
+wlan0: Trying to associate with 02:00:5e:10:20:30 (SSID='Example Home 5G' freq=5180) from person@example.invalid fe80::1c2d:3eff:fe4f:5061 192.0.2.44 ssid="x

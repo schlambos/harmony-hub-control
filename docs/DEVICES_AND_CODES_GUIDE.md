@@ -5,8 +5,8 @@ receiver and players, get their buttons working, and tell activities how
 to turn them on and select an input. **Importing codes alone is not enough:**
 finish the power, input and timing settings before making an activity.
 
-This guide covers the **Desktop app on macOS, Windows, and Linux** (Linux
-Desktop app: **Not fully tested, needs confirmation**), the
+This guide covers the **Desktop app on macOS, Windows, and Linux** (from source
+on Linux), the
 **Web UI in a browser on any of those systems or Android**, and the
 **native Android app**. Click and tap mean the same thing here.
 
@@ -20,17 +20,20 @@ details. A simulated successful send is not a hardware compatibility test.
 - [Add an IR device](#add-an-ir-device)
 - [Get your commands (the two main ways)](#get-your-commands-the-two-main-ways)
   - [Method 1: Logitech's catalog](#method-1-logitechs-catalog)
+    - [If Logitech's catalog is unavailable](#if-logitechs-catalog-is-unavailable)
   - [Method 2: Learn from the original remote](#method-2-learn-from-the-original-remote)
 - [Test commands safely](#test-commands-safely)
 - [Do not skip: device settings](#do-not-skip-device-settings)
 - [Ready for activities?](#ready-for-activities)
 - [Fallback and advanced code sources](#fallback-and-advanced-code-sources)
   - [Browser-only Logitech catalog helper](#browser-only-logitech-catalog-helper)
+  - [The Logitech IR archive (a source you choose)](#the-logitech-ir-archive-a-source-you-choose)
   - [IRDB search (Find codes)](#irdb-search-find-codes)
   - [Flipper `.ir` files or IRDB CSV](#flipper-ir-files-or-irdb-csv)
   - [Paste: CSV, `name|mode|code`, or Pronto hex](#paste-csv-namemodecode-or-pronto-hex)
   - [Type a code](#type-a-code)
   - [Batch testing and scratchpad: Send all and IR lab](#batch-testing-and-scratchpad-send-all-and-ir-lab)
+- [Remove a light or scene added in the Logitech app](#remove-a-light-or-scene-added-in-the-logitech-app)
 
 ## Before you start: choose the right device type
 
@@ -103,6 +106,12 @@ a learned remote, including separate On/Off and direct HDMI commands.
 It needs internet access on your computer or phone and your own Logitech
 account. Normal local control does not need that account afterwards.
 
+> **The catalog depends on a Logitech service that can fail.** Sign-in and
+> download go to Logitech's servers, which Logitech no longer supports, and
+> one of its catalog hosts, `lb-svcs.myharmony.com`, is already gone. If the
+> catalog can't be reached, you can still get your commands without it:
+> see [If Logitech's catalog is unavailable](#if-logitechs-catalog-is-unavailable).
+
 #### Desktop app on Windows, Linux or macOS
 
 1. Open **Devices → your device → Commands → Import codes**.
@@ -172,6 +181,37 @@ See [Android catalog](ANDROID_CATALOG.md) for the sign-in and storage details.
 - Import adds commands; existing names are skipped, not silently replaced.
   If a command already exists but is wrong, use its **⋮ → Edit** in
   Web/Desktop or learn a new, clearly named command and map that one.
+
+#### If Logitech's catalog is unavailable
+
+The catalog talks to Logitech's servers, never to your hub, and nothing in
+Melodious can bring those servers back. Two things have already gone wrong:
+
+- **`lb-svcs.myharmony.com` no longer exists.** Logitech removed it, and
+  sign-in then failed with "Could not reach lb-svcs.myharmony.com"
+  ([#470](https://github.com/schlambos/harmony-hub-control/issues/470)). The
+  desktop and Android apps from 2.6.0-rc3 on use `svcs.myharmony.com`, which
+  still answers. Older apps keep failing; update them.
+- **Logitech's servers have had outages** of several days in December 2026
+  ([#402](https://github.com/schlambos/harmony-hub-control/issues/402),
+  [#472](https://github.com/schlambos/harmony-hub-control/issues/472)).
+  Importing waits until they are back, and nothing on your hub needs changing.
+
+If no catalog host answers, the app says so plainly. The catalog can stop
+working again, or for good. Commands you already imported keep working: the
+hub never contacts Logitech. To get commands for a new device when the catalog
+is out of reach, use a source that needs nothing from Logitech:
+
+- **Learn from the original remote** ([Method 2](#method-2-learn-from-the-original-remote)).
+  This always works if you have the remote.
+- **IRDB, Flipper `.ir` files, pasted codes or a typed code**
+  ([Fallback and advanced code sources](#fallback-and-advanced-code-sources)).
+- **The Logitech IR archive**, a copy of the Harmony database that someone
+  else published, as a source you choose
+  ([below](#the-logitech-ir-archive-a-source-you-choose)).
+
+The [catalog helper](../tools/catalog/README.md) signs in to the same Logitech
+servers, so it fails the same way.
 
 ### Method 2: Learn from the original remote
 
@@ -377,6 +417,33 @@ review the accepted/skipped commands, and import. Android has the same
 package picker. Only transfer the finished package, not
 `~/.melodious/harmony_token.json`.
 
+### The Logitech IR archive (a source you choose)
+
+Someone outside this project saved Logitech's Harmony IR database as plain
+files and published it:
+[pickysysadmin/logitech-harmony-ir-archive](https://github.com/pickysysadmin/logitech-harmony-ir-archive)
+on GitHub. It needs no Logitech account and no Logitech server. Each command
+there has a Pronto hex string, which Melodious's
+[Paste import](#paste-csv-namemodecode-or-pronto-hex) converts, one command at a
+time.
+
+1. Look up your maker and model in the archive, using its own lookup page or
+   files. Read its README first.
+2. Copy the commands you need, such as `PowerOn` and the input commands, and
+   paste each into **Import codes → Paste**. Each arrives as `Command 1`, so
+   rename it afterwards with **⋮ → Edit**.
+3. Test every command on the real equipment before you rely on it. The
+   archive's Pronto conversion was made by its author, who says it may contain
+   mistakes, and the archive renders codes with a toggle bit (RC5 and similar)
+   with that bit at 0, so a device may ignore the same code sent twice in a
+   row.
+
+Melodious does not include, download, host or mirror this archive, and it does
+not search it for you. Using it is your choice. The archive's README says its
+author makes no claim about the copyright status of the underlying Logitech
+data, so decide for yourself whether it suits you. The Melodious project has
+not tested imports from it.
+
 ### IRDB search (Find codes)
 
 1. In Web/Desktop, open **Import codes → Find codes**.
@@ -490,3 +557,31 @@ The scratch device is not isolated from the room: sending from it still
 reaches any equipment that recognizes the signal. Leave it out of activities.
 
 ![IR lab before creating its scratch device](screenshots/guides/ir-lab-1280.png)
+
+## Remove a light or scene added in the Logitech app
+
+Lights, scenes and other smart-home devices that the **Logitech app** added
+(a Hue bridge, SmartThings, or emulated Hue devices from Home Assistant) are
+not ordinary Harmony devices. They live in the hub's own automation file, so
+they appear on the Devices page in their own group, **Home control (added in
+the Logitech app)**, in Web/Desktop and in the Android app. Each has a
+**Remove** button.
+
+Removing one takes the device off the hub and clears every reference to it:
+its home-control buttons on the Elite, Companion and 950 remotes, any
+activity start or end step that turns it on or off, any trigger that watches
+it, and its group. The confirm sheet names exactly what else goes before
+anything changes, for example "Also clears: Ha2 on the Elite, the Watch TV
+start step that turns on Living Room Lamp." If the device is the last one on
+its bridge or account, that entry goes too.
+
+The removal is one transaction on the hub: if any part of it fails, the hub
+puts everything back, so a device is never left half removed.
+
+One thing to know: a bridge that still reports the device adds it back the
+next time the hub restarts that bridge's plugin. Removing the last device on a
+bridge removes the bridge as well, which is the removal that lasts.
+
+Melodious's own Home Assistant devices are not in this group. Those are
+ordinary devices managed by the integration; see
+[Home Assistant](HOME_ASSISTANT.md).

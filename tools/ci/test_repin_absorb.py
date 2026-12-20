@@ -155,11 +155,16 @@ class RepinAbsorbTest(unittest.TestCase):
         tmp, repo = self.make_scratch_repo()
         self.addCleanup(tmp.cleanup)
 
-        # main advances with a C change in codex_webui.c + repin
-        webui_c = repo / "payload/source/codex_webui.c"
+        # main advances with a C change in payload/source/webui/main.c + repin
+        webui_c = repo / "payload/source/webui/main.c"
+        orig_main_c = webui_c.read_text(encoding="utf-8")
+        self.assertIn("codex_webui listening on %d\\n", orig_main_c)
         webui_c.write_text(
-            webui_c.read_text(encoding="utf-8")
-            + '\n__attribute__((used)) static const char repin_main_c_tag[] = "webui-main-c-change";\n',
+            orig_main_c.replace(
+                "codex_webui listening on %d\\n",
+                "codex_webui listening on %d (main-c-change)\\n",
+                1,
+            ),
             encoding="utf-8",
         )
         run_cmd(repo, "sh", "tools/repin.sh", "codex_webui")

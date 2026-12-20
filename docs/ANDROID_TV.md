@@ -266,9 +266,12 @@ web app ──/api/androidtv/*──► codex_webui ──proxy──► codex_a
   500 ms and rescans SSDP after a non-200 answer, so codex_androidtv always answers
   200 at once and acts afterwards. Keys wait for a connection up to 8 s
   (PowerOn 20 s, long enough for a TV to wake).
-- **Running it.** `init.sh` starts `/data/codex/androidtv_service.sh`, which keeps one
-  codex_androidtv running and restarts it 5 s after it exits. Its log is in RAM:
-  `/var/volatile/codex-androidtv.log`, kept under 64 KB.
+- **Running it.** `/data/codex/androidtv_service.sh` keeps one codex_androidtv running
+  and restarts it 5 s after it exits. It runs only on a hub that uses it: `init.sh`
+  starts it at boot when the hub has a paired TV (`tvs.tsv`) or a network TV device,
+  and codex_webui starts it the moment the web app looks for, pairs or adds one, with
+  no restart ([ARCHITECTURE.md](ARCHITECTURE.md#what-runs-while-the-hub-is-idle)). Its
+  log is in RAM: `/var/volatile/codex-androidtv.log`, kept under 64 KB.
 
 ## Troubleshooting
 

@@ -254,7 +254,26 @@ function setReachable(reachable) {
   emit();
 }
 
+/* Background polling that must stand still while something reads the hub's log
+   (the remote setup check): each reason holds it, and it carries on once the
+   last one lets go. Only the timer's own poll waits; a request someone
+   makes (starting an activity, a manual retry's refresh) is never held. */
+const pollHolds = new Set();
+
+export function pausePolling(reason) {
+  pollHolds.add(String(reason));
+}
+
+export function resumePolling(reason) {
+  pollHolds.delete(String(reason));
+}
+
+export function pollingPaused() {
+  return pollHolds.size > 0;
+}
+
 export async function pollStateDigest() {
+  if (pollHolds.size) return false;
   let res;
   try {
     res = await api.getStateDigest(lastStateVersion);

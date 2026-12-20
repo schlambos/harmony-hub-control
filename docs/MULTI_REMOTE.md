@@ -184,5 +184,5 @@ Wi-Fi setup, so it cannot write the conf.
 - `GET /api/remotes` answers `"multiRemote": true` while the copy runs (see
   [API.md](API.md#rf-remotes)).
 - On the hub, `grep /usr/bin/hal /proc/mounts` shows the bind mount.
-- `/cache/codex-init.log` gets `codex multi-remote hal bound over /usr/bin/hal`
+- `/var/volatile/codex-init.log` gets `codex multi-remote hal bound over /usr/bin/hal`
   at each boot (or `… skipped (unexpected hal build)`).

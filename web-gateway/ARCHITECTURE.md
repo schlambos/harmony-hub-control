@@ -201,7 +201,8 @@ same bits, read the same way, and the decision is made per command:
 So a mixed 33 device keeps its IR commands and its Bluetooth ones are
 refused, not blindly sent; one Bluetooth failure can never block an IR
 command. (`codex_webui` pre-connects only for a device whose Transport is
-exactly 32; the gateway pre-connects for none.) A device is `supported`
+exactly 32 and whose address is the hub's Bluetooth keyboard pairing's saved
+target; the gateway pre-connects for none.) A device is `supported`
 when at least one of its commands is; `unsupportedReason` then is `null`,
 and otherwise the reason its commands share. `transport` stays one word for
 protocol 1 readers (Bluetooth if that bit is set, then IP, then IR,
@@ -641,11 +642,12 @@ against its `SHA256SUMS`) can be served with `WEB_UI_DIR`.
   pairing, network and Bluetooth settings) is disabled with the web app's
   own disabled styles, or leads to an honest "Not available through the
   web gateway" page.
-- Adapters for the hub version of the web app: `state.js` gives
-  `remote-model.js` a `transport` of 64 only for Home Assistant devices
-  (it still reads 64 as Home Assistant) and keeps the mask in
-  `transportBits`; `js/gateway/badges.js` gives a stock IP device the
-  existing "Network" badge (`badge-network`), as PR #286 does.
+- Adapters for the hub version of the web app: `state.js` builds its
+  devices as the hub version does (Home Assistant by its tag or
+  manufacturer, `isNetwork` for a stock IP device, no `transport`) and
+  keeps the hub's mask in `transportBits`; `js/gateway/badges.js` gives a
+  stock IP device the existing "Network" badge (`badge-network`), as PR
+  #286 does.
 - The gateway's DOM adapters (`js/gateway/guard.js`, `images.js`,
   `badges.js`) watch the page with a MutationObserver and change the
   views' markup in the same task, before it is painted. A mutation is
@@ -658,7 +660,13 @@ against its `SHA256SUMS`) can be served with `WEB_UI_DIR`.
   message and code, PR #290's plainer sentences for engine codes 560 and
   566, a pairing hint that points to the hub's own web app (there is no
   "Pair now" button: the gateway has no pairing page), "may have been
-  sent" for an unknown outcome.
+  sent" for an unknown outcome. The refusal reaches the views without
+  `engineCode` and `needsPairing`, which the hub version's views (upstream
+  #315, `send-problem-model.js`) read as the hub's HTTP send-failure
+  contract, so this wording is what they show and no pairing banner is
+  raised. Upstream #315's pairing controls ("Pair again…", "Pair…", a
+  banner's "Pair now") are disabled like the other setup controls, and its
+  pairing calls (`getPairing`, `startPairing`, …) are refused by `api.js`.
 - Requests waiting for their ack are bounded per class in the page
   (`js/gateway/client.js`), never queued and never retried: taps, hold
   starts and activity starts share the gateway's `maxInflight` (a waiting

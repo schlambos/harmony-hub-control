@@ -63,6 +63,7 @@ import app.melodious.RemoteTarget
 import app.melodious.ui.components.IconTile
 import app.melodious.ui.components.PowerButton
 import app.melodious.ui.components.StatusDot
+import app.melodious.ui.components.ActivityTile
 import app.melodious.ui.components.activityIcon
 import app.melodious.ui.components.rememberHaptics
 import app.melodious.ui.theme.MelodiousColors
@@ -114,6 +115,12 @@ private fun ActivityRemote(
         }
     }
 
+    // The Fix it sheet offers the send-nothing correction, so ask the hub what
+    // it believes each device is on (#307). An older hub answers with nothing.
+    androidx.compose.runtime.LaunchedEffect(showFixIt) {
+        if (showFixIt) viewModel.refreshTrackedInputs()
+    }
+
     Column(Modifier.fillMaxSize()) {
         RemoteHeader(
             title = activity.name,
@@ -163,10 +170,12 @@ private fun ActivityRemote(
                     activity, state.devices, RoleLabels::label,
                     powerOverrides = state.devices.mapNotNull { d -> state.deviceSettings(d.id)?.let { d.id to it } }.toMap(),
                     haState = state.haState,
+                    trackedInputs = state.trackedInputs,
                 ),
                 onSend = { deviceId, command -> haptics.tap(); viewModel.sendFix(deviceId, command) },
                 onSendAll = { haptics.tap(); viewModel.sendFixes(it); showFixIt = false },
                 onHubHelp = if (state.hbusConnected) ({ haptics.tap(); viewModel.runHubHelp(activity.id); showFixIt = false }) else null,
+                onSetTrackedInput = { deviceId, value -> haptics.tap(); viewModel.setTrackedInput(deviceId, value) },
                 onDismiss = { showFixIt = false },
             )
         }
@@ -210,6 +219,7 @@ private fun ActivityRemote(
                     SheetRow(
                         title = other.name,
                         icon = activityIcon(other),
+                        activity = other,
                         selected = isCurrent,
                         onClick = {
                             showSwitcher = false
@@ -340,6 +350,7 @@ private fun SheetRow(
     onClick: () -> Unit,
     selected: Boolean = false,
     destructive: Boolean = false,
+    activity: app.melodious.protocol.model.HubActivity? = null,
 ) {
     Row(
         Modifier
@@ -352,12 +363,21 @@ private fun SheetRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        IconTile(
-            icon,
-            size = 40,
-            container = if (destructive) MelodiousColors.PowerContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
-            tint = if (destructive) MelodiousColors.OnPowerContainer else androidx.compose.ui.graphics.Color(0xFFC3C8D2),
-        )
+        if (activity != null) {
+            ActivityTile(
+                activity,
+                size = 40,
+                container = MaterialTheme.colorScheme.surfaceContainerHighest,
+                tint = androidx.compose.ui.graphics.Color(0xFFC3C8D2),
+            )
+        } else {
+            IconTile(
+                icon,
+                size = 40,
+                container = if (destructive) MelodiousColors.PowerContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
+                tint = if (destructive) MelodiousColors.OnPowerContainer else androidx.compose.ui.graphics.Color(0xFFC3C8D2),
+            )
+        }
         Text(
             title,
             fontSize = 17.sp,
@@ -400,7 +420,7 @@ private fun OffState(state: MelodiousUiState, onStart: (String) -> Unit) {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    IconTile(activityIcon(activity), size = 52, container = MaterialTheme.colorScheme.primaryContainer, tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                    ActivityTile(activity, size = 52, container = MaterialTheme.colorScheme.primaryContainer, tint = MaterialTheme.colorScheme.onPrimaryContainer)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(activity.name, fontSize = 18.sp, fontWeight = FontWeight.Medium)
                         Text(
@@ -476,6 +496,7 @@ private fun FixItSheet(
     onSend: (deviceId: String, command: DeviceCommand) -> Unit,
     onSendAll: (List<Pair<String, DeviceCommand>>) -> Unit,
     onHubHelp: (() -> Unit)?,
+    onSetTrackedInput: (deviceId: String, value: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     // "Resend everything" is only safe when no device would need a power *toggle* (which could turn it off).
@@ -575,6 +596,43 @@ private fun FixItSheet(
                             fontSize = 12.sp,
                             color = MelodiousColors.Warning,
                         )
+                    }
+                    if (fix.tracked) {
+                        // The correction: only the hub's record changes, nothing is sent.
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                "The hub thinks this is on ${fix.trackedInput ?: "an unknown input"}. It's really on:",
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            var expanded by rememberSaveable(fix.device.id) { mutableStateOf(false) }
+                            Box(Modifier.fillMaxWidth()) {
+                                androidx.compose.material3.OutlinedButton(
+                                    onClick = { expanded = true },
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                ) { Text("Choose an input", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                                androidx.compose.material3.DropdownMenu(
+                                    expanded = expanded,
+                                    onDismissRequest = { expanded = false },
+                                ) {
+                                    fix.inputs.forEach { name ->
+                                        androidx.compose.material3.DropdownMenuItem(
+                                            text = { Text(name) },
+                                            enabled = name != fix.trackedInput,
+                                            onClick = {
+                                                expanded = false
+                                                onSetTrackedInput(fix.device.id, name)
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                "This only tells the hub. It sends nothing to ${fix.device.name}.",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
             }

@@ -19,6 +19,7 @@ diagnostics/
 firmware/
 firmware_analysis/
 *.bin
+!tools/fuzz/corpus/**/*.bin
 *.img
 *.dump
 *.jffs2
@@ -44,6 +45,7 @@ harmony_hub_id.json
 build/toolchains/
 build/output/
 build/tmp/
+build/fuzz/
 *.o
 *.elf
 *.map

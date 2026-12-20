@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Build an unsigned release iOS IPA (melodious-ios-2.5.0.ipa) for AltStore / SideStore sideloading.
+# Build an unsigned release iOS IPA for AltStore / SideStore sideloading.
 # Requires a full installation of Xcode with the iOS (iphoneos) SDK.
 #
 # Usage:
-#   ./ios/build-ipa.sh [--output /path/to/melodious-ios-2.5.0.ipa]
+#   ./ios/build-ipa.sh [--output /path/to/melodious-ios-<version>.ipa]
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$SCRIPT_DIR/Melodious"
 XCODEPROJ="$PROJECT_ROOT/Melodious.xcodeproj"
-VERSION="2.5.0"
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print :MelodiousReleaseVersion' "$PROJECT_ROOT/Melodious/Info.plist")"
 DEFAULT_OUT="$SCRIPT_DIR/melodious-ios-${VERSION}.ipa"
 OUT_IPA="$DEFAULT_OUT"
 

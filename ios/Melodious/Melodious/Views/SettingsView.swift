@@ -372,7 +372,9 @@ public struct SettingsView: View {
                     .font(.system(size: 14))
                     .foregroundStyle(MelodiousTheme.onSurfaceVariant)
                 Spacer()
-                Text("2.5.0 (build 1) · Experimental Baseline")
+                let version = Bundle.main.object(forInfoDictionaryKey: "MelodiousReleaseVersion") as? String ?? "Unknown"
+                let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+                Text("\(version) (build \(build)) · Experimental")
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(MelodiousTheme.onSurface)
             }
@@ -441,7 +443,7 @@ public struct SettingsView: View {
                     Text("1. AltStore & SideStore (.ipa)")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(MelodiousTheme.primary)
-                    Text("Melodious ships as an unsigned archive (`melodious-ios-2.5.0.ipa`) for sideloading. Import the `.ipa` into AltStore or SideStore on your iPhone or iPad, which signs it with your own Apple ID.")
+                    Text("Melodious ships as an unsigned `.ipa` for sideloading. Import it into AltStore or SideStore on your iPhone or iPad, which signs it with your own Apple ID.")
                         .font(.system(size: 14))
                         .foregroundStyle(MelodiousTheme.onSurface)
 

@@ -1,0 +1,4 @@
+Dec 11 08:40:12.101 hubhost user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 3 ] [ cmd: setup.account?getProvisionInfo ]
+Dec 11 08:40:12.109 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200
+Dec 11 08:40:13.300 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard served local resource STALEHISTORY
+Dec 11 08:40:15.000 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard acknowledged local-only sync setup.sync?end

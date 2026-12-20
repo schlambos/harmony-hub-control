@@ -88,6 +88,116 @@ export const SCREEN_PROVISIONING_STEPS = [
   "If it still stays on the setup screen, typically a remote set up with another hub or flashed with other firmware and reverted, factory-reset it: hold Off and Menu together for about 20 seconds until the reset screen, restart it with the 15-second Off hold, pair again, then put it on the charger.",
 ];
 
+/* The skins the shared screen-remote firmware ships, and the one step a
+   newly paired screen remote cannot skip: it only asks the hub for its
+   setup a few seconds after charger power arrives. The pairing flow shows
+   CRADLE_STEP at the moment the remote pairs, not behind a page of help
+   text most people never open (#296, #422, #278). */
+export const SCREEN_SKIN_IDS = [99, 100, 102, 105, 108, 111, 112];
+export const CRADLE_STEP =
+  "Put the remote on its charging cradle now. It asks the hub for its setup a few seconds after it feels charger power. If the remote is already on the charger, lift it off first, then set it back on so it feels the power arrive.";
+/* The order a remote with a screen needs after it pairs, and what its screen
+   shows at each step (#422, #402, #380). Shown at the moment of pairing in
+   the web app, the desktop app and Android (ScreenRemotePairingHelp.kt keeps
+   the same text; tools/webui-sim/test/remotes-model.test.mjs checks it). */
+export const CRADLE_SEQUENCE = [
+  "Pair: hold Menu and Mute for about 5 seconds. The screen says Pairing successful, then Set up remote using Harmony app (or an account conflict message). Both are normal here.",
+  "Lift the remote off its charging cradle (or unplug its charger) and wait 5 seconds.",
+  "Set it back on the cradle, close to the hub, and leave it awake. About 5 seconds after it feels power it asks the hub for its setup, and the screen shows the sync and its percentage.",
+  "Wait for it to finish: the screen then shows your activities. If the percentage stops for more than a few minutes, run Remote setup diagnostics below.",
+];
+export const ACCOUNT_CONFLICT_STEP =
+  "If the remote shows \"An account conflict between your Harmony Remote and hub has been detected\", wake it and keep it near the hub. In Settings, Remotes, open Remote setup diagnostics and press Send hub account to remote; no cradle is needed. The hub sends its account to the chosen remote, which may clear its local setup data and sync again. If it still shows the conflict, restart it with a 15-second Off hold. A working cradle can also trigger the same stock pickup: lift it off, wait 5 seconds and set it back on. Only if both approaches fail after a few minutes, factory-reset it (hold Off and Menu together for about 20 seconds), pair it again, then use Send hub account to remote.";
+export const REMOTE_FIRMWARE_NOTE =
+  "Melodious does not update remote firmware. Old remote firmware can stop the first sync, and only Logitech software can update it.";
+
+/** A parsed remote that takes its setup from the hub only on charger power. */
+export function isScreenRemote(remote) {
+  return remote?.role === "screen";
+}
+
+/** Screen remotes a pairing window just added. */
+export function addedScreenRemotes(outcome) {
+  return (outcome?.added ?? []).filter(isScreenRemote);
+}
+
+/** Screen remotes whose first sync this page should walk the user through. */
+function syncRemotes(outcome) {
+  const added = addedScreenRemotes(outcome);
+  if (added.length) return added;
+  if (outcome?.status === "already") return (outcome.remotes ?? []).filter(isScreenRemote);
+  return added;
+}
+
+/**
+ * What to show right after a screen remote pairs, from the diagnostics
+ * verdict the hub computes while its capture runs (#427), or null when no
+ * screen remote just paired. Kinds: "cradle" (put it on the cradle),
+ * "waiting" (capture running, no request seen yet), "syncing", "done",
+ * "conflict" (account conflict), "next" (never asked or stopped early)
+ * and "error" (the hub's own verdict text, already plain).
+ */
+export function firstSyncGuidance(outcome, snapshot) {
+  if (!syncRemotes(outcome).length) return null;
+  const code = snapshot?.verdict?.code;
+  switch (code) {
+    case "completed":
+      return {
+        kind: "done",
+        title: "Setup and sync completed",
+        text: "The remote asked the hub for its setup, received it and finished syncing. It is ready to use.",
+      };
+    case "syncing":
+      return {
+        kind: "syncing",
+        title: "Syncing…",
+        text: "The remote asked the hub for its setup and is syncing now. Leave it on the cradle near the hub.",
+      };
+    case "waiting":
+    case "waiting_for_sync":
+      return {
+        kind: "waiting",
+        title: "Waiting for the remote",
+        text: `${CRADLE_STEP} This page watches for its setup request and updates by itself.`,
+      };
+    case "account_conflict":
+      return { kind: "conflict", title: "Account conflict", text: ACCOUNT_CONFLICT_STEP };
+    case "never_asked":
+      return {
+        kind: "next",
+        title: "The remote has not asked yet",
+        text: `Make sure the cradle has power and the remote is close to the hub. Hold Off for about 15 seconds to restart the remote, then set it back on the cradle. ${REMOTE_FIRMWARE_NOTE}`,
+      };
+    case "unchanged_no_sync":
+      return {
+        kind: "next",
+        title: "The remote thinks it is already up to date",
+        text: `The hub told the remote nothing had changed, so it fetched nothing. Change the background again (or save the activities again), then put the remote back on its cradle near the hub and let it sync. Do not factory reset the remote for this. ${REMOTE_FIRMWARE_NOTE}`,
+      };
+    case "stopped_before_sync":
+    case "sync_unfinished":
+      return {
+        kind: "next",
+        title: "The sync did not finish",
+        text: `Keep the remote close to the hub, hold Off for about 15 seconds to restart it, then set it back on the cradle. ${REMOTE_FIRMWARE_NOTE}`,
+      };
+    case "hub_state_invalid":
+    case "fetch_failed":
+    case "no_screen_remote": {
+      const detail = String(snapshot?.verdict?.detail || "");
+      /* #278: the repair is in the Remote setup diagnostics card below. */
+      const repair = code === "hub_state_invalid" ? diagnosticsRepair(snapshot?.verdict?.repair) : null;
+      return {
+        kind: "error",
+        title: String(snapshot?.verdict?.title || "Setup did not finish"),
+        text: repair?.available ? `${detail} Open Remote setup diagnostics below and press Repair hub setup.` : detail,
+      };
+    }
+    default:
+      return { kind: "cradle", title: "Put the remote on its cradle", text: CRADLE_STEP };
+  }
+}
+
 function remoteKind(equadId, skinId = "") {
   const id = String(equadId ?? "");
   const kind = KINDS[id] ?? { name: `Unknown remote (EquadID ${id || "?"})`, short: "remote", role: "other" };
@@ -258,6 +368,7 @@ export function pairedMessage(outcome) {
   if (outcome.replaced?.length) {
     lines.push(`It replaced the older ${outcome.replaced.map((r) => `${r.short} in slot ${r.slot}`).join(", ")}.`);
   }
+  if (addedScreenRemotes(outcome).length) lines.push(CRADLE_STEP, ...CRADLE_SEQUENCE.slice(1));
   return lines.join(" ");
 }
 
@@ -553,26 +664,45 @@ export function missingRemoteActivityMaps(config, remotes) {
    so no-screen -> no-screen keeps the names they have, also ones this editor
    doesn't list (Logitech's UpArrow, say); any conversion involving a screen
    remote respells and filters through keyOn (Dvr <-> DVR, no hard number keys
-   on 16417). Only keys that send a command: a sequence or a home control
-   belongs to the map it was made in. */
+   on 16417). Command keys and sequence keys both carry over (#369), with
+   the sequences they run copied into the new map; home control actions
+   stay with the map they were made in. */
 function borrowedKeys(config, remote, activityId, alloc) {
   const others = [...NO_SCREEN_REMOTES, ...KEY_REMOTES.filter((r) => !NO_SCREEN_REMOTES.includes(r))]
     .filter((r) => r !== remote);
   for (const other of others) {
     const source = maps(config).find((m) => m?.ButtonMapIdentifier === `${other}Activity${activityId}`);
     const buttons = [];
+    const sequences = [];
+    const seenSeq = new Set();
     const seen = new Set();
+    const isSequenceAction = (action) => Boolean(action)
+      && String(action.__type ?? "").includes("ButtonSequenceAction")
+      && (Array.isArray(source?.Sequences) ? source.Sequences : [])
+        .some((s) => String(s?.SequenceId) === String(action.SequenceId));
+    const carry = (action) => {
+      if (!action || !String(action.__type ?? "").includes("ButtonSequenceAction")) return;
+      const seq = (source.Sequences ?? []).find((s) => String(s?.SequenceId) === String(action.SequenceId));
+      if (seq && !seenSeq.has(String(seq.SequenceId))) {
+        seenSeq.add(String(seq.SequenceId));
+        sequences.push(cloneJsonResource(seq));
+      }
+    };
+    const kept = (action) => {
+      if (isCommandAction(action)) return cloneJsonResource(action);
+      if (isSequenceAction(action)) { carry(action); return cloneJsonResource(action); }
+      return null;
+    };
     const bothNoScreen = NO_SCREEN_REMOTES.includes(remote) && NO_SCREEN_REMOTES.includes(other);
     for (const button of source?.Buttons ?? []) {
-      if (button?.__type !== "HardRemoteButton" || !isCommandAction(button[PRESS])) continue;
+      if (button?.__type !== "HardRemoteButton" || !(isCommandAction(button[PRESS]) || isSequenceAction(button[PRESS]))) continue;
       const key = bothNoScreen ? String(button.ButtonKey ?? "") : keyOn(remote, button.ButtonKey);
       if (!key || seen.has(key)) continue;
       seen.add(key);
-      const kept = (action) => (isCommandAction(action) ? cloneJsonResource(action) : null);
       buttons.push({
         ButtonId: alloc.id(),
         __type: "HardRemoteButton",
-        [PRESS]: cloneJsonResource(button[PRESS]),
+        [PRESS]: kept(button[PRESS]),
         ButtonDoublePressAction: kept(button.ButtonDoublePressAction),
         FunctionGroupType: remote !== TOUCH_EQUAD && /^Number\d$/.test(key) ? 2 : 0,
         ButtonState: 1,
@@ -580,9 +710,9 @@ function borrowedKeys(config, remote, activityId, alloc) {
         [LONG_PRESS]: kept(button[LONG_PRESS]),
       });
     }
-    if (buttons.length) return buttons;
+    if (buttons.length) return { buttons, sequences };
   }
-  return [];
+  return { buttons: [], sequences: [] };
 }
 
 /**
@@ -601,16 +731,17 @@ export function buildRemoteActivityMapsMapList(config, remotes) {
   for (const { remote, activityId } of missingRemoteActivityMaps(config, remotes)) {
     const identifier = `${remote}Activity${activityId}`;
     const surface = remoteSurface(config, remote);
+    const borrowed = borrowedKeys(config, remote, activityId, alloc);
     mapList.ButtonMaps.push({
       "ButtonMapId-": alloc.mapId(),
       "ActivityId-": Number(activityId),
-      Buttons: borrowedKeys(config, remote, activityId, alloc),
+      Buttons: borrowed.buttons,
       "ButtonMapSurfaceId-": surface["ButtonMapSurfaceId-"],
       __type: "ActivityButtonMap",
       "RemoteId-": surface["RemoteId-"],
       ButtonMapIdentifier: identifier,
       DateModified: harmonyDate(),
-      Sequences: [],
+      Sequences: borrowed.sequences,
       "SurfaceId-": surface["SurfaceId-"],
     });
     created.push(identifier);
@@ -685,4 +816,338 @@ export function keyComparison(config, remote, others = []) {
         }),
       };
     });
+}
+
+/* -- Remote setup diagnostics -------------------------------------------------
+   GET /api/remotes/diagnostics answers with the hub's saved setup (read
+   without ever returning an id or a credential), what the paired remotes are,
+   what the 5-minute capture is doing, and a plain-English verdict the hub works
+   out from both. These turn that answer into rows, a status line, a polling
+   rule and the file people attach to an issue (#422, #380, #278). The hub masks
+   every line before it is kept; buildDiagnosticsReport() masks once more. */
+
+export const SEND_HUB_ACCOUNT_CONFIRM =
+  "The hub sends its account to the chosen remote. The remote may clear its local setup data and sync again. Wake the remote and keep it near the hub. No cradle is needed.";
+
+/** What the page tells someone to do, in order. */
+export const DIAGNOSTICS_STEPS = [
+  "Click Start.",
+  "Lift the paired remote off its powered cradle for 15 seconds, then set it back on the cradle near the hub.",
+  "Watch the live status and the verdict. They update by themselves, and the check ends early if you click Stop.",
+];
+
+/** How often the page reads the capture while it runs. */
+export const DIAGNOSTICS_POLL_MS = 2000;
+
+/* Verdict code -> how the page shows it. An unknown code (a newer hub) is
+   shown with the hub's own words and the neutral tone. */
+const VERDICT_TONES = {
+  ready: "info",
+  waiting: "pending",
+  waiting_for_sync: "pending",
+  syncing: "pending",
+  completed: "ok",
+  never_asked: "warn",
+  stopped_before_sync: "warn",
+  unchanged_no_sync: "warn",
+  sync_unfinished: "warn",
+  no_screen_remote: "warn",
+  account_conflict: "error",
+  hub_state_invalid: "error",
+  fetch_failed: "error",
+};
+
+export const DIAGNOSTICS_VERDICT_CODES = Object.keys(VERDICT_TONES);
+
+/**
+ * The verdict box: { code, tone, title, detail, pending }. `tone` is one of
+ * ok, info, pending, warn, error; `pending` is true while the check is still
+ * waiting on the remote. Null when the hub sent no verdict.
+ */
+export function diagnosticsVerdict(snapshot) {
+  const v = snapshot?.verdict;
+  if (!v || typeof v !== "object" || !v.code) return null;
+  const tone = VERDICT_TONES[v.code] ?? "info";
+  return {
+    code: String(v.code),
+    tone,
+    title: String(v.title || "Result"),
+    detail: String(v.detail || ""),
+    pending: tone === "pending",
+    repair: diagnosticsRepair(v.repair),
+  };
+}
+
+/**
+ * The repair the hub offers for a verdict (#278): { kind, available, backup,
+ * steps, keeps } when "Repair hub setup" can be pressed, { kind, available:
+ * false, reason } when the hub says it can't be yet (the cloud blocker is
+ * off), null when the hub offers none or sends something this page doesn't
+ * know (a newer hub). The steps are the hub's own words: the page shows them
+ * before it sends anything.
+ */
+export function diagnosticsRepair(repair) {
+  if (!repair || typeof repair !== "object") return null;
+  /* "doctor" (Sprint 3): every other problem the hub repairs itself at boot;
+     the button restarts it. Same shape, so the page shows it the same way. */
+  const kind = repair.kind === "mode2" || repair.kind === "doctor" ? repair.kind : null;
+  if (!kind) return null;
+  if (repair.available !== true) {
+    return { kind, available: false, reason: String(repair.reason || "") };
+  }
+  const steps = Array.isArray(repair.steps) ? repair.steps.map((x) => String(x)).filter(Boolean) : [];
+  if (!steps.length) return null;
+  return {
+    kind,
+    available: true,
+    backup: String(repair.backup || ""),
+    steps,
+    keeps: String(repair.keeps || ""),
+  };
+}
+
+/** What the hub doctor changed at boot, as the hub wrote it (Sprint 3). */
+export function diagnosticsDoctorLog(snapshot) {
+  const list = Array.isArray(snapshot?.doctor) ? snapshot.doctor : [];
+  return list.map((x) => String(x)).filter(Boolean).slice(-10);
+}
+
+const modeRow = {
+  number3: ["3", "ok"],
+  number2: ["2, the mode of a hub set up as an Extender, but a remote needs the number 3", "error"],
+  string3: ["The text \"3\", but a remote needs the number 3", "error"],
+  missing: ["Not set", "error"],
+  other: ["Not 3", "error"],
+};
+
+/** Paired screen remotes by radio slot, for the explicit account send. */
+export function diagnosticsScreenRemotes(snapshot) {
+  const r = snapshot?.checks?.remotes;
+  if (!r?.read || r.pairingOpen || r.skipped || !Array.isArray(r.paired)) return [];
+  return r.paired
+    .filter((p) => Number.isInteger(Number(p?.slot)) && Number(p.slot) >= 1 && Number(p.slot) <= RF_SLOTS && remoteKind(p.equadId, p.skinId).role === "screen")
+    .map((p) => {
+      const kind = remoteKind(p.equadId, p.skinId);
+      return { ...p, slot: Number(p.slot), name: kind.name, short: kind.short };
+    })
+    .sort((a, b) => a.slot - b.slot);
+}
+
+function remotesRow(checks) {
+  const r = checks?.remotes;
+  if (!r) return { key: "remotes", label: "Paired remotes", value: "Not read", tone: "muted" };
+  if (r.pairingOpen) return { key: "remotes", label: "Paired remotes", value: "A pairing window is open, so the list was not read", tone: "muted" };
+  if (r.skipped) return { key: "remotes", label: "Paired remotes", value: "Not read while the check runs", tone: "muted" };
+  if (!r.read) return { key: "remotes", label: "Paired remotes", value: "The hub's radio did not answer", tone: "warn" };
+  const paired = Array.isArray(r.paired) ? r.paired : [];
+  if (!paired.length) return { key: "remotes", label: "Paired remotes", value: "None", tone: "warn" };
+  const names = paired.map((p) => `${remoteKind(p.equadId, p.skinId).short} (slot ${p.slot})`).join(", ");
+  const screens = paired.filter((p) => remoteKind(p.equadId, p.skinId).role === "screen").length;
+  return {
+    key: "remotes",
+    label: "Paired remotes",
+    value: screens ? names : `${names}. None has a screen, and only a remote with a screen asks for its setup`,
+    tone: screens ? "ok" : "warn",
+  };
+}
+
+/**
+ * The instant checks as rows: { key, label, value, tone } with tone ok, warn,
+ * error or muted (not read). `checks` is the snapshot's `checks` member.
+ */
+export function diagnosticsChecks(snapshot) {
+  const c = snapshot?.checks ?? {};
+  const prefs = c.preferences ?? {};
+  const digest = c.statedigest ?? {};
+  const context = c.context ?? {};
+  const rows = [remotesRow(c)];
+  if (c.multiRemote) {
+    rows.push({ key: "multiRemote", label: "Multiple remotes of one model", value: c.multiRemote.active ? "On" : c.multiRemote.enabled ? "On after a restart" : "Off", tone: "muted" });
+  }
+  if (c.twoScreen) {
+    const text = { on: "On", off: "Off", once: "On for the next start", serial: "On (serial)", "serial-once": "On for the next start (serial)" }[c.twoScreen] ?? String(c.twoScreen);
+    rows.push({ key: "twoScreen", label: "Two remotes with a screen", value: text, tone: "muted" });
+  }
+  if (!prefs.read) {
+    rows.push({ key: "mode", label: "Setup mode", value: "Not read", tone: "muted" });
+  } else {
+    const [text, tone] = modeRow[prefs.mode] ?? ["Unknown", "muted"];
+    rows.push({ key: "mode", label: "Setup mode", value: text, tone });
+    rows.push({
+      key: "accountId", label: "Account id",
+      value: prefs.accountId === "present" ? "Present" : "Missing",
+      tone: prefs.accountId === "present" ? "ok" : "error",
+    });
+    const discovery = { stock: ["Stock address", "ok"], custom: ["Not the stock address", "error"], missing: ["Missing", "error"] }[prefs.discoveryServer] ?? ["Unknown", "muted"];
+    rows.push({ key: "discoveryServer", label: "Discovery server", value: discovery[0], tone: discovery[1] });
+  }
+  if (!digest.read) {
+    rows.push({ key: "setupComplete", label: "Setup complete flag", value: "Not read", tone: "muted" });
+  } else {
+    const ok = digest.isSetupComplete === "true";
+    rows.push({
+      key: "setupComplete", label: "Setup complete flag",
+      value: ok ? "Set" : digest.isSetupComplete === "false" ? "Not set: a remote will not sync" : "Missing: a remote will not sync",
+      tone: ok ? "ok" : "error",
+    });
+  }
+  if (context.present === undefined) {
+    rows.push({ key: "context", label: "Context file", value: "Not read", tone: "muted" });
+  } else if (!context.present) {
+    rows.push({ key: "context", label: "Context file", value: "Missing", tone: "error" });
+  } else {
+    rows.push({
+      key: "context", label: "Context file",
+      value: context.indexed ? "Present and listed in the resource index" : "Present, but not listed in the resource index",
+      tone: context.indexed ? "ok" : "error",
+    });
+    rows.push({
+      key: "setupSession", label: "Setup session",
+      value: context.setupSessionType0 === "yes" ? "Type 0" : context.setupSessionType0 === "no" ? "Not type 0" : "Not read",
+      tone: context.setupSessionType0 === "yes" ? "ok" : context.setupSessionType0 === "no" ? "error" : "muted",
+    });
+  }
+  return rows;
+}
+
+const clock = (seconds) => {
+  const s = Math.max(0, Math.round(Number(seconds) || 0));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+};
+
+function plural(n, one, many) {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+/**
+ * The capture's live status: { running, state, text }. `running` is what the
+ * page keys polling and the Start / Stop buttons on.
+ */
+export function diagnosticsCaptureStatus(snapshot) {
+  const cap = snapshot?.capture;
+  if (!cap) return { running: false, state: "unknown", text: "" };
+  const kept = plural(Number(cap.lines) || 0, "line", "lines");
+  switch (cap.state) {
+    case "running":
+      return { running: true, state: "running", text: `Checking, ${clock(cap.remainingSeconds)} left, ${kept} kept` };
+    case "stopped":
+      return { running: false, state: "stopped", text: `Stopped after ${clock(cap.elapsedSeconds)}, ${kept} kept` };
+    case "timeout":
+      return { running: false, state: "timeout", text: `Finished after ${clock(cap.elapsedSeconds)}, ${kept} kept` };
+    case "done":
+      return { running: false, state: "done", text: `Finished early after ${clock(cap.elapsedSeconds)}, because the remote's sync ended, ${kept} kept` };
+    case "capped":
+      return { running: false, state: "capped", text: `Stopped early: the capture reached its ${Math.round((Number(cap.maxBytes) || 65536) / 1024)} KiB limit, ${kept} kept` };
+    case "error":
+      return { running: false, state: "error", text: `The capture ended early, ${kept} kept` };
+    default:
+      return { running: false, state: "idle", text: "No check has run since the hub started." };
+  }
+}
+
+/** Milliseconds until the page reads the capture again, or null when it need not. */
+export function diagnosticsPollDelay(snapshot) {
+  return snapshot?.capture?.state === "running" ? DIAGNOSTICS_POLL_MS : null;
+}
+
+/* The last line of defence for the file people attach: the hub has already
+   masked every line twice, this masks emails, MAC and IPv4 addresses and
+   link-local IPv6 addresses once more, so a hub that got it wrong still
+   cannot put one into a report. */
+export function maskLine(line) {
+  return String(line ?? "")
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/g, "<email>")
+    .replace(/(?<![0-9A-Fa-f:-])[0-9A-Fa-f]{2}([:-])(?:[0-9A-Fa-f]{2}\1){4}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:-])/g, "<mac>")
+    .replace(/(?<![\d.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?!\d|\.\d)/g, (all, a, b, c, d) => {
+      if (Number(a) === 127 || [a, b, c, d].some((o) => Number(o) > 255)) return all;
+      return "<ip>";
+    })
+    .replace(/(?<![0-9A-Fa-f:])fe80:[0-9A-Fa-f:]*/gi, "<ip>");
+}
+
+const pad = (n) => String(n).padStart(2, "0");
+
+/** melodious-remote-setup-YYYYMMDD-HHMMSS.txt, in UTC. */
+export function diagnosticsReportFilename(now = new Date()) {
+  const d = now;
+  return `melodious-remote-setup-${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}-${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}.txt`;
+}
+
+function hubUptimeText(seconds) {
+  const s = Math.floor(seconds);
+  if (s < 60) return plural(s, "second", "seconds");
+  const m = Math.floor(s / 60);
+  if (m < 60) return plural(m, "minute", "minutes");
+  const h = Math.floor(m / 60);
+  if (h < 24) return m % 60 ? `${plural(h, "hour", "hours")} ${plural(m % 60, "minute", "minutes")}` : plural(h, "hour", "hours");
+  const d = Math.floor(h / 24);
+  return h % 24 ? `${plural(d, "day", "days")} ${plural(h % 24, "hour", "hours")}` : plural(d, "day", "days");
+}
+
+/* The hub's own lines for the report (#525): how long it has been up and how
+   much memory it has. A hub that restarted minutes ago shows a clock at
+   Jan 1 in the log and a remote that stopped; say so plainly. Empty when the
+   hub sent nothing (an older hub). Ends with a blank line when it has lines. */
+function hubReportLines(hub) {
+  if (!hub || typeof hub !== "object") return [];
+  const lines = [];
+  const up = Number(hub.uptimeSeconds);
+  if (Number.isFinite(up) && up >= 0) {
+    const text = hubUptimeText(up);
+    lines.push(hub.restartedRecently
+      ? `Hub uptime: ${text} (the hub restarted about ${text} ago)`
+      : `Hub uptime: ${text}`);
+  }
+  const available = Number(hub.memAvailableKb);
+  const free = Number(hub.memFreeKb);
+  const freeKb = Number.isFinite(available) && available >= 0 ? available : free;
+  const totalKb = Number(hub.memTotalKb);
+  if (Number.isFinite(freeKb) && freeKb >= 0) {
+    const freeMb = Math.round(freeKb / 1024);
+    lines.push(Number.isFinite(totalKb) && totalKb > 0
+      ? `Hub memory free: ${freeMb} MB of ${Math.round(totalKb / 1024)} MB`
+      : `Hub memory free: ${freeMb} MB`);
+  }
+  return lines.length ? [...lines, ""] : [];
+}
+
+/**
+ * The file to attach to a GitHub issue: { filename, text }. Plain text with
+ * the hub version and firmware, the instant checks, the verdict and the
+ * captured lines. `snapshot` is a GET /api/remotes/diagnostics?lines=1 answer.
+ * Nothing in it is an id, a credential, an address or a name: the hub masks
+ * the lines and this masks them again; the checks hold only words.
+ */
+export function buildDiagnosticsReport(snapshot, { now = new Date() } = {}) {
+  const verdict = diagnosticsVerdict(snapshot);
+  const status = diagnosticsCaptureStatus(snapshot);
+  const rows = diagnosticsChecks(snapshot);
+  const lines = (Array.isArray(snapshot?.lines) ? snapshot.lines : []).map(maskLine).filter(Boolean);
+  const out = [
+    "Melodious remote setup diagnostics",
+    `Created: ${now.toISOString()}`,
+    `Melodious on the hub: ${maskLine(snapshot?.melodious ?? "unknown")}`,
+    `Hub firmware: ${maskLine(snapshot?.firmware ?? "unknown")}`,
+    "",
+    ...hubReportLines(snapshot?.hub),
+    `Verdict: ${verdict ? verdict.title : "none"}${verdict ? ` (${verdict.code})` : ""}`,
+  ];
+  if (verdict?.detail) out.push(maskLine(verdict.detail));
+  out.push("", "Hub checks");
+  for (const row of rows) out.push(`  ${row.label}: ${maskLine(row.value)}`);
+  out.push("", "Capture", `  ${status.text || "No capture"}`);
+  const events = snapshot?.events;
+  if (events) {
+    out.push(`  Remote asked for its setup: ${events.asked ? "yes" : "no"}`);
+    out.push(`  Hub answered: ${events.answered ? "yes" : "no"}`);
+    out.push(`  Sync started: ${events.syncStarted ? "yes" : "no"}, ended: ${events.syncEnded ? "yes" : "no"}`);
+    out.push(`  Failed requests: ${Number(events.failed) || 0}, radio link losses: ${Number(events.linkLoss) || 0}`);
+  }
+  out.push(
+    "",
+    "Captured log lines (masked on the hub: email addresses, Wi-Fi names and passwords, MAC and IP addresses, account, remote and webhook ids, serial numbers)",
+    ...(lines.length ? lines : ["(none)"]),
+    "",
+  );
+  return { filename: diagnosticsReportFilename(now), text: out.join("\n") };
 }

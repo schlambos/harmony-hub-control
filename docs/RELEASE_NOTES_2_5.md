@@ -13,8 +13,7 @@ Some parts are less tested than others. Each one is labelled where it is describ
 - **Set up a hub with no Logitech at all.** The desktop app's Setup Wizard takes a hub that is
   new, factory reset, second-hand or already set up, provisions it locally, roots it and leaves it
   running Melodious, fully offline. No Logitech account, app or cloud, and no commands. Tested on
-  macOS and Windows with real hubs. On Linux: **Not fully tested, needs confirmation**. See the
-  [Setup Guide](SETUP_GUIDE.md).
+  macOS, Windows and Linux with real hubs. See the [Setup Guide](SETUP_GUIDE.md).
 - **Two remotes with screens at once.** Run a Touch and a 950, or two Ultimates, on one hub, kept in sync
   ([guide](TWO_SCREEN_REMOTES.md)).
 - **More remote settings.** The Home Control buttons on Companion, Elite and 950 remotes,
@@ -37,7 +36,7 @@ Some parts are less tested than others. Each one is labelled where it is describ
 - **Fresh hubs with no Logitech account.** The root tool is bundled in `tools/hub-root/` and can
   activate a factory-fresh hub offline from the command line on Windows, Linux and macOS
   ([guide](FRESH_HUB_ACTIVATION.md)).
-- **Reinstall / repair hub software** in the desktop app (Settings → Updates). Repair replaces
+- **Reinstall / Repair Hub Software…** in the desktop app (in its Settings window's Updates section and in the Melodious menu on a Mac or the File menu on Windows and Linux). Repair replaces
   only the files that differ. Reinstall All Files rewrites them all. Tested on macOS and Windows.
 - **`--turn-off` and `--turn-on`** (**experimental**) in the installers. Turn-off hands the hub
   back to Logitech's own software and keeps Melodious's files. Turn-on brings Melodious back. Not
@@ -84,9 +83,8 @@ Some parts are less tested than others. Each one is labelled where it is describ
 
 ### Apps
 
-- **Desktop app for Windows** 10/11 x64, tested with a real hub, and Linux from source (**Not
-  fully tested, needs confirmation**). The Windows app is unsigned, so SmartScreen warns before the first launch
-  ([guide](DESKTOP_APP.md)).
+- **Desktop app for Windows** 10/11 x64, tested with a real hub, and Linux from source. The
+  Windows app is unsigned, so SmartScreen warns before the first launch ([guide](DESKTOP_APP.md)).
 - **iPhone and iPad app** (**experimental, sideload only**). It starts activities and works as a
   remote, with no editors. Install the `.ipa` with AltStore or SideStore, or build it in Xcode
   ([guide](IOS_APP.md)).
@@ -219,7 +217,7 @@ Your devices, activities, button assignments and settings are kept.
    The hub restarts once at the end. If the installer stops with `BLOCKED_CAPACITY`, see
    [If the hub's flash is full](INSTALL.md#if-the-hubs-flash-is-full).
 2. **Desktop app.** Install the 2.5 app over the old one. To update the hub from the app instead
-   of step 1, install the 2.5 app first, then use Settings → Updates → **Update hub…**.
+   of step 1, install the 2.5 app first, then use **Update hub…** in the desktop app's Settings window (Melodious menu → Settings… on a Mac, File menu → Settings… on Windows and Linux).
 3. **Android app.** Install `melodious-2.5.0.apk` over the old one.
 4. **Home Assistant.** Update the Melodious integration to 0.7.3 in HACS.
 
@@ -229,7 +227,7 @@ Your devices, activities, button assignments and settings are kept.
 
 - Activities whose remote buttons did nothing on hubs that only had a remote with a screen are
   repaired automatically when you update (#250).
-- The 2.5 desktop app needs a 2.5 hub zip. Reinstall / repair and the Setup Wizard refuse the zip
+- The 2.5 desktop app needs a 2.5 hub zip. Reinstall / Repair Hub Software… and the Setup Wizard refuse the zip
   from an older release.
 
 ## Known limitations
@@ -240,7 +238,7 @@ Your devices, activities, button assignments and settings are kept.
 | --- | --- |
 | Nintendo Switch 2 wake | Tested |
 | Desktop app and Setup Wizard on Windows | Tested |
-| Desktop app and Setup Wizard on Linux | Not fully tested, needs confirmation |
+| Desktop app and Setup Wizard on Linux | Tested |
 | LG webOS TVs over the network | Experimental |
 | `--turn-off` and `--turn-on` | Experimental |
 | Multi-remote | Experimental |

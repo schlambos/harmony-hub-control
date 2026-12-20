@@ -34,7 +34,7 @@ function buildHarness(dir) {
 #define HUB_ID_FILE "${path.join(dir, "hub_id")}"
 #define CODEX_HBUS_BIN "${path.join(dir, "codex_hbus")}"
 #define CODEX_WEBUI_NO_MAIN 1
-#include "codex_webui.c"
+#include "webui_test_unity.c"
 
 int main(void) {
     static char line[262144], req[270000];
@@ -80,7 +80,7 @@ int main(void) {
     return 0;
 }
 `);
-  execFileSync("cc", ["-std=gnu99", "-O0", "-w", "-I", path.join(ROOT, "payload/source"), "-o", bin, source], { stdio: "pipe" });
+  execFileSync("cc", ["-std=gnu99", "-O0", "-w", "-I", path.join(ROOT, "payload/source"), "-I", path.join(ROOT, "payload/source/webui"), "-I", path.join(ROOT, "tools"), "-o", bin, source], { stdio: "pipe" });
   return { bin, file, engineReply };
 }
 
@@ -202,7 +202,8 @@ describe("codex_webui /api/activity-restrictions", { skip: !haveCc && "no C comp
     assert.deepEqual(none.body, { version: 1, activities: {} });
     assert.match(none.headers, /filename="activity-restrictions\.json"/);
     assert.deepEqual(saved.body, { version: 1, activities: { 100: [SAT_SUN_FILE] } });
-    assert.equal(bundle.body.format, "harmony-owner-bundle-v2");
+    assert.equal(bundle.body.format, "harmony-owner-bundle-v3");
+    assert.equal(bundle.body.formatVersion, 3);
     assert.deepEqual(JSON.parse(bundle.body.files["activity-restrictions.json"]), saved.body);
     runHarness(harness.bin, [["POST", JSON_TYPE, null, { activityId: "100", windows: [] }]]);
   });

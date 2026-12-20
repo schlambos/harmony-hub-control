@@ -14,7 +14,11 @@ trusted-LAN equipment.
   an IoT VLAN cannot scrape them. With sign-in enabled the caller has
   authenticated, and exports include the real passwords for full backups.
   Restoring a redacted export keeps the password already stored on the hub
-  instead of overwriting it with the placeholder.
+  instead of overwriting it with the placeholder. The bundle's Logitech-era
+  account files (`account/…`, including the sign-in tokens in `preferences`)
+  are omitted entirely while sign-in is off, and the bundle records
+  `"accountFiles":"omitted-signin-off"` so a restore can say why they are
+  missing; turn web sign-in on to include them in a backup.
 - **SSH password login is on by default.** The payload's Dropbear runs
   without `-s -g`, so root can log in with a password as well as a key. That
   is the way back in if the SSH key is lost. Key-only SSH is a setting
@@ -145,7 +149,7 @@ every asset, so `shasum -a 256 -c SHA256SUMS.txt` proves a download is intact.
 It doesn't prove who published it: anyone who can publish on the GitHub repo
 can replace both the files and the checksums. The Android APK is the
 exception, because Android only installs an update signed with the same key
-as the installed app (certificate SHA-256 `7a766509…0bd2de`).
+as the installed app (certificate SHA-256 `b2215874…ec52da`).
 
 ## Never Commit
 

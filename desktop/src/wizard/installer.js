@@ -29,9 +29,61 @@ const path = require("node:path");
 const { execFile, spawn } = require("node:child_process");
 const { normalizeHost } = require("../settings");
 const { probeHub } = require("../discovery");
-const { RELEASES_URL, isGitHubUrl, latestHubRelease } = require("../updates");
+const {
+  RELEASES_URL,
+  compareVersions,
+  hubReleaseForVersion,
+  isGitHubUrl,
+  latestHubRelease,
+  parseVersion,
+} = require("../updates");
 const { downloadVerified } = require("../self-update");
-const { readLocalHubZip } = require("../hub-update");
+const { findHubKey, readLocalHubZip } = require("../hub-update");
+const { explainPlainError } = require("../plain-errors");
+
+// Every root tool writes the same key: ~/.ssh/harmony_owner_ed25519 under the
+// user's home (~/.ssh on macOS/Linux, %USERPROFILE%\.ssh on Windows; see
+// tools/hub-root/harmony_xmpp_root_shell.py default_key_path). findHubKey
+// resolves the newest such key. The wizard resolves it here, in the main
+// process, and always passes it explicitly: relying on the Python child's
+// own home directory to find it is how #509 ended at the installer's
+// "--no-prompt" error. The message is the plain-errors (#479) wording.
+const SSH_KEY_MISSING_MESSAGE = (() => {
+  const plain = explainPlainError("SSH private key path for root login is required");
+  return plain
+    ? `${plain.what} ${plain.next}`
+    : "This computer has no SSH key for signing in to your hub. Run the root step again so it creates the key in the .ssh folder on this computer, then try again.";
+})();
+
+function resolveSshKeyPath(resolveImpl = findHubKey) {
+  try {
+    return validateSafeOptionalPath(resolveImpl() ?? "", "SSH key path");
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * A hub zip bundled with the app for exactly `appVersion`, if this build
+ * ships one at <resources>/melodious-hub-<version>.zip. No current build
+ * bundles one (see electron-builder.yml extraResources); the lookup exists
+ * so a bundled payload, when a build ships one, is used before giving up.
+ */
+function resolveBundledHubZipPath({
+  appVersion = "",
+  resourcesPath = DEFAULT_RESOURCES_PATH,
+  existsSync = fs.existsSync,
+} = {}) {
+  const cleanVersion = String(appVersion ?? "").trim();
+  const cleanResources = String(resourcesPath ?? "").trim();
+  if (!cleanVersion || !cleanResources || !parseVersion(cleanVersion)) return "";
+  const candidate = path.join(cleanResources, `melodious-hub-${cleanVersion}.zip`);
+  try {
+    return existsSync(candidate) ? candidate : "";
+  } catch {
+    return "";
+  }
+}
 const {
   DEFAULT_RESOURCES_PATH,
   buildIsolatedPythonEnv,
@@ -67,11 +119,17 @@ function resolveInstallerPaths({
       "payload",
       "helpers"
     );
+    const bundledDropbearSource = pathMod.join(
+      cleanResources,
+      "installer",
+      "dropbear_source.py"
+    );
     try {
       if (isPackaged === true || existsSync(bundledInstaller)) {
         return {
           installerScriptPath: bundledInstaller,
           helpersDirPath: bundledHelpers,
+          dropbearSourcePath: bundledDropbearSource,
         };
       }
     } catch {
@@ -79,6 +137,7 @@ function resolveInstallerPaths({
         return {
           installerScriptPath: bundledInstaller,
           helpersDirPath: bundledHelpers,
+          dropbearSourcePath: bundledDropbearSource,
         };
       }
     }
@@ -86,12 +145,14 @@ function resolveInstallerPaths({
   return {
     installerScriptPath: pathMod.join(repoRoot, "install_webui.py"),
     helpersDirPath: pathMod.join(repoRoot, "payload", "helpers"),
+    dropbearSourcePath: pathMod.join(repoRoot, "dropbear_source.py"),
   };
 }
 
 const {
   installerScriptPath: DEFAULT_INSTALLER_SCRIPT,
   helpersDirPath: DEFAULT_HELPERS_DIR,
+  dropbearSourcePath: DEFAULT_DROPBEAR_SOURCE,
 } = resolveInstallerPaths({
   isPackaged: IS_PACKAGED_RUNTIME ? undefined : false,
 });
@@ -147,6 +208,7 @@ function buildInstallerArgs({
   sshPort = 22,
   preflightOnly = false,
   removeRootToolLeftovers = true,
+  dropbearRelease = "",
 } = {}) {
   const cleanInstallerPath = validateSafeOptionalPath(installerPath, "installer script path");
   if (!cleanInstallerPath) {
@@ -181,6 +243,9 @@ function buildInstallerArgs({
   }
   if (preflightOnly === true) {
     args.push("--preflight-only");
+  }
+  if (dropbearRelease) {
+    args.push("--dropbear-release", dropbearRelease);
   }
   return args;
 }
@@ -246,6 +311,7 @@ function stageInstallerWorkspace({
   verifiedPayload,
   installerScriptPath = DEFAULT_INSTALLER_SCRIPT,
   helpersDirPath = DEFAULT_HELPERS_DIR,
+  dropbearSourcePath = DEFAULT_DROPBEAR_SOURCE,
 }) {
   if (!verifiedPayload || !Array.isArray(verifiedPayload.files) || verifiedPayload.files.length === 0) {
     throw new Error("Verified hub payload contains no files");
@@ -302,6 +368,11 @@ function stageInstallerWorkspace({
   const stagedInstallerPath = path.join(tempDir, "install_webui.py");
   fs.copyFileSync(installerScriptPath, stagedInstallerPath);
   fs.chmodSync(stagedInstallerPath, 0o755);
+  // install_webui.py imports this to fetch Dropbear in memory when the hub
+  // needs it. The hub zip no longer carries dropbearmulti.
+  if (dropbearSourcePath && fs.existsSync(dropbearSourcePath)) {
+    fs.copyFileSync(dropbearSourcePath, path.join(tempDir, "dropbear_source.py"));
+  }
 
   return { stagedInstallerPath, payloadRoot };
 }
@@ -311,6 +382,8 @@ async function fetchLatestHubRelease({
   fetchImpl = globalThis.fetch,
   allowUrl = isGitHubUrl,
   latestHubReleaseImpl = latestHubRelease,
+  hubReleaseForVersionImpl = hubReleaseForVersion,
+  appVersion = "",
   userAgent = "Melodious",
 } = {}) {
   if (!allowUrl(releasesUrl)) {
@@ -339,6 +412,22 @@ async function fetchLatestHubRelease({
     releases = await res.json();
   } catch {
     throw new Error("GitHub returned invalid release metadata.");
+  }
+  const cleanAppVersion = String(appVersion ?? "").trim();
+  if (cleanAppVersion) {
+    // First-time setup installs the hub release this app shipped with,
+    // rc or stable — never whatever the newest stable happens to be (#509).
+    if (!parseVersion(cleanAppVersion)) {
+      throw new Error(`This app's version (${cleanAppVersion}) is not a Melodious release version, so its matching hub release cannot be picked.`);
+    }
+    const match = hubReleaseForVersionImpl(releases, cleanAppVersion, allowUrl);
+    if (!match) {
+      throw new Error(
+        `This app needs Melodious hub ${cleanAppVersion} to set up your hub, but that exact release is not on GitHub yet. ` +
+        `Try again later, or choose a local hub zip for Melodious ${cleanAppVersion}.`
+      );
+    }
+    return match;
   }
   const latest = latestHubReleaseImpl(releases, allowUrl);
   if (!latest) {
@@ -586,11 +675,16 @@ async function installFreshHub({
   probeWaitMs = 90000,
   probePollMs = 2000,
   release = null,
+  appVersion = "",
+  bundledHubZipPath = "",
+  resourcesPath = DEFAULT_RESOURCES_PATH,
   releasesUrl = RELEASES_URL,
   fetchImpl = globalThis.fetch,
   allowUrl = isGitHubUrl,
   userAgent = "Melodious",
   latestHubReleaseImpl = latestHubRelease,
+  hubReleaseForVersionImpl = hubReleaseForVersion,
+  resolveSshKeyPathImpl = findHubKey,
   downloadVerifiedImpl = downloadVerified,
   readLocalHubZipImpl = readLocalHubZip,
   probeHubImpl = probeHub,
@@ -610,7 +704,20 @@ async function installFreshHub({
 
   const cleanHost = validateInstallerHost(host);
   const validHubId = validatePositiveHubId(hubId);
-  const cleanKeyPath = validateSafeOptionalPath(keyPath, "SSH key path");
+  const cleanAppVersion = String(appVersion ?? "").trim();
+  if (cleanAppVersion && !parseVersion(cleanAppVersion)) {
+    throw new Error(`Invalid app version: ${cleanAppVersion}`);
+  }
+  // Always hand the installer the exact root SSH key and check it exists
+  // before fetching or running anything (#509). An explicit keyPath wins;
+  // otherwise resolve the same ~/.ssh/harmony_owner_* key the root step
+  // wrote. Missing key: the plain #479 message, not install_webui.py's
+  // "--no-prompt" prompt text.
+  const requestedKeyPath = validateSafeOptionalPath(keyPath, "SSH key path");
+  const cleanKeyPath = requestedKeyPath || resolveSshKeyPath(resolveSshKeyPathImpl);
+  if (!cleanKeyPath || !fs.existsSync(cleanKeyPath)) {
+    throw new Error(SSH_KEY_MISSING_MESSAGE);
+  }
   const targetWebPort = Number(webUiPort) || 8080;
 
   let cleanZipPath = "";
@@ -634,45 +741,79 @@ async function installFreshHub({
     let zipToUnpack = cleanZipPath;
     if (cleanSource === "latest") {
       let resolvedRelease = release;
+      if (cleanAppVersion && resolvedRelease) {
+        const releaseVersion = String(resolvedRelease.version ?? "").trim();
+        if (!parseVersion(releaseVersion) || compareVersions(releaseVersion, cleanAppVersion) !== 0) {
+          throw new Error(
+            `This app is Melodious ${cleanAppVersion} and needs hub ${cleanAppVersion} to set up your hub, ` +
+            `not hub ${releaseVersion || "an unknown version"}.`
+          );
+        }
+      }
       if (!resolvedRelease) {
         emit({
           type: "step",
           step: "install-fetch-release",
-          message: "Checking GitHub for the latest Melodious hub release…",
+          message: cleanAppVersion
+            ? `Checking GitHub for Melodious hub ${cleanAppVersion}…`
+            : "Checking GitHub for the latest Melodious hub release…",
         });
-        resolvedRelease = await fetchLatestHubRelease({
-          releasesUrl,
+        try {
+          resolvedRelease = await fetchLatestHubRelease({
+            releasesUrl,
+            fetchImpl,
+            allowUrl,
+            latestHubReleaseImpl,
+            hubReleaseForVersionImpl,
+            appVersion: cleanAppVersion,
+            userAgent,
+          });
+        } catch (err) {
+          // This app's own hub release could not be fetched: fall back only
+          // to a hub zip bundled with the app, never to an older stable (#509).
+          const bundled =
+            validateSafeOptionalPath(bundledHubZipPath, "bundled hub zip path") ||
+            resolveBundledHubZipPath({ appVersion: cleanAppVersion, resourcesPath });
+          if (cleanAppVersion && bundled && fs.existsSync(bundled)) {
+            zipToUnpack = bundled;
+            emit({
+              type: "step",
+              step: "install-bundled-zip",
+              version: cleanAppVersion,
+              message: `Using the Melodious hub ${cleanAppVersion} zip bundled with this app…`,
+            });
+          } else {
+            throw err;
+          }
+        }
+      }
+      if (!zipToUnpack) {
+        const assetName = `melodious-hub-${resolvedRelease.version}.zip`;
+        emit({
+          type: "step",
+          step: "install-download",
+          version: resolvedRelease.version,
+          message: `Downloading and verifying ${assetName}…`,
+        });
+        const downloadDir = path.join(tempDir, "download");
+        fs.mkdirSync(downloadDir, { recursive: true });
+        zipToUnpack = await downloadVerifiedImpl({
+          release: resolvedRelease,
+          name: assetName,
+          dir: downloadDir,
           fetchImpl,
           allowUrl,
-          latestHubReleaseImpl,
           userAgent,
+          onProgress: (done, total) =>
+            emit({
+              type: "progress",
+              step: "install-download",
+              status: "downloading",
+              bytesDone: done,
+              bytesTotal: total,
+            }),
         });
       }
-      const assetName = `melodious-hub-${resolvedRelease.version}.zip`;
-      emit({
-        type: "step",
-        step: "install-download",
-        version: resolvedRelease.version,
-        message: `Downloading and verifying ${assetName}…`,
-      });
-      const downloadDir = path.join(tempDir, "download");
-      fs.mkdirSync(downloadDir, { recursive: true });
-      zipToUnpack = await downloadVerifiedImpl({
-        release: resolvedRelease,
-        name: assetName,
-        dir: downloadDir,
-        fetchImpl,
-        allowUrl,
-        userAgent,
-        onProgress: (done, total) =>
-          emit({
-            type: "progress",
-            step: "install-download",
-            status: "downloading",
-            bytesDone: done,
-            bytesTotal: total,
-          }),
-      });
     } else {
       emit({
         type: "step",
@@ -700,6 +841,7 @@ async function installFreshHub({
       sshPort,
       preflightOnly,
       removeRootToolLeftovers,
+      dropbearRelease: `v${verifiedPayload.version}`,
     });
 
     if (replaceStaleHostKey === true) {
@@ -901,6 +1043,8 @@ module.exports = {
   DEFAULT_INSTALLER_SCRIPT,
   DEFAULT_HELPERS_DIR,
   INSTALLER_HELPER_NAMES,
+  SSH_KEY_MISSING_MESSAGE,
+  resolveBundledHubZipPath,
   resolveInstallerPaths,
   validatePositiveHubId,
   validateInstallerHost,

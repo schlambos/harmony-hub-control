@@ -35,6 +35,7 @@ import struct
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -433,7 +434,7 @@ def process_ha_devices(request_id, request):
 def process_device_screen(request_id, request):
     # The real screen builder runs in codexactivity.lua (tested under
     # luajit). This stand-in proves the plumbing: the device ID and the
-    # remove and dryRun flags arrive, and the reply is the body.
+    # remove/dryRun flags and key edits arrive, and the reply is the body.
     device_id = request.get("deviceId")
     if device_id == "0":
         writer_respond(request_id, False, "DeviceList has no device 0")
@@ -441,6 +442,8 @@ def process_device_screen(request_id, request):
         return
     remove = request.get("remove") is True
     dry_run = request.get("dryRun") is True
+    hard_keys = request.get("hardKeys")
+    reset_keys = request.get("resetKeys") is True
     writer_respond(request_id, True, extra={
         "localOnly": True,
         "deviceId": device_id,
@@ -448,9 +451,216 @@ def process_device_screen(request_id, request):
         "changed": True,
         "removed": remove,
         "hardKeys": [] if remove else ["VolumeUp"],
+        "keysEdited": hard_keys is not None or reset_keys,
         "onScreen": 0 if remove else 1,
     })
-    add_event("device-screen", deviceId=device_id, remove=remove, dryRun=dry_run)
+    add_event("device-screen", deviceId=device_id, remove=remove, dryRun=dry_run,
+              hardKeys=hard_keys, resetKeys=reset_keys)
+
+
+def _write_png_atomic(path, data):
+    tmp = f"{path}.new"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def _delete_remote_image(file_name):
+    match = re.match(r"^([A-Za-z0-9_-]+)\.png$", file_name or "")
+    if not match:
+        return
+    for suffix in ("", "_small"):
+        try:
+            os.unlink(os.path.join(RESOURCE_DIR, f"{match.group(1)}{suffix}.png"))
+        except OSError:
+            pass
+
+
+def process_remote_background(request_id, request):
+    # Mirrors codexactivity.lua's commitRemoteBackground: an upload stores
+    # the staged picture and thumbnail under a fresh name in the resource
+    # store and makes it the BackgroundImage (UserImages newest first, at
+    # most MaxCount, dropped pictures' files deleted); select/default only
+    # move BackgroundImage. Settings.json is the screen remote's synced
+    # settings, seeded like the sim fixture's.
+    def refuse(message):
+        writer_respond(request_id, False, message, extra={"localOnly": True})
+        add_event("remote-background-refused", error=message)
+
+    settings_path = os.path.join(RESOURCE_DIR, "Settings.json")
+    try:
+        with open(settings_path, encoding="utf-8") as f:
+            settings = json.load(f)
+    except (OSError, ValueError):
+        refuse("this hub has no settings for a remote with a screen yet; "
+               "pair one and let it sync with the hub once")
+        return
+    entries = {e.get("Name"): e for e in settings.get("Settings", []) if isinstance(e, dict)}
+    background = entries.get("BackgroundImage")
+    user_images = entries.get("UserImages")
+    if not background or not user_images:
+        refuse("this remote's settings have no background")
+        return
+    old_background = [v for v in background.get("Values", []) if isinstance(v, str)]
+    old_user_images = [v for v in user_images.get("Values", []) if isinstance(v, str)]
+    new_background = old_background
+    new_user_images = old_user_images
+    saved = None
+    action = request.get("action")
+    try:
+        if action == "upload":
+            staged = []
+            for key in ("imageFile", "thumbnailFile"):
+                with open(request[key], "rb") as f:
+                    data = f.read()
+                if data[:8] != b"\x89PNG\r\n\x1a\n":
+                    raise ValueError(f"staged {key} is not a PNG")
+                staged.append(data)
+            base = str(uuid.uuid4())
+            saved = f"{base}.png"
+            _write_png_atomic(os.path.join(RESOURCE_DIR, saved), staged[0])
+            _write_png_atomic(os.path.join(RESOURCE_DIR, f"{base}_small.png"), staged[1])
+            try:
+                limit = max(1, int(user_images.get("MaxCount") or 5))
+            except (TypeError, ValueError):
+                limit = 5
+            new_user_images = [saved] + [v for v in old_user_images if v != saved]
+            new_user_images = new_user_images[:limit]
+            new_background = [saved]
+        elif action == "select":
+            wanted = request.get("image") if isinstance(request.get("image"), str) else ""
+            if wanted not in old_user_images:
+                refuse("that picture isn't one of this remote's pictures")
+                return
+            new_background = [wanted]
+        elif action == "default":
+            default = background.get("DefaultValue")
+            new_background = [default] if isinstance(default, str) else []
+        else:
+            refuse("action must be upload, select or default")
+            return
+    except (KeyError, OSError, ValueError) as error:
+        if saved:
+            _delete_remote_image(saved)
+        refuse(str(error))
+        return
+    changed = new_background != old_background or new_user_images != old_user_images
+    extra = {
+        "localOnly": True,
+        "saved": saved,
+        "background": new_background[0] if new_background else None,
+        "userImages": new_user_images,
+        "changed": changed,
+    }
+    if not changed:
+        writer_respond(request_id, True, extra=extra)
+        add_event("remote-background", action=action, changed=False)
+        return
+    background["Values"] = new_background
+    user_images["Values"] = new_user_images
+    try:
+        write_atomic(settings_path, json.dumps(settings))
+    except OSError as error:
+        if saved:
+            _delete_remote_image(saved)
+        refuse(str(error))
+        return
+    for value in old_user_images:
+        if value not in new_user_images:
+            _delete_remote_image(value)
+    writer_respond(request_id, True, extra=extra)
+    add_event("remote-background", action=action, saved=saved, changed=True)
+
+
+def process_home_control_list(request_id, request):
+    # The real scan and removal run in codexactivity.lua (tested under
+    # luajit). This stand-in only proves codex_webui's plumbing: the op
+    # arrives, and the writer's reply is the response body. The seed's
+    # AutomationConfig.json is empty, so the emulated hub has no
+    # home-control devices and the list is empty.
+    devices = []
+    try:
+        with open(os.path.join(RESOURCE_DIR, "AutomationConfig.json"), encoding="utf-8") as f:
+            config = json.load(f)
+        for device_id, device in sorted((config.get("devices") or {}).items()):
+            if not isinstance(device, dict):
+                continue
+            devices.append({
+                "id": device_id,
+                "name": device.get("name") or device_id,
+                "type": device.get("type") or "",
+                "manufacturer": device.get("manufacturer") or "",
+                "model": device.get("model") or "",
+                "gatewayId": device.get("gatewayId") or "",
+                "gatewayName": "",
+                "gatewayLastDevice": False,
+                "alsoClears": [],
+            })
+    except (OSError, ValueError):
+        pass
+    listed = {d["id"] for d in devices}
+    for device_id in sorted(_home_control_ignored):
+        if device_id not in listed:
+            devices.append({
+                "id": device_id,
+                "name": device_id,
+                "type": "",
+                "manufacturer": "",
+                "model": "",
+                "gatewayId": "",
+                "gatewayName": "",
+                "gatewayLastDevice": False,
+                "alsoClears": [],
+                "ignored": True,
+            })
+    writer_respond(request_id, True, extra={"localOnly": True, "devices": devices})
+    add_event("home-control-list", count=len(devices))
+
+
+# Removed home-control devices stay listed as ignored (#504), like the real
+# writer's persisted ignore list; restoring clears the record again.
+_home_control_ignored = set()
+
+
+def process_home_control_remove(request_id, request):
+    device_id = request.get("deviceId")
+    if not isinstance(device_id, str) or not device_id:
+        writer_respond(request_id, False, "deviceId is required")
+        add_event("home-control-remove-rejected")
+        return
+    dry_run = request.get("dryRun") is True
+    # An unknown id is a quiet no-op, like the real writer's.
+    writer_respond(request_id, True, extra={
+        "localOnly": True,
+        "noOp": True,
+        "dryRun": dry_run,
+        "deviceId": device_id,
+        "removed": {},
+        "references": [],
+        "alsoClears": [],
+    })
+    if not dry_run:
+        _home_control_ignored.add(device_id)
+    add_event("home-control-remove", deviceId=device_id, dryRun=dry_run)
+
+
+def process_home_control_restore(request_id, request):
+    device_id = request.get("deviceId")
+    if not isinstance(device_id, str) or not device_id:
+        writer_respond(request_id, False, "deviceId is required")
+        add_event("home-control-restore-rejected")
+        return
+    restored = device_id in _home_control_ignored
+    _home_control_ignored.discard(device_id)
+    writer_respond(request_id, True, extra={
+        "localOnly": True,
+        "restored": restored,
+        "deviceId": device_id,
+        "removed": {},
+        "references": [],
+        "alsoClears": [],
+    })
+    add_event("home-control-restore", deviceId=device_id, restored=restored)
 
 
 def process_commit_request():
@@ -479,16 +689,44 @@ def process_commit_request():
         process_ha_devices(request_id, request)
     elif request.get("op") == "CommitDeviceScreen":
         process_device_screen(request_id, request)
+    elif request.get("op") == "CommitRemoteBackground":
+        process_remote_background(request_id, request)
+    elif request.get("op") == "ListAutomationDevices":
+        process_home_control_list(request_id, request)
+    elif request.get("op") == "CommitRemoveAutomationDevice":
+        process_home_control_remove(request_id, request)
+    elif request.get("op") == "CommitRestoreAutomationDevice":
+        process_home_control_restore(request_id, request)
     elif request.get("op") != "CommitActivityResources":
         writer_respond(request_id, False, f"unknown op {request.get('op')!r}")
     else:
         try:
             staged = []
-            for key, filename, required in RESOURCE_KEYS:
-                value = request[key]
-                if not isinstance(value, dict) or not isinstance(value.get(required), list):
-                    raise ValueError(f"{key} must contain a {required} array")
-                staged.append((filename, json.dumps(value)))
+            staged_map = {
+                "activityList": ("activityChanged", "activityListFile"),
+                "mapList": ("mapChanged", "mapListFile"),
+                "functionList": ("functionChanged", "functionListFile"),
+            }
+            if request.get("staged"):
+                for key, filename, required in RESOURCE_KEYS:
+                    changed_key, file_key = staged_map[key]
+                    if not request.get(changed_key):
+                        continue
+                    path = request.get(file_key)
+                    if not path or not isinstance(path, str):
+                        raise ValueError(f"{key} staged file is missing")
+                    with open(path, "r", encoding="utf-8") as sf:
+                        raw_text = sf.read()
+                    value = json.loads(raw_text)
+                    if not isinstance(value, dict) or not isinstance(value.get(required), list):
+                        raise ValueError(f"{key} must contain a {required} array")
+                    staged.append((filename, raw_text))
+            else:
+                for key, filename, required in RESOURCE_KEYS:
+                    value = request[key]
+                    if not isinstance(value, dict) or not isinstance(value.get(required), list):
+                        raise ValueError(f"{key} must contain a {required} array")
+                    staged.append((filename, json.dumps(value)))
             for filename, text in staged:
                 write_atomic(os.path.join(RESOURCE_DIR, filename), text)
             writer_respond(request_id, True)
@@ -501,17 +739,50 @@ def process_commit_request():
         except (ValueError, KeyError, OSError) as error:
             writer_respond(request_id, False, str(error))
             add_event("commit-rejected", error=str(error))
+        finally:
+            if request.get("staged") and not request.get("restoreFromBackup"):
+                for _, file_key in staged_map.values():
+                    path = request.get(file_key)
+                    if path and isinstance(path, str):
+                        try:
+                            os.unlink(path)
+                        except OSError:
+                            pass
     try:
         os.unlink(REQUEST_FILE)
     except OSError:
         pass
 
 
+CONFIG_READY_FILE = "/var/volatile/codex-config-ready.json"
+
+
+def writer_heartbeat():
+    """The plugin's heartbeat (codexactivity.lua, configReady.publish):
+    codex_webui answers a save 503 "still starting" until it exists, and
+    "save service is not running" once it stops moving. The emulator runs no
+    blank-hub check, so it reports not ready: restores keep needing force=1
+    (qa.mjs), while writer requests go through."""
+    try:
+        with open("/proc/uptime") as f:
+            uptime = int(float(f.read().split()[0]))
+    except (OSError, ValueError, IndexError):
+        return
+    write_atomic(CONFIG_READY_FILE, json.dumps(
+        {"ready": False, "reason": "starting", "localMode": True, "uptime": uptime}) + "\n")
+
+
 def writer_loop():
     log("offline activity writer polling " + REQUEST_FILE)
+    beat = 0
     while True:
+        if beat <= 0:
+            writer_heartbeat()
+            beat = 20
+        beat -= 1
         if os.path.exists(REQUEST_FILE):
             process_commit_request()
+            writer_heartbeat()
         time.sleep(0.1)
 
 

@@ -32,11 +32,15 @@ while [[ $# -gt 0 ]]; do
 done
 
 echo "==> [1/5] Checking Java 17/21 & Android build toolchain..."
-if [[ -d "/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home" ]]; then
-  export JAVA_HOME="/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home"
-elif [[ -d "/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home" ]]; then
-  export JAVA_HOME="/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home"
+# jdk_env.sh checks the version each candidate's java reports (a Homebrew
+# openjdk@21 prefix can hold a newer runtime) and fails with a plain message
+# when nothing usable is installed. #391: this used to export an unset
+# JAVA_HOME under `set -u`.
+if ! JAVA_HOME="$("$SCRIPT_DIR/jdk_env.sh")"; then
+  exit 1
 fi
+export JAVA_HOME
+echo "    Using JAVA_HOME=$JAVA_HOME ($("$JAVA_HOME/bin/java" -version 2>&1 | head -n 1))"
 export PATH="$JAVA_HOME/bin:$PATH"
 
 # Locate or bootstrap Android SDK

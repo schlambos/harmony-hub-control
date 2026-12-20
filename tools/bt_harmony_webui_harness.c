@@ -4,9 +4,40 @@
  * Built and driven by tools/bt_harmony_webui_smoke.py.
  */
 #define BT_HARMONY_TEST_HOOKS 1
+#ifdef BT_WEBHOOK_TEST_HOOKS
+#include <stddef.h>
+static int test_ensure_bt_address_connection(const char *label, const char *address,
+    const char *profile_in, char *detail, size_t detail_len);
+#endif
 #define main codex_webui_main
-#include "../payload/source/codex_webui.c"
+#include "webui_test_unity.c"
 #undef main
+
+#ifdef BT_WEBHOOK_TEST_HOOKS
+static int test_ensure_bt_address_connection(const char *label, const char *address,
+    const char *profile_in, char *detail, size_t detail_len) {
+    char path[512];
+    int fd;
+    (void)label;
+    (void)profile_in;
+    (void)detail;
+    (void)detail_len;
+    if (strcmp(address, "AA:BB:CC:DD:EE:22") == 0) {
+        usleep(300000);
+        snprintf(path, sizeof(path), "%s/reconnected-ee22", TEST_DIR);
+        fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) close(fd);
+        return 1;
+    }
+    if (strcmp(address, "AA:BB:CC:DD:EE:10") != 0) return 0;
+    snprintf(path, sizeof(path), "%s/queue-reconnect.started", TEST_DIR);
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) close(fd);
+    snprintf(path, sizeof(path), "%s/queue-reconnect.release", TEST_DIR);
+    while (access(path, F_OK) != 0) usleep(10000);
+    return 1;
+}
+#endif
 
 static void report(const char *key) {
     char press[96], release[32], err[256];
@@ -116,6 +147,47 @@ int main(int argc, char **argv) {
         char msg[512];
         int rc = send_bt_saved_command(argv[2], argv[3], msg, sizeof(msg));
         printf("rc %d %s\n", rc, msg);
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "bt-report") == 0 && argc >= 3) {
+        /* One /api/bt-call report through the real route, against the stub
+           hal the smoke runs on 127.0.0.1:16716 (and the fake hcitool it
+           puts on PATH). Prints the status line and the JSON body so the
+           smoke can assert on both. */
+        int sv[2];
+        char buf[8192];
+        ssize_t got;
+        struct request req;
+        char *split;
+        memset(&req, 0, sizeof(req));
+        snprintf(req.method, sizeof(req.method), "POST");
+        snprintf(req.path, sizeof(req.path), "/api/bt-call");
+        req.body = strdup(argv[2]);
+        req.body_len = strlen(argv[2]);
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+            printf("bt-report-status setup-failed\n");
+            free(req.body);
+            return 0;
+        }
+        render_bluetooth_call_json(sv[0], &req);
+        close(sv[0]);
+        got = read(sv[1], buf, sizeof(buf) - 1);
+        close(sv[1]);
+        buf[got > 0 ? got : 0] = 0;
+        free(req.body);
+        split = strstr(buf, "\r\n\r\n");
+        if (split) {
+            char *nl;
+            *split = 0;
+            nl = strchr(buf, '\r');
+            if (nl) *nl = 0;
+            printf("bt-report-status %s\n", buf);
+            printf("bt-report-body %s", split + 4);
+            if (got > 0 && buf[got - 1] != '\n') printf("\n");
+            fflush(stdout);
+        } else {
+            printf("bt-report-status no-response\n");
+        }
         return 0;
     }
     if (argc > 1 && strcmp(argv[1], "save-rename-check") == 0) {

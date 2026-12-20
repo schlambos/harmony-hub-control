@@ -42,7 +42,7 @@ class WizardBridgeTests(unittest.TestCase):
         self.addCleanup(self.prompt_guard.stop)
 
     def test_rejects_unknown_actions_and_unconfirmed_mutating_actions(self) -> None:
-        for bad_action in ("factory-reset", "flash-firmware", "lan-root", "provision-wifi", "enable-xmpp"):
+        for bad_action in ("factory-reset", "flash-firmware", "lan-root", "provision-wifi"):
             buf = io.StringIO()
             with self.subTest(action=bad_action), contextlib.redirect_stderr(io.StringIO()):
                 rc = wb.run_wizard_bridge(["--action", bad_action], stream=buf)
@@ -1201,7 +1201,7 @@ class WizardBridgeTests(unittest.TestCase):
         for p in seen_paths:
             self.assertEqual(p, "DevSrvsID:pinned")
 
-    def test_flash_firmware_reenumerates_stale_devsrvsid_after_reboot(self) -> None:
+    def test_flash_firmware_reenumerates_and_waits_past_the_old_version(self) -> None:
         old_dev = usb.DeviceInfo(backend="hidapi", path="DevSrvsID:old", vendor_id=0x046D, product_id=0xC129)
         new_dev = usb.DeviceInfo(backend="hidapi", path="DevSrvsID:new", vendor_id=0x046D, product_id=0xC129)
         fake_bundle = usb.FirmwareBundle(
@@ -1231,7 +1231,8 @@ class WizardBridgeTests(unittest.TestCase):
             def call(self, cmd, params, timeout=20):
                 nonlocal sysinfo_calls
                 sysinfo_calls += 1
-                return {"id": str(sysinfo_calls), "code": 200, "data": {"fw_ver": "4.15.600", "skin": "0x6a"}}
+                version = "4.15.250" if sysinfo_calls <= 2 else "4.15.600"
+                return {"id": str(sysinfo_calls), "code": 200, "data": {"fw_ver": version, "skin": "0x6a"}}
 
         def fake_run_flash(bridge, args):
             print(json.dumps({"ok": True, "action": "flash-firmware", "usbHandoffOk": True, "images": [], "reboot": True}), flush=True)
@@ -1242,7 +1243,7 @@ class WizardBridgeTests(unittest.TestCase):
             patch.object(usb, "usb_process_lock", return_value=contextlib.nullcontext()),
             patch.object(usb, "parse_hfw2_bundle", return_value=fake_bundle),
             patch.object(usb, "firmware_bundle_summary", return_value=fake_bundle_summary),
-            patch.object(usb.HarmonyUsbBridge, "enumerate_devices", side_effect=[[old_dev], [new_dev], [new_dev]]),
+            patch.object(usb.HarmonyUsbBridge, "enumerate_devices", side_effect=[[old_dev], [new_dev], [new_dev], [new_dev]]),
             patch.object(usb, "raw_read_file", return_value=new_preflight),
             patch.object(usb, "UsbHbusTransport", side_effect=TrackingHbus),
             patch.object(usb, "run_flash_firmware", side_effect=fake_run_flash),
@@ -1255,7 +1256,8 @@ class WizardBridgeTests(unittest.TestCase):
             )
         self.assertEqual(rc, 0)
         flash_res = parse_ndjson(buf.getvalue())[-1]["firmwareFlash"]
-        self.assertTrue(flash_res["ok"])
+        self.assertTrue(flash_res["postRebootVerified"])
+        self.assertEqual(flash_res["postRebootFirmware"], "4.15.600")
         self.assertIn("DevSrvsID:new", seen_paths)
 
     def test_flash_firmware_keeps_explicit_device_path(self) -> None:
@@ -1467,6 +1469,158 @@ class WizardBridgeTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [2.0, 2.0])
         self.assertEqual(len(lan_called), 1)
 
+    def test_enable_xmpp_action_toggles_via_8088_collecting_ids(self) -> None:
+        # #402: users had to find the bundled CLI's `--action enable-xmpp` by
+        # hand. The bridge action runs the same 8088 automation-config
+        # toggle the LAN root tool uses, collecting hub-id candidates itself.
+        buf = io.StringIO()
+        with (
+            patch.object(lan, "collect_xmpp_enable_hub_ids", return_value=["12345678"]) as collect,
+            patch.object(lan, "enable_xmpp_with_websocket", return_value=True) as toggle,
+            patch.object(lan, "is_port_open", return_value=True),
+        ):
+            rc = wb.run_wizard_bridge(
+                ["--action", "enable-xmpp", "--confirm-action", "enable-xmpp", "--hub-host", "192.168.0.235"],
+                stream=buf,
+            )
+        self.assertEqual(rc, 0)
+        collect.assert_called_once()
+        toggle.assert_called_once()
+        self.assertEqual(toggle.call_args.args[3], ["12345678"])
+        events = parse_ndjson(buf.getvalue())
+        result = [e for e in events if e.get("type") == "result"][-1]
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["xmpp"]["xmppPortOpen"])
+
+    def test_enable_xmpp_requires_host(self) -> None:
+        buf = io.StringIO()
+        rc = wb.run_wizard_bridge(
+            ["--action", "enable-xmpp", "--confirm-action", "enable-xmpp"], stream=buf
+        )
+        self.assertEqual(rc, 1)
+        events = parse_ndjson(buf.getvalue())
+        self.assertEqual(events[-1]["xmpp"]["code"], "missing_host")
+    def test_usb_log_writer_wait_settles_203_once(self) -> None:
+        # A 203 during the readiness wait is the wedged software-update
+        # status (#402 usb-root code=203), not a writer still loading: settle
+        # it locally once over USB, then keep verifying.
+        calls = {"probe": 0}
+
+        class Wedged203Hbus:
+            def __init__(self, _args):
+                pass
+
+            def call(self, cmd, params, timeout=20):
+                calls["probe"] += 1
+                if calls["probe"] == 1:
+                    return {"id": "1", "code": 200, "data": {"errorCode": "203", "errorString": "Firmware download in progress"}}
+                return {"id": "2", "code": 200, "data": {"errorCode": "200", "resource": []}}
+
+        events: list[dict] = []
+        with (
+            patch.object(usb, "UsbHbusTransport", side_effect=Wedged203Hbus),
+            patch.object(lan, "settle_fw_download_status", return_value=True) as settle,
+            patch.object(wb.time, "sleep"),
+        ):
+            ready, err = wb.wait_for_usb_log_writer_ready(
+                usb.parse_args([]), timeout_s=30.0, mask=True, emit=events.append
+            )
+        self.assertTrue(ready)
+        self.assertIsNone(err)
+        settle.assert_called_once()
+        self.assertIsInstance(settle.call_args.args[0], lan.JsonRootTransport)
+        self.assertEqual(calls["probe"], 2)
+
+    def test_usb_log_writer_wait_triggers_reboot_race_when_203_persists(self) -> None:
+        class Still203Hbus:
+            def __init__(self, _args):
+                pass
+
+            def call(self, cmd, params, timeout=20):
+                return {"id": "1", "code": 200, "data": {"errorCode": "203", "errorString": "Firmware download in progress"}}
+
+        events: list[dict] = []
+        with (
+            patch.object(usb, "UsbHbusTransport", side_effect=Still203Hbus),
+            patch.object(lan, "settle_fw_download_status", return_value=False),
+            patch.object(lan, "read_fw_status_info", return_value={"status": 5, "package": "caseta", "busy_packages": []}),
+            patch.object(lan, "recover_from_wedged_boot", return_value="opened") as recover,
+            patch.object(wb.time, "sleep"),
+        ):
+            ready, err = wb.wait_for_usb_log_writer_ready(
+                usb.parse_args([]), timeout_s=30.0, mask=True, emit=events.append
+            )
+        self.assertTrue(ready)
+        self.assertIsNone(err)
+        recover.assert_called_once()
+
+    def test_usb_log_writer_wait_exhausted_reports_plain_message_without_dns_or_power_cycle(self) -> None:
+        class Still203Hbus:
+            def __init__(self, _args):
+                pass
+
+            def call(self, cmd, params, timeout=20):
+                return {"id": "1", "code": 200, "data": {"errorCode": "203", "errorString": "Firmware download in progress"}}
+
+        events: list[dict] = []
+        with (
+            patch.object(usb, "UsbHbusTransport", side_effect=Still203Hbus),
+            patch.object(lan, "settle_fw_download_status", return_value=False),
+            patch.object(lan, "read_fw_status_info", return_value={"status": 5, "package": "caseta", "busy_packages": []}),
+            patch.object(lan, "recover_from_wedged_boot", side_effect=SystemExit(lan.FW_WEDGE_FAILED_MESSAGE)),
+            patch.object(wb.time, "sleep"),
+        ):
+            ready, err = wb.wait_for_usb_log_writer_ready(
+                usb.parse_args([]), timeout_s=30.0, mask=True, emit=events.append
+            )
+        self.assertFalse(ready)
+        assert err is not None
+        msg = err["error"].lower()
+        self.assertIn("stuck waiting on logitech's servers", msg)
+        self.assertIn("nothing on the hub was changed", msg)
+        self.assertIn("run setup again later", msg)
+        for term in ("router", "dns", "firewall", "power-cycle", "power cycle", "unplug", "myharmony"):
+            self.assertNotIn(term, msg)
+
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_usb_root_staging_exhausted_is_not_a_wedge_and_offers_wifi(self) -> None:
+        # rc4 #402: staging retries exhausted -> clean stop, not a wedge.
+        # The bridge flags it so the wizard shows the Wi-Fi (LAN Root) retry
+        # steps instead of the unplug-and-wait wedge guidance, and the run
+        # can simply be started again (nothing was installed).
+        dev = usb.DeviceInfo(backend="hidapi", path="DevSrvsID:42", vendor_id=0x046D, product_id=0xC129)
+        preflight_read = usb.RawFileRead(dev.path, usb.RAW_DEVICE_INFO_PATH, 2, b"{}", Mock(), [], Mock())
+
+        class ReadyLogHbus:
+            def __init__(self, _args):
+                pass
+
+            def call(self, cmd, params, timeout=20):
+                return {"id": "1", "code": 200, "data": {"errorCode": "200", "resource": []}}
+
+        buf = io.StringIO()
+        with (
+            patch.object(usb, "usb_process_lock", return_value=contextlib.nullcontext()),
+            patch.object(usb.HarmonyUsbBridge, "enumerate_devices", return_value=[dev]),
+            patch.object(usb, "raw_read_file", return_value=preflight_read),
+            patch.object(usb, "UsbHbusTransport", side_effect=ReadyLogHbus),
+            patch.object(lan, "main", side_effect=SystemExit(lan.USB_STAGING_FAILED_MESSAGE)),
+            patch.object(lan, "is_port_open", return_value=True),
+            patch.object(wb.time, "sleep"),
+        ):
+            rc = wb.run_wizard_bridge(
+                ["--action", "usb-root", "--confirm-action", "usb-root", "--hub-host", "192.168.0.235"],
+                stream=buf,
+            )
+        self.assertEqual(rc, 1)
+        events = parse_ndjson(buf.getvalue())
+        result = [e for e in events if e.get("type") == "result"][-1]
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["usbWedge"])
+        self.assertEqual(result["code"], "usb_staging_failed")
+        self.assertTrue(result["retryOverWifi"])
+        self.assertIn("LAN Root", result["error"])
+        self.assertIn("Nothing was installed", result["error"])

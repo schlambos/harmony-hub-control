@@ -143,16 +143,18 @@ export function dangerGuard(button, { consequence, confirmLabel, typedPhrase, on
         },
       });
       input.addEventListener("keydown", onKeydown);
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          confirm();
+        }
+      });
       consequenceEl.after(input);
       input.focus();
     }
   }
 
-  button.addEventListener("click", () => {
-    if (!state.armed) {
-      arm();
-      return;
-    }
+  function confirm() {
     const result = state.attemptConfirm(input ? input.value : undefined);
     if (!result.confirmed) {
       if (input && result.mismatch) input.classList.add("danger-guard-mismatch");
@@ -160,6 +162,14 @@ export function dangerGuard(button, { consequence, confirmLabel, typedPhrase, on
     }
     disarm();
     onConfirm?.();
+  }
+
+  button.addEventListener("click", () => {
+    if (!state.armed) {
+      arm();
+      return;
+    }
+    confirm();
   });
 
   return { disarm };

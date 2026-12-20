@@ -1,13 +1,45 @@
 #!/bin/sh
 [ -f /etc/melodious-off ] && exit 0
 PATH=/data/codex/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-LOG=/cache/codex-init.log
+# RAM, capped, one rotation: on 6.18 every /cache write lands on mtd4, and an
+# uncapped log there eventually fills the partition the hub boots from. The
+# flash breadcrumb (codex_breadcrumb.sh) keeps what has to survive a reboot.
+LOG=/var/volatile/codex-init.log
+LOG_MAX_BYTES=32768
 HUB_ID=$(cat /data/codex/hub_id 2>/dev/null)
 case "$HUB_ID" in
   *[!0-9]*|"") HUB_ID="" ;;
 esac
 
+# Keep the log at 32 KB plus one rotation. Called before each of our own
+# appends; the guard's monitor loop also calls it on a slow tick, so a daemon
+# that only writes through its inherited stdout cannot grow it without bound.
+rotate_log() {
+  [ -f "$LOG" ] || return 0
+  # The stock BusyBox has no wc; ls -l puts the size in field 5.
+  _n=$(ls -l "$LOG" 2>/dev/null | awk '{print $5}')
+  case "$_n" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$_n" -gt "$LOG_MAX_BYTES" ] || return 0
+  rm -f "$LOG.1"
+  mv "$LOG" "$LOG.1"
+}
+
+rotate_log
 echo "$(date) codex init start" >> "$LOG"
+
+# #575: the flash breadcrumb's cap is enforced before anything else Melodious
+# writes to flash — a /data that rc1's untrimmed log filled cannot even take
+# the Dropbear wrapper rewrite below. The trim's memory is bounded by the cap,
+# not by the file, so an rc1-grown multi-MB log costs the same as an empty
+# one; a trim that still fails is logged, and the breadcrumb then refuses
+# every append itself (fail closed), so this boot is what repairs a hub that
+# had been rebooting in a loop.
+if [ -x /data/codex/codex_breadcrumb.sh ]; then
+  if ! /data/codex/codex_breadcrumb.sh enforce >> "$LOG" 2>&1; then
+    rotate_log
+    echo "$(date) codex breadcrumb: could not enforce the last-boot.log cap; no breadcrumb lines are added until it succeeds" >> "$LOG"
+  fi
+fi
 if [ -z "$HUB_ID" ]; then
   echo "$(date) missing numeric /data/codex/hub_id; skipping HBus startup actions" >> "$LOG"
 fi
@@ -20,6 +52,7 @@ if [ -x /data/codex/offline_egress_guard.sh ]; then
       /data/codex/offline_egress_guard.sh monitor
       # monitor also returns at once when another guard owns the pid file
       if [ ! -f /var/run/codex-offline-egress.pid ]; then
+        rotate_log
         echo "$(date) codex offline egress guard exited; restarting" >> "$LOG"
       fi
       sleep 5
@@ -31,11 +64,19 @@ if [ -x /data/codex/bin/dropbear ]; then
   # The same wrapper as payload/scripts/dropbear. Password logins stay on by
   # default (the way back in if the SSH key is lost); /data/codex/ssh_key_only.conf
   # set to 1 starts Dropbear with -s -g, key logins only (docs/SECURITY.md).
-  printf '%s\n' '#!/bin/sh' \
+  # Write the wrapper beside the old one and rename it in: truncating
+  # /usr/sbin/dropbear in place would leave SSH with an empty wrapper if
+  # flash filled up mid-write at boot.
+  _wrapper_tmp=/usr/sbin/dropbear.codex-new
+  if printf '%s\n' '#!/bin/sh' \
     '# Key-only SSH (no password logins, root included) while ssh_key_only.conf says 1.' \
     '[ "$(cat /data/codex/ssh_key_only.conf 2>/dev/null)" = "1" ] && set -- -s -g "$@"' \
-    'exec /data/codex/bin/dropbear -K 300 "$@"' > /usr/sbin/dropbear
-  chmod 755 /usr/sbin/dropbear
+    'exec /data/codex/bin/dropbear -K 300 "$@"' > "$_wrapper_tmp" &&
+    chmod 755 "$_wrapper_tmp" && mv -f "$_wrapper_tmp" /usr/sbin/dropbear; then
+    :
+  else
+    rm -f "$_wrapper_tmp"
+  fi
   # A Dropbear started with the other setting (the root tool's runs with
   # -s -g) is restarted with this one.
   if [ "$(cat /data/codex/ssh_key_only.conf 2>/dev/null)" = "1" ]; then
@@ -62,10 +103,27 @@ if [ -x /data/codex/bin/busybox-extra ]; then
   rm -rf /var/volatile/codex-bb
   mkdir -p /var/volatile/codex-bb
   /data/codex/bin/busybox-extra --install -s /var/volatile/codex-bb >/dev/null 2>&1 ||
-    echo "$(date) busybox-extra --install failed; no extra commands this boot" >> "$LOG"
+    { rotate_log; echo "$(date) busybox-extra --install failed; no extra commands this boot" >> "$LOG"; }
 fi
 
-if [ -x /data/codex/bin/codex_bt_pair_agent ]; then
+# What the setup doesn't use doesn't run (docs/ARCHITECTURE.md, "What runs
+# while the hub is idle"): a 32 MB hub idles with a few MB to spare, and the
+# Bluetooth keyboard helpers and the two network TV services are only any use
+# to a hub that has such a device. Each still starts the moment the web app
+# pairs or adds one (codex_webui), with no restart.
+#
+# A Bluetooth target of the hub's keyboard: saved in the web app
+# (bt-devices.json), or the last one paired or picked (bthid_target,
+# bthid_profile). bt-devices.json is one long line: tr splits it so grep never
+# holds the whole file.
+bt_keyboard_configured() {
+  [ -s /data/codex/bthid_target ] && return 0
+  [ -s /data/codex/bthid_profile ] && return 0
+  [ -f /data/codex/bt-devices.json ] || return 1
+  tr ',' '\n' < /data/codex/bt-devices.json | grep bdaddr >/dev/null 2>&1
+}
+
+if [ -x /data/codex/bin/codex_bt_pair_agent ] && bt_keyboard_configured; then
   bt_hid_running() {
     BT_HID_PID=$(cat /var/run/codex-bt-hid-control.pid 2>/dev/null)
     [ -n "$BT_HID_PID" ] && kill -0 "$BT_HID_PID" 2>/dev/null &&
@@ -92,6 +150,7 @@ if [ -x /data/codex/bin/codex_bt_pair_agent ]; then
       TRIES=$((TRIES + 1))
       sleep 3
     done
+    rotate_log
     echo "$(date) codex_bt_pair_agent did not stay up; Bluetooth HID control unavailable" >> "$LOG"
   ) &
 fi
@@ -104,21 +163,30 @@ fi
 
 if [ -x /data/codex/bin/codex_bthid_keyboard ]; then
   mkdir -p /cache/bin
-  ln -sf /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard
-  BTHID_PID=$(cat /var/run/codex-bthid-keyboard.pid 2>/dev/null)
-  if [ -z "$BTHID_PID" ] || ! kill -0 "$BTHID_PID" 2>/dev/null; then
-    rm -f /var/run/codex-bthid-keyboard.pid
-    /data/codex/bin/codex_bthid_keyboard >> "$LOG" 2>&1 &
+  # Temp name + rename, never ln -sf (which unlinks the working link
+  # before recreating it): a full flash keeps the old link.
+  rm -f /cache/bin/bthid_keyboard.codex-new-link
+  ln -s /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard.codex-new-link 2>/dev/null &&
+    mv -f /cache/bin/bthid_keyboard.codex-new-link /cache/bin/bthid_keyboard 2>/dev/null ||
+    rm -f /cache/bin/bthid_keyboard.codex-new-link
+  if bt_keyboard_configured; then
+    BTHID_PID=$(cat /var/run/codex-bthid-keyboard.pid 2>/dev/null)
+    if [ -z "$BTHID_PID" ] || ! kill -0 "$BTHID_PID" 2>/dev/null; then
+      rm -f /var/run/codex-bthid-keyboard.pid
+      /data/codex/bin/codex_bthid_keyboard >> "$LOG" 2>&1 &
+    fi
   fi
 fi
 
 if [ -x /data/codex/androidtv_service.sh ]; then
-  # Network Android/Google TVs: keeps codex_androidtv running (one copy, respawned).
+  # Network Android/Google TVs: keeps codex_androidtv running (one copy,
+  # respawned). The script exits at once on a hub with no such TV.
   /data/codex/androidtv_service.sh >/dev/null 2>&1 &
 fi
 
 if [ -x /data/codex/webos_service.sh ]; then
-  # Native LG webOS TVs: keeps codex_webos running (one copy, respawned).
+  # Native LG webOS TVs: keeps codex_webos running (one copy, respawned). The
+  # script exits at once on a hub with no such TV.
   /data/codex/webos_service.sh >/dev/null 2>&1 &
 fi
 
@@ -136,5 +204,26 @@ fi
     /data/codex/bin/codex_hbus "$HUB_ID" "harmony.automation?discover" '{"gatewayType":"codexmqtt"}' >> "$LOG" 2>&1
   fi
 ) &
+
+# The flash breadcrumb: one boot line (it waits for the Melodious version
+# codex_webui publishes into RAM), the one-off fold of the old flash logs on
+# the first boot after an update, and then a batched error flush every five
+# minutes. Nothing here runs on an IR send or a state poll.
+#
+# The five-minute flush rides on recovery_ap.sh's monitor loop, which is
+# awake every second anyway: one resident shell and one sleep instead of two
+# of each (about 680 kB of RAM). Each flush is the same codex_breadcrumb.sh
+# flush, cap and fail-closed rule included (#575). A hub whose recovery
+# monitor isn't running, or is an older one without the flush, keeps the
+# breadcrumb's own loop.
+if [ -x /data/codex/codex_breadcrumb.sh ]; then
+  /data/codex/codex_breadcrumb.sh boot >/dev/null 2>&1 &
+  if [ -f /var/run/codex-recovery-monitor.pid ] &&
+    grep 'codex_breadcrumb.sh flush' /data/codex/recovery_ap.sh >/dev/null 2>&1; then
+    :
+  else
+    /data/codex/codex_breadcrumb.sh loop >/dev/null 2>&1 &
+  fi
+fi
 
 echo "$(date) codex init done" >> "$LOG"

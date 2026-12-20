@@ -31,13 +31,10 @@ LUA=tools/touch-validator
 # - installer-contract's turn-off tests boot the hub's rcS.local with the
 #   host's tools. Its stock lines use ${TDE:0:1} and a sed script that dash
 #   and GNU sed reject (the hub's BusyBox and macOS accept both).
-# - sim's ha-state harness compiles codex_webui.c with -std=c99, which hides
-#   strdup, O_CLOEXEC and useconds_t under glibc.
 SIM_SKIP="" INSTALLER_SKIP=""
 if [ "$(uname -s)" = Linux ]; then
-  SIM_SKIP="--test-skip-pattern=persists.in.volatile.tmpfs"
   INSTALLER_SKIP="SingleStateTurnOffOnFlow SingleStateBootAndDefenseInDepth.test_real_rcs_local_with_melodious_off_invokes_zero_codex_and_zero_bind_mounts"
-  echo "note: on Linux, left out: installer-contract's rcS.local boot tests and sim's ha-state C harness test (they need a macOS host; docs/CI.md)"
+  echo "note: on Linux, left out: installer-contract's rcS.local boot tests (they need a macOS host; docs/CI.md)"
 fi
 
 # Suites whose tests wait on real time and fail now and then on a busy
@@ -51,8 +48,21 @@ desktop|node --test desktop/test/*.test.mjs
 hygiene|node tools/shipped_copy_hygiene.mjs
 shell-smoke|node tools/harmony_shell_smoke.mjs
 payload-inventory|node tools/payload_bin_inventory.mjs --check
+android-jdk|python3 -m unittest discover -s tools/android-jdk-test
 repin-absorb|python3 -m unittest tools/ci/test_repin_absorb.py
+log-paths|python3 -m unittest tools/ci/test_log_paths.py
+home-control-reply|python3 -m unittest tools.ci.test_home_control_reply
+breadcrumb|python3 -m unittest tools/ci/test_breadcrumb.py
+webui-supervision|python3 -m unittest tools/ci/test_webui_supervision.py
+busybox-applets|python3 tools/ci/check_busybox_applets.py
+flash-writers|python3 tools/ci/check_flash_writers.py
+base64-ubsan|cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -I payload/source -I payload/source/webui -o $LOGS/test_base64 tools/webui-security-test/test_base64.c payload/source/webui/auth.c payload/source/webui/http.c payload/source/webui/io.c payload/source/webui/json.c tools/fuzz/fuzz_stubs.c && $LOGS/test_base64
 python-floor|python3 tools/ci/check_python_floor.py
+payload-budget|python3 tools/ci/check_payload_budget.py
+idle-budget|python3 tools/ci/check_idle_budget.py
+idle-budget-test|python3 -m unittest tools/ci/test_idle_budget.py
+setup-gates|python3 -m unittest tools/ci/test_setup_gates.py
+gateway-assets|PYTHONPATH=web-gateway python3 -m unittest discover -s web-gateway/tests -p test_webui_overlays.py
 activity-ui-model|node tools/activity_ui_model_smoke.mjs
 installer-contract|python3 tools/ci/unittest_except.py tools/installer_contract_smoke.py $INSTALLER_SKIP
 busybox-links|python3 tools/busybox_links_smoke.py
@@ -69,40 +79,79 @@ catalog-callback|PYTHONPATH=. python3 tools/catalog/test_callback.py
 catalog-probe|python3 tools/catalog/test_probe.py
 catalog-protocol-fetch|python3 tools/catalog/test_protocol_fetch.py
 hal-remotes|python3 -m unittest discover -s tools/hal_remotes
-send-problem|cc -std=gnu99 -O1 -w -I payload/source -o $LOGS/test_send_problem tools/send-problem-test/test_send_problem.c && $LOGS/test_send_problem
+send-problem|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_send_problem tools/send-problem-test/test_send_problem.c && $LOGS/test_send_problem
 ir-capture|sh tools/ir-capture-test/run.sh
 ir-edit|sh tools/ir-edit-test/run.sh
 pairing-status|sh tools/pairing-status-test/run.sh
 pairing-engine|sh tools/pairing-engine-test/run.sh
 bt-pairing-record|sh tools/bt-pairing-record-test/run.sh
-tv-routes-origin|cc -std=gnu99 -O1 -w -I payload/source -o $LOGS/test_tv_routes_origin tools/tv-routes-origin-test/test_tv_routes_origin.c && $LOGS/test_tv_routes_origin
+bt-preconnect|sh tools/bt-preconnect-test/run.sh
+bt-typing-type|sh tools/bt-typing-type-test/run.sh
+tv-routes-origin|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_tv_routes_origin tools/tv-routes-origin-test/test_tv_routes_origin.c && $LOGS/test_tv_routes_origin
+device-state|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_device_state tools/device-state-test/test_device_state.c && $LOGS/test_device_state
+writer-memory|sh tools/writer-memory-test/run.sh
+device-screen-rows|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_device_screen_rows tools/device-screen-rows-test/test_device_screen_rows.c && $LOGS/test_device_screen_rows
+webui-security|sh tools/webui-security-test/run.sh
+backup-restore|sh tools/backup-restore-test/run.sh
 usb-eth-logic|cc -Wall -Wextra -Wno-deprecated-declarations -o $LOGS/test_usbeth_logic tools/usb-eth-test/test_usbeth_logic.c && $LOGS/test_usbeth_logic
 usb-eth-service|PYTHONPATH=tools/usb-eth-test python3 -m unittest test_service.ServiceTests
 usb-eth-cable|PYTHONPATH=tools/usb-eth-test python3 -m unittest test_service.CableTests
 usb-eth-guard|python3 tools/usb-eth-test/test_guard.py
 activity-json-semantic|sh tools/activity_json_semantic_smoke.sh
+fuzz-corpus|sh tools/fuzz/run_fuzz.sh --corpus-only
 activity-offline-guard|sh tools/activity_offline_guard.sh
-hbus-notification|cc -std=c99 -O2 -o $LOGS/codex_hbus_host payload/source/codex_hbus.c && python3 tools/hbus_notification_smoke.py $LOGS/codex_hbus_host
+hub-client|python3 tools/hub-client-test/test_hub_clients.py
+sysread|sh tools/sysread-test/run.sh
+remote-diag|sh tools/remote-diag-test/run.sh
+md5|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_md5 tools/md5-test/test_md5.c payload/source/webui/sysread.c payload/source/webui/io.c payload/source/webui/proc.c payload/source/webui/hub_ltcp.c payload/source/webui/hub_hbus.c && $LOGS/test_md5
+hbus-notification|cc -std=c99 -O2 -I payload/source/webui -o $LOGS/codex_hbus_host payload/source/codex_hbus.c payload/source/webui/hub_hbus.c && python3 tools/hbus_notification_smoke.py $LOGS/codex_hbus_host
 lua-barrier|luajit $LUA/codexactivity-barrier-test.lua
 lua-fresh-hub|luajit $LUA/codexactivity-fresh-hub-test.lua
 lua-device-screens|luajit $LUA/codexactivity-device-screens-test.lua
 lua-ha-devices|luajit $LUA/codexactivity-ha-devices-test.lua
+lua-automation-devices|luajit $LUA/codexactivity-automation-devices-test.lua
 lua-androidtv-devices|luajit $LUA/codexactivity-androidtv-devices-test.lua
+lua-fw4116-ip-send|luajit $LUA/codexactivity-fw4116-ip-send-test.lua
 lua-step-logging|luajit $LUA/codexactivity-step-logging-test.lua
+lua-held-steps|luajit $LUA/stock-engine-held-step-test.lua
+lua-ha-script-start|luajit $LUA/stock-engine-ha-script-start-test.lua
+lua-hard-key-sequence|luajit $LUA/stock-engine-hard-key-sequence-test.lua
+lua-bt-repair|luajit $LUA/stock-engine-bt-repair-test.lua
+lua-outcome|luajit $LUA/codexactivity-outcome-test.lua
+lua-outcome-e2e|luajit $LUA/codexoutcome-e2e-test.lua
+lua-device-state|luajit $LUA/codexactivity-device-state-test.lua
 lua-ir-output|luajit $LUA/codexactivity-ir-output-test.lua
 lua-switch2-devices|luajit $LUA/codexactivity-switch2-devices-test.lua
 lua-webos-devices|luajit $LUA/codexactivity-webos-devices-test.lua
 lua-home-buttons|luajit $LUA/codexactivity-home-buttons-test.lua
 lua-remote-background|luajit $LUA/codexactivity-remote-background-test.lua
+lua-remote-images|luajit $LUA/codexactivity-remote-images-test.lua
+lua-favorites|luajit $LUA/codexactivity-favorites-test.lua
+lua-favorite-actions|luajit $LUA/stock-engine-favorite-action-test.lua
 lua-remote-map-repair|luajit $LUA/codexactivity-remote-map-repair-test.lua
 lua-touch-controls|luajit $LUA/codexactivity-touch-controls-test.lua
 lua-validate|luajit $LUA/codexactivity-validate-test.lua tools/webui-sim/fixtures/touch-maplist.json
 lua-guards|luajit $LUA/netservicestarter-guards-test.lua
+lua-cloud-dns|luajit $LUA/netservicestarter-cloud-dns-test.lua
 lua-ultimate-sync|luajit $LUA/netservicestarter-ultimate-test.lua
+lua-mode2|luajit $LUA/netservicestarter-mode2-test.lua
+lua-elite-favorites|luajit $LUA/netservicestarter-elite-favorites-test.lua
 lua-restrictions|luajit $LUA/netservicestarter-restrictions-test.lua
 lua-lan-advertise|luajit $LUA/netservicestarter-lan-advertise-test.lua
+lua-broadcast-wrap|luajit $LUA/netservicestarter-broadcast-wrap-test.lua
+lua-sandbox-globals|luajit $LUA/netservicestarter-sandbox-globals-test.lua
+lua-payload-globals|luajit $LUA/payload-globals-test.lua
+lua-main-locals|luajit $LUA/lua-main-locals-test.lua
+lua-repeating-log-guard|luajit $LUA/lua-repeating-log-guard-test.lua
+lua-worker-loop|luajit $LUA/codexactivity-worker-loop-test.lua
 lua-ntp|luajit $LUA/netservicestarter-ntp-test.lua
+lua-settings-put|luajit $LUA/netservicestarter-settings-put-test.lua
 lua-mqtt|luajit $LUA/codexmqtt-test.lua
+engine-boot|sh tools/engine-boot-test/run.sh
+engine-boot-routes|sh tools/engine-boot-test/run.sh --routes
+engine-boot-webui|sh tools/engine-boot-test/run.sh --webui
+engine-boot-mode2|sh tools/engine-boot-test/run.sh --mode2
+hub-vm|sh tools/hub-vm/ci.sh
 "
 
 quarantined() {

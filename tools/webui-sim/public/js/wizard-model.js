@@ -18,6 +18,7 @@
    reconcile/validate contract. */
 
 import * as api from "./api.js";
+import { shouldAutoTuningDefault } from "./views/favorites-model.js";
 import {
   BUTTON_KEY_BY_LABEL,
   REMOTE_BUTTONS,
@@ -59,6 +60,12 @@ export const ACTIVITY_TYPES = [
   { value: 4, label: "Listen to music" },
 ];
 
+/* Power-only job (#292): a device that turns on/off with the activity and does
+   nothing else. New type (no Logitech-known role is power-only; see PR):
+   the stock engine powers any DeviceId- in Roles, and this type is inert in
+   button routing and function maps. Reusable: many devices per activity. */
+export const POWER_ONLY_ROLE_TYPE = "PowerOnlyActivityRole";
+
 export const ROLE_TYPES = [
   { type: "DisplayActivityRole", label: "Shows the picture", hint: "TV or projector — usually switches to an HDMI input" },
   { type: "VolumeActivityRole", label: "Controls the volume", hint: "Receiver, soundbar, or TV speakers" },
@@ -67,6 +74,7 @@ export const ROLE_TYPES = [
   { type: "PlayMediaActivityRole", label: "Plays music & media", hint: "Music streamer or media player" },
   { type: "ChannelChangingActivityRole", label: "Changes channels", hint: "Cable box, tuner, or set-top box" },
   { type: "KeyboardTextEntryActivityRole", label: "Keyboard / typing", hint: "Device you type searches and logins into" },
+  { type: POWER_ONLY_ROLE_TYPE, label: "Also turn on with this activity", hint: "Turns on and off with the activity, nothing else" },
 ];
 
 /* An activity selects a device's input by its exact InputName, so offer the
@@ -80,8 +88,16 @@ export function roleLabel(type) {
 }
 
 /* Power-on priority (§6.3): ROLE_TYPES is already in power-on order — display
-   first so it can accept input changes, then volume, players, channel/keyboard. */
+   first so it can accept input changes, then volume, players, channel/keyboard,
+   with power-only (#292) last as an accessory that depends on nothing. */
 export const ROLE_RANK = new Map(ROLE_TYPES.map((r, i) => [r.type, i]));
+
+/* Job types the picker still offers (#292): every unused type, plus power-only
+   always — any number of devices can have it. */
+export function freeJobTypes(roles) {
+  const used = new Set((roles ?? []).map((r) => r?.roleType));
+  return ROLE_TYPES.filter((t) => t.type === POWER_ONLY_ROLE_TYPE || !used.has(t.type));
+}
 
 /* Default wait before the next device turns on, for a device first assigned
    in a new activity (§6.3). A draft value of ""/null means "never set". */
@@ -122,19 +138,44 @@ const NO_DEFAULT_KEYS = new Set(["NumberPlus", "NumberEnter"]);
 /* Draft mappings for the keys an existing activity's wizard-owned map already
    has. The wizard edits press and hold only; a double-press action has no
    wizard control, so it rides along untouched instead of being lost on save. */
+function sequenceRef(action, map) {
+  const found = (Array.isArray(map?.Sequences) ? map.Sequences : [])
+    .find((s) => String(s?.SequenceId) === String(action.SequenceId));
+  return { sequenceId: String(action.SequenceId), name: String(found?.Name ?? "") };
+}
+
 export function draftButtonsFromMap(map) {
   const buttons = {};
   for (const b of map?.Buttons ?? []) {
-    if (!b.ButtonKey || !b.ButtonAction?.CommandName) continue;
+    if (!b.ButtonKey || !b.ButtonAction) continue;
+    // A press (or hold) can run a sequence instead of sending one command:
+    // Logitech's maps carry ButtonSequenceAction on hard keys too (#369).
+    let command = null;
+    let sequence = null;
+    if (String(b.ButtonAction.__type ?? "").includes("ButtonSequenceAction") && b.ButtonAction.SequenceId != null) {
+      sequence = sequenceRef(b.ButtonAction, map);
+    } else if (b.ButtonAction.CommandName) {
+      command = { name: b.ButtonAction.CommandName, functionId: b.ButtonAction["FunctionId-"] };
+    } else {
+      continue;
+    }
+    let hold = null;
+    let holdSequence = null;
+    const long = b.ButtonLongPressAction;
+    if (long && String(long.__type ?? "").includes("ButtonSequenceAction") && long.SequenceId != null) {
+      holdSequence = sequenceRef(long, map);
+    } else if (long?.CommandName) {
+      hold = {
+        deviceId: String(long["DeviceId-"]),
+        command: { name: long.CommandName, functionId: long["FunctionId-"] },
+      };
+    }
     buttons[b.ButtonKey] = {
-      deviceId: String(b.ButtonAction["DeviceId-"]),
-      command: { name: b.ButtonAction.CommandName, functionId: b.ButtonAction["FunctionId-"] },
-      hold: b.ButtonLongPressAction?.CommandName
-        ? {
-            deviceId: String(b.ButtonLongPressAction["DeviceId-"]),
-            command: { name: b.ButtonLongPressAction.CommandName, functionId: b.ButtonLongPressAction["FunctionId-"] },
-          }
-        : null,
+      deviceId: command ? String(b.ButtonAction["DeviceId-"]) : "",
+      command,
+      sequence,
+      hold,
+      holdSequence,
       doublePress: b.ButtonDoublePressAction ?? null,
       /* Existing activity mappings are locked against default overwrite. */
       source: BUTTON_SOURCE.existing,
@@ -150,7 +191,9 @@ function roleDeviceId(roles, roleType) {
   return role ? String(role.deviceId) : "";
 }
 
-/** Same priority chain as activity-ui.js preferredButtonDeviceId. */
+/** Same priority chain as activity-ui.js preferredButtonDeviceId.
+    Power-only (#292) is intentionally absent: it carries no volume, input or
+    channel duties, so it never supplies button suggestions. */
 export function preferredDeviceForButtonKey(buttonKey, roles) {
   const identity = String(buttonKey ?? "").toLowerCase();
   if (!identity) return "";
@@ -219,7 +262,8 @@ function mappingPointsAtRoleDevice(mapping, roleDeviceIds) {
  * - Non-member "Extra controls" are kept (any device in DeviceList works on
  *   hard keys, even when not a role member). They are flagged `extra: true`
  *   so the UI can badge them ("Extra control · not powered by activity").
- * - Mappings whose device vanished from the hub are dropped.
+ * - Existing mappings whose device vanished from the hub are kept so opening
+ *   and saving cannot delete them.
  * - Never overwrites source=user or source=existing.
  * - Fills empty keys (and refreshes source=default) from deriveDefaultButtons
  *   only when `fillDefaults` is true. The wizard passes false when opening an
@@ -238,15 +282,18 @@ export function reconcileWizardButtons(buttons, roles, devices, options) {
   const next = {};
 
   for (const [key, mapping] of Object.entries(buttons ?? {})) {
-    if (!mapping?.command?.name) continue;
-    // Drop mappings whose device is gone from the hub entirely.
-    if (deviceIds.size && !deviceIds.has(String(mapping.deviceId))) continue;
+    const isSequence = mapping?.sequence?.sequenceId != null;
+    if (!mapping?.command?.name && !isSequence) continue;
+    const source = mapping.source || BUTTON_SOURCE.user;
+    const missingDevice = !isSequence && deviceIds.size > 0 && !deviceIds.has(String(mapping.deviceId));
+    // Drop mappings whose device is gone unless the activity already had them.
+    // A sequence press names no device; its sequence is checked at save time.
+    if (missingDevice && source !== BUTTON_SOURCE.existing) continue;
     // Drop default entries so they refresh from defaults; keep user/existing
     // even when the device is not a role member (extra controls, P13).
-    const source = mapping.source || BUTTON_SOURCE.user;
     if (source === BUTTON_SOURCE.user || source === BUTTON_SOURCE.existing) {
-      const extra = !mappingPointsAtRoleDevice(mapping, roleDeviceIds);
-      next[key] = { ...mapping, source, extra };
+      const extra = isSequence ? false : !mappingPointsAtRoleDevice(mapping, roleDeviceIds);
+      next[key] = { ...mapping, source, extra, missingDevice };
     }
     /* source=default entries are dropped so they refresh from defaults. */
   }
@@ -281,7 +328,7 @@ export function revertWizardButtonToDefault(buttons, buttonKey, roles, devices) 
 }
 
 export function wizardButtonStats(buttons) {
-  const entries = Object.values(buttons ?? {}).filter((m) => m?.command?.name);
+  const entries = Object.values(buttons ?? {}).filter((m) => m?.command?.name || m?.sequence?.sequenceId != null);
   let user = 0;
   let existing = 0;
   let defaults = 0;
@@ -341,7 +388,7 @@ export function createAllocator(config) {
   return { mapId: () => take(true), id: () => take(false) };
 }
 
-function harmonyDate() {
+export function harmonyDate() {
   return `/Date(${Date.now()}+0000)/`;
 }
 
@@ -417,24 +464,27 @@ function composeRoles(draft, alloc, existingRoles, isNew = false) {
       nextOrder += 1;
     }
     const order = orderByDevice.get(role.deviceId);
+    // Power-only (#292) carries no input: even when the device has another
+    // job with an input, this row stays SelectedInput null.
+    const effectiveInput = role.roleType === POWER_ONLY_ROLE_TYPE ? "" : (role.input ?? "");
     const key = `${String(role.deviceId)}|${String(role.roleType)}`;
     const candidates = existingByKey.get(key) ?? [];
     // Prefer a candidate with the same input name, else the first unused.
-    let reuse = candidates.find((c) => String(c?.SelectedInput?.Name ?? "") === String(role.input ?? ""))
+    let reuse = candidates.find((c) => String(c?.SelectedInput?.Name ?? "") === String(effectiveInput ?? ""))
       ?? candidates.shift();
     if (reuse && candidates.includes(reuse)) {
       // Remove the reused entry so a duplicated role gets a fresh ID.
       existingByKey.set(key, candidates.filter((c) => c !== reuse));
     }
-    const inputId = role.input
-      ? (reuse?.SelectedInput?.["Id-"] && String(reuse.SelectedInput.Name) === String(role.input)
+    const inputId = effectiveInput
+      ? (reuse?.SelectedInput?.["Id-"] && String(reuse.SelectedInput.Name) === String(effectiveInput)
           ? reuse.SelectedInput["Id-"]
           : alloc.id())
       : null;
     return {
       "DeviceId-": Number(role.deviceId),
-      SelectedInput: role.input
-        ? { ChannelNumber: null, "Id-": inputId, Name: role.input }
+      SelectedInput: effectiveInput
+        ? { ChannelNumber: null, "Id-": inputId, Name: effectiveInput }
         : null,
       PowerOffOrder: order,
       __type: role.roleType,
@@ -443,6 +493,89 @@ function composeRoles(draft, alloc, existingRoles, isNew = false) {
       "Id-": reuse?.["Id-"] ?? alloc.id(),
     };
   });
+}
+
+/* -- Start and end steps (EnterActions / LeaveActions) -----------------------
+   A step is { kind: "command", deviceId, command, holdMs } or
+   { kind: "delay", seconds }, mirroring the app's SequenceStep. A held
+   command step carries Duration in milliseconds (#248); a delay step's
+   Duration is seconds, as the hub stores it. */
+
+export const HOLD_MIN_MS = 500;
+export const HOLD_MAX_MS = 5000;
+export const HOLD_STEP_MS = 500;
+
+/** Can this device command be held? The engine holds IR and Bluetooth sends;
+    a network (transport 64) command ignores the hold, so editors disable it
+    there. Decided from the command's own transport first (a Sony on 65 still
+    has IR commands that hold), then the device's: IP-only when bit 64 is set
+    with no IR or Bluetooth bit (1, 2, 8, 32). `device` is a state.devices()
+    entry, whose commands carry the same `network` test as the app. */
+export function holdSupported(device, commandName) {
+  if (!device) return false;
+  const command = (device.commands ?? []).find((c) => c.name === commandName);
+  if (command) return !command.network;
+  const transport = device.entry?.Device?.Transport;
+  const bits = Number.isInteger(transport) && transport > 0 ? transport : 0;
+  return !((bits & 64) !== 0 && (bits & (1 | 2 | 8 | 32)) === 0);
+}
+
+/** One stepper press on a hold time: off to 0.5 s, 0.5 s steps, 5 s cap,
+    below 0.5 s is off again. An off-grid value steps to the next grid point
+    in that direction. Mirrors ActivityGraphBuilder.steppedHold. */
+export function steppedHold(current, deltaSteps) {
+  const cur = current == null ? 0 : Number(current) || 0;
+  let next = cur;
+  if (deltaSteps > 0) next = (Math.floor(cur / HOLD_STEP_MS) + deltaSteps) * HOLD_STEP_MS;
+  else if (deltaSteps < 0 && cur > 0) next = (Math.floor((cur - 1) / HOLD_STEP_MS) + deltaSteps + 1) * HOLD_STEP_MS;
+  return next < HOLD_MIN_MS ? null : Math.min(next, HOLD_MAX_MS);
+}
+
+/** Start/end steps in hub form: ActionOrder must be unique, so it is the
+    list position. A command step's Duration is its hold in ms, null for a tap. */
+export function activityActionsJson(steps) {
+  return (steps ?? []).map((step, i) => step.kind === "delay"
+    ? {
+      __type: "DelayActivityAction",
+      ActionOrder: i,
+      Duration: step.seconds,
+    }
+    : {
+      __type: "CommandActivityAction",
+      ActionOrder: i,
+      "DeviceId-": Number(step.deviceId) || 0,
+      CommandName: step.command,
+      Duration: step.holdMs ?? null,
+    });
+}
+
+/** Reads EnterActions/LeaveActions back. Returns null when the list holds
+    anything the editor can't represent (channel or home-control actions,
+    a non-numeric Duration), so the caller keeps it untouched. */
+export function parseActivityActions(actions) {
+  const items = (Array.isArray(actions) ? actions : [])
+    .filter((a) => a && typeof a === "object")
+    .slice()
+    .sort((a, b) => (Number(a.ActionOrder) || 0) - (Number(b.ActionOrder) || 0));
+  const steps = [];
+  for (const action of items) {
+    const type = String(action.__type ?? "");
+    if (type.includes("CommandActivityAction")) {
+      if (action["DeviceId-"] == null || !action.CommandName) return null;
+      let holdMs = null;
+      if (action.Duration != null) {
+        if (typeof action.Duration !== "number" || !Number.isFinite(action.Duration)) return null;
+        holdMs = Math.trunc(action.Duration) > 0 ? Math.trunc(action.Duration) : null;
+      }
+      steps.push({ kind: "command", deviceId: String(action["DeviceId-"]), command: String(action.CommandName), holdMs });
+    } else if (type.includes("DelayActivityAction")) {
+      if (typeof action.Duration !== "number") return null;
+      steps.push({ kind: "delay", seconds: action.Duration });
+    } else {
+      return null;
+    }
+  }
+  return steps;
 }
 
 function blankActivity(alloc) {
@@ -590,27 +723,64 @@ export function composeKeyboardHidMap({ activityId, deviceId, config, sourceMap,
   };
 }
 
+const sequenceContentKey = (sequence) => JSON.stringify({ ...sequence, SequenceId: null });
+
+/* Put `source` into `targetMap.Sequences` so a ButtonSequenceAction resolves
+   in that map (the engine looks sequences up per map). The same SequenceId
+   is kept unless the target already uses it for a different sequence. */
+function ensureSequenceInMap(targetMap, source, alloc, allMaps = []) {
+  if (!Array.isArray(targetMap.Sequences)) targetMap.Sequences = [];
+  const own = targetMap.Sequences.find((s) => String(s?.SequenceId) === String(source.SequenceId));
+  if (own && sequenceContentKey(own) === sequenceContentKey(source)) return String(source.SequenceId);
+  let id = String(source.SequenceId);
+  if (own || (allMaps ?? []).some((m) => (m?.Sequences ?? []).some(
+    (s) => String(s?.SequenceId) === id && sequenceContentKey(s) !== sequenceContentKey(source) && m !== targetMap,
+  ))) {
+    const used = new Set();
+    for (const m of [...(allMaps ?? []), targetMap]) {
+      for (const s of m?.Sequences ?? []) used.add(String(s?.SequenceId));
+    }
+    id = String(alloc.id());
+    while (used.has(id)) id = String(alloc.id());
+  }
+  if (!own) {
+    targetMap.Sequences.push({ ...cloneJsonResource(source), SequenceId: Number(id) });
+  } else {
+    targetMap.Sequences.push({ ...cloneJsonResource(source), SequenceId: Number(id) });
+  }
+  return id;
+}
+
+function findSourceSequence(config, activityId, sequenceId) {
+  const maps = config?.mapList?.ButtonMaps ?? [];
+  const sameActivity = maps.filter((m) => String(m?.["ActivityId-"]) === String(activityId));
+  for (const m of [...sameActivity, ...maps]) {
+    const found = (Array.isArray(m?.Sequences) ? m.Sequences : [])
+      .find((s) => String(s?.SequenceId) === String(sequenceId));
+    if (found) return found;
+  }
+  return null;
+}
+
+function sequenceActionFor(config, activityId, targetMap, sequenceId, alloc, eventType, allMaps) {
+  const source = findSourceSequence(config, activityId, sequenceId)
+    ?? (Array.isArray(targetMap.Sequences) ? targetMap.Sequences.find((s) => String(s?.SequenceId) === String(sequenceId)) : null);
+  if (!source) throw new Error("That sequence isn't on the hub any more.");
+  const id = ensureSequenceInMap(targetMap, source, alloc, allMaps);
+  return {
+    __type: "ButtonSequenceAction",
+    SequenceId: Number(id),
+    Order: 0,
+    EventType: eventType,
+    Id: 0,
+  };
+}
+
 function composeButtonMap(draft, activityId, config, alloc, existing) {
   // Reuse ButtonIds by ButtonKey so an unchanged save keeps identities (P06 #8).
   const existingByKey = new Map();
   for (const b of existing?.Buttons ?? []) {
     if (b?.ButtonKey && !existingByKey.has(b.ButtonKey)) existingByKey.set(b.ButtonKey, b);
-  }
-  const buttons = [];
-  for (const [buttonKey, mapping] of Object.entries(draft.buttons ?? {})) {
-    if (!mapping?.command) continue;
-    buttons.push({
-      ButtonId: existingByKey.get(buttonKey)?.ButtonId ?? alloc.id(),
-      __type: "HardRemoteButton",
-      ButtonAction: commandAction(mapping.deviceId, mapping.command, 1),
-      ButtonDoublePressAction: mapping.doublePress ?? existingByKey.get(buttonKey)?.ButtonDoublePressAction ?? null,
-      FunctionGroupType: /^Number\d$/.test(buttonKey) ? 2 : 0,
-      ButtonState: 1,
-      ButtonKey: buttonKey,
-      ButtonLongPressAction: mapping.hold?.command
-        ? commandAction(mapping.hold.deviceId, mapping.hold.command, 2)
-        : null,
-    });
   }
 
   /* Reuse the existing wizard-owned map shell so unknown per-map fields
@@ -623,6 +793,42 @@ function composeButtonMap(draft, activityId, config, alloc, existing) {
         __type: "ActivityButtonMap",
         Sequences: [],
       };
+  if (!Array.isArray(map.Sequences)) map.Sequences = [];
+  const allMaps = config?.mapList?.ButtonMaps ?? [];
+
+  const buttons = [];
+  for (const [buttonKey, mapping] of Object.entries(draft.buttons ?? {})) {
+    const original = existingByKey.get(buttonKey);
+    // An untouched mapping on a missing device round-trips exactly as stored.
+    if (mapping?.source === BUTTON_SOURCE.existing && mapping?.missingDevice && original) {
+      buttons.push(cloneJsonResource(original));
+      continue;
+    }
+    let pressAction = null;
+    if (mapping?.sequence?.sequenceId != null) {
+      pressAction = sequenceActionFor(config, activityId, map, mapping.sequence.sequenceId, alloc, 1, allMaps);
+    } else if (mapping?.command?.name) {
+      pressAction = commandAction(mapping.deviceId, mapping.command, 1);
+    } else {
+      continue;
+    }
+    let holdAction = null;
+    if (mapping.holdSequence?.sequenceId != null) {
+      holdAction = sequenceActionFor(config, activityId, map, mapping.holdSequence.sequenceId, alloc, 2, allMaps);
+    } else if (mapping.hold?.command) {
+      holdAction = commandAction(mapping.hold.deviceId, mapping.hold.command, 2);
+    }
+    buttons.push({
+      ButtonId: existingByKey.get(buttonKey)?.ButtonId ?? alloc.id(),
+      __type: "HardRemoteButton",
+      ButtonAction: pressAction,
+      ButtonDoublePressAction: mapping.doublePress ?? existingByKey.get(buttonKey)?.ButtonDoublePressAction ?? null,
+      FunctionGroupType: /^Number\d$/.test(buttonKey) ? 2 : 0,
+      ButtonState: 1,
+      ButtonKey: buttonKey,
+      ButtonLongPressAction: holdAction,
+    });
+  }
 
   if (!Number.isFinite(Number(map["ButtonMapId-"])) || Number(map["ButtonMapId-"]) <= 0) {
     map["ButtonMapId-"] = alloc.mapId();
@@ -834,7 +1040,7 @@ export function isTouchActivityMap(map, activityId) {
 
 function actionShape(action) {
   if (!action) return null;
-  return [action.__type, String(action["DeviceId-"] ?? ""), action.CommandName ?? null, action["ActivityId-"] ?? null];
+  return [action.__type, String(action["DeviceId-"] ?? ""), action.CommandName ?? null, action["ActivityId-"] ?? null, action.SequenceId == null ? null : String(action.SequenceId)];
 }
 
 export function sameButton(left, right) {
@@ -895,6 +1101,17 @@ export function mirrorHardButtons({ buttonMaps, activityId, wizardMap, previousW
     // Screen remotes have no number pad among their hard keys; the others keep the wizard's group.
     if (prefix === "16417") copy.FunctionGroupType = 0;
     copy.ButtonKey = key;
+    // A sequence press (or hold) takes its sequence into this map: the
+    // engine resolves ButtonSequenceAction in the button's own map only.
+    for (const field of ["ButtonAction", "ButtonLongPressAction", "ButtonDoublePressAction"]) {
+      const action = copy[field];
+      if (action && String(action.__type ?? "").includes("ButtonSequenceAction") && action.SequenceId != null) {
+        const source = (wizardMap.Sequences ?? []).find((s) => String(s?.SequenceId) === String(action.SequenceId));
+        if (source) {
+          action.SequenceId = Number(ensureSequenceInMap(target, source, alloc, buttonMaps));
+        }
+      }
+    }
     result.set(key, copy);
   }
   if (result.size === 0) return;
@@ -1128,6 +1345,67 @@ function ensureRootMaps({ buttonMaps, activity, alloc, config = null }) {
   }
 }
 
+export function remainingDeviceCommands({ maps, fn }, fromId, move) {
+  const id = String(fromId ?? ""), kept = new Set();
+  if (!id) return kept;
+  const hit = (a, group) => {
+    if (String(a?.["DeviceId-"]) !== id) return;
+    const name = a.CommandName || (group && a.Name);
+    if (name && !move?.(a, name, group)) kept.add(name);
+  };
+  for (const m of maps ?? []) {
+    for (const b of m?.Buttons ?? []) for (const f of ACTION_FIELDS) hit(b?.[f]);
+    for (const s of m?.Sequences ?? []) for (const a of s?.Actions ?? []) hit(a);
+  }
+  for (const g of fn?.FunctionGroups ?? []) for (const f of g?.Functions ?? []) hit(f, 1);
+  return kept;
+}
+
+export const hasActivityDeviceReferences = (slices, id) => remainingDeviceCommands(slices, id).size > 0;
+
+export function retargetActivitySlices(slices) {
+  const { fromId, toDevice, fromName, toName } = slices;
+  let moved = 0;
+  const kept = remainingDeviceCommands(slices, fromId, (a, name, group) => {
+    const key = name.toLowerCase();
+    const c = toDevice?.Commands?.find((cmd) => cmd?.Name?.toLowerCase() === key);
+    if (!c) return;
+    a["DeviceId-"] = Number(toDevice.Device["Id-"]);
+    if ("CommandName" in a) a.CommandName = c.Name;
+    if (group && "Name" in a && (!a.CommandName || a.Name === name)) a.Name = c.Name;
+    if ("FunctionId-" in a) a["FunctionId-"] = Number(c["FunctionId-"] ?? 0);
+    moved++;
+    return true;
+  });
+  return { fromId, fromName, toName, moved, unmatched: [...kept] };
+}
+
+export function formatSwapLeftovers(name, reports, slices) {
+  let text = "";
+  for (const { fromId, fromName, toName, unmatched } of reports ?? []) {
+    const kept = slices && remainingDeviceCommands(slices, fromId);
+    const names = kept ? unmatched.filter((n) => kept.has(n)) : unmatched;
+    if (names.length) text += ` Kept on ${fromName} (not on ${toName}): ${names.join(", ")}.`;
+  }
+  return text && `Saved “${name}”.${text}`;
+}
+
+export function showSwapLeftovers(confirmDialog, name, reports, slices) {
+  const text = formatSwapLeftovers(name, reports, slices);
+  if (text) return confirmDialog({ title: "Commands kept", text, confirmLabel: "OK", cancel: false });
+}
+
+export function offerSwapRetarget(openSheet, esc, slices, fromId, fromName, to, move) {
+  if (!to || !hasActivityDeviceReferences(slices, fromId)) return;
+  const { dialog } = openSheet({
+    label: "Move mappings",
+    render(el) {
+      el.innerHTML = `<p class="sheet-text">Move matching commands to ${esc(to.name)} on save? Others stay on ${esc(fromName)}.</p><form method="dialog" class="m-dialog-actions"><button class="btn btn-text">Keep</button><button class="btn btn-filled" value="1" autofocus>Move</button></form>`;
+    },
+    onClose() { if (dialog.returnValue) move({ fromId, fromName, toDevice: to.entry, toName: to.name }); },
+  });
+}
+
 /* Pure graph builder used by saveDraft and unit tests. Does not touch the network.
    `remotes`: the EquadIDs of the remotes paired with the hub, when known. */
 export function buildActivityGraph({ config, draft, editId, remotes = [] }) {
@@ -1164,6 +1442,13 @@ export function buildActivityGraph({ config, draft, editId, remotes = [] }) {
   activity.DateModified = harmonyDate();
   const existingRoles = Array.isArray(activity.Roles) ? activity.Roles : [];
   activity.Roles = composeRoles(draft, alloc, existingRoles, !editId);
+  if (!editId && shouldAutoTuningDefault(activities, activity)) {
+    activity.IsTuningDefault = true;
+  }
+  /* Start/end steps the wizard edited replace the hub's; a null list (steps
+     the editor can't show) or no field at all leaves them untouched. */
+  if (Array.isArray(draft.enterSteps)) activity.EnterActions = activityActionsJson(draft.enterSteps);
+  if (Array.isArray(draft.leaveSteps)) activity.LeaveActions = activityActionsJson(draft.leaveSteps);
 
   const activityId = activity["Id-"];
   const existingWizardMap = buttonMaps.find((m) => isWizardOwnedActivityMap(m, activityId));
@@ -1228,12 +1513,22 @@ export function buildActivityGraph({ config, draft, editId, remotes = [] }) {
   }
   /* Existing ActivityFunctionMap is left untouched (wizard does not own its groups). */
 
+  const retargetReports = (editId && draft.deviceSwaps || []).map(({ fromId, toId }) => {
+    const maps = mergedMaps.filter((m) => String(m?.["ActivityId-"]) === String(activityId));
+    const label = (id) => deviceEntryFromConfig(config, id)?.Device?.Name || `Device ${id}`;
+    return retargetActivitySlices({
+      maps, fn: existingFunction, fromId, toDevice: deviceEntryFromConfig(config, toId),
+      fromName: label(fromId), toName: label(toId),
+    });
+  });
+
   return {
     activityId: String(activityId),
     name: activity.Name,
     activityList,
     mapList,
     functionList,
+    retargetReports,
   };
 }
 
@@ -1263,7 +1558,7 @@ export async function saveDraft({ config, revision, draft, editId, remotes, save
     functionList: graph.functionList,
   };
   const result = await saveFn(payload);
-  return { result, activityId: graph.activityId, name: graph.name };
+  return { result, activityId: graph.activityId, name: graph.name, retargetReports: graph.retargetReports };
 }
 
 /* Save a wizard draft, automatically rebasing ONCE onto a reloaded hub config

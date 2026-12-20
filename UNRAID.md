@@ -162,6 +162,10 @@ install, Unraid's normal container autostart setting can manage restarts.
 - Dashboard returns `401 Unauthorized`: optional HTTP Basic authentication has
   been enabled on the Hub; use the Hub credentials. The proxy passes the
   authorization header through.
+- Every save says "cross-site request refused" (HTTP 403): the container image
+  is older than the fix that passes the browser's `Host` header through to the
+  Hub. Update the container. If you put your own reverse proxy in front of
+  this one, it must pass `Host` through unchanged as well.
 - A large eight-device configuration can trigger an upstream low-memory HTML
   rendering problem on some Hubs. Track the upstream report at
   <https://github.com/Ripthulhu/harmony-hub-control/issues/2>.

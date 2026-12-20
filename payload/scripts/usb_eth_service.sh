@@ -19,7 +19,8 @@ OFF_MARKER=${USBETH_OFF_MARKER:-/etc/melodious-off}
 CONF=${USBETH_CONF:-/data/codex/usb_eth.conf}
 HELPER=${USBETH_HELPER:-/data/codex/bin/codex_usbeth}
 MOD_DIR=${USBETH_MOD_DIR:-/data/codex/modules/usb-net}
-LOG=${USBETH_LOG:-/cache/codex-init.log}
+LOG=${USBETH_LOG:-/var/volatile/codex-init.log}
+LOG_MAX_BYTES=${USBETH_LOG_MAX_BYTES:-32768}
 RUN_DIR=${USBETH_RUN_DIR:-/var/run}
 STATE_FILE=${USBETH_STATE_FILE:-$RUN_DIR/codex-usb-eth.state}
 NET_STATE=${USBETH_NET_STATE:-$RUN_DIR/codex-usb-eth-net.state}
@@ -49,6 +50,7 @@ GATEWAY_STATE=${USBETH_GATEWAY_STATE:-/var/volatile/codex-default-gateway}
 GUARD_PID=${USBETH_GUARD_PID:-/var/run/codex-offline-egress.pid}
 GUARD_CAPS=${USBETH_GUARD_CAPS:-/var/run/codex-offline-egress.caps}
 HAL_LTCP=${USBETH_HAL_LTCP:-/data/codex/bin/codex_hal_ltcp}
+LED_SYSFS=${USBETH_LED_SYSFS:-/sys/class/input/input0/led}
 RESOLV=${USBETH_RESOLV:-/etc/resolv.conf}
 SYS_NET=${USBETH_SYS_NET:-/sys/class/net}
 # The interface carrying local traffic, while it's the cable: the egress
@@ -72,7 +74,30 @@ GATEWAY_CHECK_EVERY=${USBETH_GATEWAY_CHECK_EVERY:-30}
 GATEWAY_RETRY_AFTER=${USBETH_GATEWAY_RETRY_AFTER:-600}
 WIFI_METRIC=20
 
+# RAM, capped, one rotation: on 6.18 every /cache write lands on mtd4, and an
+# uncapped log there eventually fills the partition the hub boots from. The
+# flash breadcrumb (codex_breadcrumb.sh) keeps what has to survive a reboot.
+rotate_log() {
+  [ -f "$LOG" ] || return 0
+  # The stock BusyBox has no wc; ls -l puts the size in field 5.
+  _n=$(ls -l "$LOG" 2>/dev/null | awk '{print $5}')
+  case "$_n" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$_n" -gt "$LOG_MAX_BYTES" ] || return 0
+  rm -f "$LOG.1"
+  mv "$LOG" "$LOG.1"
+}
+
+_log_calls=0
 log() {
+  # One size check every 16 lines, not every line: this runs inside the
+  # worker's polling loop, where a sizing fork per line is measurable (and is
+  # what the timing-sensitive USB Ethernet tests watch). 16 short lines on
+  # top of the 32 KiB cap is still a hard bound.
+  _log_calls=$((_log_calls + 1))
+  if [ "$_log_calls" -ge 16 ]; then
+    _log_calls=0
+    rotate_log
+  fi
   echo "$(date) codex usb-eth: $*" >> "$LOG"
 }
 
@@ -291,7 +316,7 @@ net_prepare() {
     fi
     cleanup_net
   fi
-  : > "$NET_STATE"
+  rm -f "$NET_STATE"
   echo "wired_if=$_if" >> "$NET_STATE"
   echo "wifi_if=$WIFI_IF" >> "$NET_STATE"
   echo "wired_ip=$_ip" >> "$NET_STATE"
@@ -379,8 +404,8 @@ blocker_on() {
 }
 
 # The gateway the hub uses for the rest of the LAN: with the cloud blocker
-# on, the one the egress guard saved (it removes the default route); with
-# it off, a default route's (the saved one can be stale by then). Like the
+# on, the one the egress guard saved; with it off, a default route's (the saved
+# one can be stale by then). Like the
 # guard, only a default route through Wi-Fi or through the cable already
 # carrying local traffic counts: the adapter's own DHCP adds one for
 # whatever network it's on. Any only while Wi-Fi has no address.
@@ -578,13 +603,11 @@ apply_static() {
   log "$_sif: address $_sip/$_smask (static)"
 }
 
-# With the cloud blocker off there is a default route; while the cable
-# carries local traffic, the internet goes through it too. Wi-Fi's default
+# While the cable carries local traffic, the internet goes through it too. Wi-Fi's default
 # route moves to metric $WIFI_METRIC (put back by cleanup_net); in static
-# mode the wired one is added from the settings' gateway. (With the blocker
-# on, the egress guard removes every default route itself.)
+# mode the wired one is added from the settings' gateway. Default routes are
+# managed here in both blocker states.
 prefer_wired_default() {
-  blocker_on && return 0
   # Back from demote_wired_default.
   route -n 2>/dev/null | awk -v d="$1" '$1 == "0.0.0.0" && $8 == d && $5 == "30" { print $2 }' |
     while read _dgw; do
@@ -608,13 +631,12 @@ prefer_wired_default() {
     done
 }
 
-# With the cloud blocker off, the cable's own DHCP adds a default route
-# for whatever network it's on. While the cable doesn't carry local traffic
+# In both blocker states, the cable's own DHCP adds a default route for
+# whatever network it's on. While the cable doesn't carry local traffic
 # (another network, or its gateway not answering), that route mustn't take
 # the internet from Wi-Fi: it moves to metric 30, behind Wi-Fi's. Once the
 # cable carries local traffic, prefer_wired_default puts it back at 0.
 demote_wired_default() {
-  blocker_on && return 0
   route -n 2>/dev/null | awk -v d="$1" '$1 == "0.0.0.0" && $8 == d && $5 == "0" { print $2 }' |
     while read _dgw; do
       route del default gw "$_dgw" dev "$1" metric 0 >/dev/null 2>&1 &&
@@ -720,6 +742,7 @@ manage_wifi() {
 LED_FORCE_AT=0
 LED_RETRY_AT=0
 LED_NEXT_ASSERT=0
+LED_RED_RETRY_AT=0
 
 hal_led() {
   _lo=$("$HAL_LTCP" sys.led "{\"action\":\"$1\"}" 3 2>/dev/null)
@@ -737,10 +760,16 @@ led_sync() {
   _lnow=${_lnow:-0}
   _force=0
   [ "$LED_FORCE_AT" -gt 0 ] && [ "$_lnow" -ge "$LED_FORCE_AT" ] && _force=1
+  _red=0
+  if [ "$_want" = 1 ] && [ "$_lnow" -ge "$LED_FORCE_AT" ] && [ "$_lnow" -ge "$LED_RED_RETRY_AT" ] && [ -r "$LED_SYSFS" ]; then
+    _sysled=""
+    read _sysled < "$LED_SYSFS" 2>/dev/null || true
+    [ "$_sysled" = "1" ] && _red=1 && _force=1
+  fi
   if [ "$_want" = "$_have" ] && { [ "$_force" = 0 ] || [ "$_want" = 0 ]; }; then
     [ "$_force" = 1 ] && LED_FORCE_AT=0
     if [ "$_want" = 1 ] && [ "$_lnow" -ge "$LED_NEXT_ASSERT" ] && [ "$_lnow" -ge "$LED_RETRY_AT" ]; then
-      if hal_led extender_mode; then LED_NEXT_ASSERT=$((_lnow + 300)); else LED_RETRY_AT=$((_lnow + 30)); fi
+      if hal_led extender_mode && hal_led fire_command; then LED_NEXT_ASSERT=$((_lnow + 300)); else LED_RETRY_AT=$((_lnow + 30)); fi
     fi
     return 0
   fi
@@ -752,6 +781,7 @@ led_sync() {
     LED_FORCE_AT=0
     LED_RETRY_AT=0
     LED_NEXT_ASSERT=$((_lnow + 300))
+    [ "$_red" = 1 ] && LED_RED_RETRY_AT=$((_lnow + 30))
   else
     LED_RETRY_AT=$((_lnow + 30))
   fi

@@ -1,0 +1,6 @@
+POST /api/ir-send HTTP/1.1
+Host: hub
+X-Fake: Content-Length: 999
+Content-Length: -1
+Origin: https://evil.example
+

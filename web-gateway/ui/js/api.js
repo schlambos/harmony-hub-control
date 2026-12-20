@@ -140,8 +140,14 @@ function asApiError(error) {
   if (error instanceof ApiError) return error;
   if (error instanceof GatewayError) {
     const transport = error.code === "offline" || error.code === "connection_lost" || error.code === "timeout";
+    // engineCode and needsPairing are worded into the message above. They are
+    // not handed on under those names: the hub version's views read them as
+    // the hub's HTTP send-failure contract (views/send-problem-model.js,
+    // upstream #315) and would replace this wording with the hub's own,
+    // including a "Pair now" for which the gateway has no page.
+    const { engineCode, needsPairing, ...fields } = error.fields ?? {};
     return new ApiError(describeGatewayError(error), transport ? 0 : 409, {
-      ...error.fields,
+      ...fields,
       code: error.code,
       outcome: error.outcome,
       restricted: error.code === "restricted",
@@ -293,11 +299,18 @@ export { CONTROL_OPS };
 export const getConfig = unavailable;
 export const getStateDigest = unavailable;
 export const getHaState = unavailable;
+export const getDeviceState = unavailable;
+export const setDeviceState = unavailable;
 export const saveActivity = unavailable;
 export const getActivityRestrictions = unavailable;
 export const saveActivityRestrictions = unavailable;
 export const saveDeviceSettings = unavailable;
 export const saveDeviceScreen = unavailable;
+export const saveDeviceKeys = unavailable;
+export const saveDeviceScreenRows = unavailable;
+export const getHomeControlDevices = unavailable;
+export const removeHomeControlDevice = unavailable;
+export const restoreHomeControlDevice = unavailable;
 export const getRemotes = unavailable;
 export const pairRemote = unavailable;
 export const unpairRemote = unavailable;
@@ -331,6 +344,12 @@ export const refreshWebOsTv = unavailable;
 export const forgetWebOsTv = unavailable;
 export const sendWebOsCommand = unavailable;
 export const saveWebOsDevices = unavailable;
+export const getConfigReady = unavailable;
+export const getPairing = unavailable;
+export const findPairingHost = unavailable;
+export const startPairing = unavailable;
+export const finishPairing = unavailable;
+export const cancelPairing = unavailable;
 export const getSimEvents = unavailable;
 export const getJson = unavailable;
 export const getText = unavailable;
@@ -342,3 +361,7 @@ export const probeBasicAuth = unavailable;
 export function serializeForm() {
   throw new ApiError(UNAVAILABLE, NOT_AVAILABLE_STATUS, { code: "not_available" });
 }
+
+/** The hub transport's page-exit cancel sends a keepalive request and returns
+    nothing; no pairing is ever started here, so there is nothing to cancel. */
+export function cancelPairingOnExit() {}

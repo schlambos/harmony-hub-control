@@ -3,9 +3,12 @@ on:
   workflow_dispatch:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, next]
 permissions:
   contents: read
+concurrency:
+  group: hub-emu-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   emulator:
     runs-on: ubuntu-24.04

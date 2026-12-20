@@ -1,0 +1,47 @@
+# Nightly deep fuzzing of the codex_webui parsers: 60 minutes total
+# (600s per target x 6 targets), with the evolved corpus cached between
+# runs and any crash files kept as an artifact. No hub, no secrets.
+name: Fuzz nightly
+
+on:
+  schedule:
+    # 03:17 UTC nightly; off the hour to avoid the top-of-hour rush.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fuzz-deep:
+    name: Fuzz deep (60 minutes)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install clang
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends clang
+      - name: Cache the evolved fuzz corpus
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/fuzz/corpus-cache
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - name: Run deep fuzzing (600s per target)
+        run: sh tools/fuzz/run_fuzz.sh --time 600 --jobs 2 --corpus-dir build/fuzz/corpus-cache --merge
+      - name: Keep crash files
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-nightly-crashes
+          retention-days: 14
+          path: |
+            build/fuzz/crashes/
+            build/fuzz/logs/
+          if-no-files-found: ignore

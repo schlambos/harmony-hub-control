@@ -150,6 +150,58 @@ class UsbBridgeError(RuntimeError):
     pass
 
 
+# Transient USB write failures seen in the seconds after a hub reboot, when
+# the HID gadget has re-enumerated but is not accepting bulk writes yet:
+# Windows ERROR_DEVICE_NOT_CONNECTED (1167) and ERROR_OPERATION_ABORTED
+# (995), plus the POSIX equivalents hidapi/hidraw report for the same event
+# (device gone, no such device, I/O error, broken pipe, connection reset).
+TRANSIENT_USB_WRITE_ERRNOS = frozenset(
+    {
+        1167,
+        995,
+        errno.ENODEV,
+        errno.ENXIO,
+        errno.EIO,
+        errno.EPIPE,
+        errno.ECONNRESET,
+        errno.EAGAIN,
+    }
+)
+
+
+def is_transient_usb_write_error(exc: BaseException) -> bool:
+    """True when a HID write failed because the USB link is re-settling.
+
+    Matches the errno on the exception (or on its cause) and, for the
+    UsbBridgeError wrappers that only carry text, the errno / wording in
+    the message ("[Errno 1167]", "HID synchronous write failed", ...).
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        err_no = getattr(current, "errno", None)
+        if isinstance(err_no, int) and err_no in TRANSIENT_USB_WRITE_ERRNOS:
+            return True
+        current = current.__cause__ or current.__context__
+    low = str(exc).lower()
+    for match in re.finditer(r"(?:errno|error)\s*[:=]?\s*(\d{2,5})", low):
+        if int(match.group(1)) in TRANSIENT_USB_WRITE_ERRNOS:
+            return True
+    return any(
+        needle in low
+        for needle in (
+            "hid synchronous write failed",
+            "hid write failed",
+            "hidapi write returned no bytes",
+            "hidraw write returned no bytes",
+            "device not connected",
+            "no such device",
+            "input/output error",
+        )
+    )
+
+
 def parse_hex_int(value: str | int) -> int:
     if isinstance(value, int):
         return value
@@ -1247,6 +1299,20 @@ class UsbHbusTransport:
             except Exception:
                 pass
 
+    def reopen_session(self) -> None:
+        """Close the session handle and open a fresh one on the re-enumerated device.
+
+        After a hub reboot the HID gadget re-enumerates (a new hidraw node on
+        Linux, a fresh Windows device interface), so the cached device and
+        its path must be dropped and enumerated again — reopening the stale
+        path/handle is what reports 1167/995 on the first write afterwards.
+        """
+        self.close_session()
+        self.bridge._device = None
+        self.bridge.args.device_path = ""
+        self._resolve_device()
+        self.begin_session()
+
     def call(self, cmd: str, params: Any, timeout: int = 20) -> dict[str, Any]:
         call_id = os.urandom(8).hex()
         message = {"id": call_id, "cmd": cmd, "data": params, "timeout": timeout}
@@ -1282,6 +1348,69 @@ class UsbHbusTransport:
             if self._session_handle is not None and self._session_device is not None:
                 # Reuse the persistent handle; clear any residual input left by
                 # the previous exchange before issuing this command.
+                self._session_handle.flush_input()
+                return run(self._session_handle, self._session_device)
+            handle, device = self.bridge.open_handle()
+            try:
+                return run(handle, device)
+            finally:
+                handle.close()
+
+    def call_pair(
+        self,
+        cmd_a: str,
+        params_a: Any,
+        cmd_b: str,
+        params_b: Any,
+        timeout_a: int = 20,
+        timeout_b: int = 20,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        """Write two hbus commands back to back so the hub runs both at once.
+
+        hbus is strict request/response on one handle, so a second session
+        cannot be opened while the first command is unanswered. Writing both
+        frame sets in one exchange puts both commands on the hub before either
+        reply is read; the hub's engine dispatches the second while the first
+        is still blocked (a wedged update check keeps answering status calls).
+        Used by the status-4 settle, which needs the second check to start
+        while the first still holds the software-update status at 5.
+        """
+        id_a = os.urandom(8).hex()
+        id_b = os.urandom(8).hex()
+        message_a = {"id": id_a, "cmd": cmd_a, "data": params_a, "timeout": timeout_a}
+        message_b = {"id": id_b, "cmd": cmd_b, "data": params_b, "timeout": timeout_b}
+        frames = hbus_command_frames(message_a, self.bridge.new_raw_sequence() & 0x3F)
+        frames += hbus_command_frames(message_b, self.bridge.new_raw_sequence() & 0x3F)
+
+        def matched(raw: bytes) -> bool:
+            if len(raw) > 2_000_000:
+                raise UsbBridgeError("USB hbus response exceeds 2 MB")
+            seen = {str(item.get("id")) for item in hbus_response_messages(raw) if "code" in item}
+            return id_b in seen
+
+        def run(handle: HidHandle, device: DeviceInfo) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+            # Both replies may arrive in any order; read until the second
+            # command's answer is there and take the first one with it.
+            raw, reports = self.bridge.exchange_reports(
+                handle, device, frames, (max(timeout_a, timeout_b) + 8) * 1000, True, matched, read_during_write=False
+            )
+            self.last_exchange = {"requestId": id_b, "rawHex": hex_string(raw), "reports": reports}
+            first: dict[str, Any] | None = None
+            second: dict[str, Any] | None = None
+            for reply in hbus_response_messages(raw):
+                if "code" not in reply:
+                    continue
+                if str(reply.get("id")) == id_a and first is None:
+                    first = reply
+                elif str(reply.get("id")) == id_b and second is None:
+                    second = reply
+            if second is None:
+                raise UsbBridgeError(f"USB hbus timed out without matching response for {cmd_b}; no retry made")
+            return first, second
+
+        with usb_process_lock():
+            self._resolve_device()
+            if self._session_handle is not None and self._session_device is not None:
                 self._session_handle.flush_input()
                 return run(self._session_handle, self._session_device)
             handle, device = self.bridge.open_handle()
@@ -1653,21 +1782,23 @@ class HarmonyUsbBridge:
         delay_s = max(0, inter_frame_delay_ms) / 1000.0
 
         def write_frame(frame: bytes, index: int, total: int) -> None:
-            attempts = 2 if index == 1 and device.backend == "winhid" else 1
-            last_exc: OSError | None = None
+            attempts = 2 if index == 1 else 1
+            last_exc: BaseException | None = None
             for attempt in range(1, attempts + 1):
                 try:
                     handle.write(b"\x00" + frame)
                     break
-                except OSError as exc:
+                except (OSError, UsbBridgeError) as exc:
                     last_exc = exc
-                    # ERROR_OPERATION_ABORTED/995 at the first report means the
-                    # Windows HID write handle is stale/aborted before any data
-                    # frame for this command has been accepted. Refresh the OS
-                    # handles and retry the command header once.
+                    # A transient error (Windows 1167/995 or the POSIX
+                    # equivalents) at the first report means the HID write
+                    # handle is stale/aborted before any data frame for this
+                    # command has been accepted — the usual state in the
+                    # seconds after a hub reboot re-enumerates the gadget.
+                    # Refresh the OS handles and retry the command header once.
                     if (
                         attempt < attempts
-                        and getattr(exc, "errno", None) == WindowsHidApi.ERROR_OPERATION_ABORTED
+                        and is_transient_usb_write_error(exc)
                         and refresh_hid_io_handles(handle)
                     ):
                         time.sleep(0.25)
@@ -3135,6 +3266,10 @@ def run_flash_firmware(bridge: HarmonyUsbBridge, args: argparse.Namespace) -> No
     require_destructive_confirmation(args, f"Firmware flash will write {bundle.path.name} to the hub and reboot it when requested by the bundle.")
 
     print(pretty_json({"validatedFirmware": summary}))
+    post_reboot_validation = (
+        "Check /cache/ota-update.log for 'sha1 verified' after each flash write "
+        "(both kernel and root on the hub OTA). 'Done!' alone is not proof of success."
+    )
     image_results: list[dict[str, Any]] = []
     handle, device = bridge.open_handle()
     try:
@@ -3206,8 +3341,7 @@ def run_flash_firmware(bridge: HarmonyUsbBridge, args: argparse.Namespace) -> No
             # For /fw/otaupdate firmwareupgrade bundles on Creemore/model 106,
             # the hub-side DevCtrl checksum may return 0x75/'u' even though
             # close + reboot hands the staged OTA package to the boot updater.
-            # The observed post-reboot success marker is /cache/ota-update.log
-            # containing mtd writes, sha1 verified lines, and Done!.
+            # The boot updater logs the flash writes and their read-back hashes.
             boot_handoff_result = image.remote_path == "/fw/otaupdate" and checksum_result_byte == ord("u")
             firmware_handoff_ok = closed and close_error == "" and (checksum_ok or boot_handoff_result)
             result_mode = (
@@ -3229,11 +3363,7 @@ def run_flash_firmware(bridge: HarmonyUsbBridge, args: argparse.Namespace) -> No
                     "committed": committed,
                     "closed": closed,
                     "closeError": close_error or None,
-                    "postRebootValidation": (
-                        "check /cache/ota-update.log for sha1 verified and Done!"
-                        if boot_handoff_result
-                        else None
-                    ),
+                    "postRebootValidation": post_reboot_validation if boot_handoff_result else None,
                 }
             )
 
@@ -3254,7 +3384,7 @@ def run_flash_firmware(bridge: HarmonyUsbBridge, args: argparse.Namespace) -> No
                 "images": image_results,
                 "rebootRequested": reboot_requested,
                 "reboot": reboot_performed,
-                "postRebootValidation": "cat /cache/ota-update.log and confirm sha1 verified + Done!",
+                "postRebootValidation": post_reboot_validation,
             }
         )
     )

@@ -1,4 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="canvas">#0E1014</color>
+    <!-- Notification remote buttons (#476): dark glyphs for a light shade.
+         values-night/ flips this to white; the vectors reference the colour
+         instead of a host-theme tint, which resolves dark even in a dark
+         shade on some OEMs. -->
+    <color name="notification_button_icon">#FF202124</color>
 </resources>

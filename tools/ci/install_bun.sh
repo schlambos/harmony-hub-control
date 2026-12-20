@@ -5,8 +5,8 @@
 #
 #   sh tools/ci/install_bun.sh <directory>
 #
-# SHA-256 values are from the release's SHASUMS256.txt. Needs unzip, and wget
-# or curl.
+# SHA-256 values are from the release's SHASUMS256.txt. Needs wget or curl,
+# and unzip on Unix or the system tar.exe on Windows.
 set -eu
 
 BUN_VERSION=1.3.14
@@ -43,7 +43,14 @@ if [ "$found" != "$sha" ]; then
   echo "error: $asset.zip SHA-256 mismatch (found $found, expected $sha)" >&2
   exit 1
 fi
-unzip -q -d "$TMP" "$TMP/$asset.zip"
+if [ "$exe" = bun.exe ]; then
+  # Git Bash on the hosted runner lacks unzip. Use Windows' bsdtar, which
+  # reads ZIPs (Git Bash's own tar may be GNU tar).
+  windows_dir=$(cygpath -u "${SYSTEMROOT:-C:/Windows}")
+  "$windows_dir/System32/tar.exe" -xf "$TMP/$asset.zip" -C "$TMP"
+else
+  unzip -q -d "$TMP" "$TMP/$asset.zip"
+fi
 mkdir -p "$DEST"
 install -m 755 "$TMP/$asset/$exe" "$DEST/$exe"
 "$DEST/$exe" --version

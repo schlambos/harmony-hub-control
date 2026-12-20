@@ -1,0 +1,306 @@
+Nov 11 01:40:41.093 pimentoblue user.debug hal[342]: libhal_hbus_command: > [cmd : setup.account?getProvisionInfo] [id : 3]
+Nov 11 01:40:41.098 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 3 ] [ cmd: setup.account?getProvisionInfo ]
+Nov 11 01:40:41.100 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: startWorkflow: [ session: 70076 ] [ initiate: tasks.setup.apihandler.account.getProvisionInfo ]
+Nov 11 01:40:41.101 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(res): [ transport: ltcp ] [ id: 3 ] [ cmd: setup.account?getProvisionInfo ] [ errorCode: 200 ] [ errorString: OK ]
+Nov 11 01:40:41.110 pimentoblue user.debug hal[342]: libhal_hbus_command: < [cmd : setup.account?getProvisionInfo] [id : 3] [code : 200]
+Nov 11 01:40:41.112 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX sending type=489
+Nov 11 01:40:41.145 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX done
+Nov 11 01:40:41.600 pimentoblue user.debug hal[342]: libhal_hbus_command: > [cmd : proxy.resource?get] [id : 5]
+Nov 11 01:40:41.605 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 5 ] [ cmd: proxy.resource?get ]
+Nov 11 01:40:41.606 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: startWorkflow: [ session: 69631 ] [ initiate: nil.function: 0x7321b8 ]
+Nov 11 01:40:41.608 pimentoblue user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard blocked resource get sus://product/112/unit/20180726200338-002793/image/latest/SysBuild=4.15.330
+Nov 11 01:40:41.609 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(res): [ transport: ltcp ] [ id: 5 ] [ cmd: proxy.resource?get ] [ errorCode: 200 ] [ errorString: OK ]
+Nov 11 01:40:41.623 pimentoblue user.debug hal[342]: libhal_hbus_command: < [cmd : proxy.resource?get] [id : 5] [code : 200]
+Nov 11 01:40:41.625 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX sending type=589
+Nov 11 01:40:41.647 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX done
+Nov 11 01:40:41.699 pimentoblue user.debug hal[342]: libhal_hbus_command: > [cmd : setup.firmware?check] [id : 6]
+Nov 11 01:40:41.704 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 6 ] [ cmd: setup.firmware?check ]
+Nov 11 01:40:41.706 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: startWorkflow: [ session: 23746 ] [ initiate: tasks.setup.apihandler.firmware.processCmdDefault ]
+Nov 11 01:40:41.970 pimentoblue user.notice luaworks[326]: hws.p.softwareupdate [33]: initResultTable
+Nov 11 01:40:42.190 pimentoblue user.notice luaworks[326]: hws.p.softwareupdate [33]: initResultTable: done
+Nov 11 01:40:42.192 pimentoblue user.notice luaworks[326]: hws.p.softwareupdate [33]: check: [ current status: 4 ] [ mode: 3 ]
+Nov 11 01:40:42.193 pimentoblue user.notice luaworks[326]: hal.c.hbus [33]: [ previous command: false ] [ new command: rf.info ]
+Nov 11 01:40:42.225 pimentoblue user.debug hal[642]: libhal_hbus_command: > [cmd : rf.info] [id : 93]
+Nov 11 01:40:42.234 pimentoblue user.debug hal[642]: libhal_get_paired_device_info: SkinId in Juniper RF FW - 99 
+Nov 11 01:40:42.238 pimentoblue user.debug hal[642]: libhal_get_paired_device_info: SkinId in Juniper RF FW - 112 
+Nov 11 01:40:42.241 pimentoblue user.debug hal[642]: libhal_hbus_command: < [cmd : rf.info] [id : 93] [code : 200]
+Nov 11 01:40:42.246 pimentoblue user.notice luaworks[326]: hal.c.hbus [10]: [ type: response ] [ category : command ]
+Nov 11 01:40:42.248 pimentoblue user.notice luaworks[326]: hws.p.discovery [33]: populateServiceUrl: Wi-Fi is not available
+Nov 11 01:40:42.249 pimentoblue user.notice luaworks[326]: hws.p.softwareupdate [33]: check: Hub firmware check failed with errorCode 506
+Nov 11 01:40:42.260 pimentoblue user.notice luaworks[326]: hws.p.discovery [33]: populateServiceUrl: Wi-Fi is not available
+Nov 11 01:40:42.261 pimentoblue user.notice luaworks[326]: setup.a.firmware [33]: sourceCallback: check
+Nov 11 01:40:42.263 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(res): [ transport: ltcp ] [ id: 6 ] [ cmd: setup.firmware?check ] [ errorCode: 506 ] [ errorString: ["Wi-Fi is not available"] ]
+Nov 11 01:40:42.277 pimentoblue user.debug hal[342]: libhal_hbus_command: < [cmd : setup.firmware?check] [id : 6] [code : 200]
+Nov 11 01:40:42.279 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX sending type=689
+Nov 11 01:40:42.335 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX done
+Nov 11 01:40:42.413 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1986]: Got client connection: 003e014c
+Nov 11 01:40:42.421 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1986]: addClientConnection: [ clientId: 003e014c ] [ transport: websocket ]
+Nov 11 01:40:42.454 pimentoblue user.notice luaworks[326]: cs.c.engine [1986]: processMessage(req): [ transport: websocket ] [ id: codex-1794361242-364307-1813 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:40:42.455 pimentoblue user.notice luaworks[326]: cs.c.engine [1986]: startWorkflow: [ session: 70205 ] [ initiate: tasks.connectserver.apihandler.statedigest.processCmdGet ]
+Nov 11 01:40:42.457 pimentoblue user.notice luaworks[326]: cs.c.engine [1986]: processMessage(res): [ transport: websocket ] [ id: codex-1794361242-364307-1813 ] [ cmd: connect.statedigest?get ] [ errorCode: 304 ] [ errorString: OK ]
+Nov 11 01:40:42.459 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1986]: sendResponse: [ clientId: 003e014c ] [ size: 91 ] [ id: codex-1794361242-364307-1813 ] [ code: 304 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:40:42.467 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1986]: removeClientConnection: [ clientId: 003e014c ] [ transport: websocket ]
+Nov 11 01:40:42.467 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1986]: Lost client connection[003e014c] due to: 1006 closed
+Nov 11 01:40:42.898 pimentoblue user.debug hal[342]: hot_hbus_optimized_handler: HOT optimized: connect.statedigest?get
+Nov 11 01:40:42.903 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: true ] [ cmd: connect.statedigest?get ]
+Nov 11 01:40:42.904 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: startWorkflow: [ session: 14736 ] [ initiate: tasks.connectserver.apihandler.statedigest.processCmdGet ]
+Nov 11 01:40:42.909 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(res): [ transport: ltcp ] [ id: true ] [ cmd: connect.statedigest?get ] [ errorCode: 200 ] [ errorString: OK ]
+Nov 11 01:40:42.919 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX sending type=780
+Nov 11 01:40:42.991 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX done
+Nov 11 01:40:43.107 pimentoblue user.debug hal[342]: libhal_hbus_command: > [cmd : harmony.engine?getTime] [id : 7]
+Nov 11 01:40:43.112 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 7 ] [ cmd: harmony.engine?getTime ]
+Nov 11 01:40:43.113 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: startWorkflow: [ session: 72412 ] [ initiate: nil.function: 0x732530 ]
+Nov 11 01:40:43.115 pimentoblue user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard answered the time from the hub clock harmony.engine?getTime
+Nov 11 01:40:43.116 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(res): [ transport: ltcp ] [ id: 7 ] [ cmd: harmony.engine?getTime ] [ errorCode: 200 ] [ errorString: OK ]
+Nov 11 01:40:43.125 pimentoblue user.debug hal[342]: libhal_hbus_command: < [cmd : harmony.engine?getTime] [id : 7] [code : 200]
+Nov 11 01:40:43.127 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX sending type=889
+Nov 11 01:40:43.148 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX done
+Nov 11 01:40:45.397 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1987]: Got client connection: 003e0d03
+Nov 11 01:40:45.398 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1987]: addClientConnection: [ clientId: 003e0d03 ] [ transport: websocket ]
+Nov 11 01:40:45.443 pimentoblue user.notice luaworks[326]: cs.c.engine [1987]: processMessage(req): [ transport: websocket ] [ id: codex-1794361245-363022-1852 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:40:45.444 pimentoblue user.notice luaworks[326]: cs.c.engine [1987]: startWorkflow: [ session: 66898 ] [ initiate: tasks.connectserver.apihandler.statedigest.processCmdGet ]
+Nov 11 01:40:45.446 pimentoblue user.notice luaworks[326]: cs.c.engine [1987]: processMessage(res): [ transport: websocket ] [ id: codex-1794361245-363022-1852 ] [ cmd: connect.statedigest?get ] [ errorCode: 304 ] [ errorString: OK ]
+Nov 11 01:40:45.448 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1987]: sendResponse: [ clientId: 003e0d03 ] [ size: 91 ] [ id: codex-1794361245-363022-1852 ] [ code: 304 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:40:45.457 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1987]: removeClientConnection: [ clientId: 003e0d03 ] [ transport: websocket ]
+Nov 11 01:40:45.458 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1987]: Lost client connection[003e0d03] due to: 1006 closed
+Nov 11 01:40:45.486 pimentoblue user.debug hal[342]: libhal_hbus_command: > [cmd : proxy.resource?get] [id : 9]
+Nov 11 01:40:45.492 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 9 ] [ cmd: proxy.resource?get ]
+Nov 11 01:40:45.493 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: startWorkflow: [ session: 79814 ] [ initiate: nil.function: 0x7321b8 ]
+Nov 11 01:40:45.704 pimentoblue user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard served local resource ActivityList
+Nov 11 01:40:45.706 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(res): [ transport: ltcp ] [ id: 9 ] [ cmd: proxy.resource?get ] [ errorCode: 200 ] [ errorString: OK ]
+Nov 11 01:40:45.758 pimentoblue user.debug hal[342]: libhal_hbus_command: < [cmd : proxy.resource?get] [id : 9] [code : 200]
+Nov 11 01:40:45.766 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX sending type=989
+Nov 11 01:40:45.810 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1988]: Got client connection: 003e0e79
+Nov 11 01:40:45.811 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1988]: addClientConnection: [ clientId: 003e0e79 ] [ transport: websocket ]
+Nov 11 01:40:45.834 pimentoblue user.notice luaworks[326]: cs.c.engine [1988]: processMessage(req): [ transport: websocket ] [ id: codex-1794361245-636105-1856 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:40:45.835 pimentoblue user.notice luaworks[326]: cs.c.engine [1988]: startWorkflow: [ session: 22071 ] [ initiate: tasks.connectserver.apihandler.statedigest.processCmdGet ]
+Nov 11 01:40:45.837 pimentoblue user.notice luaworks[326]: cs.c.engine [1988]: processMessage(res): [ transport: websocket ] [ id: codex-1794361245-636105-1856 ] [ cmd: connect.statedigest?get ] [ errorCode: 304 ] [ errorString: OK ]
+Nov 11 01:40:45.839 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1988]: sendResponse: [ clientId: 003e0e79 ] [ size: 91 ] [ id: codex-1794361245-636105-1856 ] [ code: 304 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:40:45.857 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1988]: removeClientConnection: [ clientId: 003e0e79 ] [ transport: websocket ]
+Nov 11 01:40:45.858 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1988]: Lost client connection[003e0e79] due to: 1006 closed
+Nov 11 01:40:45.930 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX done
+Nov 11 01:40:46.014 pimentoblue user.debug hal[342]: libhal_hbus_command: > [cmd : data.resource] [id : 10]
+Nov 11 01:40:46.015 pimentoblue user.debug hal[342]: libhal_file_read: Reading file /data/resources/ActivityList.json
+Nov 11 01:40:46.015 pimentoblue user.debug hal[342]: libhal_file_read: Read data size is 6008
+Nov 11 01:40:46.015 pimentoblue user.debug hal[342]: libhal_hbus_command: < [cmd : data.resource] [id : 10] [code : 200]
+Nov 11 01:40:46.019 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX sending type=a89
+Nov 11 01:40:46.170 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX done
+Nov 11 01:40:46.242 pimentoblue user.debug hal[342]: libhal_hbus_command: > [cmd : proxy.resource?get] [id : 11]
+Nov 11 01:40:46.247 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 11 ] [ cmd: proxy.resource?get ]
+Nov 11 01:40:46.248 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: startWorkflow: [ session: 25446 ] [ initiate: nil.function: 0x7321b8 ]
+Nov 11 01:40:46.760 pimentoblue user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard served local resource DeviceList
+Nov 11 01:40:46.762 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(res): [ transport: ltcp ] [ id: 11 ] [ cmd: proxy.resource?get ] [ errorCode: 200 ] [ errorString: OK ]
+Nov 11 01:40:47.282 pimentoblue user.debug hal[342]: libhal_hbus_command: < [cmd : proxy.resource?get] [id : 11] [code : 200]
+Nov 11 01:40:47.465 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX sending type=b89
+Nov 11 01:40:48.545 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1989]: Got client connection: 003e1946
+Nov 11 01:40:48.546 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1989]: addClientConnection: [ clientId: 003e1946 ] [ transport: websocket ]
+Nov 11 01:40:48.596 pimentoblue user.notice luaworks[326]: cs.c.engine [1989]: processMessage(req): [ transport: websocket ] [ id: codex-1794361248-502676-1889 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:40:48.598 pimentoblue user.notice luaworks[326]: cs.c.engine [1989]: startWorkflow: [ session: 13679 ] [ initiate: tasks.connectserver.apihandler.statedigest.processCmdGet ]
+Nov 11 01:40:48.600 pimentoblue user.notice luaworks[326]: cs.c.engine [1989]: processMessage(res): [ transport: websocket ] [ id: codex-1794361248-502676-1889 ] [ cmd: connect.statedigest?get ] [ errorCode: 304 ] [ errorString: OK ]
+Nov 11 01:40:48.602 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1989]: sendResponse: [ clientId: 003e1946 ] [ size: 91 ] [ id: codex-1794361248-502676-1889 ] [ code: 304 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:40:48.618 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1989]: removeClientConnection: [ clientId: 003e1946 ] [ transport: websocket ]
+Nov 11 01:40:48.619 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1989]: Lost client connection[003e1946] due to: 1006 closed
+Nov 11 01:40:48.950 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX done
+Nov 11 01:40:49.966 pimentoblue user.debug hal[342]: libhal_hbus_command: > [cmd : data.resource] [id : 12]
+Nov 11 01:40:49.966 pimentoblue user.debug hal[342]: libhal_file_read: Reading file /data/resources/DeviceList.json
+Nov 11 01:40:49.968 pimentoblue user.debug hal[342]: libhal_file_read: Read data size is 146955
+Nov 11 01:40:49.969 pimentoblue user.debug hal[342]: libhal_hbus_command: < [cmd : data.resource] [id : 12] [code : 200]
+Nov 11 01:40:50.050 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX sending type=c89
+Nov 11 01:40:50.689 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1990]: Got client connection: 003e219c
+Nov 11 01:40:50.690 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1990]: addClientConnection: [ clientId: 003e219c ] [ transport: websocket ]
+Nov 11 01:40:50.707 pimentoblue user.notice luaworks[326]: cs.c.engine [1990]: processMessage(req): [ transport: websocket ] [ id: codex-1794361250-635769-1912 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:40:50.708 pimentoblue user.notice luaworks[326]: cs.c.engine [1990]: startWorkflow: [ session: 8172 ] [ initiate: tasks.connectserver.apihandler.statedigest.processCmdGet ]
+Nov 11 01:40:50.710 pimentoblue user.notice luaworks[326]: cs.c.engine [1990]: processMessage(res): [ transport: websocket ] [ id: codex-1794361250-635769-1912 ] [ cmd: connect.statedigest?get ] [ errorCode: 304 ] [ errorString: OK ]
+Nov 11 01:40:50.712 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1990]: sendResponse: [ clientId: 003e219c ] [ size: 91 ] [ id: codex-1794361250-635769-1912 ] [ code: 304 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:40:50.729 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1990]: removeClientConnection: [ clientId: 003e219c ] [ transport: websocket ]
+Nov 11 01:40:50.730 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1990]: Lost client connection[003e219c] due to: 1006 closed
+Nov 11 01:40:51.476 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX done
+Nov 11 01:40:51.551 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1991]: Got client connection: 003e2506
+Nov 11 01:40:51.552 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1991]: addClientConnection: [ clientId: 003e2506 ] [ transport: websocket ]
+Nov 11 01:40:51.600 pimentoblue user.notice luaworks[326]: cs.c.engine [1991]: processMessage(req): [ transport: websocket ] [ id: codex-1794361251-509822-1929 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:40:51.601 pimentoblue user.notice luaworks[326]: cs.c.engine [1991]: startWorkflow: [ session: 24976 ] [ initiate: tasks.connectserver.apihandler.statedigest.processCmdGet ]
+Nov 11 01:40:51.603 pimentoblue user.notice luaworks[326]: cs.c.engine [1991]: processMessage(res): [ transport: websocket ] [ id: codex-1794361251-509822-1929 ] [ cmd: connect.statedigest?get ] [ errorCode: 304 ] [ errorString: OK ]
+Nov 11 01:40:51.604 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1991]: sendResponse: [ clientId: 003e2506 ] [ size: 91 ] [ id: codex-1794361251-509822-1929 ] [ code: 304 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:40:51.612 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1991]: removeClientConnection: [ clientId: 003e2506 ] [ transport: websocket ]
+Nov 11 01:40:51.613 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1991]: Lost client connection[003e2506] due to: 1006 closed
+Nov 11 01:40:51.941 pimentoblue user.debug hal[342]: libhal_hbus_command: > [cmd : proxy.resource?get] [id : 13]
+Nov 11 01:40:51.946 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 13 ] [ cmd: proxy.resource?get ]
+Nov 11 01:40:51.947 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: startWorkflow: [ session: 35319 ] [ initiate: nil.function: 0x7321b8 ]
+Nov 11 01:40:52.510 pimentoblue user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard served local resource MapList
+Nov 11 01:40:52.511 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(res): [ transport: ltcp ] [ id: 13 ] [ cmd: proxy.resource?get ] [ errorCode: 200 ] [ errorString: OK ]
+Nov 11 01:40:53.213 pimentoblue user.debug hal[341]: hot_verify_msg_seq: ** msg sequence error expected 13 got 6 **
+Nov 11 01:40:53.710 pimentoblue user.debug hal[342]: libhal_hbus_command: < [cmd : proxy.resource?get] [id : 13] [code : 200]
+Nov 11 01:40:54.068 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX sending type=d89
+Nov 11 01:40:54.711 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1992]: Got client connection: 003e315d
+Nov 11 01:40:54.712 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1992]: addClientConnection: [ clientId: 003e315d ] [ transport: websocket ]
+Nov 11 01:40:54.725 pimentoblue user.notice luaworks[326]: cs.c.engine [1992]: processMessage(req): [ transport: websocket ] [ id: codex-1794361254-669031-1956 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:40:54.726 pimentoblue user.notice luaworks[326]: cs.c.engine [1992]: startWorkflow: [ session: 18942 ] [ initiate: tasks.connectserver.apihandler.statedigest.processCmdGet ]
+Nov 11 01:40:54.728 pimentoblue user.notice luaworks[326]: cs.c.engine [1992]: processMessage(res): [ transport: websocket ] [ id: codex-1794361254-669031-1956 ] [ cmd: connect.statedigest?get ] [ errorCode: 304 ] [ errorString: OK ]
+Nov 11 01:40:54.730 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1992]: sendResponse: [ clientId: 003e315d ] [ size: 91 ] [ id: codex-1794361254-669031-1956 ] [ code: 304 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:40:54.747 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1992]: removeClientConnection: [ clientId: 003e315d ] [ transport: websocket ]
+Nov 11 01:40:54.748 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1992]: Lost client connection[003e315d] due to: 1006 closed
+Nov 11 01:40:55.220 pimentoblue user.err hal[341]: hot_set_ack_seq: ** unexpected ack expected 1 got 12 **
+Nov 11 01:40:55.228 pimentoblue user.debug hal[340]: rf_msg_dump: RF msg ignored #0000 10 02 8f 64 d8 07 00 
+Nov 11 01:40:55.229 pimentoblue user.debug hal[340]: rf_msg_dump: RF msg ignored #0000 10 02 8f 65 de 07 00 
+Nov 11 01:40:55.677 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1993]: Got client connection: 003e3525
+Nov 11 01:40:55.678 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1993]: addClientConnection: [ clientId: 003e3525 ] [ transport: websocket ]
+Nov 11 01:40:55.723 pimentoblue user.notice luaworks[326]: cs.c.engine [1993]: processMessage(req): [ transport: websocket ] [ id: codex-1794361255-637143-1974 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:40:55.724 pimentoblue user.notice luaworks[326]: cs.c.engine [1993]: startWorkflow: [ session: 75756 ] [ initiate: tasks.connectserver.apihandler.statedigest.processCmdGet ]
+Nov 11 01:40:55.727 pimentoblue user.notice luaworks[326]: cs.c.engine [1993]: processMessage(res): [ transport: websocket ] [ id: codex-1794361255-637143-1974 ] [ cmd: connect.statedigest?get ] [ errorCode: 304 ] [ errorString: OK ]
+Nov 11 01:40:55.728 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1993]: sendResponse: [ clientId: 003e3525 ] [ size: 91 ] [ id: codex-1794361255-637143-1974 ] [ code: 304 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:40:55.736 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1993]: removeClientConnection: [ clientId: 003e3525 ] [ transport: websocket ]
+Nov 11 01:40:55.737 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1993]: Lost client connection[003e3525] due to: 1006 closed
+Nov 11 01:40:56.490 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX done
+Nov 11 01:40:56.491 pimentoblue user.debug hal[342]: hot_hbus_optimized_handler: HOT optimized: harmony.engine?getEventQueueCount
+Nov 11 01:40:56.496 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: true ] [ cmd: harmony.engine?getEventQueueCount ]
+Nov 11 01:40:56.497 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: startWorkflow: [ session: 46957 ] [ initiate: tasks.harmonyengine.apihandler.harmonyengine.processGetEventQueueCount ]
+Nov 11 01:40:56.499 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(res): [ transport: ltcp ] [ id: true ] [ cmd: harmony.engine?getEventQueueCount ] [ errorCode: 200 ] [ errorString: OK ]
+Nov 11 01:40:56.507 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX sending type=2180
+Nov 11 01:40:56.528 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX done
+Nov 11 01:40:57.815 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1994]: Got client connection: 003e3d86
+Nov 11 01:40:57.816 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1994]: addClientConnection: [ clientId: 003e3d86 ] [ transport: websocket ]
+Nov 11 01:40:57.863 pimentoblue user.notice luaworks[326]: cs.c.engine [1994]: processMessage(req): [ transport: websocket ] [ id: codex-1794361257-782328-1995 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:40:57.864 pimentoblue user.notice luaworks[326]: cs.c.engine [1994]: startWorkflow: [ session: 32348 ] [ initiate: tasks.connectserver.apihandler.statedigest.processCmdGet ]
+Nov 11 01:40:57.873 pimentoblue user.notice luaworks[326]: cs.c.engine [1994]: processMessage(res): [ transport: websocket ] [ id: codex-1794361257-782328-1995 ] [ cmd: connect.statedigest?get ] [ errorCode: 304 ] [ errorString: OK ]
+Nov 11 01:40:57.875 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1994]: sendResponse: [ clientId: 003e3d86 ] [ size: 91 ] [ id: codex-1794361257-782328-1995 ] [ code: 304 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:40:57.888 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1994]: removeClientConnection: [ clientId: 003e3d86 ] [ transport: websocket ]
+Nov 11 01:40:57.889 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1994]: Lost client connection[003e3d86] due to: 1006 closed
+Nov 11 01:40:58.283 pimentoblue user.debug hal[341]: hot_verify_msg_seq: ** msg sequence error expected 7 got 13 **
+Nov 11 01:41:00.292 pimentoblue user.debug hal[342]: libhal_hbus_command: > [cmd : data.resource] [id : 14]
+Nov 11 01:41:00.292 pimentoblue user.debug hal[342]: libhal_file_read: Reading file /data/resources/MapList.json
+Nov 11 01:41:00.296 pimentoblue user.debug hal[342]: libhal_file_read: Read data size is 272396
+Nov 11 01:41:00.296 pimentoblue user.debug hal[342]: libhal_hbus_command: < [cmd : data.resource] [id : 14] [code : 200]
+Nov 11 01:41:00.418 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX sending type=e89
+Nov 11 01:41:00.689 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1995]: Got client connection: 003e48ac
+Nov 11 01:41:00.690 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1995]: addClientConnection: [ clientId: 003e48ac ] [ transport: websocket ]
+Nov 11 01:41:00.703 pimentoblue user.notice luaworks[326]: cs.c.engine [1995]: processMessage(req): [ transport: websocket ] [ id: codex-1794361260-636176-2022 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:41:00.705 pimentoblue user.notice luaworks[326]: cs.c.engine [1995]: startWorkflow: [ session: 78347 ] [ initiate: tasks.connectserver.apihandler.statedigest.processCmdGet ]
+Nov 11 01:41:00.717 pimentoblue user.notice luaworks[326]: cs.c.engine [1995]: processMessage(res): [ transport: websocket ] [ id: codex-1794361260-636176-2022 ] [ cmd: connect.statedigest?get ] [ errorCode: 304 ] [ errorString: OK ]
+Nov 11 01:41:00.718 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1995]: sendResponse: [ clientId: 003e48ac ] [ size: 91 ] [ id: codex-1794361260-636176-2022 ] [ code: 304 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:41:00.727 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1995]: removeClientConnection: [ clientId: 003e48ac ] [ transport: websocket ]
+Nov 11 01:41:00.728 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1995]: Lost client connection[003e48ac] due to: 1006 closed
+Nov 11 01:41:00.838 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1996]: Got client connection: 003e4942
+Nov 11 01:41:00.839 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1996]: addClientConnection: [ clientId: 003e4942 ] [ transport: websocket ]
+Nov 11 01:41:00.862 pimentoblue user.notice luaworks[326]: cs.c.engine [1996]: processMessage(req): [ transport: websocket ] [ id: codex-1794361260-786409-2025 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:41:00.863 pimentoblue user.notice luaworks[326]: cs.c.engine [1996]: startWorkflow: [ session: 47643 ] [ initiate: tasks.connectserver.apihandler.statedigest.processCmdGet ]
+Nov 11 01:41:00.865 pimentoblue user.notice luaworks[326]: cs.c.engine [1996]: processMessage(res): [ transport: websocket ] [ id: codex-1794361260-786409-2025 ] [ cmd: connect.statedigest?get ] [ errorCode: 304 ] [ errorString: OK ]
+Nov 11 01:41:00.867 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1996]: sendResponse: [ clientId: 003e4942 ] [ size: 91 ] [ id: codex-1794361260-786409-2025 ] [ code: 304 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:41:00.885 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1996]: removeClientConnection: [ clientId: 003e4942 ] [ transport: websocket ]
+Nov 11 01:41:00.886 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1996]: Lost client connection[003e4942] due to: 1006 closed
+Nov 11 01:41:02.037 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX done
+Nov 11 01:41:02.614 pimentoblue user.debug hal[342]: libhal_hbus_command: > [cmd : proxy.resource?get] [id : 15]
+Nov 11 01:41:02.619 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 15 ] [ cmd: proxy.resource?get ]
+Nov 11 01:41:02.620 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: startWorkflow: [ session: 27328 ] [ initiate: nil.function: 0x7321b8 ]
+Nov 11 01:41:02.800 pimentoblue user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard served local resource Context
+Nov 11 01:41:02.802 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(res): [ transport: ltcp ] [ id: 15 ] [ cmd: proxy.resource?get ] [ errorCode: 200 ] [ errorString: OK ]
+Nov 11 01:41:02.834 pimentoblue user.debug hal[342]: libhal_hbus_command: < [cmd : proxy.resource?get] [id : 15] [code : 200]
+Nov 11 01:41:02.837 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX sending type=f89
+Nov 11 01:41:02.938 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX done
+Nov 11 01:41:03.128 pimentoblue user.debug hal[342]: libhal_hbus_command: > [cmd : proxy.resource?get] [id : 16]
+Nov 11 01:41:03.134 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 16 ] [ cmd: proxy.resource?get ]
+Nov 11 01:41:03.134 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: startWorkflow: [ session: 6425 ] [ initiate: nil.function: 0x7321b8 ]
+Nov 11 01:41:03.308 pimentoblue user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard served local resource Settings
+Nov 11 01:41:03.309 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(res): [ transport: ltcp ] [ id: 16 ] [ cmd: proxy.resource?get ] [ errorCode: 200 ] [ errorString: OK ]
+Nov 11 01:41:03.343 pimentoblue user.debug hal[342]: libhal_hbus_command: < [cmd : proxy.resource?get] [id : 16] [code : 200]
+Nov 11 01:41:03.347 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX sending type=1089
+Nov 11 01:41:03.421 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX done
+Nov 11 01:41:03.618 pimentoblue user.debug hal[342]: libhal_hbus_command: > [cmd : proxy.resource?get] [id : 17]
+Nov 11 01:41:03.624 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 17 ] [ cmd: proxy.resource?get ]
+Nov 11 01:41:03.625 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: startWorkflow: [ session: 45166 ] [ initiate: nil.function: 0x7321b8 ]
+Nov 11 01:41:03.848 pimentoblue user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard served local resource AutomationConfig
+Nov 11 01:41:03.850 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(res): [ transport: ltcp ] [ id: 17 ] [ cmd: proxy.resource?get ] [ errorCode: 200 ] [ errorString: OK ]
+Nov 11 01:41:04.044 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1997]: Got client connection: 003e558a
+Nov 11 01:41:04.044 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1997]: addClientConnection: [ clientId: 003e558a ] [ transport: websocket ]
+Nov 11 01:41:04.061 pimentoblue user.debug hal[342]: libhal_hbus_command: < [cmd : proxy.resource?get] [id : 17] [code : 200]
+Nov 11 01:41:04.078 pimentoblue user.notice luaworks[326]: cs.c.engine [1997]: processMessage(req): [ transport: websocket ] [ id: codex-1794361263-929830-2062 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:41:04.079 pimentoblue user.notice luaworks[326]: cs.c.engine [1997]: startWorkflow: [ session: 35208 ] [ initiate: tasks.connectserver.apihandler.statedigest.processCmdGet ]
+Nov 11 01:41:04.081 pimentoblue user.notice luaworks[326]: cs.c.engine [1997]: processMessage(res): [ transport: websocket ] [ id: codex-1794361263-929830-2062 ] [ cmd: connect.statedigest?get ] [ errorCode: 304 ] [ errorString: OK ]
+Nov 11 01:41:04.082 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1997]: sendResponse: [ clientId: 003e558a ] [ size: 91 ] [ id: codex-1794361263-929830-2062 ] [ code: 304 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:41:04.091 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1997]: removeClientConnection: [ clientId: 003e558a ] [ transport: websocket ]
+Nov 11 01:41:04.091 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1997]: Lost client connection[003e558a] due to: 1006 closed
+Nov 11 01:41:04.149 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX sending type=1189
+Nov 11 01:41:04.723 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX done
+Nov 11 01:41:05.184 pimentoblue user.debug hal[342]: libhal_hbus_command: > [cmd : proxy.resource?get] [id : 18]
+Nov 11 01:41:05.189 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 18 ] [ cmd: proxy.resource?get ]
+Nov 11 01:41:05.190 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: startWorkflow: [ session: 50803 ] [ initiate: nil.function: 0x7321b8 ]
+Nov 11 01:41:05.382 pimentoblue user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard served local resource ProtocolList
+Nov 11 01:41:05.383 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(res): [ transport: ltcp ] [ id: 18 ] [ cmd: proxy.resource?get ] [ errorCode: 200 ] [ errorString: OK ]
+Nov 11 01:41:05.439 pimentoblue user.debug hal[342]: libhal_hbus_command: < [cmd : proxy.resource?get] [id : 18] [code : 200]
+Nov 11 01:41:05.450 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX sending type=1289
+Nov 11 01:41:05.603 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX done
+Nov 11 01:41:05.675 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1998]: Got client connection: 003e5c35
+Nov 11 01:41:05.676 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1998]: addClientConnection: [ clientId: 003e5c35 ] [ transport: websocket ]
+Nov 11 01:41:05.723 pimentoblue user.notice luaworks[326]: cs.c.engine [1998]: processMessage(req): [ transport: websocket ] [ id: codex-1794361265-637166-2085 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:41:05.724 pimentoblue user.notice luaworks[326]: cs.c.engine [1998]: startWorkflow: [ session: 79076 ] [ initiate: tasks.connectserver.apihandler.statedigest.processCmdGet ]
+Nov 11 01:41:05.727 pimentoblue user.notice luaworks[326]: cs.c.engine [1998]: processMessage(res): [ transport: websocket ] [ id: codex-1794361265-637166-2085 ] [ cmd: connect.statedigest?get ] [ errorCode: 304 ] [ errorString: OK ]
+Nov 11 01:41:05.729 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1998]: sendResponse: [ clientId: 003e5c35 ] [ size: 91 ] [ id: codex-1794361265-637166-2085 ] [ code: 304 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:41:05.737 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1998]: removeClientConnection: [ clientId: 003e5c35 ] [ transport: websocket ]
+Nov 11 01:41:05.739 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1998]: Lost client connection[003e5c35] due to: 1006 closed
+Nov 11 01:41:05.873 pimentoblue user.debug hal[342]: libhal_hbus_command: > [cmd : proxy.resource?get] [id : 19]
+Nov 11 01:41:05.878 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 19 ] [ cmd: proxy.resource?get ]
+Nov 11 01:41:05.879 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: startWorkflow: [ session: 89782 ] [ initiate: nil.function: 0x7321b8 ]
+Nov 11 01:41:05.881 pimentoblue user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard answered empty installer info harmony://Account/hub-local-00000000/InstallerInfo
+Nov 11 01:41:05.882 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(res): [ transport: ltcp ] [ id: 19 ] [ cmd: proxy.resource?get ] [ errorCode: 200 ] [ errorString: OK ]
+Nov 11 01:41:05.891 pimentoblue user.debug hal[342]: libhal_hbus_command: < [cmd : proxy.resource?get] [id : 19] [code : 200]
+Nov 11 01:41:05.892 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX sending type=1389
+Nov 11 01:41:05.911 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX done
+Nov 11 01:41:05.968 pimentoblue user.debug hal[342]: libhal_hbus_command: > [cmd : proxy.resource?get] [id : 20]
+Nov 11 01:41:05.974 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 20 ] [ cmd: proxy.resource?get ]
+Nov 11 01:41:05.975 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: startWorkflow: [ session: 5784 ] [ initiate: nil.function: 0x7321b8 ]
+Nov 11 01:41:06.178 pimentoblue user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard served local resource CapabilityList
+Nov 11 01:41:06.179 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(res): [ transport: ltcp ] [ id: 20 ] [ cmd: proxy.resource?get ] [ errorCode: 200 ] [ errorString: OK ]
+Nov 11 01:41:06.236 pimentoblue user.debug hal[342]: libhal_hbus_command: < [cmd : proxy.resource?get] [id : 20] [code : 200]
+Nov 11 01:41:06.249 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX sending type=1489
+Nov 11 01:41:06.425 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX done
+Nov 11 01:41:06.524 pimentoblue user.debug hal[342]: libhal_hbus_command: > [cmd : data.resource] [id : 21]
+Nov 11 01:41:06.525 pimentoblue user.debug hal[342]: libhal_file_read: Reading file /data/resources/CapabilityList.json
+Nov 11 01:41:06.525 pimentoblue user.debug hal[342]: libhal_file_read: Read data size is 7918
+Nov 11 01:41:06.525 pimentoblue user.debug hal[342]: libhal_hbus_command: < [cmd : data.resource] [id : 21] [code : 200]
+Nov 11 01:41:06.532 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX sending type=1589
+Nov 11 01:41:06.692 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX done
+Nov 11 01:41:07.206 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1999]: Got client connection: 003e6233
+Nov 11 01:41:07.207 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1999]: addClientConnection: [ clientId: 003e6233 ] [ transport: websocket ]
+Nov 11 01:41:07.256 pimentoblue user.notice luaworks[326]: cs.c.engine [1999]: processMessage(req): [ transport: websocket ] [ id: codex-1794361267-171175-2094 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:41:07.257 pimentoblue user.notice luaworks[326]: cs.c.engine [1999]: startWorkflow: [ session: 7449 ] [ initiate: tasks.connectserver.apihandler.statedigest.processCmdGet ]
+Nov 11 01:41:07.259 pimentoblue user.notice luaworks[326]: cs.c.engine [1999]: processMessage(res): [ transport: websocket ] [ id: codex-1794361267-171175-2094 ] [ cmd: connect.statedigest?get ] [ errorCode: 304 ] [ errorString: OK ]
+Nov 11 01:41:07.260 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1999]: sendResponse: [ clientId: 003e6233 ] [ size: 91 ] [ id: codex-1794361267-171175-2094 ] [ code: 304 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:41:07.269 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [1999]: removeClientConnection: [ clientId: 003e6233 ] [ transport: websocket ]
+Nov 11 01:41:07.270 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [1999]: Lost client connection[003e6233] due to: 1006 closed
+Nov 11 01:41:10.352 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [2000]: Got client connection: 003e6e7e
+Nov 11 01:41:10.353 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [2000]: addClientConnection: [ clientId: 003e6e7e ] [ transport: websocket ]
+Nov 11 01:41:10.399 pimentoblue user.notice luaworks[326]: cs.c.engine [2000]: processMessage(req): [ transport: websocket ] [ id: codex-1794361270-318191-2131 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:41:10.400 pimentoblue user.notice luaworks[326]: cs.c.engine [2000]: startWorkflow: [ session: 59592 ] [ initiate: tasks.connectserver.apihandler.statedigest.processCmdGet ]
+Nov 11 01:41:10.403 pimentoblue user.notice luaworks[326]: cs.c.engine [2000]: processMessage(res): [ transport: websocket ] [ id: codex-1794361270-318191-2131 ] [ cmd: connect.statedigest?get ] [ errorCode: 304 ] [ errorString: OK ]
+Nov 11 01:41:10.404 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [2000]: sendResponse: [ clientId: 003e6e7e ] [ size: 91 ] [ id: codex-1794361270-318191-2131 ] [ code: 304 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:41:10.412 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [2000]: removeClientConnection: [ clientId: 003e6e7e ] [ transport: websocket ]
+Nov 11 01:41:10.413 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [2000]: Lost client connection[003e6e7e] due to: 1006 closed
+Nov 11 01:41:10.675 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [2001]: Got client connection: 003e6fc0
+Nov 11 01:41:10.676 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [2001]: addClientConnection: [ clientId: 003e6fc0 ] [ transport: websocket ]
+Nov 11 01:41:10.728 pimentoblue user.notice luaworks[326]: cs.c.engine [2001]: processMessage(req): [ transport: websocket ] [ id: codex-1794361270-640462-2135 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:41:10.729 pimentoblue user.notice luaworks[326]: cs.c.engine [2001]: startWorkflow: [ session: 11863 ] [ initiate: tasks.connectserver.apihandler.statedigest.processCmdGet ]
+Nov 11 01:41:10.731 pimentoblue user.notice luaworks[326]: cs.c.engine [2001]: processMessage(res): [ transport: websocket ] [ id: codex-1794361270-640462-2135 ] [ cmd: connect.statedigest?get ] [ errorCode: 304 ] [ errorString: OK ]
+Nov 11 01:41:10.733 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [2001]: sendResponse: [ clientId: 003e6fc0 ] [ size: 91 ] [ id: codex-1794361270-640462-2135 ] [ code: 304 ] [ cmd: connect.statedigest?get ]
+Nov 11 01:41:10.741 pimentoblue user.notice luaworks[326]: cs.c.clientconnections [2001]: removeClientConnection: [ clientId: 003e6fc0 ] [ transport: websocket ]
+Nov 11 01:41:10.742 pimentoblue user.notice luaworks[326]: cs.c.websocketconnection [2001]: Lost client connection[003e6fc0] due to: 1006 closed
+Nov 11 01:41:11.220 pimentoblue user.debug hal[342]: libhal_hbus_command: > [cmd : sys.led] [id : 23]
+Nov 11 01:41:11.220 pimentoblue user.debug hal[342]: pimento_update_state: NON EXTENDER <MODE 0
+Nov 11 01:41:11.220 pimentoblue user.debug hal[342]: libhal_hbus_command: < [cmd : sys.led] [id : 23] [code : 200]
+Nov 11 01:41:11.222 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX sending type=1689
+Nov 11 01:41:11.243 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX done
+Nov 11 01:41:11.287 pimentoblue user.debug hal[342]: libhal_hbus_command: > [cmd : sys.led] [id : 24]
+Nov 11 01:41:11.288 pimentoblue user.debug hal[342]: led_Idle_ConfigSuccess: 		510:LEAVING STATE   : led_Idle)
+Nov 11 01:41:11.288 pimentoblue user.debug hal[342]: led_Idle_ConfigSuccess: 		513:ENTER TRANSITION: led_&led_Idle.ConfigSuccess()
+Nov 11 01:41:11.288 pimentoblue user.debug hal[342]: is_wifi_connected: 1 
+Nov 11 01:41:11.288 pimentoblue user.debug hal[342]: led_Idle_ConfigSuccess: 		518:EXIT TRANSITION : led_&led_Idle.ConfigSuccess()
+Nov 11 01:41:11.288 pimentoblue user.debug hal[342]: led_Idle_ConfigSuccess: 		520:ENTER STATE     : led_Idle
+Nov 11 01:41:11.288 pimentoblue user.debug hal[342]: libhal_hbus_command: < [cmd : sys.led] [id : 24] [code : 200]
+Nov 11 01:41:11.290 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX sending type=1789
+Nov 11 01:41:11.301 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX done
+Nov 11 01:41:11.344 pimentoblue user.debug hal[342]: libhal_hbus_command: > [cmd : harmony.engine?getTime] [id : 25]
+Nov 11 01:41:11.349 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 25 ] [ cmd: harmony.engine?getTime ]
+Nov 11 01:41:11.350 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: startWorkflow: [ session: 77524 ] [ initiate: nil.function: 0x732530 ]
+Nov 11 01:41:11.352 pimentoblue user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard answered the time from the hub clock harmony.engine?getTime
+Nov 11 01:41:11.353 pimentoblue user.notice luaworks[326]: cs.c.engine [33]: processMessage(res): [ transport: ltcp ] [ id: 25 ] [ cmd: harmony.engine?getTime ] [ errorCode: 200 ] [ errorString: OK ]
+Nov 11 01:41:11.362 pimentoblue user.debug hal[342]: libhal_hbus_command: < [cmd : harmony.engine?getTime] [id : 25] [code : 200]
+Nov 11 01:41:11.364 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX sending type=1889
+Nov 11 01:41:11.386 pimentoblue user.debug hal[342]: hot_send_data: HOT >TX done

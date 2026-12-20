@@ -1,6 +1,7 @@
 package app.melodious.protocol.discovery
 
 import app.melodious.protocol.model.HubEndpoint
+import app.melodious.protocol.model.withSavedHubSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -74,35 +75,41 @@ class HubDiscovery(
 
     /**
      * Scans the LAN via SSDP multicast + probes known dev/custom endpoints concurrently.
+     * Remembered hubs are also probed at their own addresses (with only their own
+     * credential), so hubs on other subnets or custom ports still report online.
      */
     suspend fun discoverHubs(
         extraHosts: List<String> = emptyList(),
         ssdpTimeoutMs: Int = 1800,
+        savedHubs: List<HubEndpoint> = emptyList(),
     ): List<HubEndpoint> = withContext(Dispatchers.IO) {
         coroutineScope {
             val ssdpDeferred = async { scanSsdp(ssdpTimeoutMs) }
             val devProbes = DEFAULT_DEV_CANDIDATES.map { candidate ->
-                async { probeCodexWebUi(candidate) }
+                async { probeForDiscovery(candidate, savedHubs) }
             }
             val customProbes = extraHosts.map { host ->
                 async {
-                    probeCodexWebUi(HubEndpoint(name = "Hub ($host)", host = host))
+                    probeForDiscovery(HubEndpoint(name = "Hub ($host)", host = host), savedHubs)
                 }
+            }
+            val savedProbes = savedHubs.map { saved ->
+                async { probeForDiscovery(saved, savedHubs) }
             }
 
             val ssdpHosts = ssdpDeferred.await()
             val ssdpVerified = ssdpHosts.map { endpoint ->
-                async { probeCodexWebUi(endpoint) ?: endpoint }
+                async { probeForDiscovery(endpoint, savedHubs) ?: endpoint }
             }.awaitAll()
 
             val results = LinkedHashMap<String, HubEndpoint>()
-            for (ep in devProbes.awaitAll().filterNotNull() + customProbes.awaitAll().filterNotNull() + ssdpVerified) {
+            for (ep in devProbes.awaitAll().filterNotNull() + customProbes.awaitAll().filterNotNull() + ssdpVerified + savedProbes.awaitAll().filterNotNull()) {
                 results["${ep.host}:${ep.webUiPort}"] = ep
             }
 
             // If SSDP multicast is blocked by the router or AP isolation, perform a fast /24 TCP sweep on :8080
             if (results.values.none { !it.isSimulated }) {
-                for (ep in sweepLocalSubnetForCodexWebUi()) {
+                for (ep in sweepLocalSubnetForCodexWebUi(savedHubs)) {
                     results["${ep.host}:${ep.webUiPort}"] = ep
                 }
             }
@@ -114,7 +121,7 @@ class HubDiscovery(
      * Detects the phone's active IPv4 LAN prefix (e.g., `192.168.0`) and sweeps `.1`..`.254` on port 8080
      * with a 180ms TCP connect timeout and 32-way concurrency (~1.2s total) to locate `codex_webui`.
      */
-    private suspend fun sweepLocalSubnetForCodexWebUi(): List<HubEndpoint> = coroutineScope {
+    private suspend fun sweepLocalSubnetForCodexWebUi(savedHubs: List<HubEndpoint> = emptyList()): List<HubEndpoint> = coroutineScope {
         val prefix = detectLocalIpv4Prefix() ?: return@coroutineScope emptyList()
         val semaphore = Semaphore(32)
         (1..254).map { hostOctet ->
@@ -122,7 +129,8 @@ class HubDiscovery(
             async {
                 semaphore.withPermit {
                     if (isTcpPortOpen(ip, 8080, timeoutMs = 180)) {
-                        probeCodexWebUi(HubEndpoint(name = "Hub ($ip)", host = ip, webUiPort = 8080))
+                        val candidate = HubEndpoint(name = "Hub ($ip)", host = ip, webUiPort = 8080)
+                        probeForDiscovery(candidate, savedHubs)
                     } else {
                         null
                     }
@@ -155,9 +163,72 @@ class HubDiscovery(
     }
 
     /**
+     * The candidate that is [saved] at a new address, matched by Hub ID
+     * only (#563: Wi-Fi off once Ethernet works, a new DHCP lease). A
+     * saved hub with no Hub ID yet never matches — guessing would risk
+     * substituting a different hub for one that is simply offline — and
+     * the candidate at the saved address itself is not a move.
+     */
+    fun findMovedHub(saved: HubEndpoint, candidates: List<HubEndpoint>): HubEndpoint? {
+        if (saved.hubId.isBlank()) return null
+        return candidates.firstOrNull { candidate ->
+            candidate.hubId.isNotBlank() && candidate.hubId == saved.hubId &&
+                (candidate.host != saved.host || candidate.webUiPort != saved.webUiPort)
+        }
+    }
+
+    /**
+     * Rediscover [saved] after its address stopped answering: scan the
+     * LAN, read each new-address candidate's Hub ID over :8088, and
+     * return [saved] at its new address (with its own saved credential)
+     * when the Hub ID matches. Null when nothing matches — the saved hub
+     * is simply offline and must not be replaced by another hub.
+     */
+    suspend fun rediscoverMovedHub(
+        saved: HubEndpoint,
+        savedHubs: List<HubEndpoint> = listOf(saved),
+        fetchHubId: suspend (HubEndpoint) -> String?,
+    ): HubEndpoint? {
+        if (saved.hubId.isBlank()) return null
+        val candidates = discoverHubs(savedHubs = savedHubs)
+        val identified = candidates.map { candidate ->
+            if (candidate.hubId.isNotBlank() ||
+                (candidate.host == saved.host && candidate.webUiPort == saved.webUiPort)
+            ) {
+                candidate
+            } else {
+                candidate.copy(hubId = fetchHubId(candidate).orEmpty())
+            }
+        }
+        val moved = findMovedHub(saved, identified) ?: return null
+        return moved.copy(
+            hubId = saved.hubId,
+            basicAuthHeader = saved.basicAuthHeader,
+        )
+    }
+
+    /**
      * Verify whether `codex_webui` (or `webui-sim`) is answering at `http://<host>:<port>/api/system-status`.
+     * The candidate carries only the credential saved for that exact hub, if any.
      */
     fun probeCodexWebUi(candidate: HubEndpoint): HubEndpoint? {
+        return probeWithScopedAuth(candidate)
+    }
+
+    /**
+     * Probe [candidate], attaching only the credential [savedHubs] holds for that exact hub.
+     * This is the single path every discovery probe goes through, so an SSDP answer, a dev
+     * candidate, or a subnet-sweep hit can never receive another hub's sign-in.
+     */
+    internal fun probeForDiscovery(
+        candidate: HubEndpoint,
+        savedHubs: List<HubEndpoint>,
+    ): HubEndpoint? {
+        val scoped = candidate.copy(basicAuthHeader = null).withSavedHubSettings(savedHubs)
+        return probeWithScopedAuth(scoped)
+    }
+
+    private fun probeWithScopedAuth(candidate: HubEndpoint): HubEndpoint? {
         val req = Request.Builder()
             .url("${candidate.baseUrl}/api/system-status")
             .apply {

@@ -22,6 +22,10 @@
     mode: "connect",
     wizardDevAvailable: false,
     hub: null,
+    hubs: [],
+    activeHubId: null,
+    activeHub: null,
+    reachability: {},
     hasHubAuth: false,
     hubUsername: "",
     logitechSignedIn: false,
@@ -47,7 +51,23 @@
   let updatesBusy = false;
   let hubStep = "";
   let lastWizardViewKey = "";
+  // Sync user images from Logitech (connect/images.js, docs/REMOTE_IMAGES.md).
+  const imageSync =
+    window.melodiousImageSync && catalogBridge && typeof catalogBridge.remoteImage === "function"
+      ? window.melodiousImageSync.createImageSync({
+          fetchImpl: (path, options) => fetch(path, options),
+          remoteImage: (args) => catalogBridge.remoteImage(args),
+        })
+      : null;
+  let userImages = { state: "unknown" };
+  let userImagesBusy = false;
+  let userImagesSlow = false;
+  let userImagesProgress = "";
+  let userImagesMessage = "";
+  let userImagesMessageTone = "ok"; // "ok", "warn" or "error": the result line's colour
   let connectExistingChosen = false;
+  let hubNamePrompt = null;
+  let pendingRemoveId = null;
 
   let wiz = wizardFlow
     ? wizardFlow.createInitialWizardState()
@@ -75,6 +95,89 @@
     if (wiz.logLines.length > 120) {
       wiz.logLines.splice(0, wiz.logLines.length - 120);
     }
+  }
+
+  function formatHubAddress(hub) {
+    if (!hub) return "";
+    const port = Number(hub.port || hub.webUiPort || 8080);
+    return `${hub.host}${port !== 8080 ? `:${port}` : ""}`;
+  }
+
+  function hubStatusInfo(hub) {
+    const isActive = state.activeHubId && hub.id === state.activeHubId;
+    const discoveredMatch = discovered.find(
+      (d) =>
+        (hub.hubId && d.hubId && d.hubId === hub.hubId) ||
+        (d.host === hub.host && Number(d.port || d.webUiPort || 8080) === Number(hub.port || 8080))
+    );
+    const reachability = state.reachability || {};
+    const online =
+      Boolean(discoveredMatch) ||
+      Boolean(hub.id && reachability[hub.id] && reachability[hub.id].online) ||
+      (isActive && state.hub && !state.unreachableError);
+    return { isActive, online, discoveredMatch };
+  }
+
+  function renderYourHubs() {
+    const hubs = Array.isArray(state.hubs) ? state.hubs : [];
+    if (!hubs.length) return "";
+    const rows = hubs
+      .map((hub) => {
+        const { isActive, online, discoveredMatch } = hubStatusInfo(hub);
+        const address = formatHubAddress(hub);
+        const subParts = [address];
+        if (discoveredMatch?.firmware) subParts.push(`Firmware ${discoveredMatch.firmware}`);
+        if (discoveredMatch?.authRequired) subParts.push("Sign-in required");
+        if (!online) subParts.push("Can't reach");
+        const status = isActive
+          ? '<span style="display:inline-flex;align-items:center;gap:6px;color:var(--live);font-size:var(--fs-body-sm)"><span class="m-dot is-live" aria-hidden="true"></span><span>Connected</span></span>'
+          : online
+            ? '<span class="m-row-sub" style="white-space:nowrap">Online</span>'
+            : '<span class="m-row-sub" style="white-space:nowrap;color:var(--on-surface-variant)">Can\'t reach</span>';
+        return `<div class="m-row" style="${online ? "" : "opacity:0.62"}">
+          <button type="button" class="m-row" data-hub-switch="${escapeHtml(hub.id)}" style="flex:1;min-width:0;padding:0;border:0;background:none;text-align:left" ${connecting || isActive ? "disabled" : ""}>
+            <span class="m-tile m-tile--hub" style="--tile:40px">${ROUTER_SVG}</span>
+            <span class="m-row-text">
+              <span class="m-row-title">${escapeHtml(hub.name)}</span>
+              <span class="m-row-sub">${escapeHtml(subParts.join(" · "))}</span>
+            </span>
+            ${status}
+          </button>
+          ${
+            pendingRemoveId === hub.id
+              ? `<span style="display:flex;align-items:center;gap:var(--space-1);flex-shrink:0">
+                  <span class="m-row-sub" style="white-space:nowrap">Remove ${escapeHtml(hub.name)}?</span>
+                  <button type="button" class="btn btn-danger btn-sm" data-hub-remove-confirm="${escapeHtml(hub.id)}" ${connecting ? "disabled" : ""}>Remove</button>
+                  <button type="button" class="btn btn-text btn-sm" data-hub-remove-cancel="${escapeHtml(hub.id)}">Cancel</button>
+                </span>`
+              : `<span style="display:flex;gap:var(--space-1);flex-shrink:0">
+                  <button type="button" class="btn btn-text btn-sm" data-hub-rename="${escapeHtml(hub.id)}" ${connecting ? "disabled" : ""}>Rename</button>
+                  <button type="button" class="btn btn-text btn-sm" data-hub-remove="${escapeHtml(hub.id)}" ${connecting ? "disabled" : ""}>Remove</button>
+                </span>`
+          }
+        </div>`;
+      })
+      .join("");
+    return `<h3 class="m-section" style="margin-top:var(--space-6);margin-bottom:var(--space-2)">Your hubs</h3>
+      <div class="m-list" id="yourHubsList">${rows}</div>`;
+  }
+
+  function renderHubNamePrompt() {
+    if (!hubNamePrompt) return "";
+    const isRename = hubNamePrompt.mode === "rename";
+    return `<div class="m-card m-form" id="hubNamePrompt" style="margin-top:var(--space-4)">
+      <h3 class="m-section" style="margin:0">${isRename ? "Rename hub" : "Name this hub"}</h3>
+      <p class="m-field-hint" style="margin:0">${isRename ? "Names must be different from your other hubs." : "Give this hub a name so you can tell it apart from the others. We suggested one for you."}</p>
+      <div class="m-field">
+        <label for="hubNameInput">Hub name</label>
+        <input id="hubNameInput" name="name" type="text" autocomplete="off" maxlength="40" value="${escapeHtml(hubNamePrompt.name)}" ${hubNamePrompt.busy ? "disabled" : ""}>
+      </div>
+      ${hubNamePrompt.error ? `<p class="form-msg" role="alert">${escapeHtml(hubNamePrompt.error)}</p>` : ""}
+      <div style="display:flex;justify-content:flex-end;gap:var(--space-2)">
+        <button type="button" class="btn btn-text" id="hubNameSkipBtn" ${hubNamePrompt.busy ? "disabled" : ""}>${isRename ? "Cancel" : "Skip"}</button>
+        <button type="button" class="btn btn-filled" id="hubNameSaveBtn" ${hubNamePrompt.busy ? "disabled" : ""}>${isRename ? "Save" : "Save name"}</button>
+      </div>
+    </div>`;
   }
 
   function renderDiscoveredList() {
@@ -119,6 +222,8 @@
 
     return `
       ${wizardEntryHtml}
+      ${renderHubNamePrompt()}
+      ${renderYourHubs()}
       <div style="display:flex;align-items:center;justify-content:space-between;margin-top:var(--space-6);margin-bottom:var(--space-2)">
         <h3 class="m-section" style="margin:0">Hubs on this network</h3>
         ${
@@ -191,7 +296,7 @@
     const appTitle = !u
       ? "Checking…"
       : u.app
-        ? `Melodious ${u.app.version} is available`
+        ? `Melodious ${u.app.version}${u.app.prerelease ? " (release candidate)" : ""} is available`
         : `Melodious ${u.appVersion}`;
     const appSub = !u
       ? ""
@@ -219,7 +324,7 @@
         </div>`;
     }
     return `
-      <h3 class="m-section">Updates</h3>
+      <h3 class="m-section" id="updates">Updates</h3>
       <div class="m-list">
         <div class="m-row">
           <span class="m-row-text">
@@ -236,6 +341,15 @@
           }
         </div>
         ${hubRow}
+        <div class="m-row">
+          <label class="m-row-text" for="updatesReleaseCandidates">
+            <span class="m-row-title" id="updatesReleaseCandidatesLabel">Release candidates</span>
+            <span class="m-row-sub" id="updatesReleaseCandidatesHint">Include release candidates when checking for app or hub updates and when choosing the latest GitHub release for repair.</span>
+          </label>
+          <input type="checkbox" id="updatesReleaseCandidates" aria-labelledby="updatesReleaseCandidatesLabel"
+            aria-describedby="updatesReleaseCandidatesHint"
+            ${u?.releaseCandidates ? "checked" : ""} ${!u || updatesBusy ? "disabled" : ""}>
+        </div>
       </div>
       <div style="display:flex;gap:var(--space-2);flex-wrap:wrap;margin-top:var(--space-3)">
         <button type="button" class="btn btn-tonal" id="updatesCheckBtn" ${updatesBusy ? "disabled" : ""}>
@@ -248,19 +362,111 @@
         }
         ${
           state.hub
-            ? `<button type="button" class="btn btn-outlined" id="updatesReinstallBtn" ${updatesBusy || hubStep ? "disabled" : ""}>Reinstall / repair hub software…</button>`
+            ? `<button type="button" class="btn btn-outlined" id="updatesReinstallBtn" ${updatesBusy || hubStep ? "disabled" : ""}>Reinstall / Repair Hub Software…</button>`
             : ""
         }
       </div>
       ${hubStep && !hubRow ? `<p class="list-note" id="updatesHubStep" role="status">${escapeHtml(hubStep)}</p>` : ""}
-      <p class="m-field-hint">Checks ask GitHub (api.github.com) for Melodious's releases. GitHub sees your IP address and this app's version; nothing about your hub or devices is sent. Nothing downloads until you choose Install and Restart, Update hub or Reinstall / repair hub software, which puts a release (or a hub zip from this computer) back on the hub whatever version it runs.</p>
+      <p class="m-field-hint">Checks ask GitHub (api.github.com) for Melodious's releases. GitHub sees your IP address and this app's version; nothing about your hub or devices is sent. Nothing downloads until you choose Install and Restart, Update hub or Reinstall / Repair Hub Software…, which puts a release (or a hub zip from this computer) back on the hub whatever version it runs.</p>
     `;
   }
 
+  // {text, tone} for the status badge: "warn", "ok" or "" (neutral).
+  function userImagesStatus() {
+    if (!state.hub) return { text: "Connect to a hub first", tone: "" };
+    if (userImagesBusy) return { text: userImagesProgress || "Syncing…", tone: "" };
+    switch (userImages.state) {
+      case "ready":
+        if (userImages.total === 0) return { text: "No user images in use", tone: "" };
+        return userImages.missing > 0
+          ? { text: `Missing: ${userImages.missing} of ${userImages.total}`, tone: "warn" }
+          : { text: "Fully synced", tone: "ok" };
+      case "old-hub":
+        return { text: "Update the hub first", tone: "warn" };
+      case "error":
+        return { text: `Check failed: ${userImages.message}`, tone: "warn" };
+      default:
+        return { text: userImagesSlow ? "Checking… the hub may still be starting" : "Checking…", tone: "" };
+    }
+  }
+
+  // Under "Logitech account": a one-off sync of the images Logitech kept.
+  // The status is a badge beside the title, apart from the description.
+  function renderUserImagesRow() {
+    if (!imageSync) return "";
+    const canSync = Boolean(state.hub) && !userImagesBusy &&
+      userImages.state === "ready" && userImages.missing > 0;
+    const status = userImagesStatus();
+    return `
+      <div class="m-list" style="margin-top:var(--space-2)">
+        <div class="m-row" id="settingsUserImagesRow">
+          <span class="m-row-text">
+            <span class="m-row-title">User images <span class="m-status${status.tone ? ` m-status--${status.tone}` : ""}" id="settingsUserImagesStatus">${escapeHtml(status.text)}</span></span>
+            <span class="m-row-sub">Activity icons and channel logos from Logitech.</span>
+            ${userImagesMessage ? `<span class="m-result m-result--${userImagesMessageTone}" id="settingsUserImagesMessage">${escapeHtml(userImagesMessage)}</span>` : ""}
+          </span>
+          <button type="button" class="btn btn-tonal btn-sm" id="syncUserImagesBtn" ${canSync ? "" : "disabled"}>${
+            userImagesBusy ? "Syncing…" : "Sync user images from Logitech"
+          }</button>
+        </div>
+      </div>`;
+  }
+
+  // Half a second normally. Right after a hub restart the hub's activity
+  // plugin isn't up yet and the answer can take a couple of minutes, so say
+  // so once the wait passes 3 seconds.
+  async function loadUserImages() {
+    if (!imageSync || !state.hub) return;
+    userImages = { state: "loading" };
+    userImagesSlow = false;
+    if (state.mode === "settings") render();
+    const slowTimer = setTimeout(() => {
+      userImagesSlow = true;
+      if (state.mode === "settings" && userImages.state === "loading") render();
+    }, 3000);
+    try {
+      userImages = await imageSync.status();
+    } finally {
+      clearTimeout(slowTimer);
+      userImagesSlow = false;
+    }
+    if (state.mode === "settings") render();
+  }
+
+  async function syncUserImages() {
+    if (!imageSync || userImagesBusy) return;
+    userImagesBusy = true;
+    userImagesMessage = "";
+    userImagesProgress = "Syncing…";
+    render();
+    try {
+      const result = await imageSync.sync(({ done, total }) => {
+        userImagesProgress = `Syncing ${done} of ${total}…`;
+        const line = document.getElementById("settingsUserImagesStatus");
+        if (line) line.textContent = userImagesProgress;
+      });
+      const outcome = imageSync.summary(result);
+      userImagesMessage = outcome.text;
+      userImagesMessageTone = outcome.tone;
+      showSnackbar(userImagesMessage, outcome.tone === "error");
+    } catch (err) {
+      userImagesMessage = `Sync stopped: ${err?.message || err}`;
+      userImagesMessageTone = "error";
+      showSnackbar(userImagesMessage, true);
+    } finally {
+      userImagesBusy = false;
+      await loadUserImages();
+      render();
+    }
+  }
+
   function renderSettingsSections() {
-    const savedHubText = state.hub
-      ? `${state.hub.host}:${state.hub.port}`
-      : "Not connected";
+    const activeHub = state.activeHub || (state.hubs || []).find((h) => h.id === state.activeHubId) || null;
+    const savedHubText = activeHub
+      ? `${activeHub.name} (${activeHub.host}:${activeHub.port})`
+      : state.hub
+        ? `${state.hub.host}:${state.hub.port}`
+        : "Not connected";
     const authStatusText = !state.encryptionAvailable
       ? "Keychain encryption unavailable (nothing stored)"
       : state.hasHubAuth
@@ -339,6 +545,8 @@
         </div>
       </div>
 
+      ${renderUserImagesRow()}
+
       ${renderUpdatesSection()}
 
       <h3 class="m-section">Advanced</h3>
@@ -352,6 +560,19 @@
           <button type="submit" class="btn btn-tonal" id="saveClientIdBtn">Save client_id</button>
         </div>
       </form>
+      ${
+        state.hub
+          ? `<h3 class="m-section">Hub settings</h3>
+      <div class="m-list">
+        <button type="button" class="m-row" id="openHubSettingsBtn">
+          <span class="m-row-text">
+            <span class="m-row-title">Open hub Settings</span>
+            <span class="m-row-sub">Paired remotes, Wi-Fi, MQTT, Bluetooth keyboard, backup, and experimental features live on your hub's Settings tab.</span>
+          </span>
+        </button>
+      </div>`
+          : ""
+      }
     `;
   }
 
@@ -398,14 +619,14 @@
     }
     lastWizardViewKey = "";
 
-    document.title = `${isSettings ? "Settings" : "Connect"} · Melodious`;
+    document.title = `${isSettings ? "App Settings" : "Connect"} · Melodious`;
     if (appbar) {
       appbar.hidden = !isSettings;
       if (backBtn) {
         backBtn.hidden = !state.hub;
       }
       if (appbarTitle) {
-        appbarTitle.textContent = "Settings";
+        appbarTitle.textContent = "App Settings";
       }
       if (appbarActions) {
         appbarActions.innerHTML = "";
@@ -452,6 +673,15 @@
     try {
       const list = await bridge.discover();
       discovered = Array.isArray(list) ? list : [];
+      try {
+        const hubs = await bridge.listHubs();
+        if (hubs) {
+          if (Array.isArray(hubs.hubs)) state.hubs = hubs.hubs;
+          if (hubs.activeHubId) state.activeHubId = hubs.activeHubId;
+          state.activeHub = (state.hubs || []).find((h) => h.id === state.activeHubId) || null;
+          state.reachability = hubs.reachability || {};
+        }
+      } catch {}
     } catch {
       discovered = [];
     } finally {
@@ -481,6 +711,21 @@
         password: showSignIn ? String(password ?? "") : "",
       });
       if (res && res.ok) {
+        if (res.shouldNameHub && res.hub) {
+          hubNamePrompt = {
+            hubId: res.hub.id,
+            name: res.suggestedName || res.hub.name || "",
+            busy: false,
+            error: "",
+            mode: "name",
+          };
+          state = await bridge.getState();
+          connecting = false;
+          render();
+          document.getElementById("hubNameInput")?.focus();
+          document.getElementById("hubNameInput")?.select();
+          return;
+        }
         window.location.hash = "#remote";
         window.location.reload();
         return;
@@ -515,6 +760,8 @@
     if (userEl) formUser = userEl.value;
     if (passEl) formPass = passEl.value;
     if (cidEl) formClientId = cidEl.value;
+    const hubNameEl = document.getElementById("hubNameInput");
+    if (hubNameEl && hubNamePrompt) hubNamePrompt.name = hubNameEl.value;
 
     const ipDisclosureEl = document.getElementById("wizardIpDisclosure");
     if (ipDisclosureEl) wiz.ipDisclosureOpen = Boolean(ipDisclosureEl.open);
@@ -534,6 +781,8 @@
     const customHubIdEl = document.getElementById("wizardCustomHubIdInput");
     const tsHostEl = document.getElementById("wizardTroubleshootHostInput");
     const tsHubIdEl = document.getElementById("wizardTroubleshootHubIdInput");
+    const tsSsidEl = document.getElementById("wizardTroubleshootSsidInput");
+    const tsPassEl = document.getElementById("wizardTroubleshootWifiPassInput");
     const allowPostEl = document.getElementById("wizardAllowUnprovenPost");
 
     if (wizFreshEl?.checked) wiz.intent = "fresh";
@@ -555,16 +804,22 @@
       wiz.installSource = useLocalZipEl.checked ? "local" : "latest";
     }
     if (customHubIdEl) {
+      const prevCustom = wiz.flowPath === "provisioned" ? wiz.provHubIdInput : wiz.remoteIdInput;
+      if (customHubIdEl.value !== prevCustom) wiz.hubIdEdited = true;
       if (wiz.flowPath === "provisioned") {
         wiz.provHubIdInput = customHubIdEl.value;
       } else {
         wiz.remoteIdInput = customHubIdEl.value;
       }
     }
+    if (tsSsidEl) wiz.wifiSsid = tsSsidEl.value;
+    if (tsPassEl) wiz.wifiPassword = tsPassEl.value;
     if (tsHostEl) {
       wiz.confirmedHost = tsHostEl.value.trim();
     }
     if (tsHubIdEl) {
+      const prevTs = wiz.flowPath === "provisioned" ? wiz.provHubIdInput : wiz.remoteIdInput;
+      if (tsHubIdEl.value !== prevTs) wiz.hubIdEdited = true;
       if (wiz.flowPath === "provisioned") {
         wiz.provHubIdInput = tsHubIdEl.value;
       } else {
@@ -639,10 +894,15 @@
       } else if (detectedHost) {
         wiz.confirmedHost = detectedHost;
       }
+      // The Hub ID fields belong to the hub being set up: a second hub in the
+      // same app session starts from a clean slate, never from the first hub's
+      // ID (#428).
+      Object.assign(
+        wiz,
+        wizardFlow.hubIdFieldsForTarget(wiz, wiz.confirmedHost || wiz.hostInput)
+      );
       const detectedHubId = wizardFlow.extractDetectedNumericHubId(res);
-      if (detectedHubId !== null && !wiz.provHubIdInput.trim()) {
-        wiz.provHubIdInput = String(detectedHubId);
-      }
+      Object.assign(wiz, wizardFlow.applyDetectedHubId(wiz, detectedHubId));
       wiz.stepText = "";
     } catch (err) {
       wiz.error = err?.message || String(err);
@@ -941,6 +1201,23 @@
     }
   }
 
+  // Refuse to write a Hub ID that is not this hub's, or that another hub on
+  // the network already uses (#428). The hub's own detected ID wins over a
+  // stale listing at its old address (DHCP moved it): wiz.detectedHubId is
+  // this hub's report, and checkHubIdForTarget lets it through. Returns a
+  // plain reason, or "".
+  function hubIdBlockReason(hubIdInt, host) {
+    if (!wizardFlow?.checkHubIdForTarget) return "";
+    const hubs = [...(Array.isArray(state.hubs) ? state.hubs : []), ...(Array.isArray(discovered) ? discovered : [])];
+    const verdict = wizardFlow.checkHubIdForTarget({
+      hubId: hubIdInt,
+      targetHost: host,
+      detectedHubId: wiz.detectedHubId,
+      hubs,
+    });
+    return verdict.ok ? "" : verdict.reason;
+  }
+
   async function handleInstallMelodious() {
     if (!wizardBridge || !wizardFlow || wiz.busy) return;
     syncInputsFromDom();
@@ -960,6 +1237,15 @@
     const hubIdInt = wizardFlow.parsePositiveIntInput(rawHubId);
     if (hubIdInt === null) {
       wiz.error = "Custom Hub ID must be a positive whole number (for example, 20264150).";
+      wiz.advancedOpen = true;
+      wiz.installChecklistFailedStep = 1;
+      render();
+      return;
+    }
+
+    const hubIdBlock = hubIdBlockReason(hubIdInt, host);
+    if (hubIdBlock) {
+      wiz.error = hubIdBlock;
       wiz.advancedOpen = true;
       wiz.installChecklistFailedStep = 1;
       render();
@@ -1050,6 +1336,27 @@
             ? "usb-root"
             : "lan-root-xmpp"
           : "usb-root";
+        if (rootAction === "lan-root-xmpp") {
+          // Most provisioned hubs have XMPP off, and the Harmony app that
+          // used to turn it on no longer works. Flip the same 8088 toggle
+          // here so the user never has to find the bundled CLI by hand
+          // (#402). A no-op when port 5222 is already open.
+          const xmppRes = await wizardBridge.runAction({
+            action: "enable-xmpp",
+            confirmAction: "enable-xmpp",
+            host,
+            remoteId: hubIdInt,
+            mask: wiz.maskIds,
+          });
+          applyWedgeFromOutcome(xmppRes);
+          if (!xmppRes?.ok) {
+            failAtStep(
+              2,
+              "Could not turn on the hub's XMPP service over the network. Connect the hub over USB instead and run setup again, or open Troubleshooting and try Enable XMPP there."
+            );
+            return;
+          }
+        }
         const rootRes = await wizardBridge.runAction({
           action: rootAction,
           confirmAction: rootAction,
@@ -1173,6 +1480,12 @@
       render();
       return;
     }
+    const hubIdBlock = hubIdBlockReason(hubIdInt, host);
+    if (hubIdBlock) {
+      wiz.error = hubIdBlock;
+      render();
+      return;
+    }
 
     wiz.busy = true;
     wiz.busyAction = "preflight-only";
@@ -1217,6 +1530,12 @@
       "usb-wifi-status",
     ]);
     const isReadonly = readonlyActions.has(action);
+    if (action === "usb-wifi-connect" && !wiz.wifiSsid.trim()) {
+      wiz.error =
+        "Enter the Wi-Fi network name (SSID) above first — Troubleshooting's USB Wi-Fi Connect uses the name and password typed here.";
+      render();
+      return;
+    }
     if (!isReadonly) {
       const extraWarn =
         action === "post-root"
@@ -1250,6 +1569,14 @@
             ? wiz.provHubIdInput || wiz.remoteIdInput
             : wiz.remoteIdInput;
         const ridInt = wizardFlow.parsePositiveIntInput(rawRid);
+        if (!isReadonly) {
+          const ridBlock = hubIdBlockReason(ridInt, (wiz.confirmedHost || wiz.hostInput).trim());
+          if (ridBlock) {
+            wiz.error = ridBlock;
+            render();
+            return;
+          }
+        }
         res = await wizardBridge.runAction({
           action,
           confirmAction: isReadonly ? "" : action,
@@ -1305,11 +1632,26 @@
     }
   });
 
-  root.addEventListener("change", (event) => {
+  root.addEventListener("change", async (event) => {
     const prevIntent = wiz.intent;
     syncInputsFromDom();
     const id = event.target?.id || "";
     const name = event.target?.name || "";
+    if (id === "updatesReleaseCandidates" && updatesBridge && updates && !updatesBusy) {
+      const enabled = event.target.checked;
+      updatesBusy = true;
+      render();
+      try {
+        await updatesBridge.setReleaseCandidates(enabled);
+      } catch (err) {
+        showSnackbar(err?.message || "Couldn't save the release candidates setting.", true);
+      } finally {
+        updatesBusy = false;
+        await loadUpdates();
+        document.getElementById(id)?.focus({ preventScroll: true });
+      }
+      return;
+    }
     if (name === "wizardIntent") {
       if (wiz.intent !== prevIntent) {
         wiz.classifyResult = null;
@@ -1337,6 +1679,8 @@
       wiz.returnMode = "connect";
       wiz.troubleshootingOpen = false;
       wiz.subScreen = null;
+      // A new setup starts from a clean Hub ID slate (#428).
+      Object.assign(wiz, wizardFlow.hubIdFieldsForTarget(wiz, wiz.confirmedHost || wiz.hostInput));
       render();
       return;
     }
@@ -1351,6 +1695,7 @@
         wiz.hostInput = formHost;
         wiz.confirmedHost = formHost.trim();
       }
+      Object.assign(wiz, wizardFlow.hubIdFieldsForTarget(wiz, wiz.confirmedHost || wiz.hostInput));
       render();
       return;
     }
@@ -1711,6 +2056,119 @@
       await doConnect(formHost, formPort, formUser, formPass);
       return;
     }
+    const switchBtn = target.closest("[data-hub-switch]");
+    if (switchBtn && !connecting) {
+      const hub = (state.hubs || []).find((h) => h.id === switchBtn.dataset.hubSwitch);
+      if (hub && hub.id !== state.activeHubId) {
+        syncInputsFromDom();
+        connecting = true;
+        render();
+        try {
+          const res = await bridge.switchHub(hub.id);
+          if (res && res.ok) {
+            window.location.hash = "#remote";
+            window.location.reload();
+            return;
+          }
+          showSnackbar((res && res.error) || "Could not switch hubs.", true);
+        } catch (err) {
+          showSnackbar(err?.message || "Could not switch hubs.", true);
+        } finally {
+          connecting = false;
+          try {
+            state = await bridge.getState();
+          } catch {}
+          render();
+        }
+      }
+      return;
+    }
+    const renameBtn = target.closest("[data-hub-rename]");
+    if (renameBtn && !connecting) {
+      const hub = (state.hubs || []).find((h) => h.id === renameBtn.dataset.hubRename);
+      if (hub) {
+        syncInputsFromDom();
+        hubNamePrompt = { hubId: hub.id, name: hub.name || "", busy: false, error: "", mode: "rename" };
+        pendingRemoveId = null;
+        render();
+        document.getElementById("hubNameInput")?.focus();
+        document.getElementById("hubNameInput")?.select();
+      }
+      return;
+    }
+    const armRemove = target.closest("[data-hub-remove]");
+    if (armRemove && !connecting) {
+      syncInputsFromDom();
+      pendingRemoveId = armRemove.dataset.hubRemove;
+      render();
+      return;
+    }
+    const cancelRemove = target.closest("[data-hub-remove-cancel]");
+    if (cancelRemove) {
+      pendingRemoveId = null;
+      render();
+      return;
+    }
+    const confirmRemove = target.closest("[data-hub-remove-confirm]");
+    if (confirmRemove && !connecting) {
+      const hub = (state.hubs || []).find((h) => h.id === confirmRemove.dataset.hubRemoveConfirm);
+      pendingRemoveId = null;
+      const res = await bridge.removeHub(confirmRemove.dataset.hubRemoveConfirm);
+      try {
+        state = await bridge.getState();
+      } catch {}
+      if (res && res.ok) {
+        showSnackbar(`Removed ${hub?.name || "hub"}.`);
+      } else {
+        showSnackbar((res && res.error) || "Could not remove that hub.", true);
+      }
+      render();
+      return;
+    }
+    if (target.closest("#hubNameSaveBtn") && hubNamePrompt && !hubNamePrompt.busy) {
+      syncInputsFromDom();
+      const name = String(hubNamePrompt.name || "").trim();
+      if (!name) {
+        hubNamePrompt.error =
+          hubNamePrompt.mode === "rename"
+            ? "Enter a name for this hub."
+            : "Enter a name, or Skip to keep the suggested one.";
+        render();
+        return;
+      }
+      hubNamePrompt.busy = true;
+      hubNamePrompt.error = "";
+      render();
+      const res = await bridge.renameHub({ id: hubNamePrompt.hubId, name });
+      hubNamePrompt.busy = false;
+      if (res && res.ok) {
+        if (hubNamePrompt.mode === "name") {
+          window.location.hash = "#remote";
+          window.location.reload();
+          return;
+        }
+        hubNamePrompt = null;
+        try {
+          state = await bridge.getState();
+        } catch {}
+        showSnackbar("Hub renamed.");
+        render();
+      } else {
+        hubNamePrompt.error = (res && res.error) || "Could not rename that hub.";
+        render();
+      }
+      return;
+    }
+    if (target.closest("#hubNameSkipBtn") && hubNamePrompt && !hubNamePrompt.busy) {
+      if (hubNamePrompt.mode === "name") {
+        window.location.hash = "#remote";
+        window.location.reload();
+        return;
+      }
+      hubNamePrompt = null;
+      render();
+      return;
+    }
     if (target.closest("#forgetHubBtn")) {
       await bridge.forgetHub();
       state = await bridge.getState();
@@ -1724,11 +2182,21 @@
       return;
     }
     if (target.closest("#clearHubAuthBtn")) {
-      await bridge.clearHubAuth();
+      await bridge.clearHubAuth(state.activeHubId ? { id: state.activeHubId } : undefined);
       state = await bridge.getState();
       formPass = "";
       showSnackbar("Removed saved hub sign-in.");
       render();
+      return;
+    }
+    if (target.closest("#openHubSettingsBtn") && state.hub) {
+      await bridge.openShell();
+      window.location.hash = "#settings";
+      window.location.reload();
+      return;
+    }
+    if (target.closest("#syncUserImagesBtn")) {
+      await syncUserImages();
       return;
     }
     if (target.closest("#settingsLogitechSignOutBtn") && catalogBridge) {
@@ -1771,7 +2239,9 @@
         showSnackbar("Enter both a username and a password.", true);
         return;
       }
-      const res = await bridge.saveHubAuth({ username: u, password: p });
+      const res = await bridge.saveHubAuth(
+        state.activeHubId ? { username: u, password: p, id: state.activeHubId } : { username: u, password: p }
+      );
       state = await bridge.getState();
       formUser = u;
       render();
@@ -1898,7 +2368,11 @@
       }
     }
     render();
-    if (state.mode === "settings") loadUpdates();
+    if (state.mode === "settings") {
+      if (window.location.hash === "#updates") document.getElementById("updates")?.scrollIntoView();
+      loadUpdates();
+      loadUserImages();
+    }
     runDiscovery();
   }
 

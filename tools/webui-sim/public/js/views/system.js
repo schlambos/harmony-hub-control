@@ -29,6 +29,7 @@ import {
   authProbeFailureMessage,
   authDisabledMessage,
   formatBytes,
+  hubMemorySummary,
   hubVersionSummary,
   missingBinariesRemedy,
   browserTimeZone,
@@ -333,7 +334,7 @@ export function createSystemView(section) {
     if (!probe) return;
     els.firmwareDd.textContent = probe.firmware || "unknown";
     els.uptimeDd.textContent = probe.uptime || "—";
-    els.memoryDd.textContent = probe.memTotal || "—";
+    els.memoryDd.textContent = hubMemorySummary(probe.memTotal);
     els.authModeDd.textContent = probe.authMode || "—";
     els.sysPre.textContent = [
       "--- uname ---",
@@ -349,6 +350,8 @@ export function createSystemView(section) {
       probe.processes,
     ].join("\n");
     els.logPre.textContent = probe.logs || "(no log output)";
+    els.lastBootPre.textContent =
+      probe.lastBoot || "(nothing recorded before this boot)";
     els.authModeLine.textContent = probe.authMode
       ? `Current mode: ${probe.authMode}.`
       : "Current mode: unknown.";
@@ -435,6 +438,7 @@ export function createSystemView(section) {
   els.authModeDd = authMode.dd;
   els.sysPre = el("pre", { className: "mono" });
   els.logPre = el("pre", { className: "mono" });
+  els.lastBootPre = el("pre", { className: "mono" });
   section.appendChild(
     panel(
       "Status",
@@ -447,8 +451,15 @@ export function createSystemView(section) {
         el("details", {
           children: [
             el("summary", { text: "Logs" }),
-            el("p", { className: "setup-field-hint", text: "Hub syslog timestamps are always in UTC." }),
+            el("p", { className: "setup-field-hint", text: "The hub's own logs live in RAM and are capped, so they only cover this boot. Hub syslog timestamps are always in UTC." }),
             els.logPre,
+          ],
+        }),
+        el("details", {
+          children: [
+            el("summary", { text: "Before the last reboot" }),
+            el("p", { className: "setup-field-hint", text: "The one file Melodious keeps on the hub's flash: a line per boot and every error-level line, so a reboot does not take the evidence with it." }),
+            els.lastBootPre,
           ],
         }),
       ],
@@ -629,10 +640,11 @@ export function createSystemView(section) {
       els.versionSummary,
       els.binList,
       el("p", {
+        attrs: { id: "hubSoftwareUpdateHint" },
         className: "setup-field-hint",
         text:
-          "To update the hub, download the latest Melodious release on a computer on this network and run its " +
-          "installer (install_webui.py or install_webui.ps1). The hub never downloads or installs software by itself.",
+          "In the Melodious desktop app, open App Settings… from the Melodious menu (Mac) or the File menu (Windows and Linux): use Update hub… there to upgrade or Reinstall / Repair Hub Software… to repair. Check for Updates… is in that same menu. " +
+          "If you can't use the desktop app, run the installer from the release page.",
       }),
     ]),
   );

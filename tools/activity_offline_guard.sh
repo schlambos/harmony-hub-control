@@ -5,6 +5,7 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 PLUGIN="$REPO_ROOT/payload/activity/codexactivity.lua"
 WEBUI="$REPO_ROOT/payload/source/codex_webui.c"
+WEBUI_DIR="$REPO_ROOT/payload/source/webui"
 NETSTART="$REPO_ROOT/payload/scripts/netservicestarter.lua"
 EGRESS="$REPO_ROOT/payload/scripts/offline_egress_guard.sh"
 INIT="$REPO_ROOT/payload/scripts/init.sh"
@@ -58,12 +59,18 @@ if has_non_loopback_http "$PLUGIN"; then
   exit 1
 fi
 
+WEBUI_PATHS=""
+[ -f "$WEBUI" ] && WEBUI_PATHS="$WEBUI_PATHS $WEBUI"
+[ -d "$WEBUI_DIR" ] && WEBUI_PATHS="$WEBUI_PATHS $WEBUI_DIR"
+test -n "$WEBUI_PATHS"
+
 for forbidden in \
   'proxy.resource?put' \
   'setup.syncremotechanges' \
   '"forceUpdate"'
 do
-  if rg -F "$forbidden" "$WEBUI" >/dev/null; then
+  # shellcheck disable=SC2086
+  if rg -F "$forbidden" $WEBUI_PATHS >/dev/null; then
     echo "activity web API contains forbidden firmware sync path: $forbidden" >&2
     exit 1
   fi
@@ -83,7 +90,7 @@ done
 
 for required in \
   'cloud_blocker.conf' \
-  'route del default' \
+  'route add default' \
   '224.0.0.0' \
   '240.0.0.0' \
   '10.0.0.0/255.0.0.0 172.16.0.0/255.240.0.0 192.168.0.0/255.255.0.0' \
@@ -92,6 +99,10 @@ for required in \
 do
   rg -F "$required" "$EGRESS" >/dev/null
 done
+if rg -F 'route del default' "$EGRESS" >/dev/null; then
+  echo "offline egress guard still removes the default route" >&2
+  exit 1
+fi
 
 rg -F 'PAYLOAD / "activity" / "codexactivity.lua"' "$REPO_ROOT/install_webui.py" >/dev/null
 

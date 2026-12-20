@@ -695,7 +695,7 @@ function runHubRepairProbe({
       functionListRaw = fs["/data/resources/FunctionList.json"],
       deviceListRaw = fs["/data/resources/DeviceList.json"],
       flagExists = fs["/data/codex/repair_remote_maps"] ~= nil,
-      initLog = fs["/cache/codex-init.log"] or "",
+      initLog = fs["/var/volatile/codex-init.log"] or "",
       responseRaw = fs["/var/volatile/codex-activity-response.json"] or "",
       saveCalls = saveCalls,
       reloadCalls = reloadCalls,
@@ -799,10 +799,7 @@ describe("issue #250: automatic hub-side repair for screen-remote activity maps"
       buttons: draftButtonsFromMap(own16414),
     };
     const untouchedEliteHub = clone(broken);
-    untouchedEliteHub.activityList.Activities = untouchedEliteHub.activityList.Activities.filter((a) => a["Id-"] !== 303);
-    untouchedEliteHub.mapList.ButtonMaps = untouchedEliteHub.mapList.ButtonMaps.filter((m) => m["ActivityId-"] !== 303);
-    untouchedEliteHub.functionList.FunctionMaps = untouchedEliteHub.functionList.FunctionMaps.filter((m) => m["ActivityId-"] !== 303);
-    const freshMain = buildActivityGraph({ config: untouchedEliteHub, draft, editId: null, remotes: ["16417"] });
+    const freshMain = buildActivityGraph({ config: untouchedEliteHub, draft, editId: 303, remotes: ["16417"] });
     const freshEliteMap = freshMain.mapList.ButtonMaps.find((m) => m.ButtonMapIdentifier === `16417Activity${freshMain.activityId}`);
     const repairedEliteMap = repairedMapList.ButtonMaps.find((m) => m.ButtonMapIdentifier === "16417Activity303");
 
@@ -813,10 +810,12 @@ describe("issue #250: automatic hub-side repair for screen-remote activity maps"
     assert.equal(repairedEliteMap.__type, "ActivityButtonMap");
     assert.equal(repairedEliteMap["ActivityId-"], 303);
     assert.ok(repairedEliteMap["ButtonMapId-"] > 52944089);
-    assert.deepEqual(repairedEliteMap.Sequences, []);
-    // Dvr -> DVR, Number1/Number2 dropped, sequence button (Red) not copied.
+    // The sequence button (Red, #369) is copied with its sequence.
+    assert.deepEqual(repairedEliteMap.Sequences.map((s) => [s.SequenceId, s.Name]), [[77, "TestSeq"]]);
+    // Dvr -> DVR, Number1/Number2 dropped, sequence button (Red) copied.
     assert.ok(repairedEliteMap.Buttons.some((b) => b.ButtonKey === "DVR"));
-    assert.ok(!repairedEliteMap.Buttons.some((b) => b.ButtonKey === "Dvr" || b.ButtonKey === "Number1" || b.ButtonKey === "Red"));
+    assert.ok(repairedEliteMap.Buttons.some((b) => b.ButtonKey === "Red"));
+    assert.ok(!repairedEliteMap.Buttons.some((b) => b.ButtonKey === "Dvr" || b.ButtonKey === "Number1"));
 
     // Also matches Remotes page "Add its keys" (remotes-model.js).
     const jsAddKeys = buildRemoteActivityMapsMapList(broken, ["16417"]);

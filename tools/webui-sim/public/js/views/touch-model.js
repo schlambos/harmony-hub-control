@@ -19,6 +19,8 @@ import {
   simulateGestureLookup,
   validateMapList,
 } from "./remote-model.js";
+import { SCREEN_ICON_MAX } from "./screen-icons.js";
+import { applySequenceDraft, readSequenceDraft } from "./sequence-model.js";
 
 export { GESTURE_KEYS, isOneShotCommand, recommendedPressMode, simulateGestureLookup };
 
@@ -97,17 +99,27 @@ export function keyOn(remote, key) {
   return hardKeysFor(remote).includes(spelled) ? spelled : "";
 }
 
+/* What a button's action does, ignoring map-specific ids for mirroring. */
+function actionKeyShape(action) {
+  if (!action) return null;
+  if (action.kind === "command") return ["command", String(action.deviceId), String(action.command)];
+  if (action.kind === "activity") return ["activity", String(action.activityId)];
+  if (action.kind === "sequence") return ["sequence", String(action.name || action.sequenceId)];
+  return ["other", String(action.type ?? action.kind ?? "")];
+}
+
 /* What a hard-key row does on press, hold and double press, ignoring ids. */
 function keyShape(row) {
   if (!row) return null;
   const action = row.action;
-  if (action?.kind !== "command") return ["other", action?.type ?? action?.kind ?? ""];
-  const command = (a) => (a ? [String(a.deviceId), String(a.command)] : null);
+  if (action?.kind !== "command" && action?.kind !== "sequence" && action?.kind !== "activity") {
+    return ["other", action?.type ?? action?.kind ?? ""];
+  }
   const double = row.doublePress
-    ? [row.doublePress.__type ?? "", String(row.doublePress["DeviceId-"] ?? ""), row.doublePress.CommandName ?? null]
+    ? [row.doublePress.__type ?? "", String(row.doublePress["DeviceId-"] ?? ""), row.doublePress.CommandName ?? null, row.doublePress.SequenceId ?? null]
     : null;
   const mode = row.pressMode ?? "standard";
-  return [command(action), mode, mode === "custom" ? command(row.longPress) : null, double];
+  return [actionKeyShape(action), mode, mode === "custom" ? actionKeyShape(row.longPress) : null, double];
 }
 
 /** Whether two hard-key rows (one per remote) do the same thing; two missing keys match. */
@@ -192,6 +204,46 @@ function describeCommandAction(action) {
   };
 }
 
+function describeLongAction(action, map) {
+  if (!action || typeof action !== "object") return null;
+  const type = typeOf(action);
+  if (type.includes("ButtonCommandAction")) return describeCommandAction(action);
+  if (type.includes("ButtonActivityAction")) {
+    if (action["ActivityId-"] == null) return null;
+    return { kind: "activity", activityId: String(action["ActivityId-"]) };
+  }
+  if (type.includes("ButtonSequenceAction")) {
+    if (action.SequenceId == null) return null;
+    return describeAction(action, map);
+  }
+  return null;
+}
+
+function normalizeLongAction(longAction) {
+  if (!longAction || typeof longAction !== "object") return null;
+  if (longAction.kind === "activity") {
+    if (longAction.activityId == null || String(longAction.activityId) === "") {
+      throw new Error("A long-press activity needs an activity.");
+    }
+    return { kind: "activity", activityId: String(longAction.activityId) };
+  }
+  if (longAction.kind === "sequence") {
+    if (longAction.sequenceId == null || String(longAction.sequenceId) === "") {
+      throw new Error("A long-press sequence needs a sequence.");
+    }
+    return { kind: "sequence", sequenceId: String(longAction.sequenceId), name: String(longAction.name ?? "") };
+  }
+  if (!longAction.deviceId || !longAction.command) {
+    throw new Error("A long-press action needs a command, activity, or sequence.");
+  }
+  return {
+    kind: "command",
+    deviceId: String(longAction.deviceId),
+    command: String(longAction.command),
+    functionId: longAction.functionId ?? 0,
+  };
+}
+
 function owns(button) {
   return OWNED_ACTIONS.some((t) => typeOf(button.ButtonAction).includes(t));
 }
@@ -211,13 +263,13 @@ function sameButtonAction(action, wanted) {
 }
 
 /** Derive press mode from stored actions. Missing mode (old drafts) is undefined. */
-function pressModeFromActions(shortAction, longAction) {
+function pressModeFromActions(shortAction, longAction, map) {
   const shortCmd = describeCommandAction(shortAction);
-  const longCmd = describeCommandAction(longAction);
-  // A long action the editor can't show (a sequence, say) is custom with no
+  const longDesc = describeLongAction(longAction, map);
+  // An unowned long action (e.g. ButtonHomeControlAction) is custom with no
   // longPress, so saving leaves it as it is.
-  if (!longCmd) return longAction && typeof longAction === "object" ? "custom" : "standard";
-  if (shortCmd && sameCommandValue(shortCmd, longCmd)) return "oneShot";
+  if (!longDesc) return longAction && typeof longAction === "object" ? "custom" : "standard";
+  if (shortCmd && longDesc.kind === "command" && sameCommandValue(shortCmd, longDesc)) return "oneShot";
   return "custom";
 }
 
@@ -226,7 +278,7 @@ function pressModeFromActions(shortAction, longAction) {
  * buttons in slot order; rows with `locked` (Touch-only actions such as
  * the number-pad toggle) keep their slot and can't be changed here.
  * Each editable row carries `pressMode` ('standard'|'oneShot'|'custom')
- * and `longPress` (command for custom, same-as-short for oneShot).
+ * and `longPress` (command/activity/sequence for custom, same-as-short for oneShot).
  */
 export function readTouchScreen(config, activityId) {
   const id = String(activityId);
@@ -240,15 +292,15 @@ export function readTouchScreen(config, activityId) {
       let pressMode;
       let longPress = null;
       if (!locked && action.kind === "command") {
-        pressMode = pressModeFromActions(button.ButtonAction, button.ButtonLongPressAction);
+        pressMode = pressModeFromActions(button.ButtonAction, button.ButtonLongPressAction, map);
         if (pressMode === "custom") {
-          longPress = describeCommandAction(button.ButtonLongPressAction);
+          longPress = describeLongAction(button.ButtonLongPressAction, map);
         } else if (pressMode === "oneShot") {
           longPress = { ...action };
         }
       } else if (!locked) {
         pressMode = button.ButtonLongPressAction ? "custom" : "standard";
-        longPress = describeCommandAction(button.ButtonLongPressAction);
+        longPress = describeLongAction(button.ButtonLongPressAction, map);
       }
       return {
         key: `b${button.ButtonId}`,
@@ -344,29 +396,99 @@ function applyCommandWithMode(row, deviceId, command, functionId) {
   }
 }
 
+/**
+ * What a key keeps of its hold when its press becomes `pick` (#548): a
+ * separate hold (a command, an activity or a sequence of its own) stays, so
+ * choosing another press never silently removes it; `kept` says so, for the
+ * editor to tell the owner. A hold that is the new press itself is one-shot.
+ * Any other key gets the command's recommended mode, as before.
+ */
+export function holdAfterPressChange({ pressMode, longPress }, pick) {
+  if (pressMode === "custom" && longPress) {
+    const press = { kind: "command", deviceId: String(pick.deviceId), command: String(pick.command), functionId: pick.functionId ?? 0 };
+    if (sameCommandValue(longPress, press)) return { pressMode: "oneShot", longPress: { ...press }, kept: false };
+    return { pressMode: "custom", longPress, kept: true };
+  }
+  if (isOneShotCommand(pick.command)) {
+    return {
+      pressMode: "oneShot",
+      longPress: { kind: "command", deviceId: String(pick.deviceId), command: String(pick.command), functionId: pick.functionId ?? 0 },
+      kept: false,
+    };
+  }
+  return { pressMode: "standard", longPress: null, kept: false };
+}
+
+/**
+ * What a key keeps of its hold when its press mode becomes `mode` (#629):
+ * choosing Standard or One-shot never silently removes a separate hold
+ * (a command, activity or sequence of its own), so the key stays custom
+ * and `kept` says so, as in holdAfterPressChange. A hold that is the press
+ * itself is one-shot, not a separate hold.
+ */
+export function holdAfterModeChange({ longPress }, mode, pick) {
+  if (mode !== "standard" && mode !== "oneShot" && mode !== "custom") throw new Error(`Unknown press mode ${mode}.`);
+  if (mode === "custom") return { pressMode: "custom", longPress: longPress ?? null, kept: false };
+  const selfLong = Boolean(longPress?.kind === "command" && pick?.kind === "command" && sameCommandValue(longPress, pick));
+  if (longPress && !selfLong) return { pressMode: "custom", longPress, kept: true };
+  if (mode === "oneShot") {
+    if (pick?.kind !== "command") return { pressMode: "standard", longPress: null, kept: false };
+    return {
+      pressMode: "oneShot",
+      longPress: { kind: "command", deviceId: String(pick.deviceId), command: String(pick.command), functionId: pick.functionId ?? 0 },
+      kept: false,
+    };
+  }
+  return { pressMode: "standard", longPress: null, kept: false };
+}
+
 export function setCommand(draft, key, { deviceId, command, functionId }) {
   const next = copy(draft);
   const row = editable(next, key);
   if (row.action.kind !== "command" && row.locked !== true) {
-    // Switching a sequence/activity button to a command resets press mode.
+    // Switching a sequence/activity button to a command resets press mode,
+    // except for a hold of its own, which stays (#548).
     row.action = { kind: "command", deviceId: String(deviceId), command: String(command), functionId: functionId ?? 0 };
-    if (isOneShotCommand(command)) {
-      row.pressMode = "oneShot";
-      row.longPress = { ...row.action };
-    } else {
-      row.pressMode = "standard";
-      row.longPress = null;
-    }
+    const held = holdAfterPressChange(row, row.action);
+    row.pressMode = held.pressMode;
+    row.longPress = held.longPress;
     return next;
   }
   applyCommandWithMode(row, deviceId, command, functionId);
   return next;
 }
 
-/** Set press mode: 'standard' (repeats), 'oneShot' (self-long), 'custom' (separate long). */
+/** Set the icon the remote draws for a button (ButtonAction.FunctionId-,
+ *  #310). The long press shows the same icon when it runs the same command. */
+export function setIcon(draft, key, functionId) {
+  const next = copy(draft);
+  const row = editable(next, key);
+  if (row.action.kind !== "command") throw new Error("An icon needs a device command first.");
+  const id = Math.max(0, Math.min(SCREEN_ICON_MAX, Math.floor(Number(functionId) || 0)));
+  row.action.functionId = id;
+  if (row.longPress?.kind === "command"
+    && String(row.longPress.deviceId) === String(row.action.deviceId)
+    && String(row.longPress.command) === String(row.action.command)) {
+    row.longPress.functionId = id;
+  }
+  return next;
+}
+
+/** Set press mode: 'standard' (repeats), 'oneShot' (self-long), 'custom' (separate long).
+ *  A sequence press takes standard/custom only; one-shot folds back to standard. */
 export function setPressMode(draft, key, mode, longAction) {
   const next = copy(draft);
   const row = editable(next, key);
+  if (row.action.kind === "sequence") {
+    if (mode === "custom") {
+      row.pressMode = "custom";
+      row.longPress = normalizeLongAction(longAction);
+    } else {
+      row.pressMode = "standard";
+      row.longPress = null;
+    }
+    return next;
+  }
   if (row.action.kind !== "command") throw new Error("Press mode needs a device command first.");
   if (mode === "standard") {
     row.pressMode = "standard";
@@ -375,27 +497,36 @@ export function setPressMode(draft, key, mode, longAction) {
     row.pressMode = "oneShot";
     row.longPress = { ...row.action };
   } else if (mode === "custom") {
-    if (!longAction?.deviceId || !longAction?.command) throw new Error("A long-press command needs a device and command.");
     row.pressMode = "custom";
-    row.longPress = {
-      kind: "command",
-      deviceId: String(longAction.deviceId),
-      command: String(longAction.command),
-      functionId: longAction.functionId ?? 0,
-    };
+    row.longPress = normalizeLongAction(longAction);
   } else {
     throw new Error(`Unknown press mode ${mode}.`);
   }
   return next;
 }
 
-/** Set a distinct long-press command (implies custom mode, or oneShot when equal). */
-export function setLongCommand(draft, key, { deviceId, command, functionId }) {
+/** Make the button run a sequence on press (#465). A custom hold already
+ *  chosen stays; anything else goes back to standard (a sequence press has
+ *  no one-shot self-long). */
+export function setSequence(draft, key, { sequenceId, name }) {
+  if (sequenceId == null || String(sequenceId) === "") throw new Error("A sequence button needs a sequence.");
   const next = copy(draft);
   const row = editable(next, key);
-  if (row.action.kind !== "command") throw new Error("Press mode needs a device command first.");
-  const long = { kind: "command", deviceId: String(deviceId), command: String(command), functionId: functionId ?? 0 };
-  if (sameCommandValue(long, row.action)) {
+  row.action = { kind: "sequence", sequenceId: String(sequenceId), name: String(name ?? "") };
+  if (row.pressMode !== "custom") {
+    row.pressMode = "standard";
+    row.longPress = null;
+  }
+  return next;
+}
+
+/** Set a distinct long-press action (command, activity, or sequence). */
+export function setLongAction(draft, key, longAction) {
+  const next = copy(draft);
+  const row = editable(next, key);
+  if (row.action.kind !== "command" && row.action.kind !== "sequence") throw new Error("Press mode needs a device command first.");
+  const long = normalizeLongAction(longAction);
+  if (long.kind === "command" && sameCommandValue(long, row.action)) {
     row.pressMode = "oneShot";
   } else {
     row.pressMode = "custom";
@@ -404,29 +535,50 @@ export function setLongCommand(draft, key, { deviceId, command, functionId }) {
   return next;
 }
 
+/** Set a distinct long-press command (implies custom mode, or oneShot when equal). */
+export function setLongCommand(draft, key, { deviceId, command, functionId }) {
+  return setLongAction(draft, key, { kind: "command", deviceId, command, functionId });
+}
+
 /** Clear a custom long-press back to standard (hold repeats). */
 export function clearLongCommand(draft, key) {
   return setPressMode(draft, key, "standard");
 }
 
 /** A new button sending one command, in the lowest free slot.
- *  One-shot commands default to self-long (P11). */
-export function addButton(draft, { label, deviceId, command, functionId, pressMode, longPress }) {
+ *  One-shot commands default to self-long (P11). A sequence press
+ *  ({ kind: "sequence", sequenceId, name }) runs the sequence instead;
+ *  it has no one-shot self-long, only standard or a custom hold (#465). */
+export function addButton(draft, { label, deviceId, command, functionId, pressMode, longPress, kind, sequenceId, name }) {
   const text = cleanLabel(label);
   if (!text) throw new Error("A button needs a label.");
   const next = copy(draft);
+  if (kind === "sequence" || (sequenceId != null && command == null)) {
+    if (sequenceId == null || String(sequenceId) === "") throw new Error("A sequence button needs a sequence.");
+    const seqAction = { kind: "sequence", sequenceId: String(sequenceId), name: String(name ?? "") };
+    const seqMode = pressMode === "custom" && longPress ? "custom" : "standard";
+    next.rows.push({
+      key: `n${next.nextKey}`,
+      buttonId: null,
+      slot: freeSlot(next.rows),
+      label: text,
+      action: seqAction,
+      pressMode: seqMode,
+      longPress: seqMode === "custom" ? normalizeLongAction(longPress) : null,
+      doublePress: null,
+      locked: false,
+    });
+    next.nextKey += 1;
+    next.rows.sort((a, b) => a.slot - b.slot);
+    return next;
+  }
   const action = { kind: "command", deviceId: String(deviceId), command: String(command), functionId: functionId ?? 0 };
   let mode = pressMode ?? recommendedPressMode(command);
   let long = null;
   if (mode === "oneShot") long = { ...action };
   else if (mode === "custom" && longPress) {
-    long = {
-      kind: "command",
-      deviceId: String(longPress.deviceId),
-      command: String(longPress.command),
-      functionId: longPress.functionId ?? 0,
-    };
-    if (sameCommandValue(long, action)) mode = "oneShot";
+    long = normalizeLongAction(longPress);
+    if (long.kind === "command" && sameCommandValue(long, action)) mode = "oneShot";
   } else if (mode === "custom") {
     // Custom without a long is just one-shot to the same command.
     mode = "oneShot";
@@ -570,25 +722,112 @@ export function readHardKeys(config, activityId, { remote = TOUCH_REMOTE } = {})
   const rows = buttons
     .filter(isHardButton)
     .map((button) => {
-      const action = describeCommandAction(button.ButtonAction);
-      const pressMode = pressModeFromActions(button.ButtonAction, button.ButtonLongPressAction);
-      let longPress = describeCommandAction(button.ButtonLongPressAction);
-      if (pressMode === "oneShot" && action) longPress = { ...action };
+      // A press can send a command or run a sequence (Logitech's own maps
+      // carry ButtonSequenceAction presses on hard keys, EventType 1).
+      const cmdAction = describeCommandAction(button.ButtonAction);
+      const action = cmdAction
+        ?? (typeOf(button.ButtonAction).includes("ButtonSequenceAction")
+          ? describeAction(button.ButtonAction, map)
+          : null);
+      let pressMode;
+      if (action?.kind === "command") {
+        pressMode = pressModeFromActions(button.ButtonAction, button.ButtonLongPressAction, map);
+      } else if (action?.kind === "sequence") {
+        pressMode = button.ButtonLongPressAction ? "custom" : "standard";
+      } else {
+        pressMode = undefined;
+      }
+      const described = describeLongAction(button.ButtonLongPressAction, map);
+      let longPress = described;
+      if (pressMode === "oneShot" && cmdAction) longPress = { ...cmdAction };
       if (pressMode === "standard") longPress = null;
+      const pressType = typeOf(button.ButtonAction);
       return {
         key: String(button.ButtonKey ?? ""),
         buttonId: button.ButtonId,
         buttonKey: String(button.ButtonKey ?? ""),
-        action: action ?? { kind: "touch", type: typeOf(button.ButtonAction) },
-        pressMode: action ? pressMode : undefined,
+        // A press the editor doesn't own still says what it is (an activity)
+        // or that there is none (type ""); the key stays as it is.
+        action: action ?? (pressType.includes("ButtonActivityAction")
+          ? describeAction(button.ButtonAction, map)
+          : { kind: "touch", type: pressType }),
+        pressMode,
         longPress,
+        // A hold or double press the editor can't show as a command, an
+        // activity or a sequence: listed as set, never as nothing (#548).
+        holdOther: Boolean(button.ButtonLongPressAction) && !described,
         doublePress: button.ButtonDoublePressAction ?? null,
-        extra: action ? !roleIds.has(String(action.deviceId)) : false,
+        doubleDesc: describeLongAction(button.ButtonDoublePressAction, map),
+        extra: cmdAction ? !roleIds.has(String(cmdAction.deviceId)) : false,
         locked: !action,
       };
     })
     .sort((a, b) => String(a.buttonKey).localeCompare(String(b.buttonKey)));
   return { activityId: id, exists: Boolean(map), rows, base: JSON.stringify(map) };
+}
+
+/**
+ * Everything a hard key does, one line each, for any list that shows keys
+ * (#548): the press, the hold (or one-shot) and the double press. A key with
+ * no press but a hold says "No press", so its hold is never hidden. `names`
+ * gives { device(id), activity(id) } their display names.
+ */
+export function keyAssignments(row, names) {
+  const press = row?.action;
+  const describe = (action) => {
+    if (action?.kind === "command") return String(action.command ?? "");
+    if (action?.kind === "activity") return `Starts ${names.activity(action.activityId)}`;
+    if (action?.kind === "sequence") return action.name ? `Runs “${action.name}”` : "Runs a sequence";
+    return "set another way";
+  };
+  const lines = [];
+  if (press?.kind === "command") lines.push(`${names.device(press.deviceId)} · ${press.command}`);
+  else if (press?.kind === "sequence") lines.push(press.name ? `Runs the sequence “${press.name}”` : "Runs a sequence");
+  else if (press?.kind === "activity") lines.push(`Starts ${names.activity(press.activityId)}`);
+  else if (press?.type) lines.push("Set another way");
+  else lines.push("No press");
+  if (row?.pressMode === "oneShot") lines.push("One-shot");
+  else if (row?.longPress) lines.push(`Hold: ${describe(row.longPress)}`);
+  else if (row?.holdOther) lines.push("Hold: set another way");
+  if (row?.doubleDesc) lines.push(`Double press: ${describe(row.doubleDesc)}`);
+  else if (row?.doublePress) lines.push("Double press: set another way");
+  return lines;
+}
+
+/** Sequences available in an activity, reading the target remote's map first
+    and falling back to sibling maps of the same activity (e.g. 16417 sequences
+    when editing 16414/16422 hard keys). */
+export function readActivitySequences(config, activityId, { remote = TOUCH_REMOTE } = {}) {
+  const id = String(activityId);
+  const order = [remote, ...KEY_REMOTES.filter((r) => r !== String(remote))];
+  const seenIds = new Set();
+  const seenContent = new Set();
+  const out = [];
+  for (const r of order) {
+    const map = touchMap(config, id, r);
+    const list = Array.isArray(map?.Sequences) ? map.Sequences : [];
+    for (const s of list) {
+      if (!s || s.SequenceId == null) continue;
+      const seqId = String(s.SequenceId);
+      const content = sequenceContent(s);
+      if (seenIds.has(seqId) || seenContent.has(content)) continue;
+      seenIds.add(seqId);
+      seenContent.add(content);
+      out.push({
+        sequenceId: seqId,
+        name: String(s.Name ?? ""),
+        steps: Array.isArray(s.Actions) ? s.Actions : [],
+      });
+    }
+  }
+  return out;
+}
+
+/** The activity's sequences as an editor draft (sequence-model.js), the
+    edited remote's map read first. */
+export function readActivitySequenceDraft(config, activityId, { remote = TOUCH_REMOTE } = {}) {
+  const order = [remote, ...KEY_REMOTES.filter((r) => r !== String(remote))];
+  return readSequenceDraft(config, activityId, order.map((r) => touchMapIdentifier(activityId, r)));
 }
 
 export function hardKeyIsExtra(config, activityId, deviceId) {
@@ -650,16 +889,96 @@ function sameCommand(action, wanted) {
     && String(action["FunctionId-"] ?? 0) === String(wanted.functionId ?? 0);
 }
 
-function longActionFor(row) {
+const sequencesOf = (map) => (Array.isArray(map?.Sequences) ? map.Sequences : []);
+const sequenceContent = (sequence) => JSON.stringify({ ...sequence, SequenceId: null });
+
+function freshSequenceId(mapList, alloc) {
+  const used = new Set((mapList?.ButtonMaps ?? []).flatMap(sequencesOf).map((s) => String(s?.SequenceId)));
+  let id = alloc.id();
+  while (used.has(String(id))) id = alloc.id();
+  return id;
+}
+
+/* Sequences are read from the map list being built, not the hub's: it holds
+   the same sequences plus this save's own edits, so a key on another remote
+   takes a new or edited sequence as it will be saved. `keyToId` gives the id
+   a sequence created in this save was written under. */
+function sequenceIdResolver(config, mapList, map, alloc, activityId, keyToId = new Map()) {
+  const own = new Set(sequencesOf(map).map((s) => String(s.SequenceId)));
+  const built = { mapList };
+  const candidates = [
+    ...KEY_REMOTES.map((r) => touchMap(built, activityId, r)).filter(Boolean),
+    ...mapsOf(built),
+  ];
+  return (sequenceId) => {
+    const id = keyToId.get(String(sequenceId)) ?? String(sequenceId);
+    if (own.has(id)) return id;
+    let source = null;
+    for (const m of candidates) {
+      source = sequencesOf(m).find((s) => String(s?.SequenceId) === id);
+      if (source) break;
+    }
+    if (!source) throw new Error("That sequence isn't on the hub any more.");
+    const copy = sequencesOf(map).find((s) => sequenceContent(s) === sequenceContent(source));
+    if (copy) return String(copy.SequenceId);
+    const copyId = freshSequenceId(mapList, alloc);
+    if (!Array.isArray(map.Sequences)) map.Sequences = [];
+    map.Sequences.push({ ...structuredClone(source), SequenceId: copyId });
+    own.add(String(copyId));
+    return String(copyId);
+  };
+}
+
+function sameLongAction(existing, wanted, map) {
+  if (!existing || !wanted) return false;
+  const desc = describeLongAction(existing, map);
+  if (!desc || desc.kind !== wanted.kind) return false;
+  if (desc.kind === "command") {
+    return existing.EventType === 2 && sameCommandValue(desc, wanted);
+  }
+  if (desc.kind === "activity") return desc.activityId === String(wanted.activityId);
+  if (desc.kind === "sequence") return desc.sequenceId === String(wanted.sequenceId);
+  return false;
+}
+
+function longActionFor(row, sequenceIdIn, existingLong, map) {
   if (row.pressMode == null) return undefined; // old draft: leave hub value alone
   if (row.pressMode === "standard") return null;
-  if (row.pressMode === "oneShot") return commandAction(row.action, 2);
-  if (row.pressMode === "custom" && row.longPress) return commandAction(row.longPress, 2);
+  if (row.pressMode === "oneShot") {
+    // One-shot is a command press mode; a sequence press has no self-long.
+    if (row.action?.kind !== "command") return null;
+    if (sameLongAction(existingLong, row.action, map)) return undefined;
+    return commandAction(row.action, 2);
+  }
+  if (row.pressMode === "custom" && row.longPress) {
+    if (sameLongAction(existingLong, row.longPress, map)) return undefined;
+    if (row.longPress.kind === "activity") {
+      return {
+        __type: "ButtonActivityAction",
+        "ActivityId-": Number(row.longPress.activityId),
+        Order: 0,
+        EventType: 2,
+        Id: 0,
+      };
+    }
+    if (row.longPress.kind === "sequence") {
+      return {
+        __type: "ButtonSequenceAction",
+        SequenceId: Number(sequenceIdIn(row.longPress.sequenceId)),
+        Order: 0,
+        EventType: 2,
+        Id: 0,
+      };
+    }
+    if (row.longPress.kind === "command" || (row.longPress.deviceId && row.longPress.command)) {
+      return commandAction(row.longPress, 2);
+    }
+  }
   return undefined; // custom long the editor can't show: leave it alone
 }
 
 /* Logitech's key order for an on-screen button. */
-function newButton(row, activityId, buttonId) {
+function newButton(row, activityId, buttonId, sequenceIdIn) {
   return {
     FunctionGroupType: 0,
     ButtonImageKey: null,
@@ -667,12 +986,20 @@ function newButton(row, activityId, buttonId) {
     MenuItem: { IndexInMenu: row.slot, MenuName: `Activity.${activityId}` },
     ButtonId: buttonId,
     ButtonState: 1,
-    ButtonAction: commandAction(row.action, 0),
+    ButtonAction: row.action.kind === "sequence"
+      ? {
+          __type: "ButtonSequenceAction",
+          SequenceId: Number(sequenceIdIn(row.action.sequenceId)),
+          Order: 0,
+          EventType: 0,
+          Id: 0,
+        }
+      : commandAction(row.action, 0),
     TextOnRemote: row.label,
     __type: "SoftRemoteButton",
     ButtonImagePath: null,
     ButtonDoublePressAction: row.doublePress ?? null,
-    ButtonLongPressAction: longActionFor(row) ?? null,
+    ButtonLongPressAction: longActionFor(row, sequenceIdIn) ?? null,
   };
 }
 
@@ -714,7 +1041,7 @@ export function buildTouchMapList(config, draft, { now = Date.now() } = {}) {
 /* A map's buttons with its hard keys set to `rows` (the remote's spelling):
    a key not in the rows is dropped, a changed key keeps its ButtonId and
    unknown fields, a new key is added. Other buttons are untouched. */
-function writeHardKeys(map, rows, alloc, remote) {
+function writeHardKeys(map, rows, alloc, remote, sequenceIdIn) {
   const byKey = new Map(rows.map((r) => [String(r.buttonKey || r.key), r]));
   const buttons = [];
   const seen = new Set();
@@ -740,9 +1067,21 @@ function writeHardKeys(map, rows, alloc, remote) {
         button.ButtonAction = commandAction(row.action, 1);
       }
       if (row.pressMode != null) {
-        if (row.pressMode === "standard") button.ButtonLongPressAction = null;
-        else if (row.pressMode === "oneShot") button.ButtonLongPressAction = commandAction(row.action, 2);
-        else if (row.pressMode === "custom" && row.longPress) button.ButtonLongPressAction = commandAction(row.longPress, 2);
+        const long = longActionFor(row, sequenceIdIn, button.ButtonLongPressAction, map);
+        if (long !== undefined) button.ButtonLongPressAction = long;
+        if (row.doublePress !== undefined) button.ButtonDoublePressAction = row.doublePress;
+      }
+    } else if (row.action?.kind === "sequence") {
+      button.ButtonAction = {
+        __type: "ButtonSequenceAction",
+        SequenceId: Number(sequenceIdIn(row.action.sequenceId)),
+        Order: 0,
+        EventType: 1,
+        Id: 0,
+      };
+      if (row.pressMode != null) {
+        const long = longActionFor(row, sequenceIdIn, button.ButtonLongPressAction, map);
+        if (long !== undefined) button.ButtonLongPressAction = long;
         if (row.doublePress !== undefined) button.ButtonDoublePressAction = row.doublePress;
       }
     }
@@ -750,24 +1089,28 @@ function writeHardKeys(map, rows, alloc, remote) {
   }
   for (const row of rows) {
     const key = String(row.buttonKey || row.key);
-    if (seen.has(key) || !row.action || row.action.kind !== "command") continue;
+    if (seen.has(key) || !row.action || (row.action.kind !== "command" && row.action.kind !== "sequence")) continue;
     // New hard key: check if map already had it (should have been seen); else add.
     const exists = map.Buttons.some((b) => isHardButton(b) && String(b.ButtonKey) === key);
     if (exists) continue;
     buttons.push({
       ButtonId: alloc.id(),
       __type: "HardRemoteButton",
-      ButtonAction: commandAction(row.action, 1),
+      ButtonAction: row.action.kind === "sequence"
+        ? {
+            __type: "ButtonSequenceAction",
+            SequenceId: Number(sequenceIdIn(row.action.sequenceId)),
+            Order: 0,
+            EventType: 1,
+            Id: 0,
+          }
+        : commandAction(row.action, 1),
       ButtonDoublePressAction: row.doublePress ?? null,
       // Logitech's maps for remotes without a screen keep number keys in the number-pad group.
       FunctionGroupType: !isScreenRemote(remote) && /^Number\d$/.test(key) ? NUMPAD_GROUP : 0,
       ButtonState: 1,
       ButtonKey: key,
-      ButtonLongPressAction: row.pressMode === "oneShot"
-        ? commandAction(row.action, 2)
-        : row.pressMode === "custom" && row.longPress
-          ? commandAction(row.longPress, 2)
-          : null,
+      ButtonLongPressAction: longActionFor(row, sequenceIdIn) ?? null,
     });
   }
   return buttons;
@@ -807,6 +1150,10 @@ export function buildTouchControlsMapList(config, edits, { now = Date.now(), rem
     map = newMap(config, activityId, alloc, remote);
     mapList.ButtonMaps.push(map);
   }
+  // --- sequences: first, so the rows below can run a new or edited one ---
+  const newSequenceIds = applySequenceDraft(mapList, activityId, edits?.sequences ?? null, map,
+    () => freshSequenceId(mapList, alloc));
+  const resolveSeq = sequenceIdResolver(config, mapList, map, alloc, activityId, newSequenceIds);
   // --- soft rows ---
   if (softDraft?.rows) {
     const rowsById = new Map(softDraft.rows.filter((r) => r.buttonId != null).map((r) => [String(r.buttonId), r]));
@@ -820,7 +1167,15 @@ export function buildTouchControlsMapList(config, edits, { now = Date.now(), rem
       if (!row) continue; // removed
       button.TextOnRemote = row.label;
       button.MenuItem.IndexInMenu = row.slot;
-      if (row.action.kind === "command" && !sameCommand(button.ButtonAction, row.action)) {
+      if (row.action.kind === "sequence") {
+        button.ButtonAction = {
+          __type: "ButtonSequenceAction",
+          SequenceId: Number(resolveSeq(row.action.sequenceId)),
+          Order: 0,
+          EventType: 0,
+          Id: 0,
+        };
+      } else if (row.action.kind === "command" && !sameCommand(button.ButtonAction, row.action)) {
         if (typeOf(button.ButtonAction).includes("ButtonCommandAction")) {
           button.ButtonAction["DeviceId-"] = Number(row.action.deviceId);
           button.ButtonAction.CommandName = row.action.command;
@@ -833,17 +1188,17 @@ export function buildTouchControlsMapList(config, edits, { now = Date.now(), rem
         button.ButtonAction.EventType = 0;
       }
       // Press mode: old drafts (pressMode == null) leave the hub value alone.
-      const long = longActionFor(row);
+      const long = longActionFor(row, resolveSeq, button.ButtonLongPressAction, map);
       if (long !== undefined) button.ButtonLongPressAction = long;
       buttons.push(button);
     }
     for (const row of softDraft.rows) {
-      if (row.buttonId == null) buttons.push(newButton(row, activityId, alloc.id()));
+      if (row.buttonId == null) buttons.push(newButton(row, activityId, alloc.id(), resolveSeq));
     }
     map.Buttons = buttons;
   }
   // --- hard keys ---
-  if (hardEdits?.rows) map.Buttons = writeHardKeys(map, hardEdits.rows, alloc, remote);
+  if (hardEdits?.rows) map.Buttons = writeHardKeys(map, hardEdits.rows, alloc, remote, resolveSeq);
   // --- gestures ---
   if (gestureEdits?.rows) {
     const byKey = new Map(gestureEdits.rows.map((r) => [String(r.gestureKey || r.key), r]));
@@ -909,7 +1264,8 @@ export function buildTouchControlsMapList(config, edits, { now = Date.now(), rem
       twin = newMap(config, activityId, alloc, edit.remote);
       mapList.ButtonMaps.push(twin);
     }
-    twin.Buttons = writeHardKeys(twin, edit.rows, alloc, edit.remote);
+    twin.Buttons = writeHardKeys(twin, edit.rows, alloc, edit.remote,
+      sequenceIdResolver(config, mapList, twin, alloc, activityId, newSequenceIds));
     twin.DateModified = harmonyDate(now);
   }
   const errors = validateMapList(mapList, config);

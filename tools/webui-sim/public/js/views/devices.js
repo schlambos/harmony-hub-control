@@ -9,10 +9,11 @@
    command's ⋮ edits or deletes it. The remote sends straight to the device,
    outside any activity. */
 
-import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, saveActivity, saveAndroidTvDevices, saveDeviceScreen, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
+import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, removeHomeControlDevice, restoreHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
 import { onPairingProblems, pairingProblemsFor } from "../pairing-problems.js";
 import * as hub from "../state.js";
 import {
+  beginSave,
   confirmDialog,
   escapeHtml,
   icon,
@@ -24,9 +25,11 @@ import {
   sectionLabel,
   setAppBar,
   snackbar,
+  snackbarBusy,
   spinner,
 } from "../ui/shell.js";
 import { resolveSkinPowerAction } from "./control-power.js";
+import { buttonPickerSheet, showCurrentRow } from "./button-picker.js";
 import { openImportSheet } from "./device-import.js";
 import { createDeviceSettings } from "./device-settings.js";
 import { deviceBadge } from "./device-settings-model.js";
@@ -43,8 +46,17 @@ import { isWebOsDevice, webOsAppsFromTv, webOsConfigOf, webOsDeviceSet, webOsIdO
 import { openWebOsSheet } from "./webos-sheet.js";
 import { tvInputsHint } from "./androidtv-inputs-model.js";
 import { hubBtIdOf, isHubBtEntry } from "./bluetooth-model.js";
-import { LIMITS, deviceUsage, hasPairedScreenRemote, touchScreenState, withoutDeviceMaps } from "./ir-model.js";
+import {
+  HOME_CONTROL_GROUP_LABEL,
+  homeControlConfirmText,
+  homeControlDevices,
+  homeControlGroupNote,
+  homeControlIgnored,
+  homeControlSubtitle,
+} from "./home-control-model.js";
+import { LIMITS, deviceScreenRowEdits, deviceScreenRowError, deviceScreenRows, deviceUsage, hasPairedScreenRemote, touchScreenKeyRows, touchScreenState, withoutDeviceReferences } from "./ir-model.js";
 import { describeHaDeviceState, describeTheaterLink, deviceIconName, deviceKeys, isHaCommandRedundant, isHaDevice } from "./remote-model.js";
+import { openScreenIconPicker, screenIcon, screenIconTile } from "./screen-icons.js";
 import {
   describe,
   flash,
@@ -177,6 +189,7 @@ export function createDevicesView(section) {
         <label class="search-field">${icon("search", { size: 22 })}<input type="search" id="deviceSearch" value="${escapeHtml(query)}" placeholder="Search devices or commands" aria-label="Search devices or commands"></label>
         <div id="deviceRows">${rowsMarkup()}</div>
         <div id="strandedTvs"></div>
+        <div id="homeControlDevices"></div>
         <p class="list-note">Open a device to control it directly, outside any activity. Each device also has Learn a button and Import codes.</p>
         ${sectionLabel("Tools")}
         <div class="m-list">${listRow({
@@ -190,6 +203,85 @@ export function createDevicesView(section) {
       </div>`;
     showStrandedTvs();
     showPairingNeeded();
+    showHomeControlDevices();
+  }
+
+  /* Home-control devices the Logitech app added (#352). They live in the
+     hub's AutomationConfig.json, not in DeviceList, so they are their own
+     group with a Remove each; a removed device stays listed with Add back
+     (#504). A hub without the route shows nothing, and Melodious's own Home
+     Assistant devices are never here: the integration manages those. */
+  let homeControlRun = 0;
+  async function showHomeControlDevices() {
+    const box = root.querySelector("#homeControlDevices");
+    if (!box) return;
+    const run = ++homeControlRun;
+    let devices = [];
+    try {
+      devices = homeControlDevices(await getHomeControlDevices());
+    } catch (_) {
+      // An older hub, or one with no AutomationConfig: nothing to remove.
+    }
+    if (run !== homeControlRun || !box.isConnected || page !== "list") return;
+    if (!devices.length) {
+      box.innerHTML = "";
+      return;
+    }
+    box.innerHTML = `${sectionLabel(HOME_CONTROL_GROUP_LABEL)}
+      <div class="m-list">${devices.map((device) => listRow({
+        title: device.name || device.id,
+        subtitle: homeControlSubtitle(device),
+        leading: iconTile("lightbulb"),
+        trailing: homeControlIgnored(device)
+          ? `<button type="button" class="btn btn-text" data-restore-home-control="${escapeHtml(device.id)}" aria-label="Add ${escapeHtml(device.name || device.id)} back">Add back</button>`
+          : `<button type="button" class="btn btn-text" data-remove-home-control="${escapeHtml(device.id)}" aria-haspopup="dialog" aria-label="Remove ${escapeHtml(device.name || device.id)}">Remove</button>`,
+      })).join("")}</div>
+      <p class="list-note">${escapeHtml(homeControlGroupNote(devices))}</p>`;
+  }
+
+  async function removeHomeControl(id) {
+    let devices = [];
+    try {
+      devices = homeControlDevices(await getHomeControlDevices());
+    } catch (_) {
+      // Nothing to confirm against: let the hub's own answer speak.
+    }
+    const device = devices.find((d) => d.id === id);
+    const name = device?.name || id;
+    const ok = await confirmDialog({
+      title: `Remove ${name}?`,
+      text: homeControlConfirmText(device ?? { id, name }),
+      confirmLabel: "Remove",
+      destructive: true,
+    });
+    if (!ok) return;
+    try {
+      await removeHomeControlDevice({ deviceId: id });
+      snackbar(`Removed ${name}`);
+    } catch (error) {
+      snackbar(error.message || `Couldn't remove ${name}.`, { error: true });
+    }
+    if (!section.hidden && page === "list") showHomeControlDevices();
+  }
+
+  /* Add a removed device back (#504): clears its recorded removal, so the
+     bridge reporting it again keeps it. No confirm sheet: removing it again
+     is one tap away. References its removal cleared stay cleared. */
+  async function restoreHomeControl(id) {
+    let name = id;
+    try {
+      const device = homeControlDevices(await getHomeControlDevices()).find((d) => d.id === id);
+      if (device?.name) name = device.name;
+    } catch (_) {
+      // Nothing to name it by: the id speaks for itself.
+    }
+    try {
+      await restoreHomeControlDevice({ deviceId: id });
+      snackbar(`Added ${name} back`);
+    } catch (error) {
+      snackbar(error.message || `Couldn't add ${name} back.`, { error: true });
+    }
+    if (!section.hidden && page === "list") showHomeControlDevices();
   }
 
   /* Devices that need pairing with this hub now: not paired (after a restore
@@ -363,7 +455,7 @@ export function createDevicesView(section) {
       root.innerHTML = `<p class="list-note">This device is no longer on the hub.</p>`;
       return;
     }
-    keys = deviceKeys(device);
+    keys = deviceKeys(device, hub.state.config);
     const power = powerAction();
     const powerLabel = power.kind === "device-power" ? `Send ${power.command} to ${device.name}` : `${device.name} has no power command`;
     const id = encodeURIComponent(device.id);
@@ -409,10 +501,14 @@ export function createDevicesView(section) {
               <button type="button" class="btn btn-outlined" data-act="learn" aria-haspopup="dialog">${icon("settings_remote_outlined", { size: 18 })}Learn a button</button>
               <button type="button" class="btn btn-outlined" data-act="import" aria-haspopup="dialog">${icon("content_paste_outlined", { size: 18 })}Import codes</button>
             </div>`;
+    // What the hub believes this device is on (#307). Filled in below, once
+    // the hub has answered; a device it does not track shows nothing.
+    const trackedLine = `<p class="list-note" data-tracked-input hidden></p>`;
     const body = tab === "remote"
       ? `<div class="remote">
           <div class="remote-main">
             ${haStrip}
+            ${trackedLine}
             ${PAIRING_BANNER_SLOT}
             <p class="remote-status" id="deviceStatus" role="status" aria-live="polite"></p>
             ${androidTvLine}
@@ -423,6 +519,7 @@ export function createDevicesView(section) {
         </div>`
       : `<div class="page">
           ${haStrip}
+          ${trackedLine}
           ${PAIRING_BANNER_SLOT}
           <p class="remote-status" id="deviceStatus" role="status" aria-live="polite"></p>
           ${androidTvLine}
@@ -437,12 +534,32 @@ export function createDevicesView(section) {
           <div id="commandRows">${commandRows()}</div>
         </div>`;
     root.innerHTML = body;
+    showTrackedInput(device);
     if (androidtv) showAndroidTvStatus(device);
     else if (webos) showWebOsStatus(device);
     else stopAndroidTvStatus();
     if (pairKind && !androidtv && !webos) showPairingStatus(device, pairKind);
     const side = root.querySelector(".remote-side");
     if (side) wireMoreKeys(side, { source: panelSource, send: sendAction, keyEvents: false });
+  }
+
+  /* What the hub believes this device is on (#307, GET /api/device-state).
+     A device the hub does not track (it reports its own state, or the hub is
+     older than this) shows nothing. Asked once per render: nothing here
+     changes by itself, and the answer is only the hub's own record. */
+  async function showTrackedInput(d) {
+    const line = root.querySelector("[data-tracked-input]");
+    if (!line) return;
+    let tracked;
+    try {
+      tracked = (await getDeviceState())?.trackedInputs ?? null;
+    } catch (_) {
+      // An older hub has no such route: the page says nothing about it.
+      return;
+    }
+    if (!line.isConnected || tracked == null || !Object.prototype.hasOwnProperty.call(tracked, d.id)) return;
+    line.hidden = false;
+    line.innerHTML = `The hub thinks this is on <strong>${escapeHtml(tracked[d.id] || "an unknown input")}</strong>. Fix it in the activity's Fix it sheet, which sends nothing.`;
   }
 
   /* A network TV's connection, from codex_androidtv, under its name. Power,
@@ -531,7 +648,7 @@ export function createDevicesView(section) {
   async function refreshWebOsDevice(d) {
     const id = webOsIdOf(d);
     if (!id) return;
-    snackbar(`Refreshing inputs and apps from ${d.name}…`);
+    const endBusy = snackbarBusy(`Refreshing inputs and apps from ${d.name}…`);
     try {
       const res = await refreshWebOsTv({ id });
       if (!res?.ok) throw new Error(res?.error || "Could not refresh from the TV.");
@@ -555,6 +672,8 @@ export function createDevicesView(section) {
       snackbar(`Updated ${d.name} (${inputs.length} HDMI input${inputs.length === 1 ? "" : "s"}, ${apps.length} app${apps.length === 1 ? "" : "s"})`);
     } catch (error) {
       snackbar(error.message || "Could not refresh inputs and apps.", { error: true });
+    } finally {
+      endBusy();
     }
   }
 
@@ -657,29 +776,33 @@ export function createDevicesView(section) {
   function stillUsed(d, uses) {
     return confirmDialog({
       title: `${d.name} is still in use`,
-      text: `This device is still used by ${uses.join(", ")}. Remove it from there first, then delete it.`,
+      text: `This device is still used by ${uses.join(", ")}. Remove it from there first — in the activity's devices or buttons, or the home-control buttons — then delete it.`,
       confirmLabel: "OK",
       cancel: false,
     });
   }
 
   /* The hub refuses to delete a device that activities or button maps still
-     name (their later saves would fail validation). Say where it is used, or
-     first drop the device's own remote screens through the activity save. */
+     name (their later saves would fail validation). Say plainly where a real
+     use is, or first drop the references nobody can see in an editor — the
+     device's own remote screens, start/end steps and sequence steps naming
+     it (#469) — through the activity save. */
   async function deleteDevice(d) {
     const early = deviceUsage(hub.state.config, d.id);
     if (early.uses.length) {
       await stillUsed(d, early.uses);
       return;
     }
+    const cleansUp = early.ownMaps > 0 || early.cleanable.length > 0;
     const ok = await confirmDialog({
       title: `Delete ${d.name}?`,
-      text: `Permanently removes “${d.name}”, all of its learned commands and its device screen on the remote from the hub.`,
+      text: `Permanently removes “${d.name}”, all of its learned commands and its device screen on the remote from the hub.` +
+        (cleansUp ? " Start/end steps and sequence steps that send it commands are removed too." : ""),
       confirmLabel: "Delete",
       destructive: true,
     });
     if (!ok) return;
-    snackbar(`Deleting ${d.name}…`);
+    const endBusy = snackbarBusy(`Deleting ${d.name}…`);
     try {
       // The hub's own copy decides, not the one on screen.
       const config = await getConfig();
@@ -689,13 +812,15 @@ export function createDevicesView(section) {
         return;
       }
       let saved = null;
-      if (usage.ownMaps) {
-        const { mapList, functionList } = withoutDeviceMaps(config, d.id);
+      const stripped = withoutDeviceReferences(config, d.id);
+      const listsChanged = JSON.stringify([stripped.activityList, stripped.mapList, stripped.functionList]) !==
+        JSON.stringify([config.activityList, config.mapList, config.functionList]);
+      if (listsChanged) {
         saved = await saveActivity({
           baseRevision: config.revision,
-          activityList: config.activityList,
-          mapList,
-          functionList,
+          activityList: stripped.activityList,
+          mapList: stripped.mapList,
+          functionList: stripped.functionList,
         });
       }
       try {
@@ -714,7 +839,7 @@ export function createDevicesView(section) {
           await postHubForm("/ir/delete-device", { deviceId: d.id });
         }
       } catch (error) {
-        // The device stays: give it back the remote screens taken off it.
+        // The device stays: give it back the screens and steps taken off it.
         if (saved) {
           const back = await saveActivity({
             baseRevision: saved.revision,
@@ -723,8 +848,8 @@ export function createDevicesView(section) {
             functionList: config.functionList,
           }).then(() => true, () => false);
           error.message = `${error.message} ${back
-            ? "Its remote screens are back as they were."
-            : "Its remote screens were removed and couldn't be put back."}`;
+            ? "The steps and screens removed for the delete are back as they were."
+            : "Those steps and screens were removed and couldn't be put back."}`;
         }
         throw error;
       } finally {
@@ -745,6 +870,8 @@ export function createDevicesView(section) {
       else if (!section.hidden && page === "list") showStrandedTvs();
     } catch (error) {
       snackbar(error.message || "Delete failed.", { error: true });
+    } finally {
+      endBusy();
     }
   }
 
@@ -768,11 +895,24 @@ export function createDevicesView(section) {
 
   /* -- Touch screen ------------------------------------------------------------------ */
 
+  const screenSyncNote = "A remote with a screen picks up changes on its next sync.";
+
   /* The hub builds the screen from the device's commands: hard keys for the
      ones named like them, every other command on screen. The Touch pulls
      the change by itself. */
   async function saveTouchScreen(d, remove) {
-    snackbar(remove ? `Removing ${d.name}'s remote screen…` : `Building ${d.name}'s remote screen…`);
+    if (remove && touchScreenKeyRows(hub.state.config, d.id).some((row) => row.overridden)) {
+      if (!await confirmDialog({
+        title: "Remove remote screen?",
+        text: `This removes your key choices for ${d.name}.`,
+        confirmLabel: "Remove remote screen",
+        destructive: true,
+      })) return;
+    }
+    // The hub reloads its engine for this: busy until it answers (#310).
+    const endBusy = snackbarBusy(remove
+      ? `Removing ${d.name}'s remote screen… about 20 seconds`
+      : `Building ${d.name}'s remote screen… about 20 seconds`);
     try {
       const result = await saveDeviceScreen({ deviceId: d.id, remove });
       await hub.refreshConfig().catch(() => {});
@@ -787,7 +927,277 @@ export function createDevicesView(section) {
       }
     } catch (error) {
       snackbar(error.message || "The remote screen was not saved.", { error: true });
+    } finally {
+      endBusy();
     }
+  }
+
+  /* `busy: false` when a sheet shows the busy state itself (beginSave). */
+  async function saveTouchKeys(d, options, onError = (message) => snackbar(message, { error: true }), { busy = true } = {}) {
+    const endBusy = busy
+      ? snackbarBusy(options.reset ? `Resetting ${d.name}'s keys… about 20 seconds` : `Saving ${d.name}'s remote screen keys… about 20 seconds`)
+      : () => {};
+    try {
+      const result = await saveDeviceKeys({ deviceId: d.id, ...options });
+      await hub.refreshConfig().catch(() => {});
+      snackbar(result.changed
+        ? `${options.reset ? "Keys reset." : "Remote screen keys saved."} ${screenSyncNote}`
+        : "Remote screen keys are already up to date.");
+      return true;
+    } catch (error) {
+      onError(error.message || "The remote screen keys were not saved.");
+      return false;
+    } finally {
+      endBusy();
+    }
+  }
+
+  async function resetTouchKeys(d) {
+    if (await confirmDialog({
+      title: "Reset keys to default?",
+      text: `This removes your key choices for ${d.name}.`,
+      confirmLabel: "Reset keys to default",
+      destructive: true,
+    })) await saveTouchKeys(d, { reset: true });
+  }
+
+  function openTouchKeys(d) {
+    const rows = touchScreenKeyRows(hub.state.config, d.id);
+    const changes = new Map();
+    const current = (row) => changes.has(row.key) ? changes.get(row.key) : row.command;
+    track(openSheet({
+      label: "Remote screen keys",
+      render(content, close) {
+        content.innerHTML = `<div class="pick-top">
+            <div class="pick-head">
+              <h2 class="sheet-title" tabindex="-1" autofocus>Remote screen keys</h2>
+              <button type="button" class="btn btn-filled btn-sm" data-save-screen-keys>Done</button>
+            </div>
+            <p class="pick-now">${screenSyncNote}</p>
+            <p class="pick-now" role="alert" data-screen-key-error hidden></p>
+            <p class="pick-now" role="status" data-saving-note hidden></p>
+          </div>
+          <div class="m-list" data-screen-key-list></div>`;
+        const list = content.querySelector("[data-screen-key-list]");
+        function drawRows() {
+          list.innerHTML = rows.map((row) => listRow({
+            title: row.label,
+            subtitle: current(row) ?? "Unassigned",
+            chevron: true,
+            attrs: `data-screen-key="${row.key}"`,
+          })).join("");
+        }
+
+        content.addEventListener("click", async (event) => {
+          const done = event.target.closest("[data-save-screen-keys]");
+          if (done) {
+            if (changes.size === 0) return close();
+            const errorNote = content.querySelector("[data-screen-key-error]");
+            errorNote.hidden = true;
+            const endBusy = beginSave(content, { button: done });
+            if (await saveTouchKeys(d, { changes }, (message) => {
+              errorNote.textContent = message;
+              errorNote.hidden = false;
+            }, { busy: false })) close();
+            else {
+              endBusy();
+              done.focus();
+            }
+            return;
+          }
+          const key = event.target.closest("[data-screen-key]")?.dataset.screenKey;
+          const row = rows.find((r) => r.key === key);
+          if (!row) return;
+          let choice;
+          let donePicking = false;
+          const selected = () => choice === undefined ? current(row) : choice;
+          const picker = track(openSheet({
+            ...buttonPickerSheet({
+              label: row.label,
+              tabs: [{ id: "press" }],
+              chips: [{ id: d.id, label: d.name }],
+              startChip: () => d.id,
+              now: () => `Now: ${selected() ?? "Unassigned"}`,
+              canClear: () => choice !== null,
+              canUndo: () => choice !== undefined,
+              rows: () => d.commands.map((command) => ({
+                label: command.name,
+                current: selected() === command.name,
+                pick: () => { choice = command.name; },
+              })),
+              extraRows: () => [],
+              onClear: () => { choice = null; },
+              onUndo: () => { choice = undefined; },
+              onDone: () => { donePicking = true; },
+            }),
+            onClose: () => {
+              if (donePicking && choice !== undefined) {
+                changes.set(key, choice);
+                drawRows();
+              }
+              content.querySelector(`[data-screen-key="${key}"]`)?.focus();
+            },
+          }));
+          showCurrentRow(picker.content);
+        });
+        drawRows();
+      },
+    }), "[data-act='device-menu']");
+  }
+
+  /* The rows of a device's screen: name, icon, place and hidden (#310).
+     Saves through /api/device-screen, which rebuilds the screen from the
+     device's commands and applies the edits, so a Home Assistant push or a
+     rebuild keeps them. */
+  function openTouchRows(d) {
+    let rows = deviceScreenRows(hub.state.config, d.id).map((row) => ({ ...row }));
+    let draft = null; // the row being edited, until Done keeps it
+    let editing = -1;
+    let saving = false;
+    track(openSheet({
+      label: "Remote screen rows",
+      render(content, close) {
+        content.innerHTML = `<div class="pick-top">
+            <div class="pick-head">
+              <h2 class="sheet-title" tabindex="-1" autofocus>Remote screen rows</h2>
+              <button type="button" class="btn btn-filled btn-sm" data-save-screen-rows>Done</button>
+            </div>
+            <p class="pick-now">${screenSyncNote}</p>
+            <p class="pick-now" role="alert" data-screen-row-error hidden></p>
+            <p class="pick-now" role="status" data-saving-note hidden></p>
+          </div>
+          <div data-screen-row-body></div>`;
+        const body = content.querySelector("[data-screen-row-body]");
+        const errorNote = content.querySelector("[data-screen-row-error]");
+
+        function showError(message) {
+          errorNote.textContent = message ?? "";
+          errorNote.hidden = !message;
+        }
+
+        function drawList() {
+          showError(null);
+          body.innerHTML = rows.length
+            ? `<div class="m-list">${rows.map((row, i) => `<div class="m-row touch-row${row.hidden ? " is-locked" : ""}">
+                  <button type="button" class="touch-main" data-row-edit="${i}" aria-haspopup="dialog">
+                    ${screenIconTile(row.functionId)}
+                    <span class="m-row-text">
+                      <span class="m-row-title">${escapeHtml(row.text)}</span>
+                      <span class="m-row-sub">${escapeHtml(row.commandName)}${row.hidden ? " · hidden" : ""}</span>
+                    </span>
+                  </button>
+                  <span class="touch-move">
+                    <button type="button" class="icon-btn" data-row-move="${i}" data-step="-1" aria-label="${escapeHtml(`Move ${row.text} up`)}"${i > 0 && !row.hidden ? "" : " disabled"}>${icon("keyboard_arrow_up")}</button>
+                    <button type="button" class="icon-btn" data-row-move="${i}" data-step="1" aria-label="${escapeHtml(`Move ${row.text} down`)}"${i < rows.length - 1 && !row.hidden ? "" : " disabled"}>${icon("keyboard_arrow_down")}</button>
+                  </span>
+                </div>`).join("")}</div>`
+            : `<p class="list-note">This screen has no rows yet.</p>`;
+        }
+
+        function drawEdit(name) {
+          body.innerHTML = `<div class="pick-meta">
+              <div class="wiz-field">
+                <label for="screenRowName">Name on the remote</label>
+                <input id="screenRowName" maxlength="64" autocomplete="off" value="${escapeHtml(name ?? draft.text)}">
+              </div>
+              <div class="wiz-field">
+                <span class="wiz-label" id="screenRowIconLabel">Icon on the remote</span>
+                <button type="button" class="btn btn-outlined touch-icon" data-row-icon aria-labelledby="screenRowIconLabel">
+                  <span data-row-icon-tile></span><span data-row-icon-name></span>
+                </button>
+              </div>
+              <label class="m-row ds-switch">
+                <span class="m-row-text"><span class="ds-title">Keep this row off the screen</span>
+                  <span class="m-row-sub">A hidden row comes back when you show it again.</span></span>
+                <input type="checkbox" role="switch" class="m-switch" data-row-hidden aria-label="Keep this row off the screen"${draft.hidden ? " checked" : ""}>
+              </label>
+              <p class="wiz-hint">Sends ${escapeHtml(draft.commandName)}.</p>
+              <div class="actions">
+                <button type="button" class="btn btn-text" data-row-back>Back</button>
+                <button type="button" class="btn btn-filled" data-row-done>Done</button>
+              </div>
+            </div>`;
+          const tile = body.querySelector("[data-row-icon-tile]");
+          tile.innerHTML = screenIconTile(draft.functionId);
+          const chosen = screenIcon(draft.functionId);
+          body.querySelector("[data-row-icon-name]").textContent = chosen ? `${chosen.name} (${chosen.id})` : "No icon";
+          body.querySelector("#screenRowName").focus();
+        }
+
+        content.addEventListener("click", async (event) => {
+          if (event.target.closest("[data-save-screen-rows]")) {
+            if (saving) return;
+            const problem = deviceScreenRowError(rows);
+            if (problem) return showError(problem);
+            saving = true;
+            showError(null);
+            // Busy for the whole save: the hub reloads its engine, about 20 s (#310).
+            const endBusy = beginSave(content, { button: event.target.closest("[data-save-screen-rows]") });
+            try {
+              const result = await saveDeviceScreenRows({ deviceId: d.id, rows: deviceScreenRowEdits(rows) });
+              await hub.refreshConfig().catch(() => {});
+              snackbar(result.changed
+                ? `Remote screen rows saved. ${screenSyncNote}`
+                : "Remote screen rows are already up to date.");
+              close();
+            } catch (error) {
+              saving = false;
+              endBusy();
+              showError(error.message || "The remote screen rows were not saved.");
+            }
+            return;
+          }
+          if (draft) {
+            if (event.target.closest("[data-row-icon]")) {
+              // Keep what was typed when the icon changes.
+              const name = body.querySelector("#screenRowName")?.value;
+              openScreenIconPicker({
+                current: draft.functionId,
+                onPick: (id) => {
+                  draft.functionId = id;
+                  drawEdit(name);
+                },
+              });
+              return;
+            }
+            if (event.target.closest("[data-row-done]")) {
+              const next = {
+                ...draft,
+                text: String(body.querySelector("#screenRowName")?.value ?? draft.text).replace(/\s+/g, " ").trim(),
+                hidden: Boolean(body.querySelector("[data-row-hidden]")?.checked),
+              };
+              const problem = deviceScreenRowError([next]);
+              if (problem) return showError(problem);
+              rows[editing] = next;
+            } else if (!event.target.closest("[data-row-back]")) {
+              return;
+            }
+            draft = null;
+            editing = -1;
+            drawList();
+            return;
+          }
+          const edit = event.target.closest("[data-row-edit]");
+          if (edit) {
+            editing = Number(edit.dataset.rowEdit);
+            draft = { ...rows[editing] };
+            drawEdit();
+            return;
+          }
+          const move = event.target.closest("[data-row-move]");
+          if (move) {
+            const at = Number(move.dataset.rowMove);
+            const to = at + Number(move.dataset.step);
+            if (to < 0 || to >= rows.length) return;
+            const [moved] = rows.splice(at, 1);
+            rows.splice(to, 0, moved);
+            drawList();
+          }
+        });
+
+        drawList();
+      },
+    }), "[data-act='device-menu']");
   }
 
   /* A hub set up offline has no Touch map to copy, but the hub builds the
@@ -806,9 +1216,20 @@ export function createDevicesView(section) {
   function touchScreenItems(d) {
     const screen = touchScreenState(hub.state.config, d.id, { screenRemotePaired });
     if (screen === "none") return [{ id: "screen-make", label: "Make remote screen", icon: "settings_remote_outlined" }];
+    /* A managed device (Home Assistant and friends) keeps its screen from
+       the integration push, but the hub accepts row edits for it (#310):
+       offer them whenever the device has a screen with rows. */
+    if (screen === "managed" && deviceScreenRows(hub.state.config, d.id).length) {
+      return [{ id: "screen-rows", label: "Remote screen rows", icon: "menu" }];
+    }
     if (screen === "made") {
       return [
         { id: "screen-make", label: "Rebuild remote screen", icon: "refresh" },
+        { id: "screen-rows", label: "Remote screen rows", icon: "menu" },
+        ...(!isHaDevice(d) ? [
+          { id: "screen-keys", label: "Remote screen keys", icon: "settings_remote_outlined" },
+          { id: "screen-reset-keys", label: "Reset keys to default", icon: "refresh" },
+        ] : []),
         { id: "screen-remove", label: "Remove remote screen", icon: "remove" },
       ];
     }
@@ -839,6 +1260,9 @@ export function createDevicesView(section) {
           );
         }
         else if (choice === "screen-make") saveTouchScreen(d, false);
+        else if (choice === "screen-rows") openTouchRows(d);
+        else if (choice === "screen-keys") openTouchKeys(d);
+        else if (choice === "screen-reset-keys") resetTouchKeys(d);
         else if (choice === "screen-remove") saveTouchScreen(d, true);
         else if (choice === "delete") deleteDevice(d);
       },
@@ -881,6 +1305,16 @@ export function createDevicesView(section) {
       return;
     }
     if (page === "list") {
+      const removeHome = event.target.closest("[data-remove-home-control]");
+      if (removeHome) {
+        removeHomeControl(removeHome.dataset.removeHomeControl);
+        return;
+      }
+      const restoreHome = event.target.closest("[data-restore-home-control]");
+      if (restoreHome) {
+        restoreHomeControl(restoreHome.dataset.restoreHomeControl);
+        return;
+      }
       const unpair = event.target.closest("[data-unpair-tv]");
       if (unpair) {
         unpairStrandedTv(unpair.dataset.unpairTv, unpair.dataset.unpairName);

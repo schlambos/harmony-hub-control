@@ -4,8 +4,11 @@
   manifest <dir>  Read the release assets in <dir>, write melodious-update.json
                   (versions, compatibility, and the SHA-256 of every hub payload
                   file) and SHA256SUMS.txt over all assets including that file.
-                  A hub release also carries BusyBox's upstream source tarball,
-                  checked against the pin in the hub zip.
+                  A hub release also carries the iOS IPA and the GPL source
+                  tarballs (BusyBox upstream, checked against the pin in the
+                  hub zip, and the hub kernel archive, checked against the
+                  pin in third_party/linux-2.6.31-harmony/README.md), plus
+                  dropbearmulti as its own asset.
   verify <dir>    Check every checksum, that nothing in <dir> is left out, and
                   that the manifest agrees with the assets.
 
@@ -29,9 +32,21 @@ ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_NAME = "melodious-update.json"
 SUMS_NAME = "SHA256SUMS.txt"
 SCHEMA = 1
+REPOSITORY_ID = 1313194597
+REPOSITORY_NAMES = ("schlambos/harmony-hub-control", "schlambos/Melodious")
+RELEASES_URL = f"https://api.github.com/repositories/{REPOSITORY_ID}/releases?per_page=20"
+HUB_BREADCRUMB = "payload/scripts/codex_breadcrumb.sh"
+# The pinned MIPS Dropbear, attached beside each release instead of shipped
+# inside the installers and hub zip. The pin is the one the build script
+# checks against; the shipped clients carry the same SHA-256 and refuse a
+# mismatch (dropbear_source.py, install_webui.ps1, desktop/src/hub-update.js).
+DROPBEAR_ASSET = "dropbearmulti"
+DROPBEAR_PIN_FILE = ROOT / "build" / "pins" / "dropbearmulti"
+# Any of these inside a downloadable asset is the antivirus false positive.
+DROPBEAR_INSIDE = ("payload/bin/dropbearmulti", "tools/hub-root/dropbearmulti")
 
 # Certificate SHA-256 of the Android release key (~/.android/melodious-release.jks).
-ANDROID_RELEASE_CERT = "7a766509ca8424065c5f6c7ae4214369862a5a18881ee00e434c9f833e0bd2de"
+ANDROID_RELEASE_CERT = "b22158748f5948aedfea119219a95968aa8b877372d8dd1e16da200c6eec52da"
 
 # Where each hub payload file goes, as install_webui.py installs it.
 # Tier 1: binaries an app may update (restart only). Tier 2: Lua plugins
@@ -49,13 +64,17 @@ HUB_FILES = {
     "payload/mqtt/codexmqtt.lua": ("/pkg/codexmqtt/codexmqtt.lua", "644", 2),
     "payload/bin/codex_portal": ("/data/codex/bin/codex_portal", "755", 3),
     "payload/bin/codex_dhcpd": ("/data/codex/bin/codex_dhcpd", "755", 3),
-    "payload/bin/dropbearmulti": ("/data/codex/bin/dropbearmulti", "755", 3),
+    # Dropbear is NOT in the hub zip: antivirus products quarantine it there.
+    # It ships as the release asset DROPBEAR_ASSET, fetched in memory only
+    # when a hub needs it (dropbear_source.py). release_assets() and
+    # check_dropbear_asset() enforce that.
     "payload/bin/busybox-extra": ("/data/codex/bin/busybox-extra", "755", 3),
     "payload/scripts/dropbear": ("/usr/sbin/dropbear", "755", 3),
     "payload/scripts/dropbearkey": ("/usr/sbin/dropbearkey", "755", 3),
     "payload/scripts/init.sh": ("/data/codex/init.sh", "755", 3),
     "payload/scripts/offline_egress_guard.sh": ("/data/codex/offline_egress_guard.sh", "755", 3),
     "payload/scripts/recovery_ap.sh": ("/data/codex/recovery_ap.sh", "755", 3),
+    "payload/scripts/codex_breadcrumb.sh": ("/data/codex/codex_breadcrumb.sh", "755", 3),
     "payload/scripts/androidtv_service.sh": ("/data/codex/androidtv_service.sh", "755", 3),
     "payload/scripts/webos_service.sh": ("/data/codex/webos_service.sh", "755", 3),
     "payload/androidtv/input-presets.json": ("/data/codex/androidtv-input-presets.json", "644", 3),
@@ -89,11 +108,59 @@ BUSYBOX_SOURCE_FILES = ("LICENSE", "README.md", "busybox.config")
 # complete source comes from where the binary does (GPLv2 section 3(a)). The
 # README names it and pins its SHA-256.
 BUSYBOX_UPSTREAM = re.compile(r"\b(busybox-([0-9.]+)\.tar\.bz2)`?, SHA-256 `([0-9a-f]{64})`")
+# The GPL-2.0 hub kernel archive is the other source tarball a hub release
+# carries beside its zip (for asix.ko). Its name and pinned SHA-256 are in
+# the repo README that describes building the module from it.
+KERNEL_README = ROOT / "third_party" / "linux-2.6.31-harmony" / "README.md"
+KERNEL_UPSTREAM = re.compile(r"`(Harmony\.hub\.[^`]+\.tar\.zip)`[^\n]*\|\s*`([0-9a-f]{64})`")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+RELEASE_VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:-rc[1-9]\d*(?:\.\d+)?)?")
 
 
 class ReleaseError(Exception):
     pass
+
+
+def dropbear_pin() -> tuple[str, int]:
+    """(SHA-256, size) from build/pins/dropbearmulti."""
+    text = DROPBEAR_PIN_FILE.read_text()
+    sha = re.search(r"^SHA256=([0-9a-f]{64})$", text, re.M)
+    size = re.search(r"^SIZE=([0-9]+)$", text, re.M)
+    if not sha or not size:
+        raise ReleaseError(f"{DROPBEAR_PIN_FILE}: expected SHA256= and SIZE= lines")
+    return sha.group(1), int(size.group(1))
+
+
+def check_no_dropbear_entries(folder: Path, names: list[str]) -> None:
+    """No downloadable zip may carry the file: its entry name gives it away."""
+    for name in names:
+        path = folder / name
+        if not path.is_file() or not zipfile.is_zipfile(path):
+            continue
+        with zipfile.ZipFile(path) as z:
+            hits = [n for n in z.namelist() if n.rsplit("/", 1)[-1] == DROPBEAR_ASSET]
+        if hits:
+            raise ReleaseError(
+                f"{name} contains {hits[0]}. Dropbear must be the release's separate asset, "
+                "never inside a download (antivirus products quarantine it there)."
+            )
+
+
+def check_dropbear_asset(folder: Path) -> None:
+    """The release's own dropbearmulti must be present and be the pinned build."""
+    path = folder / DROPBEAR_ASSET
+    if not path.is_file():
+        raise ReleaseError(
+            f"missing asset {DROPBEAR_ASSET} in {folder}: each release carries the pinned "
+            "Dropbear separately (see docs/RELEASING.md); it is never inside a download"
+        )
+    sha, size = dropbear_pin()
+    data = path.read_bytes()
+    if len(data) != size or sha256_bytes(data) != sha:
+        raise ReleaseError(
+            f"{DROPBEAR_ASSET}: SHA-256 differs from the pin in {DROPBEAR_PIN_FILE} "
+            "(copy the pinned build; do not rebuild it for the release)"
+        )
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -108,7 +175,13 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def asset_names(series: str, version: str) -> dict:
+def asset_names(series: str, version: str, platform_versions: dict[str, str] | None = None) -> dict:
+    """Asset file names for a release. `platform_versions` lets a re-attached,
+    unchanged app keep its own version (and file name) while hub and desktop
+    move on: {"android": "2.6.0-rc2"} in a 2.6.0-rc2.1 release."""
+    platform_versions = platform_versions or {}
+    android_version = platform_versions.get("android", version)
+    ios_version = platform_versions.get("ios", version)
     mac = {
         "dmg": {arch: f"Melodious-{version}-{arch}.dmg" for arch in ("arm64", "x64")},
         "zip": {arch: f"Melodious-{version}-{arch}.zip" for arch in ("arm64", "x64")},
@@ -121,13 +194,27 @@ def asset_names(series: str, version: str) -> dict:
     }
     if series == "desktop":
         return {"mac": mac, "win": win}
-    return {"hub": f"melodious-hub-{version}.zip", "apk": f"melodious-{version}.apk", "mac": mac, "win": win}
+    return {"hub": f"melodious-hub-{version}.zip",
+            "apk": f"melodious-{android_version}.apk",
+            "ios": f"melodious-ios-{ios_version}.ipa", "mac": mac, "win": win}
+
+
+def kernel_source_asset() -> dict[str, str]:
+    """The GPL hub kernel archive a hub release carries: name -> pinned SHA-256.
+
+    Read from third_party/linux-2.6.31-harmony/README.md in this repo."""
+    text = KERNEL_README.read_text()
+    m = KERNEL_UPSTREAM.search(text)
+    if not m:
+        raise ReleaseError(f"{KERNEL_README}: doesn't name the hub kernel archive and its SHA-256")
+    return {m.group(1): m.group(2)}
 
 
 def source_assets(folder: Path, series: str, version: str) -> dict[str, str]:
     """GPL source tarballs a hub release carries beside its zip: name -> pinned SHA-256.
 
-    Read from the hub zip's third_party/busybox-<version>/README.md."""
+    BusyBox's is read from the hub zip's third_party/busybox-<version>/README.md;
+    the hub kernel archive's pin is in the repo (kernel_source_asset)."""
     if series != "hub":
         return {}
     zip_path = folder / asset_names(series, version)["hub"]
@@ -147,30 +234,33 @@ def source_assets(folder: Path, series: str, version: str) -> dict[str, str]:
         raise ReleaseError(f"{zip_path.name}: {readme} doesn't name the upstream busybox-<version>.tar.bz2 and its SHA-256")
     if readme != f"third_party/busybox-{m.group(2)}/README.md":
         raise ReleaseError(f"{zip_path.name}: {readme} names {m.group(1)}, another version")
-    return {m.group(1): m.group(3)}
+    return {m.group(1): m.group(3), **kernel_source_asset()}
 
 
 def check_source_assets(folder: Path, sources: dict[str, str]) -> None:
     for name, digest in sources.items():
         path = folder / name
         if not path.is_file():
-            raise ReleaseError(f"missing asset {name} in {folder}: BusyBox's upstream source, which a hub "
-                               "release carries for the GPL (download it from busybox.net; see docs/RELEASING.md)")
+            raise ReleaseError(f"missing asset {name} in {folder}: GPL source a hub release carries "
+                               "beside its zip (see docs/RELEASING.md)")
         if sha256_file(path) != digest:
-            raise ReleaseError(f"{name}: SHA-256 differs from the pin in the hub zip's third_party README")
+            raise ReleaseError(f"{name}: SHA-256 differs from the pin (BusyBox: the hub zip's third_party "
+                               "README; kernel archive: third_party/linux-2.6.31-harmony/README.md)")
 
 
-def release_assets(folder: Path, series: str, version: str) -> list[str]:
+def release_assets(folder: Path, series: str, version: str,
+                  platform_versions: dict[str, str] | None = None) -> list[str]:
     """Every asset SHA256SUMS.txt covers, apart from the manifest."""
-    return ordered_assets(series, version) + sorted(source_assets(folder, series, version))
+    return ordered_assets(series, version, platform_versions) + [DROPBEAR_ASSET] + sorted(
+        source_assets(folder, series, version))
 
 
-def ordered_assets(series: str, version: str) -> list[str]:
-    """SHA256SUMS order used since 1.0: hub, apk, dmgs, zips; then the Windows installer and zip."""
-    names = asset_names(series, version)
+def ordered_assets(series: str, version: str, platform_versions: dict[str, str] | None = None) -> list[str]:
+    """SHA256SUMS order used since 1.0: hub, apk, iOS IPA, dmgs, zips; then the Windows installer and zip."""
+    names = asset_names(series, version, platform_versions)
     out = []
     if series == "hub":
-        out += [names["hub"], names["apk"]]
+        out += [names["hub"], names["apk"], names["ios"]]
     out += [names["mac"]["dmg"]["arm64"], names["mac"]["dmg"]["x64"]]
     out += [names["mac"]["zip"]["arm64"], names["mac"]["zip"]["x64"]]
     out += [names["win"]["setup"]["x64"], names["win"]["zip"]["x64"]]
@@ -180,7 +270,10 @@ def ordered_assets(series: str, version: str) -> list[str]:
 # ---------------------------------------------------------------- hub zip
 
 def hub_zip_files(zip_path: Path, version: str) -> tuple[list[dict], str]:
-    """Per-file entries for the hub payload, and the commit in the zip comment."""
+    """Per-file entries for the hub payload, and the commit in the zip comment.
+
+    Fails if the zip carries Dropbear: the hub downloads it as its own release
+    asset, so no downloadable package contains the file antivirus flags."""
     top = f"melodious-hub-{version}/"
     files = []
     seen = set()
@@ -191,6 +284,12 @@ def hub_zip_files(zip_path: Path, version: str) -> tuple[list[dict], str]:
             if not info.filename.startswith(top):
                 raise ReleaseError(f"{zip_path.name}: {info.filename} is outside {top}")
             rel = info.filename[len(top):]
+            if rel in DROPBEAR_INSIDE:
+                raise ReleaseError(
+                    f"{zip_path.name}: {rel} is inside this download. Dropbear must be attached as "
+                    f"the release asset {DROPBEAR_ASSET}, fetched in memory when a hub needs it "
+                    "(antivirus products quarantine it inside downloads)."
+                )
             if rel in HUB_GPL_SOURCE or (BUSYBOX_SOURCE_DIR.match(rel) and not info.is_dir()):
                 contents[rel] = z.read(info)
                 continue
@@ -210,8 +309,12 @@ def hub_zip_files(zip_path: Path, version: str) -> tuple[list[dict], str]:
                 "path": rel, "dest": dest, "mode": mode, "tier": tier,
                 "size": len(data), "sha256": sha256_bytes(data),
             })
-    missing = sorted(set(HUB_FILES) - seen) + sorted(HUB_INSTALLER_HELPERS - set(contents))
-    if tuple(map(int, version.split("."))) >= (2, 5, 0):
+    base_version = tuple(map(int, version.partition("-")[0].split(".")))
+    required = set(HUB_FILES)
+    if base_version < (2, 6, 0):
+        required.remove(HUB_BREADCRUMB)
+    missing = sorted(required - seen) + sorted(HUB_INSTALLER_HELPERS - set(contents))
+    if base_version >= (2, 5, 0):
         missing.extend(sorted(HUB_PATCH_INPUTS - contents.keys()))
     if missing:
         raise ReleaseError(f"{zip_path.name}: missing payload files {', '.join(missing)}")
@@ -284,13 +387,23 @@ def check_apk(info: dict, version: str, label: str) -> None:
 # ---------------------------------------------------------------- manifest
 
 def build_manifest(folder: Path, series: str, version: str, min_hub: str | None,
-                   commit: str | None, apk_reader=apk_info) -> dict:
-    if not VERSION_RE.match(version):
-        raise ReleaseError(f"version {version!r} is not MAJOR.MINOR.PATCH")
-    names = asset_names(series, version)
-    for name in ordered_assets(series, version):
+                   commit: str | None, apk_reader=apk_info,
+                   platform_versions: dict[str, str] | None = None) -> dict:
+    if not RELEASE_VERSION_RE.fullmatch(version):
+        raise ReleaseError(f"version {version!r} is not MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-rcN[.N]")
+    platform_versions = dict(platform_versions or {})
+    unknown = sorted(set(platform_versions) - {"hub", "desktop", "android", "ios"})
+    if unknown:
+        raise ReleaseError(f"unknown platform version(s) {', '.join(unknown)}; use hub, desktop, android, ios")
+    for platform, platform_version in platform_versions.items():
+        if not RELEASE_VERSION_RE.fullmatch(platform_version):
+            raise ReleaseError(f"{platform} version {platform_version!r} is not MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-rcN[.N]")
+    names = asset_names(series, version, platform_versions)
+    for name in ordered_assets(series, version, platform_versions):
         if not (folder / name).is_file():
             raise ReleaseError(f"missing asset {name} in {folder}")
+    check_dropbear_asset(folder)
+    check_no_dropbear_entries(folder, ordered_assets(series, version, platform_versions))
     manifest = {
         "schema": SCHEMA,
         "product": "melodious",
@@ -298,6 +411,11 @@ def build_manifest(folder: Path, series: str, version: str, min_hub: str | None,
         "version": version,
         "tag": f"v{version}" if series == "hub" else f"desktop-v{version}",
         "commit": commit or "",
+        "repository": {
+            "id": REPOSITORY_ID,
+            "names": list(REPOSITORY_NAMES),
+            "releasesUrl": RELEASES_URL,
+        },
         "macos": {
             "assets": dict(names["mac"]["zip"]),
             "minSystem": "13.0",
@@ -310,6 +428,14 @@ def build_manifest(folder: Path, series: str, version: str, min_hub: str | None,
             "minSystem": "10.0",
         },
     }
+    if platform_versions:
+        # A release may re-attach unchanged app builds (2.6.0-rc2.1 keeps the
+        # rc2 Android APK and iOS IPA). Say each platform's own version so an
+        # app can tell that build is not newer than the one it already has.
+        manifest["versions"] = {
+            platform: platform_versions.get(platform, version)
+            for platform in ("hub", "desktop", "android", "ios")
+        }
     if min_hub:
         if not VERSION_RE.match(min_hub):
             raise ReleaseError(f"--min-hub {min_hub!r} is not MAJOR.MINOR.PATCH")
@@ -324,7 +450,8 @@ def build_manifest(folder: Path, series: str, version: str, min_hub: str | None,
         manifest["commit"] = commit or zip_commit
         check_source_assets(folder, source_assets(folder, series, version))
         info = apk_reader(folder / names["apk"])
-        check_apk(info, version, names["apk"])
+        android_version = platform_versions.get("android", version)
+        check_apk(info, android_version, names["apk"])
         manifest["android"] = {
             "asset": names["apk"],
             "package": "app.melodious",
@@ -384,11 +511,23 @@ def verify_release(folder: Path, apk_reader=apk_info) -> list[str]:
     series, version = manifest.get("series"), manifest.get("version", "")
     if series not in ("hub", "desktop"):
         raise ReleaseError(f"{MANIFEST_NAME}: unknown series {series!r}")
-    expected = set(release_assets(folder, series, version)) | {MANIFEST_NAME}
+    platform_versions = manifest.get("versions")
+    if platform_versions is not None and not isinstance(platform_versions, dict):
+        raise ReleaseError(f"{MANIFEST_NAME}: versions is not an object")
+    expected = set(release_assets(folder, series, version, platform_versions)) | {MANIFEST_NAME}
     if set(sums) != expected:
-        raise ReleaseError(f"{SUMS_NAME} covers {sorted(set(sums))}, expected {sorted(expected)}")
+        missing = sorted(expected - set(sums))
+        unexpected = sorted(set(sums) - expected)
+        detail = []
+        if missing:
+            detail.append(f"missing {', '.join(missing)}")
+        if unexpected:
+            detail.append(f"unexpected {', '.join(unexpected)}")
+        raise ReleaseError(
+            f"{SUMS_NAME} covers the wrong set (expected {sorted(expected)}): {'; '.join(detail)}")
     min_hub = (manifest.get("android") if series == "hub" else manifest.get("macos", {})).get("minHub")
-    rebuilt = build_manifest(folder, series, version, min_hub, manifest.get("commit"), apk_reader=apk_reader)
+    rebuilt = build_manifest(folder, series, version, min_hub, manifest.get("commit"),
+                             apk_reader=apk_reader, platform_versions=platform_versions)
     if rebuilt != manifest:
         raise ReleaseError(f"{MANIFEST_NAME} does not match the assets it describes")
     return [f"{len(sums)} files match {SUMS_NAME}; {MANIFEST_NAME} matches the assets "
@@ -406,14 +545,27 @@ def main(argv: list[str]) -> int:
     m.add_argument("--series", choices=("hub", "desktop"), default="hub")
     m.add_argument("--min-hub", help="oldest hub software the apps in this release work with")
     m.add_argument("--commit", help="release commit (read from the hub zip comment when omitted)")
+    m.add_argument("--platform-version", action="append", default=[], metavar="PLATFORM=VERSION",
+                   help="an unchanged re-attached app's own version, e.g. android=2.6.0-rc2 "
+                        "or ios=2.6.0-rc2 (repeatable)")
     v = sub.add_parser("verify", help="check the checksums and manifest")
     v.add_argument("dir", type=Path)
     args = parser.parse_args(argv)
     try:
         if args.cmd == "manifest":
-            manifest = build_manifest(args.dir, args.series, args.version, args.min_hub, args.commit)
+            platform_versions = {}
+            for item in args.platform_version:
+                platform, sep, platform_version = item.partition("=")
+                if not sep or not platform or not platform_version:
+                    raise ReleaseError(f"--platform-version {item!r} must be PLATFORM=VERSION")
+                if platform in platform_versions:
+                    raise ReleaseError(f"--platform-version {platform} given twice")
+                platform_versions[platform] = platform_version
+            manifest = build_manifest(args.dir, args.series, args.version, args.min_hub,
+                                      args.commit, platform_versions=platform_versions)
             (args.dir / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n")
-            write_sums(args.dir, release_assets(args.dir, args.series, args.version) + [MANIFEST_NAME])
+            write_sums(args.dir, release_assets(args.dir, args.series, args.version,
+                                                platform_versions) + [MANIFEST_NAME])
             print(f"wrote {args.dir / MANIFEST_NAME} and {args.dir / SUMS_NAME}")
         else:
             for line in verify_release(args.dir):

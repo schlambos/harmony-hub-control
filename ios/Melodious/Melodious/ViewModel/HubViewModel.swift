@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 public enum HubConnectionStatus: Equatable, Sendable {
     case disconnected
@@ -70,6 +71,30 @@ public final class HubViewModel: ObservableObject {
     @Published public var sendLog: [SendLogItem] = []
 
     public let restClient: HubRestClient
+
+    /// Activity icons the hub stores (docs/REMOTE_IMAGES.md), decoded once per
+    /// name. A new icon always gets a new name, so a cached image never goes
+    /// stale.
+    private let activityImages = NSCache<NSString, UIImage>()
+    /// When the hub last didn't have an image: views redraw often, so a miss
+    /// isn't asked for again for a minute.
+    private var missingActivityImages: [String: Date] = [:]
+
+    /// The activity's own icon from the hub, or nil (none, not stored, or unreachable).
+    public func activityImage(_ activity: HubActivity) async -> UIImage? {
+        guard let name = activity.imageName, let endpoint = activeEndpoint else { return nil }
+        let key = "\(endpoint.displayAddress)/\(name)" as NSString
+        if let cached = activityImages.object(forKey: key) { return cached }
+        if let missedAt = missingActivityImages[key as String], Date().timeIntervalSince(missedAt) < 60 { return nil }
+        guard let data = await restClient.getRemoteImage(endpoint: endpoint, name: name),
+              let image = UIImage(data: data) else {
+            missingActivityImages[key as String] = Date()
+            return nil
+        }
+        missingActivityImages[key as String] = nil
+        activityImages.setObject(image, forKey: key)
+        return image
+    }
     public let hbusClient: HBusWebSocketClient
     public let savedHubStore: SavedHubStore
 
@@ -211,6 +236,37 @@ public final class HubViewModel: ObservableObject {
 
     @discardableResult
     public func connect(to endpoint: HubEndpoint) async -> Bool {
+        await connect(to: endpoint, allowRediscovery: true)
+    }
+
+    /// #563: when the saved address stops answering, rediscover the same
+    /// hub by Hub ID and reconnect to it at its new address.
+    private func rediscoverMovedHub(saved: HubEndpoint) async -> HubEndpoint? {
+        guard !saved.hubId.isEmpty, !saved.isSimulated else { return nil }
+        let found = await SubnetScanner.scanLocalNetwork(
+            restClient: restClient,
+            port: 8080,
+            extraCandidates: savedHubs,
+            includeLoopbackSimulator: true
+        )
+        var identified: [HubEndpoint] = []
+        for candidate in found {
+            var probe = candidate
+            if probe.hubId.isEmpty,
+               (candidate.host != saved.host || candidate.webUiPort != saved.webUiPort) {
+                probe.hubId = await restClient.fetchHubId(endpoint: candidate) ?? ""
+            }
+            identified.append(probe)
+        }
+        guard var moved = SavedHubStore.movedCandidate(
+            hubId: saved.hubId, saved: saved, candidates: identified
+        ) else { return nil }
+        moved.basicAuthHeader = saved.basicAuthHeader
+        return moved
+    }
+
+    @discardableResult
+    private func connect(to endpoint: HubEndpoint, allowRediscovery: Bool) async -> Bool {
         cancelActiveKeyInteraction()
         statePollTask?.cancel()
         hbusClient.disconnect()
@@ -265,6 +321,11 @@ public final class HubViewModel: ObservableObject {
             let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             self.connectionStatus = .unreachable(msg)
             self.showBanner(msg, isError: true)
+            if allowRediscovery,
+               let moved = await rediscoverMovedHub(saved: endpoint) {
+                self.showBanner("Hub moved to \(moved.host)", isError: false)
+                return await connect(to: moved, allowRediscovery: false)
+            }
             return false
         }
     }

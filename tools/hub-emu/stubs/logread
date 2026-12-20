@@ -1,3 +1,26 @@
 #!/bin/sh
-# hub-emu stub: syslog ring buffer is not emulated.
+# hub-emu stub: the syslog ring buffer is not emulated, so a plain logread has
+# nothing to print.
+#
+# "logread -f" is what a remote setup capture follows (#422, #380, #278). Like
+# the real one it replays the ring first (older lines), then the capture's own
+# marker, which the real syslogd would carry from the capture's syslog() call
+# and this stub echoes from REMOTE_DIAG_NONCE, then new lines. The new lines
+# hold private values on purpose: the QA checks none of them survive. If
+# /var/volatile/hub-emu-logread-mode says sync-end the remote also ends its
+# sync, which ends the capture by itself.
+if [ "$1" = "-f" ]; then
+    mode=$(cat /var/volatile/hub-emu-logread-mode 2>/dev/null)
+    echo 'Dec 11 08:40:12.109 hub-emu user.notice luaworks[1]: cs.netservicestarter [3]: codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200 STALE-HISTORY'
+    echo "Dec 11 09:15:00.000 hub-emu user.notice codex_webui[9]: remote setup check begin $REMOTE_DIAG_NONCE"
+    echo 'Dec 11 09:15:02.105 hub-emu user.notice luaworks[1]: cs.c.engine [3]: processMessage(req): [ transport: ltcp ] [ id: 3 ] [ cmd: setup.account?getProvisionInfo ]'
+    echo 'Dec 11 09:15:02.109 hub-emu user.notice luaworks[1]: cs.netservicestarter [3]: codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200'
+    echo 'Dec 11 09:15:02.300 hub-emu user.notice luaworks[1]: cs.netservicestarter [3]: setup.account {"accountId":"13279029","email":"person@example.invalid","ssid":"Example Home 5G"} from 192.0.2.44 02:00:5e:10:20:30'
+    echo 'Dec 11 09:15:03.100 hub-emu user.notice luaworks[1]: cs.c.engine [3]: processMessage(req): [ transport: ltcp ] [ id: 6 ] [ cmd: setup.sync?begin ]'
+    echo 'Dec 11 09:15:03.300 hub-emu user.notice luaworks[1]: cs.netservicestarter [3]: codex offline guard served local resource ActivityList'
+    if [ "$mode" = "sync-end" ]; then
+        echo 'Dec 11 09:15:05.001 hub-emu user.notice luaworks[1]: cs.netservicestarter [3]: codex offline guard acknowledged local-only sync setup.sync?end'
+    fi
+    exec sleep 3600
+fi
 exit 0

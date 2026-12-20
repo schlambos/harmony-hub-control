@@ -62,7 +62,7 @@ function pickMany(items, count) {
 
 function loadWebuiParser() {
   if (webuiParseIrText) return webuiParseIrText;
-  const sourcePath = pathModule.join(__dirname, '..', 'payload', 'source', 'codex_webui.c');
+  const sourcePath = pathModule.join(__dirname, '..', 'payload', 'source', 'webui', 'html_legacy.c');
   const c = fs.readFileSync(sourcePath, 'utf8');
   const script = [...c.matchAll(/^\s*"((?:\\.|[^"\\])*)"\s*$/gm)]
     .map((m) => JSON.parse(`"${m[1]}"`))

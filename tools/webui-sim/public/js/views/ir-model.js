@@ -3,6 +3,8 @@
    limits and parsers in payload/source/codex_webui.c so the client can
    pre-validate before the hub's byte-for-byte parsers get the request. */
 
+import { BUTTON_KEY_BY_LABEL } from "../remote-layout.js";
+
 /* Buffer sizes in codex_webui.c are declared one larger than the usable
    label length (form_value NUL-terminates), so the ceilings here are the
    declared size minus one. MAX_* constants are copied verbatim. */
@@ -355,9 +357,19 @@ export function describeInventory(inv) {
 
 /* Where a device is still named in the activity resources. The hub refuses to
    delete a device while any "DeviceId-" points at it: codexactivity rejects
-   every later activity save that names a missing device. The device's own
-   device-mode maps (its DeviceButtonMap and DeviceFunctionMap) go with it;
-   every other reference is a use the user has to remove first. */
+   every later activity save that names a missing device.
+   References fall in two kinds (#469):
+   - `uses`: a real use the user removes in an editor — a device role
+     (power/input), a button (including a home-control button), a soft
+     button on another device's screen. Each label says plainly where.
+   - `cleanable`: a reference the editors do not show, or show but cannot
+     always remove (a start/end steps list the wizard cannot represent is
+     kept exactly as it is) — start/end steps, sequence steps in an
+     activity or root map, and activity function-map entries. The delete
+     strips these itself (withoutDeviceReferences) instead of trapping the
+     user with a device nothing visible still uses.
+   The device's own device-mode maps (DeviceButtonMap / DeviceFunctionMap)
+   are neither: they go with the device, counted in `ownMaps`. */
 function namesDevice(value, id) {
   if (Array.isArray(value)) return value.some((item) => namesDevice(item, id));
   if (!value || typeof value !== "object") return false;
@@ -369,6 +381,22 @@ function isOwnDeviceMap(map, id) {
   return map?.["DeviceId-"] != null && String(map["DeviceId-"]) === id && map["ActivityId-"] == null;
 }
 
+/* Companion and screen-remote home-control keys: a button with one of these
+   names is a home-control button wherever it sits. */
+const HOME_CONTROL_KEYS = new Set([
+  "Ha1", "Ha2", "Ha3", "Ha4",
+  "HomeControl1", "HomeControl2", "HomeControl3", "HomeControl4",
+]);
+const BUTTON_ACTION_FIELDS = ["ButtonAction", "ButtonLongPressAction", "ButtonDoublePressAction"];
+
+function roleLabel(role) {
+  const type = String(role?.__type ?? "");
+  if (type.includes("Display")) return "display role";
+  if (type.includes("Volume")) return "volume role";
+  if (type.includes("ChannelChanging")) return "channel-changing role";
+  return "a device role";
+}
+
 export function deviceUsage(config, deviceId) {
   const id = String(deviceId);
   const activities = config?.activityList?.Activities ?? [];
@@ -377,25 +405,85 @@ export function deviceUsage(config, deviceId) {
     const activity = activities.find((a) => String(a?.["Id-"]) === String(activityId));
     return `activity "${activity?.Name || activity?.ActivityDisplayName || activityId}"`;
   };
+  const isRootMap = (map) => /Root$/.test(String(map?.ButtonMapIdentifier ?? ""));
   const mapLabel = (map) => {
     if (map?.["ActivityId-"] != null) return activityLabel(map["ActivityId-"]);
-    if (/Root$/.test(String(map?.ButtonMapIdentifier ?? ""))) return "the remote's home screen";
+    if (isRootMap(map)) return "the remote's home screen";
     if (map?.["DeviceId-"] != null) {
       const owner = devices.find((d) => String(d?.Device?.["Id-"]) === String(map["DeviceId-"]));
       return `the device screen of "${owner?.Device?.Name || map["DeviceId-"]}"`;
     }
     return `button map ${map?.ButtonMapIdentifier ?? "(unnamed)"}`;
   };
+  const buttonLabel = (map, button) => {
+    const what = HOME_CONTROL_KEYS.has(String(button?.ButtonKey ?? ""))
+      ? "a home-control button" : "a button";
+    if (map?.["ActivityId-"] != null) return `${what} in ${activityLabel(map["ActivityId-"])}`;
+    if (isRootMap(map)) return `${what} on the remote's home screen`;
+    return `${what} on ${mapLabel(map)}`;
+  };
+  /* Where a sequence step lives, for the cleanable label: the activity or
+     home screen it belongs to. */
+  const sequenceLabel = (map) => {
+    if (map?.["ActivityId-"] != null) return `sequence steps in ${activityLabel(map["ActivityId-"])}`;
+    if (isRootMap(map)) return "sequence steps on the remote's home screen";
+    return `sequence steps in ${mapLabel(map)}`;
+  };
   const uses = new Set();
+  const cleanable = new Set();
   let ownMaps = 0;
   for (const activity of activities) {
-    if (namesDevice(activity, id)) uses.add(activityLabel(activity?.["Id-"]));
+    const label = activityLabel(activity?.["Id-"]);
+    for (const role of activity?.Roles ?? []) {
+      if (namesDevice(role, id)) uses.add(`${label} (${roleLabel(role)})`);
+    }
+    if (namesDevice(activity?.EnterActions, id) || namesDevice(activity?.LeaveActions, id)) {
+      cleanable.add(`start/end steps of ${label}`);
+    }
+    const { Roles, EnterActions, LeaveActions, ...rest } = activity ?? {};
+    if (namesDevice(rest, id)) uses.add(label);
   }
-  for (const map of [...(config?.mapList?.ButtonMaps ?? []), ...(config?.functionList?.FunctionMaps ?? [])]) {
-    if (isOwnDeviceMap(map, id)) ownMaps += 1;
-    else if (namesDevice(map, id)) uses.add(mapLabel(map));
+  for (const map of config?.mapList?.ButtonMaps ?? []) {
+    if (isOwnDeviceMap(map, id)) { ownMaps += 1; continue; }
+    let counted = false;
+    if (map?.["DeviceId-"] != null && String(map["DeviceId-"]) === id) {
+      uses.add(mapLabel(map));
+      counted = true;
+    }
+    for (const button of map?.Buttons ?? []) {
+      if (BUTTON_ACTION_FIELDS.some((field) => namesDevice(button?.[field], id))) {
+        uses.add(buttonLabel(map, button));
+        counted = true;
+      }
+    }
+    if ((map?.Sequences ?? []).some((s) => namesDevice(s?.Actions, id))) {
+      /* Sequence steps are definitions inside a map: in an activity or root
+         map they are removed with the device; on another device's screen
+         they are that screen's use, named as such. */
+      if (map?.["ActivityId-"] != null || isRootMap(map)) cleanable.add(sequenceLabel(map));
+      else uses.add(mapLabel(map));
+      counted = true;
+    }
+    if (!counted && namesDevice(map, id)) uses.add(mapLabel(map));
   }
-  return { uses: [...uses], ownMaps };
+  for (const map of config?.functionList?.FunctionMaps ?? []) {
+    if (isOwnDeviceMap(map, id)) { ownMaps += 1; continue; }
+    let counted = false;
+    if ((map?.FunctionGroups ?? []).some((g) => namesDevice(g?.Functions, id))) {
+      if (map?.["ActivityId-"] != null) {
+        cleanable.add(`on-screen functions of ${activityLabel(map["ActivityId-"])}`);
+      } else {
+        uses.add(mapLabel(map));
+      }
+      counted = true;
+    }
+    if (map?.["DeviceId-"] != null && String(map["DeviceId-"]) === id) {
+      uses.add(mapLabel(map));
+      counted = true;
+    }
+    if (!counted && namesDevice(map, id)) uses.add(mapLabel(map));
+  }
+  return { uses: [...uses], ownMaps, cleanable: [...cleanable] };
 }
 
 /* The device's Touch screen (16417Device<id>), which the hub builds from its
@@ -416,13 +504,103 @@ export function touchScreenState(config, deviceId, { screenRemotePaired = false 
   const id = String(deviceId);
   const maps = config?.mapList?.ButtonMaps ?? [];
   const entry = (config?.deviceList?.DevicesWithFeatures ?? []).find((d) => String(d?.Device?.["Id-"]) === id);
-  const screen = maps.find((m) => m?.ButtonMapIdentifier === `16417Device${id}`);
+  const screen = touchScreenMap(config, id);
   if (screen && !(Number(screen["ButtonMapId-"]) > TOUCH_SCREEN_MAP_FLOOR)) return "logitech";
   if (/^melodious-(ha|androidtv|switch2|webos|bt)-/.test(String(entry?.Device?.AutoDetectedDevice?.Id ?? ""))) return "managed";
   if (screen) return "made";
   const hasTouch = maps.some((m) => /^16417/.test(String(m?.ButtonMapIdentifier ?? "")) &&
     m?.["SurfaceId-"] != null && m?.["RemoteId-"] != null);
   return hasTouch || screenRemotePaired ? "none" : "no-touch";
+}
+
+function touchScreenMap(config, deviceId) {
+  return config?.mapList?.ButtonMaps?.find((m) => m?.ButtonMapIdentifier === `16417Device${deviceId}`);
+}
+
+// Device mode uses the 16417 set (including Home); digits are soft buttons.
+const DEVICE_SCREEN_KEYS = Object.entries({ ...BUTTON_KEY_BY_LABEL, Home: "Home" })
+  .filter(([, key]) => !key.startsWith("Number"))
+  .map(([label, key]) => [label, key === "Dvr" ? "DVR" : key]);
+
+export function touchScreenKeyRows(config, deviceId) {
+  const map = touchScreenMap(config, deviceId);
+  const commands = new Map((map?.Buttons ?? [])
+    .filter((b) => b?.__type?.includes("HardRemoteButton") && String(b.ButtonAction?.["DeviceId-"]) === String(deviceId))
+    .map((b) => [b.ButtonKey, b.ButtonAction.CommandName]));
+  const overrides = map?.MelodiousDeviceKeyOverrides ?? {};
+  return DEVICE_SCREEN_KEYS.map(([label, key]) => ({
+    label,
+    key,
+    command: commands.get(key) ?? null,
+    overridden: Object.hasOwn(overrides, key),
+  }));
+}
+
+/* A device's screen rows as the row editor shows them (#310): every command
+   on the screen in slot order, with the name, icon and hidden state it has
+   now. A hidden row has no button on the screen; the hub keeps it in
+   MelodiousDeviceHiddenRows, keyed by the lower case command name. */
+export function deviceScreenRows(config, deviceId) {
+  const id = String(deviceId);
+  const map = touchScreenMap(config, id);
+  const rows = (map?.Buttons ?? [])
+    .filter((b) => b?.__type?.includes("SoftRemoteButton") && b?.ButtonAction?.CommandName)
+    .map((b) => ({
+      commandName: String(b.ButtonAction.CommandName),
+      text: String(b.TextOnRemote ?? b.ButtonAction.CommandName),
+      functionId: Number(b.ButtonAction["FunctionId-"] ?? 0) || 0,
+      index: Number(b.MenuItem?.IndexInMenu ?? 0) || 0,
+      hidden: false,
+    }))
+    .sort((a, b) => a.index - b.index);
+  const hidden = map?.MelodiousDeviceHiddenRows ?? {};
+  if (!Object.keys(hidden).length) return rows;
+  const entry = (config?.deviceList?.DevicesWithFeatures ?? []).find((d) => String(d?.Device?.["Id-"]) === id);
+  const names = new Map((entry?.Commands ?? [])
+    .filter((c) => c?.Name)
+    .map((c) => [String(c.Name).toLowerCase(), String(c.Name)]));
+  for (const [key, kept] of Object.entries(hidden)) {
+    const name = names.get(String(key).toLowerCase());
+    if (!name) continue; // a command the device no longer has
+    rows.push({
+      commandName: name,
+      text: typeof kept?.text === "string" && kept.text ? kept.text : name,
+      functionId: Number(kept?.functionId ?? 0) || 0,
+      index: Number(kept?.index ?? rows.length) || 0,
+      hidden: true,
+    });
+  }
+  return rows;
+}
+
+/* What a row's name may be, as the hub accepts it: 1 to 64 printable
+   characters. Returns the message to show, or null when every row is fine. */
+export function deviceScreenRowError(rows) {
+  for (const row of rows) {
+    const text = String(row.text ?? "");
+    if (!text) return `${row.commandName} needs a name.`;
+    if (text.length > 64) return `“${row.commandName}” is longer than 64 characters.`;
+    // eslint-disable-next-line no-control-regex
+    if (/[\u0000-\u001f\u007f]/.test(text)) return `“${row.commandName}” has a character the remote can't show.`;
+  }
+  return null;
+}
+
+/* The rows as the hub's row edits: every row the editor shows, in the order
+   it shows them, each visible row with its place. The hub keeps the rows it
+   isn't told about and rebuilds the screen from them. */
+export function deviceScreenRowEdits(rows) {
+  let index = 0;
+  return rows.map((row) => {
+    const edit = {
+      commandName: String(row.commandName),
+      text: String(row.text ?? row.commandName),
+      functionId: Math.max(0, Math.min(300, Math.floor(Number(row.functionId) || 0))),
+      hidden: Boolean(row.hidden),
+    };
+    if (!edit.hidden) edit.index = index++;
+    return edit;
+  });
 }
 
 /* Whether hal's rf.info reply (GET /api/remotes `reply`: the raw text
@@ -459,5 +637,54 @@ export function withoutDeviceMaps(config, deviceId) {
       ...config?.functionList,
       FunctionMaps: (config?.functionList?.FunctionMaps ?? []).filter((m) => !isOwnDeviceMap(m, id)),
     },
+  };
+}
+
+/* The three activity lists without the references a delete cleans up itself
+   (#469): the device's own maps, start/end steps naming it, sequence steps
+   naming it, and activity function-map entries naming it. Real uses (roles,
+   buttons) are left in place — deviceUsage blocks the delete on those
+   first, so this shapes only the invisible references. Steps keep their
+   order, renumbered from 0 as the hub writes them. */
+export function withoutDeviceReferences(config, deviceId) {
+  const id = String(deviceId);
+  const stripSteps = (steps) => (Array.isArray(steps)
+    ? steps.filter((s) => !namesDevice(s, id))
+      .map((s, i) => (s && typeof s === "object" && "ActionOrder" in s ? { ...s, ActionOrder: i } : s))
+    : steps);
+  const activities = (config?.activityList?.Activities ?? []).map((activity) => {
+    if (!activity || typeof activity !== "object") return activity;
+    const next = { ...activity };
+    if (Array.isArray(activity.EnterActions)) next.EnterActions = stripSteps(activity.EnterActions);
+    if (Array.isArray(activity.LeaveActions)) next.LeaveActions = stripSteps(activity.LeaveActions);
+    return next;
+  });
+  const buttonMaps = (config?.mapList?.ButtonMaps ?? [])
+    .filter((m) => !isOwnDeviceMap(m, id))
+    .map((map) => {
+      if (!map || typeof map !== "object" || !Array.isArray(map.Sequences)) return map;
+      return {
+        ...map,
+        Sequences: map.Sequences.map((s) => (s && typeof s === "object" && Array.isArray(s.Actions)
+          ? { ...s, Actions: s.Actions.filter((step) => !namesDevice(step, id)) }
+          : s)),
+      };
+    });
+  const functionMaps = (config?.functionList?.FunctionMaps ?? [])
+    .filter((m) => !isOwnDeviceMap(m, id))
+    .map((map) => {
+      if (!map || typeof map !== "object" || map["ActivityId-"] == null ||
+          !Array.isArray(map.FunctionGroups)) return map;
+      return {
+        ...map,
+        FunctionGroups: map.FunctionGroups.map((g) => (g && typeof g === "object" && Array.isArray(g.Functions)
+          ? { ...g, Functions: g.Functions.filter((f) => !namesDevice(f, id)) }
+          : g)),
+      };
+    });
+  return {
+    activityList: { ...config?.activityList, Activities: activities },
+    mapList: { ...config?.mapList, ButtonMaps: buttonMaps },
+    functionList: { ...config?.functionList, FunctionMaps: functionMaps },
   };
 }

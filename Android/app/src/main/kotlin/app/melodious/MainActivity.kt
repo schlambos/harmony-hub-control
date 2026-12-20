@@ -73,6 +73,8 @@ import app.melodious.ui.settings.AdvancedScreen
 import app.melodious.ui.settings.BluetoothScreen
 import app.melodious.ui.settings.ConnectGate
 import app.melodious.ui.settings.HubSettingsScreen
+import app.melodious.ui.settings.HubSwitchDialogs
+import app.melodious.ui.settings.HubSwitcherBar
 import app.melodious.ui.settings.SettingsTab
 import app.melodious.ui.theme.MelodiousColors
 import app.melodious.ui.theme.MelodiousTheme
@@ -91,6 +93,7 @@ private sealed interface Page {
     data object Hub : Page
     data object Bluetooth : Page
     data object Advanced : Page
+    data object Restore : Page
 }
 
 class MainActivity : ComponentActivity() {
@@ -112,7 +115,17 @@ class MainActivity : ComponentActivity() {
         setContent {
             MelodiousTheme {
                 val state by viewModel.uiState.collectAsState()
-                MelodiousApp(state, viewModel, onAddQuickTile = ::requestQuickTile, onAddWidget = ::requestPinWidget)
+                // One loader instance, so tiles don't reload when this scope recomposes.
+                val activityImages = androidx.compose.runtime.remember(viewModel) {
+                    val loader: suspend (app.melodious.protocol.model.HubActivity) -> androidx.compose.ui.graphics.ImageBitmap? =
+                        { activity -> viewModel.activityImage(activity) }
+                    loader
+                }
+                androidx.compose.runtime.CompositionLocalProvider(
+                    app.melodious.ui.components.LocalActivityImages provides activityImages,
+                ) {
+                    MelodiousApp(state, viewModel, onAddQuickTile = ::requestQuickTile, onAddWidget = ::requestPinWidget)
+                }
             }
         }
     }
@@ -226,6 +239,12 @@ private fun MelodiousApp(
         return
     }
 
+    if (state.favorites != null) {
+        app.melodious.ui.activities.FavoritesEditor(state, viewModel)
+        SnackOverlay(snackbar)
+        return
+    }
+
     if (state.wizardOpen) {
         ActivityEditor(state, viewModel)
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
@@ -251,16 +270,18 @@ private fun MelodiousApp(
         Page.Hub -> { HubSettingsScreen(state, viewModel, onBack = { page = null }); SnackOverlay(snackbar); return }
         Page.Bluetooth -> { BluetoothScreen(state, viewModel, onBack = { page = null }); SnackOverlay(snackbar); return }
         Page.Advanced -> { AdvancedScreen(state, viewModel, onBack = { page = null }); SnackOverlay(snackbar); return }
+        Page.Restore -> { app.melodious.ui.settings.RestoreScreen(state, viewModel, onBack = { page = null }); SnackOverlay(snackbar); return }
         null -> Unit
     }
 
     UpdateDialogs(state, viewModel)
+    HubSwitchDialogs(state, viewModel)
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { AppSnackbarHost(snackbar) },
         topBar = {
-            ConnectionBanner(state, onRetry = viewModel::retryConnection, onOpenHub = { page = Page.Hub })
+            ConnectionBanner(state, viewModel, onRetry = viewModel::retryConnection, onOpenHub = { page = Page.Hub })
         },
         bottomBar = {
             NavigationBar(containerColor = MelodiousColors.NavBar) {
@@ -284,13 +305,14 @@ private fun MelodiousApp(
                     onRequestNotificationPermission = requestNotifications,
                 )
                 AppTab.ACTIVITIES -> ActivitiesTab(state, viewModel, onOpenRemote = { tab = AppTab.REMOTE })
-                AppTab.DEVICES -> DevicesTab(state, onOpenDevice = { page = Page.Device(it) })
+                AppTab.DEVICES -> DevicesTab(state, viewModel, onOpenDevice = { page = Page.Device(it) })
                 AppTab.SETTINGS -> SettingsTab(
                     state = state,
                     viewModel = viewModel,
                     onOpenHub = { page = Page.Hub },
                     onOpenBluetooth = { page = Page.Bluetooth },
                     onOpenAdvanced = { page = Page.Advanced },
+                    onOpenRestore = { page = Page.Restore },
                     onAddQuickTile = {
                         onAddQuickTile {
                             snackbarFallback(viewModel)
@@ -414,10 +436,11 @@ private fun AppSnackbarHost(state: SnackbarHostState, modifier: Modifier = Modif
 
 /** Slim banner shown only when a previously working hub stops answering. */
 @Composable
-private fun ConnectionBanner(state: MelodiousUiState, onRetry: () -> Unit, onOpenHub: () -> Unit) {
+private fun ConnectionBanner(state: MelodiousUiState, viewModel: MelodiousViewModel, onRetry: () -> Unit, onOpenHub: () -> Unit) {
     val lost = state.connection == HubConnection.UNREACHABLE || state.connection == HubConnection.NOT_FOUND
     val reconnecting = state.connection == HubConnection.CONNECTING || state.connection == HubConnection.SEARCHING
     Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background).padding(top = statusBarTopPadding())) {
+        HubSwitcherBar(state, viewModel, onOpenHub)
         AnimatedVisibility(visible = lost || reconnecting) {
             Row(
                 Modifier

@@ -362,8 +362,9 @@ describe("issue #218: first Save commits cleanly after unrelated hub revision dr
       const src = readPublic(file);
       assert.match(src, /ensureFreshConfig\(/, `${file} should call hub.ensureFreshConfig() on show`);
     }
-    const adv = readPublic("js/views/activities.js");
-    assert.match(adv, /refreshConfig\(/, "activities.js should refresh hub config when leaving the Advanced editor");
+    const adv = readPublic("js/views/advanced-editor.js");
+    assert.match(adv, /ensureFreshConfig\(/, "advanced-editor.js should call hub.ensureFreshConfig() on show");
+    assert.match(adv, /refreshConfig\(/, "advanced-editor.js should read the hub's config again before it saves");
   });
 
   it("saveMapList checks baseline BEFORE the first POST when a digest refresh brought a conflicting edit (another tab / Android)", async () => {
@@ -468,9 +469,9 @@ describe("issue #218: first Save commits cleanly after unrelated hub revision dr
 
   it("hub writer serializes compare-and-commit under lock and rejects stale CommitActivityResources without writing or rolling back", async () => {
     const { execFileSync } = await import("node:child_process");
-    const cSrc = readFileSync(new URL("../../../payload/source/codex_webui.c", import.meta.url), "utf8");
-    const handleStart = cSrc.indexOf("static void render_activity_save_json(");
-    const handleEnd = cSrc.indexOf("\nstatic ", handleStart + 40);
+    const cSrc = readFileSync(new URL("../../../payload/source/webui/routes_activities.c", import.meta.url), "utf8");
+    const handleStart = cSrc.indexOf("void render_activity_save_json(");
+    const handleEnd = cSrc.indexOf("\n}", handleStart);
     const handleSrc = cSrc.slice(handleStart, handleEnd);
     const lockPos = handleSrc.indexOf("offline_writer_lock()");
     const readPos = handleSrc.indexOf("read_file_alloc(ACTIVITY_LIST");

@@ -265,22 +265,26 @@ private fun SelectableCard(title: String, selected: Boolean, onClick: () -> Unit
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DevicesStep(roles: List<WizardRoleDraft>, devices: List<HubDevice>, onChange: (List<WizardRoleDraft>) -> Unit) {
-    var editingRole by remember { mutableStateOf<String?>(null) }
+    // Power-only (#292) can repeat, so an edit targets a list index, not a role type.
+    // A new job stashes its type in pendingType until its device is picked.
+    var editingIndex by remember { mutableStateOf<Int?>(null) }
+    var pendingType by remember { mutableStateOf<String?>(null) }
     var addingRole by remember { mutableStateOf(false) }
     val byId = devices.associateBy { it.id }
-    val sortedRoles = roles.sortedBy { RoleLabels.order.indexOf(it.roleType).let { i -> if (i < 0) 99 else i } }
+    val sortedRoles = roles.mapIndexed { i, r -> i to r }
+        .sortedBy { (_, r) -> RoleLabels.order.indexOf(r.roleType).let { i -> if (i < 0) 99 else i } }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         StepIntro("Which device does what?", "We use this to turn the right things on and set up the buttons for you.")
         Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            sortedRoles.forEach { role ->
+            sortedRoles.forEach { (index, role) ->
                 val device = byId[role.deviceId]
                 Row(
                     Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(20.dp))
                         .background(MelodiousColors.Card)
-                        .clickable(onClickLabel = "Change ${RoleLabels.label(role.roleType)}") { editingRole = role.roleType }
+                        .clickable(onClickLabel = "Change ${RoleLabels.label(role.roleType)}") { editingIndex = index }
                         .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -293,7 +297,8 @@ private fun DevicesStep(roles: List<WizardRoleDraft>, devices: List<HubDevice>, 
                     Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            val missing = RoleLabels.order.filter { type -> roles.none { it.roleType == type } }
+            // Power-only stays available after use: any number of devices can have it.
+            val missing = ActivityGraphBuilder.availableRoleTypes(roles, RoleLabels.order)
             if (missing.isNotEmpty()) {
                 Row(
                     Modifier
@@ -316,34 +321,52 @@ private fun DevicesStep(roles: List<WizardRoleDraft>, devices: List<HubDevice>, 
 
     if (addingRole) {
         PickerSheet(title = "What should it do?", onDismiss = { addingRole = false }) {
-            RoleLabels.order.filter { type -> roles.none { it.roleType == type } }.forEach { type ->
+            ActivityGraphBuilder.availableRoleTypes(roles, RoleLabels.order).forEach { type ->
                 SheetOption(RoleLabels.label(type)) {
                     addingRole = false
-                    editingRole = type
+                    pendingType = type
                 }
             }
         }
     }
 
-    editingRole?.let { roleType ->
-        val current = roles.firstOrNull { it.roleType == roleType }
-        PickerSheet(title = RoleLabels.label(roleType), onDismiss = { editingRole = null }) {
+    val editingType: String? = editingIndex?.let { roles.getOrNull(it)?.roleType } ?: pendingType
+    editingType?.let { roleType ->
+        // HA devices appear here like any other: the picker lists every hub device.
+        val currentDeviceId = editingIndex?.let { roles.getOrNull(it)?.deviceId }
+        PickerSheet(
+            title = RoleLabels.label(roleType),
+            onDismiss = { editingIndex = null; pendingType = null },
+        ) {
             devices.forEach { device ->
                 SheetOption(
                     title = device.name,
                     subtitle = listOf(device.manufacturer, device.model).filter { it.isNotBlank() }.joinToString(" "),
-                    selected = current?.deviceId == device.id,
+                    selected = currentDeviceId == device.id,
                 ) {
-                    editingRole = null
-                    val updated = roles.filterNot { it.roleType == roleType } +
-                        WizardRoleDraft(roleType, device.id, input = device.inputs.firstOrNull().takeIf { roleType != "PlayMovieActivityRole" && roleType != "KeyboardTextEntryActivityRole" })
+                    val target = editingIndex
+                    editingIndex = null
+                    pendingType = null
+                    // Power-only carries no input, so it never takes the device's first input.
+                    val input = device.inputs.firstOrNull().takeIf {
+                        roleType != "PlayMovieActivityRole" && roleType != "KeyboardTextEntryActivityRole" &&
+                            roleType != RoleLabels.POWER_ONLY
+                    }
+                    val draft = WizardRoleDraft(roleType, device.id, input = input)
+                    val updated = if (target != null && target in roles.indices) {
+                        roles.toMutableList().apply { set(target, draft) }
+                    } else {
+                        roles + draft
+                    }
                     onChange(updated)
                 }
             }
-            if (current != null) {
+            if (editingIndex != null) {
                 SheetOption(title = "Not used in this activity", destructive = true) {
-                    editingRole = null
-                    onChange(roles.filterNot { it.roleType == roleType })
+                    val target = editingIndex
+                    editingIndex = null
+                    pendingType = null
+                    onChange(roles.filterIndexed { i, _ -> i != target })
                 }
             }
         }
@@ -358,7 +381,11 @@ private fun DevicesStep(roles: List<WizardRoleDraft>, devices: List<HubDevice>, 
 @Composable
 private fun InputsStep(roles: List<WizardRoleDraft>, devices: List<HubDevice>, onChange: (List<WizardRoleDraft>) -> Unit) {
     val byId = devices.associateBy { it.id }
-    val withInputs = roles.distinctBy { it.deviceId }.filter { byId[it.deviceId]?.inputs?.isNotEmpty() == true }
+    // Power-only devices (#292) have no input to pick; skip devices that only have that job.
+    val withInputs = roles.distinctBy { it.deviceId }.filter { role ->
+        byId[role.deviceId]?.inputs?.isNotEmpty() == true &&
+            roles.filter { it.deviceId == role.deviceId }.any { it.roleType != RoleLabels.POWER_ONLY }
+    }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         StepIntro(
             "Which input should each device use?",
@@ -375,7 +402,7 @@ private fun InputsStep(roles: List<WizardRoleDraft>, devices: List<HubDevice>, o
         Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             withInputs.forEach { role ->
                 val device = byId.getValue(role.deviceId)
-                val selected = roles.firstOrNull { it.deviceId == role.deviceId && it.input != null }?.input
+                val selected = roles.firstOrNull { it.deviceId == role.deviceId && it.roleType != RoleLabels.POWER_ONLY && it.input != null }?.input
                 Column(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(MelodiousColors.Card).padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -389,7 +416,8 @@ private fun InputsStep(roles: List<WizardRoleDraft>, devices: List<HubDevice>, o
                             FilterChip(
                                 selected = input == selected,
                                 onClick = {
-                                    onChange(roles.map { if (it.deviceId == device.id) it.copy(input = input) else it })
+                                    // An input picked for a device never lands on its power-only rows.
+                                    onChange(roles.map { if (it.deviceId == device.id && it.roleType != RoleLabels.POWER_ONLY) it.copy(input = input) else it })
                                 },
                                 label = { Text(input) },
                                 modifier = Modifier.heightIn(min = 40.dp),
@@ -443,7 +471,13 @@ private fun ButtonsStep(state: MelodiousUiState, viewModel: MelodiousViewModel) 
                         ) {
                             Text(keyLabel(key), fontSize = 16.sp, modifier = Modifier.weight(1f))
                             Text(
-                                mapping?.let { "${byId[it.deviceId]?.name ?: "Device"} · ${it.commandName}" } ?: "Not set",
+                                mapping?.let {
+                                    when {
+                                        it.pressSequenceId != null -> "Runs “${it.pressSequenceName ?: "sequence"}”"
+                                        it.commandName.isNotBlank() -> "${byId[it.deviceId]?.name ?: "Device"} · ${it.commandName}"
+                                        else -> "Not set"
+                                    }
+                                } ?: "Not set",
                                 fontSize = 13.sp,
                                 color = if (mapping == null) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -461,12 +495,73 @@ private fun ButtonsStep(state: MelodiousUiState, viewModel: MelodiousViewModel) 
 
     editingKey?.let { key ->
         val roleDevices = draft.roles.mapNotNull { byId[it.deviceId] }.distinctBy { it.id }
+        val current = draft.buttons[key]
+        val sequences = remember(state.configSnapshot, draft.editActivityId) {
+            state.configSnapshot?.let { ActivityGraphBuilder.activitySequences(it, draft.editActivityId.orEmpty()) }.orEmpty()
+        }
         CommandPickerSheet(
             title = keyLabel(key),
             devices = roleDevices,
-            current = draft.buttons[key],
+            current = current,
+            sequences = sequences,
             onPick = { device, command ->
-                viewModel.updateWizardButtonMapping(key, WizardButtonMapping(device.id, command.name, command.functionId))
+                // A key's first press keeps the sheet open: the Hold chip only
+                // exists once the key has a press, so closing here made Hold
+                // impossible on the first try (#384).
+                val firstPress = current == null
+                viewModel.updateWizardButtonMapping(
+                    key,
+                    WizardButtonMapping(
+                        deviceId = device.id, commandName = command.name, functionId = command.functionId,
+                        holdDeviceId = current?.holdDeviceId, holdCommandName = current?.holdCommandName,
+                        holdFunctionId = current?.holdFunctionId ?: 0,
+                        holdSequenceId = current?.holdSequenceId, holdSequenceName = current?.holdSequenceName,
+                    )
+                )
+                if (!firstPress) editingKey = null
+            },
+            onPickSequence = { seq ->
+                val firstPress = current == null
+                viewModel.updateWizardButtonMapping(
+                    key,
+                    WizardButtonMapping(
+                        deviceId = "", commandName = "",
+                        holdDeviceId = current?.holdDeviceId, holdCommandName = current?.holdCommandName,
+                        holdFunctionId = current?.holdFunctionId ?: 0,
+                        pressSequenceId = seq.sequenceId, pressSequenceName = seq.name,
+                        holdSequenceId = current?.holdSequenceId, holdSequenceName = current?.holdSequenceName,
+                    )
+                )
+                if (!firstPress) editingKey = null
+            },
+            onPickHold = { device, command ->
+                val base = current ?: return@CommandPickerSheet
+                viewModel.updateWizardButtonMapping(
+                    key,
+                    base.copy(
+                        holdDeviceId = device.id, holdCommandName = command.name, holdFunctionId = command.functionId,
+                        holdSequenceId = null, holdSequenceName = null,
+                    )
+                )
+                editingKey = null
+            },
+            onPickHoldSequence = { seq ->
+                val base = current ?: return@CommandPickerSheet
+                viewModel.updateWizardButtonMapping(
+                    key,
+                    base.copy(
+                        holdDeviceId = null, holdCommandName = null, holdFunctionId = 0,
+                        holdSequenceId = seq.sequenceId, holdSequenceName = seq.name,
+                    )
+                )
+                editingKey = null
+            },
+            onClearHold = {
+                val base = current ?: return@CommandPickerSheet
+                viewModel.updateWizardButtonMapping(
+                    key,
+                    base.copy(holdDeviceId = null, holdCommandName = null, holdFunctionId = 0, holdSequenceId = null, holdSequenceName = null)
+                )
                 editingKey = null
             },
             onClear = {
@@ -480,20 +575,36 @@ private fun ButtonsStep(state: MelodiousUiState, viewModel: MelodiousViewModel) 
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CommandPickerSheet(
+internal fun CommandPickerSheet(
     title: String,
     devices: List<HubDevice>,
     current: WizardButtonMapping?,
+    sequences: List<app.melodious.protocol.graph.SequenceDraft> = emptyList(),
     onPick: (HubDevice, app.melodious.protocol.model.DeviceCommand) -> Unit,
+    onPickSequence: (app.melodious.protocol.graph.SequenceDraft) -> Unit = {},
+    onPickHold: (HubDevice, app.melodious.protocol.model.DeviceCommand) -> Unit = { _, _ -> },
+    onPickHoldSequence: (app.melodious.protocol.graph.SequenceDraft) -> Unit = {},
+    onClearHold: () -> Unit = {},
     onClear: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var deviceId by rememberSaveable { mutableStateOf(current?.deviceId ?: devices.firstOrNull()?.id) }
+    var tab by rememberSaveable { mutableStateOf("press") }
+    var deviceId by rememberSaveable {
+        mutableStateOf(
+            (if (tab == "hold") current?.holdDeviceId else current?.deviceId)?.takeIf { it.isNotBlank() }
+                ?: devices.firstOrNull()?.id
+        )
+    }
+    var showSequences by rememberSaveable { mutableStateOf(current?.pressSequenceId != null) }
     var query by rememberSaveable { mutableStateOf("") }
     val chipRowState = rememberLazyListState()
     LaunchedEffect(deviceId, devices) {
         val idx = devices.indexOfFirst { it.id == deviceId }
         if (idx >= 0) chipRowState.scrollToItem(idx)
+    }
+    LaunchedEffect(tab) {
+        showSequences = if (tab == "hold") current?.holdSequenceId != null else current?.pressSequenceId != null
+        query = ""
     }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -503,7 +614,28 @@ private fun CommandPickerSheet(
         Column(Modifier.fillMaxHeight(0.9f)) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("“$title” button", fontSize = 20.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
-                if (current != null) TextButton(onClick = onClear) { Text("Clear", color = MaterialTheme.colorScheme.error) }
+                if (current != null) {
+                    TextButton(onClick = onClear) { Text("Clear", color = MaterialTheme.colorScheme.error) }
+                    TextButton(onClick = onDismiss) { Text("Done") }
+                }
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChip(
+                    selected = tab == "press",
+                    onClick = { tab = "press" },
+                    label = { Text("Press") },
+                    modifier = Modifier.heightIn(min = 40.dp),
+                )
+                FilterChip(
+                    selected = tab == "hold",
+                    onClick = { tab = "hold" },
+                    enabled = current != null,
+                    label = { Text("Hold") },
+                    modifier = Modifier.heightIn(min = 40.dp),
+                )
             }
             LazyRow(
                 state = chipRowState,
@@ -513,12 +645,24 @@ private fun CommandPickerSheet(
             ) {
                 items(devices, key = { it.id }) { d ->
                     FilterChip(
-                        selected = d.id == deviceId,
+                        selected = !showSequences && d.id == deviceId,
                         onClick = {
                             deviceId = d.id
+                            showSequences = false
                             if (query.isNotEmpty()) query = ""
                         },
                         label = { Text(d.name) },
+                        modifier = Modifier.heightIn(min = 40.dp),
+                    )
+                }
+                item(key = "__sequences__") {
+                    FilterChip(
+                        selected = showSequences,
+                        onClick = {
+                            showSequences = true
+                            if (query.isNotEmpty()) query = ""
+                        },
+                        label = { Text("Run a sequence") },
                         modifier = Modifier.heightIn(min = 40.dp),
                     )
                 }
@@ -527,30 +671,84 @@ private fun CommandPickerSheet(
                 value = query,
                 onValueChange = { query = it },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                placeholder = { Text("Search commands") },
+                placeholder = { Text(if (showSequences) "Search sequences" else "Search commands") },
                 singleLine = true,
                 shape = RoundedCornerShape(26.dp),
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
             )
             val matches = filterPickerCommands(devices, deviceId, query)
+            val seqMatches = sequences.filter { query.isBlank() || it.name.contains(query, ignoreCase = true) }
             // Open scrolled to the command this button already uses, so the checkmark is visible.
             val listState = rememberLazyListState(
-                initialFirstVisibleItemIndex = matches.indexOfFirst { it.command.name == current?.commandName && it.device.id == current.deviceId }
-                    .coerceAtLeast(0).let { (it - 2).coerceAtLeast(0) },
+                initialFirstVisibleItemIndex = matches.indexOfFirst {
+                    if (tab == "hold") it.command.name == current?.holdCommandName && it.device.id == current.holdDeviceId
+                    else it.command.name == current?.commandName && it.device.id == current?.deviceId
+                }.coerceAtLeast(0).let { (it - 2).coerceAtLeast(0) },
             )
             LazyColumn(Modifier.fillMaxWidth().weight(1f), state = listState, contentPadding = PaddingValues(bottom = 24.dp)) {
-                items(matches, key = { "${it.device.id}:${it.command.name}" }) { match ->
-                    val isCurrent = current?.deviceId == match.device.id && current?.commandName == match.command.name
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clickable(role = Role.Button) { onPick(match.device, match.command) }
-                            .heightIn(min = 52.dp)
-                            .padding(horizontal = 20.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(match.label, fontSize = 16.sp, modifier = Modifier.weight(1f))
-                        if (isCurrent) Icon(Icons.Filled.Check, contentDescription = "Current", tint = MaterialTheme.colorScheme.primary)
+                if (tab == "hold") {
+                    val noHold = current?.holdCommandName.isNullOrBlank() && current?.holdSequenceId == null
+                    item(key = "__no_hold__") {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable(role = Role.Button) { onClearHold() }
+                                .heightIn(min = 52.dp)
+                                .padding(horizontal = 20.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("No hold action", fontSize = 16.sp, modifier = Modifier.weight(1f))
+                            if (noHold) Icon(Icons.Filled.Check, contentDescription = "Current", tint = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                }
+                if (showSequences) {
+                    if (seqMatches.isEmpty()) {
+                        item(key = "__no_seq__") {
+                            Text(
+                                if (sequences.isEmpty()) "No sequences in this activity yet." else "Nothing matches “$query”.",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                            )
+                        }
+                    }
+                    items(seqMatches, key = { "seq:${it.sequenceId}" }) { seq ->
+                        val wantedId = if (tab == "hold") current?.holdSequenceId else current?.pressSequenceId
+                        val isCurrent = wantedId == seq.sequenceId
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable(role = Role.Button) {
+                                    if (tab == "hold") onPickHoldSequence(seq) else onPickSequence(seq)
+                                }
+                                .heightIn(min = 52.dp)
+                                .padding(horizontal = 20.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(seq.name, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                            if (isCurrent) Icon(Icons.Filled.Check, contentDescription = "Current", tint = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                } else {
+                    items(matches, key = { "${it.device.id}:${it.command.name}" }) { match ->
+                        val isCurrent = if (tab == "hold") {
+                            current?.holdDeviceId == match.device.id && current?.holdCommandName == match.command.name
+                        } else {
+                            current?.deviceId == match.device.id && current?.commandName == match.command.name
+                        }
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable(role = Role.Button) {
+                                    if (tab == "hold") onPickHold(match.device, match.command) else onPick(match.device, match.command)
+                                }
+                                .heightIn(min = 52.dp)
+                                .padding(horizontal = 20.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(match.label, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                            if (isCurrent) Icon(Icons.Filled.Check, contentDescription = "Current", tint = MaterialTheme.colorScheme.primary)
+                        }
                     }
                 }
             }
@@ -621,7 +819,8 @@ private fun StartEndStep(state: MelodiousUiState, viewModel: MelodiousViewModel)
     val sameOff = draft.powerOffOrder.isEmpty() || draft.powerOffOrder.filter { it in onOrder } == onOrder
     val offOrder = if (sameOff) onOrder else app.melodious.protocol.graph.ActivityGraphBuilder.devicePowerOrders(draft.roles, draft.powerOffOrder)
         .entries.sortedBy { it.value }.map { it.key }
-    val activityDevices = onOrder.mapNotNull { byId[it] }
+    // A step can use any device on the hub, the activity's own first (#584).
+    val stepDevices = stepPickerDevices(state.devices, onOrder)
     var pickingFor by remember { mutableStateOf<String?>(null) } // "enter" or "leave"
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
@@ -691,17 +890,23 @@ private fun StartEndStep(state: MelodiousUiState, viewModel: MelodiousViewModel)
                 title = "When this activity starts",
                 hint = "Sent after everything is on and on the right input.",
                 steps = draft.enterSteps,
-                devices = activityDevices,
+                devices = stepDevices,
                 onChange = { viewModel.updateWizardSteps(it, draft.leaveSteps) },
                 onAddCommand = { pickingFor = "enter" },
             )
             StepsSection(
                 title = "When this activity ends",
-                hint = "Sent before devices turn off.",
+                hint = "Sent before devices turn off, and also when you switch to another activity.",
                 steps = draft.leaveSteps,
-                devices = activityDevices,
+                devices = stepDevices,
                 onChange = { viewModel.updateWizardSteps(draft.enterSteps, it) },
                 onAddCommand = { pickingFor = "leave" },
+            )
+            Text(
+                "A step can use any device on the hub. A device used only in a step isn't turned on or off by this activity.",
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp),
             )
         }
         Spacer(Modifier.height(24.dp))
@@ -716,7 +921,7 @@ private fun StartEndStep(state: MelodiousUiState, viewModel: MelodiousViewModel)
             Column(Modifier.fillMaxHeight(0.9f).padding(horizontal = 16.dp)) {
                 Text("Add a command", fontSize = 20.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(bottom = 4.dp))
                 Text("Power and input commands aren't listed: the hub already sends those.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(bottom = 8.dp))
-                CommandPicker(activityDevices, selected = null, modifier = Modifier.weight(1f), exclude = ::isPowerOrInput) { picked ->
+                CommandPicker(stepDevices, selected = null, modifier = Modifier.weight(1f), exclude = ::isPowerOrInput, othersFrom = onOrder.count { it in byId }) { picked ->
                     if (target == "enter") viewModel.updateWizardSteps(draft.enterSteps.orEmpty() + picked, draft.leaveSteps)
                     else viewModel.updateWizardSteps(draft.enterSteps, draft.leaveSteps.orEmpty() + picked)
                     pickingFor = null
@@ -747,6 +952,12 @@ private fun StepsSection(
             )
         } else {
             StepListEditor(steps, devices, emptyText = "Nothing extra.", onChange = onChange, onAddCommand = onAddCommand)
+            Text(
+                "Hold for keeps a command pressed. The hub stays busy for the whole hold, so holds are capped at 5 seconds.",
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
         }
     }
 }

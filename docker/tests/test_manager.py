@@ -1,9 +1,17 @@
 from __future__ import annotations
 
+import http.client
+import http.server
 import importlib.util
 import json
+import re
+import shutil
+import socket
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -104,9 +112,137 @@ class ManagerTests(unittest.TestCase):
             settings = manager.Settings.from_env(self.base_env(Path(temporary)))
             config = manager.nginx_config(settings)
             self.assertIn("proxy_pass http://192.168.1.44:8080;", config)
-            self.assertIn("proxy_set_header Host $proxy_host;", config)
+            self.assertIn("proxy_set_header Host $http_host;", config)
+            self.assertNotIn("$proxy_host", config)
             self.assertIn("proxy_set_header Authorization $http_authorization;", config)
             self.assertIn("location = /container-health", config)
+
+    def test_proxy_host_model_keeps_same_site_saves_and_refuses_cross_site(self) -> None:
+        # A model of what the hub sees through the generated config: the Host
+        # nginx forwards, checked the way the hub checks a POST's Origin.
+        with tempfile.TemporaryDirectory() as temporary:
+            settings = manager.Settings.from_env(self.base_env(Path(temporary)))
+            config = manager.nginx_config(settings)
+        browser_host = "tower.local:8088"
+        hub_sees = forwarded_host(config, browser_host, "192.168.1.44:8080")
+        self.assertTrue(hub_origin_matches_host("http://tower.local:8088", hub_sees))
+        self.assertFalse(hub_origin_matches_host("http://evil.example", hub_sees))
+        self.assertFalse(hub_origin_matches_host("http://tower.local", hub_sees))
+        self.assertFalse(hub_origin_matches_host("null", hub_sees))
+        self.assertTrue(hub_origin_matches_host(None, hub_sees))
+
+    @unittest.skipUnless(shutil.which("nginx"), "nginx is not installed")
+    def test_real_nginx_passes_same_site_post_and_refuses_cross_site(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            hub = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HubOriginStub)
+            threading.Thread(target=hub.serve_forever, daemon=True).start()
+            listen = free_port()
+            env = self.base_env(root)
+            env["HUB_HOST"] = "127.0.0.1"
+            env["HUB_WEB_PORT"] = str(hub.server_address[1])
+            config = manager.nginx_config(manager.Settings.from_env(env))
+            config = (
+                config.replace("listen 8080;", f"listen 127.0.0.1:{listen};")
+                .replace("/run/harmony/nginx.pid", str(root / "nginx.pid"))
+                .replace("/var/lib/nginx/tmp", str(root / "tmp"))
+                .replace("access_log /dev/stdout;", "access_log off;")
+            )
+            (root / "tmp").mkdir()
+            (root / "nginx.conf").write_text(config, encoding="utf-8")
+            proc = subprocess.Popen(
+                ["nginx", "-p", str(root), "-c", str(root / "nginx.conf"), "-g", "daemon off;"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                wait_for_port(listen, proc)
+                public = f"127.0.0.1:{listen}"
+                self.assertEqual(post_status(listen, f"http://{public}"), 200)
+                self.assertEqual(post_status(listen, "http://evil.example"), 403)
+                self.assertEqual(post_status(listen, None), 200)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=10)
+                proc.stderr.close()
+                hub.shutdown()
+                hub.server_close()
+
+
+def forwarded_host(config: str, browser_host: str, upstream: str) -> str:
+    match = re.search(r"proxy_set_header Host (\S+);", config)
+    assert match is not None, "config sets no Host header"
+    value = match.group(1)
+    if value == "$http_host":
+        return browser_host
+    if value == "$host":
+        return browser_host.rsplit(":", 1)[0]
+    if value == "$proxy_host":
+        return upstream
+    raise AssertionError(f"unmodelled Host value {value}")
+
+
+def hub_origin_matches_host(origin: str | None, host: str) -> bool:
+    """Python copy of request_origin_matches_host in payload/source/webui/http.c."""
+    if origin is None:
+        return True
+    lowered = origin.lower()
+    if lowered.startswith("http://"):
+        rest = origin[7:]
+    elif lowered.startswith("https://"):
+        rest = origin[8:]
+    else:
+        return False
+    rest = rest.split("/", 1)[0]
+    return bool(host) and rest.lower() == host.lower()
+
+
+class HubOriginStub(http.server.BaseHTTPRequestHandler):
+    def do_POST(self) -> None:  # noqa: N802 (http.server API)
+        length = int(self.headers.get("Content-Length") or 0)
+        self.rfile.read(length)
+        ok = hub_origin_matches_host(self.headers.get("Origin"), self.headers.get("Host") or "")
+        body = b"ok\n" if ok else b"cross-site request refused\n"
+        self.send_response(200 if ok else 403)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def wait_for_port(port: int, proc: subprocess.Popen) -> None:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise AssertionError(f"nginx exited: {proc.stderr.read().decode(errors='replace')}")
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                return
+        except OSError:
+            time.sleep(0.05)
+    raise AssertionError("nginx did not start listening")
+
+
+def post_status(port: int, origin: str | None) -> int:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    headers = {"Content-Type": "application/json"}
+    if origin is not None:
+        headers["Origin"] = origin
+    try:
+        connection.request("POST", "/api/save", body=b"{}", headers=headers)
+        response = connection.getresponse()
+        response.read()
+        return response.status
+    finally:
+        connection.close()
 
     def test_perform_install_writes_marker_and_removes_runtime_key(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -170,6 +170,20 @@ export function hubVersionSummary(version, error) {
   return "";
 }
 
+/** Plain-words memory size for the System page from GET /api/system-status memTotal. */
+export function hubMemorySummary(memTotal) {
+  const raw = String(memTotal ?? "").trim();
+  if (!raw) return "—";
+  const match = raw.match(/^(\d+)\s*kB$/i);
+  if (!match) return raw;
+  const kb = Number(match[1]);
+  if (!Number.isFinite(kb) || kb <= 0) return "—";
+  if (kb >= 24576 && kb <= 36864) return `32 MB (${kb} kB)`;
+  if (kb >= 53248 && kb <= 73728) return `64 MB (${kb} kB)`;
+  if (kb >= 1024 * 1024) return `${(kb / (1024 * 1024)).toFixed(1)} GB (${kb} kB)`;
+  return `${Math.round(kb / 1024)} MB (${kb} kB)`;
+}
+
 /**
  * Remedy when /api/update-status reports files missing under /data/codex/bin.
  * That path is what render_update_status_json / update_dest_path check; the
@@ -184,7 +198,8 @@ export function missingBinariesRemedy(files) {
     : `${missing.slice(0, 3).join(", ")} and ${missing.length - 3} more`;
   return (
     `${names} ${missing.length === 1 ? "is" : "are"} not on the hub under /data/codex/bin. ` +
-    "Re-run the host installer (install_webui.py / install_webui.ps1) so every MANIFEST.txt binary is uploaded."
+    "Use Reinstall / Repair Hub Software… in the Melodious desktop app (in the Melodious menu on a Mac or the File menu on Windows and Linux) to restore the missing files. " +
+    "If you can't use the desktop app, run the installer from the release page."
   );
 }
 

@@ -1,21 +1,26 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
-const { reinstallHub, sourceVerdict } = require("../src/hub-reinstall.js");
+const { ensureHubKey, reinstallHub, sourceVerdict, updateHubWithSource } = require("../src/hub-reinstall.js");
+const { findHubKey, importHubKey } = require("../src/hub-update.js");
 
 const HUB = { host: "10.0.0.20", port: 8080 };
 const RELEASE = { version: "2.1.0", tag: "v2.1.0", url: "x", assets: {} };
 
 /** Run the action with scripted dialog answers (button labels); records what was asked and what ran. */
-async function run({ hubVersion, answers, latest = { release: RELEASE, error: "" }, zip = null, zipError = null, result = null, updateError = null }) {
+async function run({ hubVersion, answers, latest = { release: RELEASE, error: "" }, zip = null, zipError = null, result = null, updateError = null, appVersion = "" }) {
   const dialogs = [];
   const updates = [];
   let started = 0;
   const queue = [...answers];
   const outcome = await reinstallHub({
     hub: HUB,
+    appVersion,
     keyPath: "/home/me/.ssh/harmony_owner_ed25519",
     keyLabel: "~/.ssh/harmony_owner_ed25519",
     getHubVersion: async () => hubVersion,
@@ -48,6 +53,10 @@ test("compares the source's version with the hub's", () => {
   assert.equal(sourceVerdict({ version: "2.0.0" }, "2.0.0"), "same");
   assert.equal(sourceVerdict({ version: "2.0.0" }, "2.1.0"), "newer");
   assert.equal(sourceVerdict({ version: "2.10.0" }, "2.9.0"), "older");
+  assert.equal(sourceVerdict({ version: "2.6.0-rc2" }, "2.6.0-rc2.1"), "newer");
+  assert.equal(sourceVerdict({ version: "2.6.0-rc2.1" }, "2.6.0-rc2.1"), "same");
+  assert.equal(sourceVerdict({ version: "2.6.0-rc3" }, "2.6.0-rc2.1"), "older");
+  assert.equal(sourceVerdict({ version: "2.6.0" }, "2.6.0-rc2.1"), "older");
   assert.equal(sourceVerdict({ legacy: true }, "2.1.0"), "newer");
   assert.equal(sourceVerdict(null, "2.1.0"), "unknown");
   assert.equal(sourceVerdict({ version: "2.0.0" }, "dev"), "unknown");
@@ -173,6 +182,24 @@ test("equal versions with different files ask before replacing them", async () =
   assert.equal(yes.dialogs[3].message, "The hub's software was reinstalled");
 });
 
+test("#509: a source older than this app is called out even when it is newer than the hub", async () => {
+  const { dialogs } = await run({
+    hubVersion: { version: "2.0.0" },
+    answers: ["Latest GitHub Release", "Update"],
+    result: { ok: true, rebooted: false, version: "2.1.0", total: 30, replaced: 1 },
+    appVersion: "2.6.0-rc3",
+  });
+  assert.match(dialogs[1].detail, /older than this app \(Melodious 2\.6\.0-rc3\)/);
+
+  const matching = await run({
+    hubVersion: { version: "2.0.0" },
+    answers: ["Latest GitHub Release", "Update"],
+    result: { ok: true, rebooted: false, version: "2.1.0", total: 30, replaced: 1 },
+    appVersion: "2.1.0",
+  });
+  assert.doesNotMatch(matching.dialogs[1].detail, /older than this app/);
+});
+
 test("backing out or a bad source changes nothing", async () => {
   const cancel = await run({ hubVersion: { version: "2.0.0" }, answers: ["Cancel"] });
   assert.deepEqual(cancel.outcome, { ok: false, cancelled: true });
@@ -231,4 +258,171 @@ test("backing out or a bad source changes nothing", async () => {
   assert.equal(olderLatest.dialogs[2].message, "The hub's software wasn't reinstalled");
   assert.match(olderLatest.dialogs[2].detail, /older than this app/i);
   assert.doesNotMatch(olderLatest.dialogs[2].detail, /USB cable/i);
+});
+
+test("reinstall without a key reaches Choose a Hub Zip first, imports a key at run time, and updates", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-reinstall-key-"));
+  try {
+    const home = path.join(dir, "home");
+    const usb = path.join(dir, "usb");
+    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(usb, { recursive: true });
+    const srcKey = path.join(usb, "harmony_owner_ed25519");
+    fs.writeFileSync(srcKey, "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\n-----END OPENSSH PRIVATE KEY-----\n");
+
+    const dialogs = [];
+    const updates = [];
+    let keyChecks = 0;
+    const queue = ["Choose a Hub Zip…", "Update", "Choose SSH Key…"];
+    const showMessage = async (options) => {
+      dialogs.push(options);
+      if (!options.buttons) return { response: 0 };
+      const label = queue.shift();
+      const response = options.buttons.indexOf(label);
+      assert.notEqual(response, -1, `no "${label}" button among ${options.buttons.join(" | ")}`);
+      return { response };
+    };
+    const outcome = await reinstallHub({
+      hub: HUB,
+      keyPath: findHubKey(home),
+      keyLabel: null,
+      ensureKey: async () => {
+        keyChecks += 1;
+        return ensureHubKey({
+          findKey: () => findHubKey(home),
+          pickKey: async () => srcKey,
+          importKey: (p) => importHubKey(p, { home }),
+          showMessage,
+          sshDir: path.join(home, ".ssh"),
+        });
+      },
+      getHubVersion: async () => ({ version: "2.0.0" }),
+      getLatestRelease: async () => ({ release: RELEASE, error: "" }),
+      pickZip: async () => "/downloads/melodious-hub-2.6.0-rc6.zip",
+      readZip: async () => ({ version: "2.6.0-rc6", files: [] }),
+      update: async (options) => {
+        updates.push(options);
+        return { ok: true, rebooted: true, version: "2.6.0-rc6", total: 30, replaced: 5 };
+      },
+      showMessage,
+    });
+
+    assert.equal(outcome.ok, true);
+    assert.equal(keyChecks, 1);
+    assert.equal(dialogs[0].message, "Reinstall or repair the hub's software");
+    assert.equal(dialogs[1].message, "Update the hub to Melodious 2.6.0-rc6?");
+    assert.equal(dialogs[2].message, "Melodious needs your hub's SSH key");
+    assert.match(dialogs[2].detail, /PC that rooted the hub/);
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0].keyPath, path.join(home, ".ssh", "harmony_owner_ed25519"));
+    assert.equal(findHubKey(home), path.join(home, ".ssh", "harmony_owner_ed25519"));
+
+    // Backing out before run time never asks for the SSH key.
+    let askedOnCancel = 0;
+    const cancelQueue = ["Choose a Hub Zip…", "Cancel"];
+    const cancelled = await reinstallHub({
+      hub: HUB,
+      keyPath: null,
+      keyLabel: null,
+      ensureKey: async () => { askedOnCancel += 1; return null; },
+      getHubVersion: async () => ({ version: "2.0.0" }),
+      getLatestRelease: async () => ({ release: RELEASE, error: "" }),
+      pickZip: async () => "/downloads/melodious-hub-2.6.0-rc6.zip",
+      readZip: async () => ({ version: "2.6.0-rc6", files: [] }),
+      update: async () => { throw new Error("should not run"); },
+      showMessage: async (options) => ({ response: options.buttons.indexOf(cancelQueue.shift()) }),
+    });
+    assert.deepEqual(cancelled, { ok: false, cancelled: true });
+    assert.equal(askedOnCancel, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Updates flow offers Choose a Hub Zip and imports a missing key at run time", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-update-zip-"));
+  try {
+    const home = path.join(dir, "home");
+    const usb = path.join(dir, "usb");
+    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(usb, { recursive: true });
+    const srcKey = path.join(usb, "harmony_owner_ed25519");
+    fs.writeFileSync(srcKey, "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\n-----END OPENSSH PRIVATE KEY-----\n");
+
+    const dialogs = [];
+    const updates = [];
+    const queue = ["Choose a Hub Zip…", "Choose SSH Key…"];
+    const showMessage = async (options) => {
+      dialogs.push(options);
+      if (!options.buttons) return { response: 0 };
+      const label = queue.shift();
+      const response = options.buttons.indexOf(label);
+      assert.notEqual(response, -1, `no "${label}" button among ${options.buttons.join(" | ")}`);
+      return { response };
+    };
+    const outcome = await updateHubWithSource({
+      hub: HUB,
+      release: RELEASE,
+      keyPath: findHubKey(home),
+      keyLabel: null,
+      ensureKey: () => ensureHubKey({
+        findKey: () => findHubKey(home),
+        pickKey: async () => srcKey,
+        importKey: (p) => importHubKey(p, { home }),
+        showMessage,
+        sshDir: path.join(home, ".ssh"),
+      }),
+      pickZip: async () => "/downloads/melodious-hub-2.6.0-rc6.zip",
+      readZip: async () => ({ version: "2.6.0-rc6", files: [] }),
+      update: async (options) => {
+        updates.push(options);
+        return { ok: true, rebooted: true, message: "The hub was updated and restarted. It reports Melodious 2.6.0-rc6." };
+      },
+      showMessage,
+    });
+    assert.equal(outcome.ok, true);
+    assert.deepEqual(dialogs[0].buttons, ["Update Hub", "Choose a Hub Zip…", "Cancel"]);
+    assert.equal(dialogs[1].message, "Melodious needs your hub's SSH key");
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0].release, null);
+    assert.equal(updates[0].payload.version, "2.6.0-rc6");
+    assert.equal(updates[0].keyPath, path.join(home, ".ssh", "harmony_owner_ed25519"));
+
+    // A bad key file is refused without copying and stops the update.
+    const badHome = path.join(dir, "badhome");
+    fs.mkdirSync(badHome, { recursive: true });
+    const badKey = path.join(usb, "harmony_owner_ed25519.pub");
+    fs.writeFileSync(badKey, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBAD\n");
+    const badDialogs = [];
+    const badQueue = ["Update Hub", "Choose SSH Key…"];
+    let badUpdateRan = 0;
+    const badShow = async (options) => {
+      badDialogs.push(options);
+      if (!options.buttons) return { response: 0 };
+      return { response: options.buttons.indexOf(badQueue.shift()) };
+    };
+    const refused = await updateHubWithSource({
+      hub: HUB,
+      release: RELEASE,
+      keyPath: null,
+      keyLabel: null,
+      ensureKey: () => ensureHubKey({
+        findKey: () => findHubKey(badHome),
+        pickKey: async () => badKey,
+        importKey: (p) => importHubKey(p, { home: badHome }),
+        showMessage: badShow,
+        sshDir: path.join(badHome, ".ssh"),
+      }),
+      pickZip: async () => null,
+      readZip: async () => null,
+      update: async () => { badUpdateRan += 1; return { ok: true }; },
+      showMessage: badShow,
+    });
+    assert.deepEqual(refused, { ok: false, error: "no key" });
+    assert.equal(badUpdateRan, 0);
+    assert.equal(badDialogs[2].message, "Melodious can't use that SSH key");
+    assert.equal(findHubKey(badHome), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

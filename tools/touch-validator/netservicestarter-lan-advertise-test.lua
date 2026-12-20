@@ -27,9 +27,18 @@ local lanDevFile = nil                    -- contents of /var/run/codex-lan-dev
 local routes = { "ath0" }                 -- interfaces with a route in /proc/net/route
 local ifconfigAddr = {}                   -- what `ifconfig <dev>` shows
 local sessionIp, setIpCalls = nil, 0
+local syncThrowMsg = nil
 local joins, closes, joinFails = {}, 0, false
 local tasks = {}
 local melodiousOffFile = false            -- /etc/melodious-off present
+local logEntries = {}
+local function recordLog(level, ...)
+  local parts = {}
+  for i = 1, select("#", ...) do
+    parts[i] = tostring(select(i, ...))
+  end
+  logEntries[#logEntries + 1] = { level = level, text = table.concat(parts, " ") }
+end
 
 local realOpen = io.open
 local fakeIo = {
@@ -72,6 +81,7 @@ local netlink = {
   receive = function() return coroutine.yield("need-events") end,
   close = noop,
 }
+local loadedTasks = {}
 package.preload["system"] = function()
   local s = anything()
   rawset(s, "io", fakeIo)
@@ -82,11 +92,19 @@ package.preload["system"] = function()
   rawset(s, "taskStatus", function() return "running" end)
   rawset(s, "sleep", function() coroutine.yield("slept") end)
   rawset(s, "uniqueId", function() return "uuid" end)
+  rawset(s, "loadTask", function(path) loadedTasks[#loadedTasks + 1] = path return path end)
   return s
 end
 package.preload["json"] = function() return { encode = function() return "{}" end, decode = noop, null = {} } end
 package.preload["log"] = function()
-  local logger = { notice = noop, error = function(...) print("script error:", ...) end, warning = noop, debug = noop, info = noop }
+  local logger = {
+    notice = function(...) recordLog("notice", ...) end,
+    error = function(...) recordLog("error", ...) print("script error:", ...) end,
+    warning = function(...) recordLog("warning", ...) end,
+    information = function(...) recordLog("information", ...) end,
+    debug = noop,
+    info = noop,
+  }
   return { logger = function() return logger end }
 end
 package.preload["tasks.hal.core.hbus"] = function() return { instance = function() return anything() end } end
@@ -111,7 +129,10 @@ package.preload["tasks.mfg.core.mfgdata"] = function() return { hasNetwork = tru
 package.preload["tasks.harmonywebservices.core.session"] = function()
   return {
     setIp = function(ip) sessionIp = ip setIpCalls = setIpCalls + 1 end,
-    getIp = function() return sessionIp end,
+    getIp = function()
+      if syncThrowMsg then error(syncThrowMsg) end
+      return sessionIp
+    end,
     getAccount = noop,
   }
 end
@@ -266,6 +287,82 @@ lanDevFile = "br0; reboot"
 pass()
 check("a bogus lan-dev name falls back to Wi-Fi", sessionIp == WIFI, sessionIp)
 
+-- Wi-Fi absent (the VM has only eth0): a failed ifconfig lookup is cached,
+-- not forked by the 5 s advertise task on every pass. Each failed run writes
+-- a crash log to /cache, feeding the stock crashlog cleanup stall.
+lanDevFile = nil
+routes = { "eth0" }
+ifconfigAddr.ath0 = nil
+event("deladdr", "ath0", WIFI)
+popens = 0
+pass(); pass()
+check("an absent Wi-Fi interface: ifconfig is not run every pass", popens == 0, popens)
+ifconfigAddr.ath0 = WIFI
+event("newaddr", "ath0", WIFI)
+check("an absent Wi-Fi interface: a later newaddr is advertised again", sessionIp == WIFI, sessionIp)
+
+-- A5: repeating failure suppression in codex lan advertise (never log.error/
+-- warning/information; log first failure at notice, suppress repeats with a
+-- counter, log one notice with the suppressed count on recovery).
+local function clearLogs()
+  for i = #logEntries, 1, -1 do logEntries[i] = nil end
+end
+local function countCrashLevelLogs()
+  local n = 0
+  for _, e in ipairs(logEntries) do
+    if e.level == "error" or e.level == "warning" or e.level == "information" then
+      n = n + 1
+    end
+  end
+  return n
+end
+
+clearLogs()
+syncThrowMsg = "simulated sync boom"
+pass()
+check("A5 first failure: zero crash-level logs", countCrashLevelLogs() == 0, countCrashLevelLogs())
+check("A5 first failure: exactly one notice logged",
+  #logEntries == 1 and logEntries[1].level == "notice" and
+  logEntries[1].text:find("codex lan advertise failed:", 1, true) ~= nil and
+  logEntries[1].text:find("simulated sync boom", 1, true) ~= nil,
+  logEntries[1] and (logEntries[1].level .. ": " .. logEntries[1].text) or "none")
+
+-- Three repeated failures stay completely silent.
+pass(); pass(); pass()
+check("A5 repeated failures: still zero crash-level logs", countCrashLevelLogs() == 0, countCrashLevelLogs())
+check("A5 repeated failures: repeats suppressed (still 1 notice total)", #logEntries == 1, #logEntries)
+
+-- Recovery logs one notice line carrying the suppressed repeat count (3).
+syncThrowMsg = nil
+pass()
+check("A5 recovery: zero crash-level logs", countCrashLevelLogs() == 0, countCrashLevelLogs())
+check("A5 recovery: one notice logged with suppressed count 3",
+  #logEntries == 2 and logEntries[2].level == "notice" and
+  logEntries[2].text:find("codex lan advertise recovered", 1, true) ~= nil and
+  logEntries[2].text:find("3", 1, true) ~= nil,
+  logEntries[2] and (logEntries[2].level .. ": " .. logEntries[2].text) or "none")
+
+-- Steady healthy passes after recovery stay silent.
+pass(); pass()
+check("A5 post-recovery healthy passes: no extra log lines", #logEntries == 2, #logEntries)
+
+-- A new failure after recovery logs once again, and immediate recovery reports 0 repeats.
+syncThrowMsg = "second boom"
+pass()
+check("A5 second outage: logs first failure notice again",
+  #logEntries == 3 and logEntries[3].level == "notice" and
+  logEntries[3].text:find("second boom", 1, true) ~= nil,
+  logEntries[3] and logEntries[3].text or "none")
+syncThrowMsg = nil
+pass()
+check("A5 second recovery: logs recovery notice with 0 suppressed",
+  #logEntries == 4 and logEntries[4].level == "notice" and
+  logEntries[4].text:find("codex lan advertise recovered", 1, true) ~= nil and
+  logEntries[4].text:find("0", 1, true) ~= nil,
+  logEntries[4] and logEntries[4].text or "none")
+check("A5 overall: zero crash-level logs across all failure/recovery cycles",
+  countCrashLevelLogs() == 0, countCrashLevelLogs())
+
 -- Melodious off (/etc/melodious-off): a fresh run of the script installs
 -- neither part, and the netlink handlers keep the stock session address and
 -- join nothing, even with a stale lan-dev file naming the cable.
@@ -297,6 +394,41 @@ check("Melodious off: the hub's address is the last newaddr's, as stock", sessio
 offEvent("deladdr", "ath0", WIFI)
 check("Melodious off: a deladdr clears it, as stock", sessionIp == nil, sessionIp)
 check("Melodious off: no SSDP group joined", #joins == offJoins, #joins - offJoins)
+
+-- SSDP multicast responder: start it only on the LAN interface. On a
+-- non-LAN interface (the VM's eth0 with no ath0) Logitech's responder logs
+-- a CRASHLOG error every 10 s, filling /cache until the stock crashlog task
+-- deletes them in one 12 s non-yielding loop.
+do
+  melodiousOffFile = false
+  tasks = {}
+  loadedTasks = {}
+  lanDevFile = nil
+  routes = { "ath0" }
+  ifconfigAddr.ath0 = WIFI
+  sessionIp = nil
+  local ethMain = coroutine.create(assert(loadfile(repoRoot .. "/payload/scripts/netservicestarter.lua")))
+  local okE, whyE = coroutine.resume(ethMain)
+  assert(okE and whyE == "need-events", "the script didn't reach its netlink loop: " .. tostring(whyE))
+  local okN, whyN = coroutine.resume(ethMain,
+    { { family = "inet", msgtype = "newaddr", label = "eth0", address = "10.0.2.15" } })
+  assert(okN, whyN)
+  local startedOnEth0 = false
+  for _, path in ipairs(loadedTasks) do
+    if string.find(path, "ssdpdiscovery", 1, true) then startedOnEth0 = true end
+  end
+  check("SSDP responder is not started on a non-LAN interface", not startedOnEth0,
+    table.concat(loadedTasks, ","))
+  local okA, whyA = coroutine.resume(ethMain,
+    { { family = "inet", msgtype = "newaddr", label = "ath0", address = WIFI } })
+  assert(okA, whyA)
+  local startedOnLan = false
+  for _, path in ipairs(loadedTasks) do
+    if string.find(path, "ssdpdiscovery", 1, true) then startedOnLan = true end
+  end
+  check("SSDP responder is started on the LAN interface", startedOnLan,
+    table.concat(loadedTasks, ","))
+end
 
 print(string.format("%d/%d checks passed", count - failures, count))
 io.open = realOpen

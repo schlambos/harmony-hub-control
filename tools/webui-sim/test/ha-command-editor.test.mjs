@@ -177,7 +177,7 @@ describe("codex_webui /ir/update-command (C harness)", () => {
 #define RESOURCE_RELOAD_FLAG "${path.join(tmpDir, "reload").replace(/\\/g, "\\\\")}"
 #define HUB_ID_FILE "${path.join(tmpDir, "hub_id").replace(/\\/g, "\\\\")}"
 #define CODEX_WEBUI_NO_MAIN 1
-#include "codex_webui.c"
+#include "webui_test_unity.c"
 
 static void run_update(const char *body, char *out, size_t outlen) {
     int sv[2];
@@ -241,7 +241,7 @@ int main(void) {
     try {
       execFileSync(
         "cc",
-        ["-std=gnu99", "-O0", "-w", "-I", path.join(ROOT, "payload/source"), "-o", harnessBin, harnessC],
+        ["-std=gnu99", "-O0", "-w", "-I", path.join(ROOT, "payload/source"), "-I", path.join(ROOT, "payload/source/webui"), "-I", path.join(ROOT, "tools"), "-o", harnessBin, harnessC],
         { stdio: "pipe" },
       );
       execFileSync(harnessBin, [], { stdio: "pipe" });

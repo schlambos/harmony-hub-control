@@ -37,6 +37,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.melodious.protocol.graph.ActivityGraphBuilder
 import app.melodious.protocol.graph.SequenceStep
 import app.melodious.protocol.model.DeviceCommand
 import app.melodious.protocol.model.HubDevice
@@ -45,8 +46,49 @@ import app.melodious.ui.theme.MelodiousColors
 // Pieces shared by the on-screen button editor and the activity editor's start/end step.
 
 internal fun describe(step: SequenceStep, devices: List<HubDevice>): String = when (step) {
-    is SequenceStep.Command -> "${devices.firstOrNull { it.id == step.deviceId }?.name ?: "Device"} · ${step.command}"
+    is SequenceStep.Command -> {
+        val base = "${devices.firstOrNull { it.id == step.deviceId }?.name ?: "Device"} · ${step.command}"
+        if (step.holdMs != null) "$base · hold ${formatHoldMs(step.holdMs)}" else base
+    }
     is SequenceStep.Delay -> "Wait ${formatSeconds(step.seconds)}"
+}
+
+internal fun formatHoldMs(holdMs: Int?): String =
+    if (holdMs == null) "Off" else formatSeconds(holdMs / 1000.0)
+
+/**
+ * Hold-for stepper for a command step (#248): off, then 0.5 s to 5 s in half-second steps.
+ * A network command cannot be held by the hub, so the stepper is disabled with the reason.
+ */
+@Composable
+internal fun HoldStepper(
+    step: SequenceStep.Command,
+    devices: List<HubDevice>,
+    onHoldChange: (Int?) -> Unit,
+) {
+    val device = devices.firstOrNull { it.id == step.deviceId }
+    val supported = ActivityGraphBuilder.holdSupported(device, step.command)
+    Column(Modifier.padding(start = 26.dp, end = 8.dp, bottom = 8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Hold for", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            androidx.compose.material3.TextButton(
+                onClick = { onHoldChange(ActivityGraphBuilder.steppedHold(step.holdMs, -1)) },
+                enabled = supported && step.holdMs != null,
+            ) { Text("−") }
+            Text(formatHoldMs(step.holdMs), fontSize = 15.sp)
+            androidx.compose.material3.TextButton(
+                onClick = { onHoldChange(ActivityGraphBuilder.steppedHold(step.holdMs, 1)) },
+                enabled = supported && (step.holdMs ?: 0) < ActivityGraphBuilder.HOLD_MAX_MS,
+            ) { Text("+") }
+        }
+        if (!supported) {
+            Text(
+                "Hold time works with IR and Bluetooth devices.",
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
 }
 
 internal fun formatSeconds(seconds: Double): String =
@@ -97,6 +139,16 @@ internal fun filterPickerCommands(
 }
 
 
+/**
+ * The devices a start or end step can use (#584): every device on the hub, the activity's own
+ * first in their order, then the rest by name. The hub looks a step's device up in its whole
+ * device list and never turns it on or off.
+ */
+internal fun stepPickerDevices(all: List<HubDevice>, activityDeviceIds: List<String>): List<HubDevice> {
+    val own = activityDeviceIds.distinct().mapNotNull { id -> all.firstOrNull { it.id == id } }
+    return own + all.filter { it.id !in activityDeviceIds }.sortedBy { it.name.lowercase() }
+}
+
 // ---------------------------------------------------------------------------
 // Shared pickers
 // ---------------------------------------------------------------------------
@@ -108,14 +160,18 @@ internal fun CommandPicker(
     modifier: Modifier = Modifier,
     /** Commands to hide, e.g. power and input in start/end steps, which the hub handles itself. */
     exclude: (String) -> Boolean = { false },
+    /** Index of the first device that isn't the activity's own: an "Other devices" heading goes before it. */
+    othersFrom: Int = -1,
     onPick: (SequenceStep.Command) -> Unit,
 ) {
     var deviceId by rememberSaveable { mutableStateOf(selected?.deviceId ?: devices.firstOrNull()?.id) }
     var query by rememberSaveable { mutableStateOf("") }
     val chipRowState = rememberLazyListState()
+    val headingAt = othersFrom.takeIf { it in 1 until devices.size } ?: -1
     LaunchedEffect(deviceId, devices) {
         val idx = devices.indexOfFirst { it.id == deviceId }
-        if (idx >= 0) chipRowState.scrollToItem(idx)
+        // The heading is one more item in the row.
+        if (idx >= 0) chipRowState.scrollToItem(if (headingAt in 1..idx) idx + 1 else idx)
     }
     val matches = filterPickerCommands(devices, deviceId, query, exclude)
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -123,17 +179,25 @@ internal fun CommandPicker(
             state = chipRowState,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             contentPadding = PaddingValues(horizontal = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            items(devices, key = { it.id }) { d ->
-                FilterChip(
-                    selected = d.id == deviceId,
-                    onClick = {
-                        deviceId = d.id
-                        if (query.isNotEmpty()) query = ""
-                    },
-                    label = { Text(d.name) },
-                    modifier = Modifier.heightIn(min = 40.dp),
-                )
+            devices.forEachIndexed { i, d ->
+                if (i == headingAt) {
+                    item(key = "other-devices-heading") {
+                        Text("Other devices", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                item(key = d.id) {
+                    FilterChip(
+                        selected = d.id == deviceId,
+                        onClick = {
+                            deviceId = d.id
+                            if (query.isNotEmpty()) query = ""
+                        },
+                        label = { Text(d.name) },
+                        modifier = Modifier.heightIn(min = 40.dp),
+                    )
+                }
             }
         }
         OutlinedTextField(
@@ -195,6 +259,9 @@ internal fun StepListEditor(
                 onMoveUp = { onChange(steps.toMutableList().apply { add(i - 1, removeAt(i)) }) },
                 onRemove = { onChange(steps.filterIndexed { j, _ -> j != i }) },
                 onDelayChange = { seconds -> onChange(steps.mapIndexed { j, s -> if (j == i) SequenceStep.Delay(seconds) else s }) },
+                onHoldChange = { holdMs ->
+                    onChange(steps.mapIndexed { j, s -> if (j == i && s is SequenceStep.Command) s.copy(holdMs = holdMs) else s })
+                },
             )
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 2.dp)) {
@@ -213,12 +280,17 @@ private fun StepRow(
     onMoveUp: () -> Unit,
     onRemove: () -> Unit,
     onDelayChange: (Double) -> Unit,
+    onHoldChange: (Int?) -> Unit,
 ) {
-    Row(
+    Column(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .background(MelodiousColors.Card)
+            .background(MelodiousColors.Card),
+    ) {
+      Row(
+        Modifier
+            .fillMaxWidth()
             .heightIn(min = 56.dp)
             .padding(start = 14.dp, end = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -238,5 +310,9 @@ private fun StepRow(
         androidx.compose.material3.IconButton(onClick = onRemove) {
             Icon(Icons.Filled.Close, contentDescription = "Remove step ${index + 1}")
         }
+      }
+      if (step is SequenceStep.Command) {
+          HoldStepper(step, devices, onHoldChange)
+      }
     }
 }

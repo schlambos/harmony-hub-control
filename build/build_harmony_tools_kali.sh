@@ -171,10 +171,11 @@ check_zig "WEBUI_ZIG" "$WEBUI_ZIG" "$WEBUI_ZIG_SHA256" "$WEBUI_ZIG_FINGERPRINT"
 
 (
   cd "$REPO_ROOT"
+  # shellcheck disable=SC2046
   "$WEBUI_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
-    -I payload/source \
+    -I payload/source -I payload/source/webui \
     -o build/output/codex_webui \
-    payload/source/codex_webui.c
+    $(cat payload/source/webui/SOURCES)
 )
 check_pin codex_webui "$OUT/codex_webui"
 
@@ -194,11 +195,13 @@ check_zig "OFFICIAL_ZIG" "$OFFICIAL_ZIG" "$OFFICIAL_ZIG_SHA256" "$OFFICIAL_ZIG_F
     -o build/output/codex_bthid_keyboard \
     payload/source/codex_bthid_keyboard.c
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
+    -I payload/source/webui \
     -o build/output/codex_hal_ltcp \
-    payload/source/codex_hal_ltcp.c
+    payload/source/codex_hal_ltcp.c payload/source/webui/hub_ltcp.c
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -mcpu=mips32 -Os -static -s "$PDR_LDFLAGS" \
+    -I payload/source/webui \
     -o build/output/codex_hbus \
-    payload/source/codex_hbus.c
+    payload/source/codex_hbus.c payload/source/webui/hub_hbus.c
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
     -o build/output/codex_dhcpd \
     payload/source/codex_dhcpd.c

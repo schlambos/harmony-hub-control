@@ -25,7 +25,7 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, "..", "..", "..");
-const WEBUI_C = path.join(REPO, "payload", "source", "codex_webui.c");
+const WEBUI_C = path.join(REPO, "payload", "source", "webui", "routes_bt.c");
 const PAIR_AGENT_C = path.join(REPO, "payload", "source", "codex_bt_pair_agent.c");
 const WEB_MODEL = path.join(
   REPO, "tools", "webui-sim", "public", "js", "views", "bluetooth-model.js");

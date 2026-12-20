@@ -1,5 +1,13 @@
 import { serializeForm, extractMsgDiv } from "./setup-parsers.js";
 
+/* The hub's 507 refusal (32 MB stage 1: a save is refused before anything
+   is written when free memory can't cover it safely). Whatever wording a
+   hub build sends, a save path shows this: what happened, that nothing
+   changed, and what to do — try again in a moment, restart if it keeps
+   happening. */
+export const LOW_MEMORY_MESSAGE =
+  "Not enough free memory on this hub right now to save safely. Nothing was changed; try again in a moment, and restart the hub if it keeps happening.";
+
 export class ApiError extends Error {
   // data: the hub's JSON answer, when it sent one (e.g. { restricted: true }).
   constructor(message, status, data = null) {
@@ -10,13 +18,17 @@ export class ApiError extends Error {
   }
 }
 
-async function request(path, { method = "GET", body, form } = {}) {
+async function request(path, { method = "GET", body, form, rawBody } = {}) {
   // Hub state must never be served stale from the browser cache.
   const options = { method, cache: "no-store", headers: {} };
   if (form !== undefined) {
     const params = form instanceof URLSearchParams ? form : new URLSearchParams(form);
     options.headers["Content-Type"] = "application/x-www-form-urlencoded";
     options.body = params.toString();
+  } else if (rawBody !== undefined) {
+    // A body that is already JSON text, sent as it is (no re-encoding).
+    options.headers["Content-Type"] = "application/json";
+    options.body = String(rawBody);
   } else if (body !== undefined) {
     options.headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(body);
@@ -31,18 +43,24 @@ async function request(path, { method = "GET", body, form } = {}) {
   }
 
   const raw = await response.text();
+  // A busy hub says when to come back (503 with Retry-After, in seconds).
+  const fail = (message, data = null) => {
+    const error = new ApiError(message, response.status, data);
+    const after = Number(response.headers?.get?.("Retry-After"));
+    if (Number.isFinite(after) && after > 0) error.retryAfter = after;
+    return error;
+  };
   let json = null;
   if (raw) {
     try {
       json = JSON.parse(raw);
     } catch (_) {
-      throw new ApiError(raw.slice(0, 120) || `HTTP ${response.status}`, response.status);
+      throw fail(response.status === 507 ? LOW_MEMORY_MESSAGE : raw.trim().slice(0, 120) || `HTTP ${response.status}`);
     }
   }
 
   if (!response.ok || (json && json.ok === false)) {
-    const message = (json && (json.error || json.message)) || `HTTP ${response.status}`;
-    throw new ApiError(message, response.status, json);
+    throw fail(response.status === 507 ? LOW_MEMORY_MESSAGE : (json && (json.error || json.message)) || `HTTP ${response.status}`, json);
   }
   return json ?? { ok: true };
 }
@@ -84,6 +102,17 @@ export function saveActivity({ baseRevision, activityList, mapList, functionList
   });
 }
 
+// Publish the saved setup to the paired remotes again, without a change.
+export function syncActivities() {
+  return request("/api/activity-sync", { method: "POST" });
+}
+
+// Store an activity icon (70x70 PNG and its 38x38 thumbnail, data: URLs);
+// answers its ImageKey, which the activity carries from its next save.
+export function saveActivityIcon({ image, thumbnail }) {
+  return request("/api/activity-icon", { method: "POST", body: { image, thumbnail } });
+}
+
 // Every activity's time restrictions: { activities: { "<id>": [{ days, start, end }] } }.
 export function getActivityRestrictions() {
   return request("/api/activity-restrictions");
@@ -119,6 +148,48 @@ export function saveDeviceScreen({ deviceId, remove = false }) {
   });
 }
 
+// What the hub believes each device is on: { trackedInputs: { "<id>": "HDMI 2"
+// | null } }. Devices that report their own state (Home Assistant, network
+// TVs) are not in it (docs/API.md "Tracked device input").
+export function getDeviceState() {
+  return request("/api/device-state");
+}
+
+// Tell the hub what a device is really on. Sends nothing: no infrared, no
+// Bluetooth, no network command; only the hub's own record changes.
+export function setDeviceState({ deviceId, value }) {
+  return request("/api/device-state", {
+    method: "POST",
+    body: { deviceId: String(deviceId), state: "Input", value: String(value) },
+  });
+}
+
+// Only the keys changed in the picker are sent; the hub keeps the other choices.
+export async function saveDeviceKeys({ deviceId, changes, reset = false }) {
+  const body = reset
+    ? { deviceId: String(deviceId), resetKeys: true }
+    : {
+        deviceId: String(deviceId),
+        hardKeys: Object.fromEntries([...changes].map(([key, command]) =>
+          [key, command === null ? { clear: true } : { command }])),
+      };
+  const result = await request("/api/device-screen", { method: "POST", body });
+  if (result.keysEdited !== true) throw new Error("Update the hub to edit remote screen keys.");
+  return result;
+}
+
+// Row edits for one device's screen (#310): the name, icon, place and hidden
+// state of the rows the editor shows. The hub rebuilds the screen from the
+// device's commands and applies them, so they survive the next rebuild.
+export async function saveDeviceScreenRows({ deviceId, rows }) {
+  const result = await request("/api/device-screen", {
+    method: "POST",
+    body: { deviceId: String(deviceId), rows },
+  });
+  if (result.rowsEdited !== true) throw new Error("Update the hub to edit remote screen rows.");
+  return result;
+}
+
 // Whether the hub may take a resource restore yet: { ready, reason, message }.
 // codex_webui answers from the codexactivity worker's readiness report
 // (render_config_ready_json); POST /import refuses with 503 until ready.
@@ -126,10 +197,63 @@ export function getConfigReady() {
   return request("/api/config-ready");
 }
 
+// The hub's version, API features and id. An older hub has no such route:
+// callers treat a failure as "no raw import, no hub id".
+export function getHubVersion() {
+  return request("/api/version");
+}
+
+// POST /api/import: the backup is the raw request body (no URL-encoding, so
+// it fits the hub's 2 MiB raw limit instead of 1 MiB of form). `options`:
+// force, accounts (also bring the Logitech account files), only ("devices").
+// The answer: { ok, message, source, restored[], skipped[], rebootRecommended }.
+export function postHubImport(target, rawText, { force = false, accounts = false, only = "" } = {}) {
+  const query = new URLSearchParams({ target });
+  if (force) query.set("force", "1");
+  if (accounts) query.set("accounts", "1");
+  if (only) query.set("only", only);
+  return request(`/api/import?${query.toString()}`, { method: "POST", rawBody: rawText });
+}
+
 // The hub's RF remotes: { pairing } while a pairing window is open, else
 // { reply } with hal's raw rf.info answer (remotes-model.js parses it).
 export function getRemotes() {
   return request("/api/remotes");
+}
+
+// Remote setup diagnostics (#422, #380, #278): the hub's saved setup, the
+// paired remotes, what the 5-minute capture is doing and a plain-English
+// verdict. `lines` adds the captured lines, already masked on the hub.
+export function getRemoteDiagnostics({ lines = false } = {}) {
+  return request(`/api/remotes/diagnostics${lines ? "?lines=1" : ""}`);
+}
+
+// action: "start" or "stop". `restart` starts over when a capture is running.
+export function setRemoteDiagnostics(action, { restart = false } = {}) {
+  return request("/api/remotes/diagnostics", {
+    method: "POST",
+    body: restart ? { action, restart: true } : { action },
+  });
+}
+
+// #278: "Repair hub setup". A hub that Logitech's cloud activated in mode 2
+// keeps that mode after it is rooted, so a screen remote pairs and never
+// syncs. The hub saves a copy of its setup file, changes the mode to 3 and
+// restarts. Only sent after the person has read what it will do.
+export function repairHubSetup() {
+  return request("/api/remotes/diagnostics", {
+    method: "POST",
+    body: { action: "repair_hub_setup", confirm: true },
+  });
+}
+
+// Send the hub's live account only after the diagnostics card's explicit
+// confirmation. The hub answers with a status message, never account data.
+export function sendHubAccount({ slot, confirm = false } = {}) {
+  return request("/api/remotes/diagnostics", {
+    method: "POST",
+    body: { action: "send_hub_account", slot: Number(slot), confirm: confirm === true },
+  });
 }
 
 // Open the hub's pairing window and wait for it to close (up to `seconds`
@@ -147,6 +271,19 @@ export function unpairRemote({ slot }) {
 // synced with the hub); remote-background-model.js reads its background.
 export function getRemoteBackground() {
   return request("/api/remote-background");
+}
+
+// A device's favorite channels, as the remote lists them: { exists,
+// canCreate, reason, etag, count, max, positions: [{ number, name, station,
+// image, logo, stored }] } (positions is absent when there are none).
+export function getFavorites(deviceId) {
+  return request(`/api/favorites?deviceId=${encodeURIComponent(deviceId)}`);
+}
+
+// Replace a device's favorites: { deviceId, etag, positions, logos } as
+// favorites-model.js builds it. Answers the new list.
+export function saveFavorites(body) {
+  return request("/api/favorites", { method: "POST", body });
 }
 
 // { action: "upload", image, thumbnail } (PNG data URLs, 240x320 and 60x80),
@@ -360,6 +497,23 @@ export function saveWebOsDevices({ devices, dryRun = false }) {
 
 export function getSimEvents() {
   return request(["/api", "sim", "events"].join("/"));
+}
+
+/** Home-control devices added in the Logitech app (#352). They live in the
+    hub's AutomationConfig.json, not in DeviceList; each carries `alsoClears`,
+    what a removal would clear. */
+export function getHomeControlDevices() {
+  return request("/api/home-control/devices");
+}
+
+/** Remove one of those devices and every reference to it. */
+export function removeHomeControlDevice({ deviceId, dryRun = false }) {
+  return request("/api/home-control/remove", { method: "POST", body: { deviceId, dryRun } });
+}
+
+/** Add a removed home-control device back (#504). */
+export function restoreHomeControlDevice({ deviceId }) {
+  return request("/api/home-control/restore", { method: "POST", body: { deviceId } });
 }
 
 /* ------------------------------------------------------------------ *

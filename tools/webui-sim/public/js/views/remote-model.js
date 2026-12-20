@@ -5,6 +5,7 @@
 
 import { BUTTON_KEY_BY_LABEL, REMOTE_BUTTONS, commandKey, matchCommand } from "../remote-layout.js";
 import { readDeviceSettings } from "./device-settings-model.js";
+import { touchScreenKeyRows } from "./ir-model.js";
 
 /* Hardware-proven press semantics (P11, proven G3/G4/S1/S3/S5/S6):
    - Standard (hold repeats): plain button, hold ramps (Brightness/Volume/Speed).
@@ -466,6 +467,12 @@ export const KEY_LABELS = Object.freeze({
 const CANONICAL = new Map([
   ["dash", "NumberPlus"],
   ["enter", "NumberEnter"],
+  // The Touch and HID maps spell the D-pad and OK keys by their labels (#461).
+  ["up", "DirectionUp"],
+  ["down", "DirectionDown"],
+  ["left", "DirectionLeft"],
+  ["right", "DirectionRight"],
+  ["ok", "Select"],
   ...Object.keys(KEY_LABELS).map((k) => [k.toLowerCase(), k]),
 ]);
 
@@ -481,6 +488,20 @@ function actionOf(raw) {
     command: String(raw.CommandName),
     functionId: raw["FunctionId-"] ?? null,
   };
+}
+
+/* What a key's press or hold does on the remote view: a command (actionOf) or
+   a sequence, named from the first of the activity's maps that holds it. The
+   remote runs a sequence's steps itself, so any map's copy will do. */
+function keyActionOf(raw, maps) {
+  const command = actionOf(raw);
+  if (command) return command;
+  if (!raw || !String(raw.__type ?? "").includes("ButtonSequenceAction") || raw.SequenceId == null) return null;
+  const id = String(raw.SequenceId);
+  const sequence = maps
+    .flatMap((m) => (Array.isArray(m?.Sequences) ? m.Sequences : []))
+    .find((s) => String(s?.SequenceId) === id);
+  return { kind: "sequence", sequenceId: id, name: String(sequence?.Name ?? "") };
 }
 
 const mapsOf = (config) => config?.mapList?.ButtonMaps ?? [];
@@ -646,8 +667,8 @@ export function humanizeLabel(raw) {
   return text.includes(" ") ? text : text.replace(/([a-z])([A-Z])/g, "$1 $2");
 }
 
-/* On-screen (touch screen) buttons that send one command, in menu order.
-   Sequences are skipped: the web does not run them yet.
+/* On-screen (touch screen) buttons that send one command or run a sequence
+   (#465), in menu order.
    FunctionGroupType 2 entries are the remote's 123 number pad; an ordinary
    FunctionGroupType 0 on-screen button (even one whose press sends a digit
    command for hold/Quick Access, #190) stays an on-screen button. */
@@ -658,8 +679,25 @@ function touchButtons(config, activityId) {
   for (const map of mapsOf(config)) {
     if (String(map?.["ActivityId-"]) !== id) continue;
     if (!String(map?.ButtonMapIdentifier ?? "").startsWith("16417")) continue;
+    const sequencesById = new Map((map.Sequences ?? []).map((s) => [String(s?.SequenceId), s]));
     for (const button of map.Buttons ?? []) {
       if (button?.__type !== "SoftRemoteButton") continue;
+      if (button.ButtonAction?.__type === "ButtonSequenceAction") {
+        const sequenceId = String(button.ButtonAction.SequenceId ?? "");
+        const sequence = sequencesById.get(sequenceId);
+        if (!sequenceId || !sequence) continue;
+        const dedupe = `seq:${sequenceId}`;
+        if (seen.has(dedupe)) continue;
+        seen.add(dedupe);
+        out.push({
+          label: humanizeLabel(String(button.TextOnRemote || sequence.Name || "Sequence").trim()),
+          action: { kind: "sequence", sequenceId, name: String(sequence.Name ?? "") },
+          hold: null,
+          order: Number(button.MenuItem?.IndexInMenu ?? Number.MAX_SAFE_INTEGER),
+          digit: null,
+        });
+        continue;
+      }
       if (button.ButtonAction?.__type !== "ButtonCommandAction") continue;
       const action = actionOf(button.ButtonAction);
       if (!action) continue;
@@ -697,13 +735,17 @@ export function softButtons(config, activityId) {
  */
 export function activityKeys(config, activityId) {
   const keys = new Map();
-  for (const map of activityButtonMaps(config, activityId)) {
+  const maps = activityButtonMaps(config, activityId);
+  for (const map of maps) {
     for (const button of map.Buttons ?? []) {
       const key = canonicalKey(button?.ButtonKey);
       if (!key || keys.has(key)) continue;
-      const press = actionOf(button.ButtonAction);
-      if (!press) continue;
-      keys.set(key, { key, label: KEY_LABELS[key], press, hold: actionOf(button.ButtonLongPressAction) });
+      // A key is assigned when its press or its hold does something: sends a
+      // command or runs a sequence (#542). A hold-only key has no press.
+      const press = keyActionOf(button.ButtonAction, maps);
+      const hold = keyActionOf(button.ButtonLongPressAction, maps);
+      if (!press && !hold) continue;
+      keys.set(key, { key, label: KEY_LABELS[key], press, hold });
     }
   }
   for (const button of touchButtons(config, activityId)) {
@@ -711,20 +753,79 @@ export function activityKeys(config, activityId) {
     if (!key || keys.has(key)) continue;
     keys.set(key, { key, label: KEY_LABELS[key], press: button.action, hold: null });
   }
+  fillMissingNavigation(keys, config, activityId);
   return keys;
+}
+
+/* Navigation keys the activity maps never set (#461): a Bluetooth streamer
+   activity can carry no resolvable Direction/Select hard keys at all, which
+   left the activity remote's D-pad and touchpad dead while the same device
+   page worked (it matches the device's own commands by alias). Fill only
+   those keys, from the activity's control device by the wizard's role chain
+   and the device page's alias matching; keys the maps set are untouched. */
+const NAV_FALLBACK_KEYS = ["DirectionUp", "DirectionDown", "DirectionLeft", "DirectionRight", "Select"];
+const NAV_ROLE_CHAIN = [
+  "PlayGameActivityRole",
+  "PlayMovieActivityRole",
+  "PlayMediaActivityRole",
+  "ChannelChangingActivityRole",
+  "KeyboardTextEntryActivityRole",
+  "DisplayActivityRole",
+];
+
+function fillMissingNavigation(keys, config, activityId) {
+  if (NAV_FALLBACK_KEYS.every((k) => keys.has(k))) return;
+  const activity = (config?.activityList?.Activities ?? [])
+    .find((a) => String(a?.["Id-"]) === String(activityId));
+  const roles = activityRoles(activity);
+  if (!roles.length) return;
+  const orderedIds = [...new Set(
+    NAV_ROLE_CHAIN.flatMap((t) => roles.filter((r) => r.roleType.includes(t)).map((r) => r.deviceId)),
+  )];
+  const devicesById = new Map(
+    (config?.deviceList?.DevicesWithFeatures ?? []).map((entry) => [
+      String(entry?.Device?.["Id-"] ?? ""),
+      {
+        id: String(entry?.Device?.["Id-"] ?? ""),
+        commands: (entry?.Commands ?? []).map((c) => ({ name: String(c?.Name ?? c?.name ?? ""), functionId: c?.["FunctionId-"] ?? c?.functionId ?? null })),
+      },
+    ]),
+  );
+  for (const key of NAV_FALLBACK_KEYS) {
+    if (keys.has(key)) continue;
+    const hotspot = REMOTE_BUTTONS.find((b) => BUTTON_KEY_BY_LABEL[b.label] === key);
+    if (!hotspot) continue;
+    for (const id of orderedIds) {
+      const device = devicesById.get(id);
+      const command = device ? matchCommand(device.commands, hotspot.aliases) : null;
+      if (!command?.name) continue;
+      keys.set(key, {
+        key,
+        label: KEY_LABELS[key],
+        press: { deviceId: device.id, command: command.name, functionId: command.functionId ?? null },
+        hold: null,
+      });
+      break;
+    }
+  }
 }
 
 /* Keypad keys for driving one device directly, matched by command name
    through the remote-layout aliases, as the hub's own IR page does, except
    that an exact name wins (see matchCommand). */
 /** key -> { key, label, press } for a device from state.devices(). */
-export function deviceKeys(device) {
+export function deviceKeys(device, config) {
   const keys = new Map();
   if (!device) return keys;
+  const overrides = new Map(config ? touchScreenKeyRows(config, device.id)
+    .filter((row) => row.overridden)
+    .map((row) => [canonicalKey(row.key), row.command]) : []);
   for (const hotspot of REMOTE_BUTTONS) {
     const key = BUTTON_KEY_BY_LABEL[hotspot.label];
     if (!key || keys.has(key)) continue;
-    const command = matchCommand(device.commands, hotspot.aliases);
+    const command = overrides.has(key)
+      ? device.commands.find((c) => c.name === overrides.get(key))
+      : matchCommand(device.commands, hotspot.aliases);
     if (!command) continue;
     keys.set(key, {
       key,
@@ -775,11 +876,26 @@ const ROLE_LABELS = {
   PlayMediaActivityRole: "Plays music",
   ChannelChangingActivityRole: "Changes channels",
   KeyboardTextEntryActivityRole: "Keyboard / typing",
+  PowerOnlyActivityRole: "Also turn on with this activity",
 };
 
 /** The job a role does, phrased the way the app does. */
 export function roleLabel(roleType) {
   return ROLE_LABELS[roleType] ?? String(roleType ?? "").replace(/ActivityRole$/, "");
+}
+
+/** The name the hub stores an activity's own icon under (from its ImageKey,
+    "Activity/<name>.png"), or "" when it has none. docs/REMOTE_IMAGES.md */
+export function activityImageName(activity) {
+  const m = /^Activity\/([A-Za-z0-9_-]{1,96})\.png$/.exec(String(activity?.ImageKey ?? ""));
+  return m && !m[1].endsWith("_small") ? m[1] : "";
+}
+
+/** Where the hub serves an activity's icon, or "" when it has none. A 404
+    (not stored on the hub yet) falls back to activityIconName in the tile. */
+export function activityImageUrl(activity) {
+  const name = activityImageName(activity);
+  return name ? `/api/remote-images/image?name=${encodeURIComponent(name)}` : "";
 }
 
 /** Material icon name for an activity (DomainIcons.activityIcon). */
@@ -841,8 +957,15 @@ function inputCommandFor(device, inputName) {
  * because resending it can turn the device off. When `haState` is supplied,
  * HA-backed devices also carry `haInfo` and a human `haHint` ("Already on ·
  * HDMI 1", "Off in Home Assistant", "State unknown").
+ *
+ * `trackedInputs` is what the hub believes each device is on
+ * (`GET /api/device-state`). A device the hub tracks carries `inputs` (its own
+ * input names) and `trackedInput` (the input, or null when the hub has none
+ * yet), so the sheet can offer "the hub thinks this is on X, it's really on
+ * Y" without sending anything. A relative-input device needs that most: it has
+ * no discrete `Input<Name>` command, so there is no input button to resend.
  */
-export function fixItDevices(activity, devices, haState = null) {
+export function fixItDevices(activity, devices, haState = null, trackedInputs = null) {
   const byId = new Map(devices.map((d) => [d.id, d]));
   const out = [];
   const seen = new Set();
@@ -867,7 +990,12 @@ export function fixItDevices(activity, devices, haState = null) {
     }
     const inputName = roles.find((r) => r.input)?.input ?? null;
     const inputCommand = inputName ? inputCommandFor(device, inputName) : null;
-    if (!powerOn && !powerToggle && !inputCommand) continue;
+    const inputs = Array.isArray(device.inputs) ? device.inputs : [];
+    // The hub tracks this device when it says so; an older hub says nothing,
+    // and a device that reports its own state is never in the map.
+    const tracked = trackedInputs != null && Object.hasOwn(trackedInputs, device.id) && inputs.length > 0;
+    const trackedInput = tracked ? trackedInputs[device.id] ?? null : null;
+    if (!powerOn && !powerToggle && !inputCommand && !tracked) continue;
     const haInfo = haState ? describeHaDeviceState(device, haState) : null;
     let haHint = null;
     if (haInfo) {
@@ -891,6 +1019,9 @@ export function fixItDevices(activity, devices, haState = null) {
       inputCommand,
       haInfo,
       haHint,
+      tracked,
+      trackedInput,
+      inputs,
     });
   }
   return out;

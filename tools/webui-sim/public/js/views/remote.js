@@ -12,6 +12,7 @@ import {
   escapeHtml,
   icon,
   iconTile,
+  imageTile,
   openSheet,
   snackbar,
   spinner,
@@ -22,6 +23,7 @@ import { parseTextStatus } from "./bluetooth-model.js";
 import { offStateSendNote } from "./control-power.js";
 import {
   activityIconName,
+  activityImageUrl,
   activityKeys,
   activityRoles,
   deviceIconName,
@@ -30,6 +32,7 @@ import {
   softButtons,
 } from "./remote-model.js";
 import { PAIRING_BANNER_SLOT, mountPairingBanners } from "./pairing-banner.js";
+import { parseSequenceSteps } from "./sequence-model.js";
 import { PAIRING_KINDS, pairingKindOf } from "./pairing-model.js";
 import { openPairingSheet } from "./pairing-sheet.js";
 import { startFailureText } from "./restrictions-model.js";
@@ -165,7 +168,7 @@ export function createRemoteView(section) {
       ? acts.map((a) => {
           const id = String(a["Id-"]);
           return `<button type="button" class="off-card" data-start="${escapeHtml(id)}" aria-label="Start ${escapeHtml(hub.activityName(a))}">
-              ${iconTile(activityIconName(a), { size: 52, tone: "primary" })}
+              ${imageTile(activityImageUrl(a), activityIconName(a), { size: 52, tone: "primary" })}
               <span class="off-card-text">
                 <span class="off-card-name">${escapeHtml(hub.activityName(a))}</span>
                 <span class="off-card-meta">${escapeHtml(deviceNamesFor(a, devices).join(" · ") || hub.activityTypeLabel(a))}</span>
@@ -270,7 +273,50 @@ export function createRemoteView(section) {
     }).replace(/^ · /, "");
   }
 
+  /* A sequence button (#465): run its steps here, in order, as the app does
+     for its sequence soft buttons; starting another sequence replaces the
+     one in progress. */
+  let sequenceRun = 0;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  async function runSequence(action, label, el) {
+    flash(el);
+    const activityId = ctx?.activity ? String(ctx.activity["Id-"]) : undefined;
+    const maps = hub.state.config?.mapList?.ButtonMaps ?? [];
+    const sequence = maps
+      .filter((m) => String(m?.["ActivityId-"]) === activityId)
+      .flatMap((m) => m.Sequences ?? [])
+      .find((s) => String(s?.SequenceId) === String(action.sequenceId));
+    const steps = sequence ? parseSequenceSteps(sequence.Actions) : null;
+    const name = action.name || sequence?.Name || "Sequence";
+    if (!steps?.length) {
+      const text = `Sequence "${name}" is no longer on the hub.`;
+      setStatus(text, "error");
+      snackbar(text, { error: true });
+      return false;
+    }
+    const run = ++sequenceRun;
+    vibrate();
+    setStatus(`${label ?? name}: running sequence "${name}"…`, "sending");
+    for (const step of steps) {
+      if (run !== sequenceRun) return false;
+      if (step.kind === "delay") {
+        await sleep(Math.min(Math.max(step.seconds || 0, 0), 60) * 1000);
+      } else {
+        const sent = await sendCommand(
+          { deviceId: step.deviceId, command: step.command, functionId: step.functionId },
+          { label: step.command, activityId, status: setStatus, note: sendNote },
+        );
+        if (!sent || run !== sequenceRun) return false;
+        await sleep(250);
+      }
+    }
+    setStatus(`${label ?? name}: sent`, "ok");
+    return true;
+  }
+
   function sendAction(action, label, el) {
+    if (action?.kind === "sequence") return runSequence(action, label, el);
     flash(el);
     return sendCommand(action, {
       label,
@@ -282,6 +328,11 @@ export function createRemoteView(section) {
 
   function pressKey(entry, which, el) {
     const action = which === "hold" ? entry.hold : entry.press;
+    if (!action) {
+      // A key that only does something when held (#542).
+      setStatus(`${entry.label}: hold the key to ${entry.hold?.kind === "sequence" ? "run its sequence" : "send its command"}`, "preview");
+      return;
+    }
     sendAction(action, which === "hold" ? `${entry.label} (held)` : entry.label, el);
   }
 
@@ -342,7 +393,7 @@ export function createRemoteView(section) {
               const id = String(a["Id-"]);
               const isCurrent = id === current;
               return `<button type="button" class="sheet-row${isCurrent ? " is-selected" : ""}" data-switch="${escapeHtml(id)}">
-                  ${iconTile(activityIconName(a), { size: 40 })}
+                  ${imageTile(activityImageUrl(a), activityIconName(a), { size: 40 })}
                   <span class="sheet-row-title">${escapeHtml(hub.activityName(a))}</span>
                   ${isCurrent ? icon("check", { cls: "sheet-row-check", label: "Running" }) : ""}
                 </button>`;
@@ -365,7 +416,7 @@ export function createRemoteView(section) {
 
   function openFixIt() {
     closeSheet();
-    const fixes = fixItDevices(ctx.activity, hub.devices(), hub.state.haState);
+    let fixes = fixItDevices(ctx.activity, hub.devices(), hub.state.haState);
     const needsPower = fixes.filter((f) => f.powerOn || f.powerToggle);
     const allDiscrete = needsPower.every((f) => f.powerOn);
     const bulk = fixes.flatMap((f) => [
@@ -376,25 +427,51 @@ export function createRemoteView(section) {
       label: "Fix it",
       onClose: () => { if (sheet === opened) sheet = null; },
       render: (content, close) => {
-        content.innerHTML = `<h2 class="sheet-title">Something not right?</h2>
-          <p class="sheet-text">Tap the fix for what's wrong. Melodious resends just that command and nothing else changes.</p>
-          ${allDiscrete && bulk.length ? `<button type="button" class="btn btn-filled btn-block" data-fix-all>Resend power and inputs for everything</button>` : ""}
-          ${fixes.length ? "" : `<p class="sheet-text">None of this activity's devices has a power or input command to resend.</p>`}
-          ${fixes.map((f, i) => `<div class="fix-card">
-              <div class="fix-card-head">
-                ${iconTile(deviceIconName(f.device), { size: 40 })}
-                <span class="fix-card-text">
-                  <span class="fix-card-name">${escapeHtml(f.device.name)}</span>
-                  <span class="fix-card-roles">${escapeHtml([f.roles.join(" · "), f.haHint].filter(Boolean).join(" · "))}</span>
-                </span>
-              </div>
-              <div class="fix-card-actions">
-                ${f.powerOn ? `<button type="button" class="btn btn-tonal" data-fix="${i}" data-fix-kind="power">It's off</button>` : ""}
-                ${f.powerToggle ? `<button type="button" class="btn btn-outlined" data-fix="${i}" data-fix-kind="toggle">Press power</button>` : ""}
-                ${f.inputCommand ? `<button type="button" class="btn btn-tonal" data-fix="${i}" data-fix-kind="input">Switch to ${escapeHtml(f.inputName)}</button>` : ""}
-              </div>
-              ${f.powerToggle ? `<p class="fix-card-warn">This device only has a power toggle. Only press it if the device is off, or it will turn off.</p>` : ""}
-            </div>`).join("")}`;
+        /* The hub's own record of each device's input, so the sheet can offer
+           the correction that sends nothing. An older hub has no such route:
+           the sheet then shows only what it can resend. */
+        const tracked = (async () => {
+          try {
+            return (await api.getDeviceState())?.trackedInputs ?? null;
+          } catch (_) {
+            return null;
+          }
+        })();
+        const draw = () => {
+          content.innerHTML = `<h2 class="sheet-title">Something not right?</h2>
+            <p class="sheet-text">Tap the fix for what's wrong. Melodious resends just that command and nothing else changes.</p>
+            ${allDiscrete && bulk.length ? `<button type="button" class="btn btn-filled btn-block" data-fix-all>Resend power and inputs for everything</button>` : ""}
+            ${fixes.length ? "" : `<p class="sheet-text">None of this activity's devices has a power or input command to resend.</p>`}
+            ${fixes.map((f, i) => `<div class="fix-card">
+                <div class="fix-card-head">
+                  ${iconTile(deviceIconName(f.device), { size: 40 })}
+                  <span class="fix-card-text">
+                    <span class="fix-card-name">${escapeHtml(f.device.name)}</span>
+                    <span class="fix-card-roles">${escapeHtml([f.roles.join(" · "), f.haHint].filter(Boolean).join(" · "))}</span>
+                  </span>
+                </div>
+                <div class="fix-card-actions">
+                  ${f.powerOn ? `<button type="button" class="btn btn-tonal" data-fix="${i}" data-fix-kind="power">It's off</button>` : ""}
+                  ${f.powerToggle ? `<button type="button" class="btn btn-outlined" data-fix="${i}" data-fix-kind="toggle">Press power</button>` : ""}
+                  ${f.inputCommand ? `<button type="button" class="btn btn-tonal" data-fix="${i}" data-fix-kind="input">Switch to ${escapeHtml(f.inputName)}</button>` : ""}
+                </div>
+                ${f.powerToggle ? `<p class="fix-card-warn">This device only has a power toggle. Only press it if the device is off, or it will turn off.</p>` : ""}
+                ${f.tracked ? `<div class="fix-card-track">
+                    <p class="fix-card-track-text">The hub thinks this is on <strong>${escapeHtml(f.trackedInput || "an unknown input")}</strong>. It's really on:</p>
+                    <select class="fix-track-select" data-track="${i}" aria-label="The input ${escapeHtml(f.device.name)} is really on">
+                      <option value="" selected disabled>Choose an input</option>
+                      ${f.inputs.map((name) => `<option value="${escapeHtml(name)}"${name === f.trackedInput ? " disabled" : ""}>${escapeHtml(name)}</option>`).join("")}
+                    </select>
+                    <p class="fix-card-track-note">This only tells the hub. It sends nothing to ${escapeHtml(f.device.name)}.</p>
+                  </div>` : ""}
+              </div>`).join("")}`;
+        };
+        draw();
+        tracked.then((inputs) => {
+          if (!inputs || !content.isConnected) return;
+          fixes = fixItDevices(ctx.activity, hub.devices(), hub.state.haState, inputs);
+          draw();
+        });
         content.addEventListener("click", async (event) => {
           if (event.target.closest("[data-fix-all]")) {
             close();
@@ -414,6 +491,22 @@ export function createRemoteView(section) {
           const c = btn.dataset.fixKind === "input" ? f.inputCommand : btn.dataset.fixKind === "toggle" ? f.powerToggle : f.powerOn;
           const ok = await sendCommand({ deviceId: f.device.id, command: c.name, functionId: c.functionId }, { label: "Fix it", status: setStatus });
           if (ok) snackbar(`Sent ${c.name} to ${f.device.name}`);
+        });
+        // The correction: no infrared, no Bluetooth, no network command.
+        content.addEventListener("change", async (event) => {
+          const select = event.target.closest("[data-track]");
+          if (!select || !select.value) return;
+          const f = fixes[Number(select.dataset.track)];
+          select.disabled = true;
+          try {
+            await api.setDeviceState({ deviceId: f.device.id, value: select.value });
+            f.trackedInput = select.value;
+            draw();
+            snackbar(`The hub now knows ${f.device.name} is on ${select.value}. Nothing was sent.`);
+          } catch (error) {
+            select.disabled = false;
+            snackbar(`Couldn't tell the hub — ${error.message || "hub error"}`, { error: true });
+          }
         });
       },
     });
@@ -503,7 +596,7 @@ export function createRemoteView(section) {
     onPress: pressKey,
     onRepeat: repeatKey,
     onPreview: (entry) => {
-      if (entry) setStatus(describe(entry.label, entry.press), "preview");
+      if (entry) setStatus(entry.press ? describe(entry.label, entry.press) : describe(`${entry.label} (held)`, entry.hold), "preview");
     },
   });
 

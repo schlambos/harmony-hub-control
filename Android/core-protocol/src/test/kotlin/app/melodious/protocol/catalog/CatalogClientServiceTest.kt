@@ -290,7 +290,7 @@ class CatalogClientServiceTest {
         val service = CatalogService(http, FakeTokenStore2(CatalogTokens("saved-acc", "saved-id", "saved-ref")))
         val pkg = service.download(167856, "Sony", "STR-DG720")
         assertEquals(
-            listOf("https://lb-svcs.myharmony.com/UserAccountDirectorPlatform/UserAccountDirector.svc/json2/Account/acct-77/ProtocolList"),
+            listOf("https://svcs.myharmony.com/UserAccountDirectorPlatform/UserAccountDirector.svc/json2/Account/acct-77/ProtocolList"),
             seenGets,
         )
         val protocols = (pkg["resources"] as JsonObject)["protocols"] as JsonArray

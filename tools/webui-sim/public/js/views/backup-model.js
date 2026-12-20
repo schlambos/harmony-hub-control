@@ -10,8 +10,17 @@ import { MAX_ACTIVITIES, isRestrictableId, normalizeWindows } from "./restrictio
 
 /* Mirrors #define MAX_REQUEST_BODY (1024 * 1024) in codex_webui.c: the
    whole form-urlencoded body (target + URL-encoded payload) must fit.
-   Larger bodies are truncated server-side and the import is rejected. */
+   Larger bodies are truncated server-side and the import is rejected. The
+   raw path (POST /api/import) sends the backup as it is, so it only has to
+   fit MAX_IMPORT_BODY. */
 export const MAX_REQUEST_BODY = 1024 * 1024;
+export const MAX_IMPORT_BODY = 2 * 1024 * 1024;
+
+/* The targets the raw path takes: every one but Wi-Fi and the cloud blocker,
+   whose payloads are not JSON and stay on the form route. */
+export function rawImportTarget(target) {
+  return target !== "wifi" && target !== "cloud" && (target === "bundle" || RESOURCES.some((r) => r.target === target));
+}
 
 /* Start warning as the encoded request approaches the limit. */
 export const REQUEST_WARN_BYTES = 900 * 1024;
@@ -33,7 +42,8 @@ export const RESOURCES = [
   { target: "restrictions", file: "activity-restrictions.json", kind: "settings", secret: false, desc: "When activities can't be started" },
 ];
 
-/* File keys embedded by send_bundle_download(), in emission order. */
+/* File keys embedded by send_bundle_download(), in emission order. v3 adds
+   the groups below the first eleven (they are one line each in the list). */
 export const BUNDLE_FILES = [
   { name: "DeviceList.json", secret: false },
   { name: "FunctionList.json", secret: false },
@@ -46,6 +56,14 @@ export const BUNDLE_FILES = [
   { name: "bt-devices.json", secret: false },
   { name: "activity-restrictions.json", secret: false },
   { name: "cloud-blocker.conf", secret: false },
+  { name: "timezone.conf and ntp_servers.conf", secret: false },
+  { name: "two_screen.conf and multi_remote.conf", secret: false },
+  { name: "bthid_target and bthid_profile (Bluetooth keyboard target, same-hub only)", secret: false },
+  { name: "usb_eth.conf (wired Ethernet settings, same-hub only)", secret: false },
+  { name: "resources/ (remote settings, favourites, capabilities, backgrounds)", secret: false },
+  { name: "androidtv/ (paired Android/Google TVs, same-hub only)", secret: true },
+  { name: "webos/ (paired LG webOS TVs, same-hub only)", secret: true },
+  { name: "account/ (Logitech-era account files)", secret: true },
 ];
 
 /* Mirrors import_label_for_target() in codex_webui.c. */
@@ -183,6 +201,16 @@ function bundleExtractString(bundle, key) {
   if (p < 0) return "";
   p += 1;
   while (p < bundle.length && /\s/.test(bundle[p])) p++;
+  if (bundle[p] === "{" || bundle[p] === "[") {
+    try {
+      const parsed = JSON.parse(bundle);
+      const files = parsed.files && typeof parsed.files === "object" ? parsed.files : parsed;
+      const value = files[key];
+      return value && typeof value === "object" ? JSON.stringify(value) : "";
+    } catch {
+      return "";
+    }
+  }
   if (bundle[p] !== '"') return "";
   p += 1;
   let out = "";
@@ -290,13 +318,14 @@ export function validateImportPayload(target, payload) {
   if (target === "bundle") {
     if (
       looksLikeJsonObject(text) &&
-      (text.includes("harmony-owner-bundle-v1") || text.includes("harmony-owner-bundle-v2")) &&
+      (text.includes("harmony-owner-bundle-v1") || text.includes("harmony-owner-bundle-v2") ||
+        text.includes("harmony-owner-bundle-v3")) &&
       text.includes("\"DeviceList.json\"")
     ) {
       const cloud = validateBundleCloudBlocker(text);
       return cloud.ok ? validateBundleRestrictions(text) : cloud;
     }
-    return fail("Bundle import must be a harmony-owner-bundle-v1 or v2 JSON export.");
+    return fail("Bundle import must be a harmony-owner-bundle-v1, v2 or v3 JSON export.");
   }
 
   if (target === "wifi") {
@@ -330,33 +359,118 @@ export function validateImportPayload(target, payload) {
   return { ok: true };
 }
 
+/* What a bundle restore will do on this hub, for the Restore screen. `bundleText`
+   is the pasted bundle; `hubId` this hub's id ("" when it can't be read).
+   relation: "same-hub" | "other-hub" | "unknown" (an older backup, or no hub
+   id to compare). Mirrors bundle_restore() in codex_webui.c; the hub's answer
+   after the restore is the record of what it really did. */
+export function describeRestore(bundleText, hubId, { accounts = false, devicesOnly = false } = {}) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(bundleText ?? ""));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  const files = parsed.files && typeof parsed.files === "object" ? parsed.files : parsed;
+  const has = (key) => {
+    const value = files[key];
+    return (typeof value === "string" && value.length > 0) || (value !== null && typeof value === "object");
+  };
+  const sourceId = String(parsed.source?.hubId ?? "");
+  const relation = sourceId && hubId ? (sourceId === String(hubId) ? "same-hub" : "other-hub") : "unknown";
+  const hasAccountFiles = ["account/Context.json", "account/preferences", "account/statedigest", "account/policymgr.json"].some(has);
+  /* Exported with web sign-in off: the hub leaves the account files out and
+     marks the bundle, so the restore can name them instead of lacking them
+     silently. A bundle that carries the files anyway ignores the marker. */
+  const accountFilesOmitted = !hasAccountFiles && parsed.accountFiles === "omitted-signin-off";
+  const version = Number(parsed.formatVersion) || (/-v3$/.test(String(parsed.format)) ? 3 : /-v2$/.test(String(parsed.format)) ? 2 : 1);
+  const restore = [];
+  const skip = [];
+  if (devicesOnly) {
+    restore.push("Devices, functions and protocols");
+    skip.push("Everything else: activities, button maps, settings, Wi-Fi, Bluetooth, account files");
+    if (accountFilesOmitted) skip.push("Logitech account files (not in this backup)");
+    return { relation, version, sourceId, hasAccountFiles, accountFilesOmitted, restore, skip };
+  }
+  restore.push("Devices, functions, protocols, activities, button maps, automation, MQTT");
+  if (relation === "other-hub") {
+    skip.push("Wi-Fi: this hub keeps its own network");
+    if (has("bt-devices.json")) skip.push("Bluetooth devices: pairings do not transfer between hubs");
+  } else {
+    restore.push("Wi-Fi");
+    if (has("bt-devices.json")) restore.push("Bluetooth devices");
+  }
+  const extras = [];
+  if (has("timezone.conf")) extras.push("time zone");
+  if (has("ntp_servers.conf")) extras.push("NTP servers");
+  if (has("two_screen.conf") || has("multi_remote.conf")) extras.push("two-screen and multi-remote settings");
+  if (Object.keys(files).some((k) => k.startsWith("resources/"))) extras.push("remote settings, favourites and backgrounds");
+  if (extras.length) restore.push(extras.join(", ").replace(/^./, (c) => c.toUpperCase()));
+  /* Same-hub-only settings: the Bluetooth keyboard target, the wired Ethernet
+     settings and the paired network TVs belong to the hub the backup was
+     taken on. Another hub skips each present one (the hub lists them); a
+     backup that does not say which hub it came from skips them too, when it
+     carries them at all. The hub stays the authority on each member's shape. */
+  const sameHubOnly = [
+    [has("bthid_target") || has("bthid_profile"), "Bluetooth keyboard target"],
+    [has("usb_eth.conf"), "Wired Ethernet settings"],
+    [Object.keys(files).some((k) => k.startsWith("androidtv/") && has(k)), "Android TV pairings"],
+    [Object.keys(files).some((k) => k.startsWith("webos/") && has(k)), "webOS TV pairings"],
+  ];
+  for (const [present, label] of sameHubOnly) {
+    if (!present) continue;
+    if (relation === "same-hub") restore.push(label);
+    else if (relation === "other-hub") skip.push(`${label} belongs to the other hub`);
+    else skip.push(`${label} (only restored on the hub it was taken from)`);
+  }
+  /* Extra files the export left out (past the 128 cap, too large, symlinks),
+     named at the top level so the drop is not silent here either. */
+  if (Array.isArray(parsed.exportSkipped)) {
+    for (const name of parsed.exportSkipped) {
+      if (typeof name === "string" && name) skip.push(`${name} (left out of the backup when it was taken)`);
+    }
+  }
+  if (hasAccountFiles) {
+    if (relation === "same-hub") restore.push("Logitech account files");
+    else if (accounts) restore.push("Logitech account files (this hub keeps its own id; policymgr.json comes with them)");
+    else skip.push("Logitech account files (tick the box below to bring them)");
+  } else if (accountFilesOmitted) {
+    skip.push("Logitech account files (not in this backup)");
+  }
+  return { relation, version, sourceId, hasAccountFiles, accountFilesOmitted, restore, skip };
+}
+
 /** Full client preflight for a restore: shape + encoded request size.
     Returns { valid, level: "ok"|"warn"|"error", message, payloadBytes,
     requestBytes }. level drives the notice color in the view. */
-export function preflightImport(target, payload) {
+export function preflightImport(target, payload, { raw: rawPath = false } = {}) {
   const raw = String(payload ?? "");
   const payloadBytes = utf8ByteLength(raw.trim());
-  const requestBytes = encodedImportSize(target, raw);
-  const sizeNote = `Request size ${formatBytes(requestBytes)} of the 1 MiB limit.`;
+  /* The raw path sends the payload as it is; the form path URL-encodes it. */
+  const requestBytes = rawPath ? payloadBytes : encodedImportSize(target, raw);
+  const limit = rawPath ? MAX_IMPORT_BODY : MAX_REQUEST_BODY;
+  const limitName = rawPath ? "2 MiB" : "1 MiB";
+  const sizeNote = `Request size ${formatBytes(requestBytes)} of the ${limitName} limit.`;
 
   const shape = validateImportPayload(target, raw);
   if (!shape.ok) {
     return { valid: false, level: "error", message: shape.message, payloadBytes, requestBytes };
   }
-  if (requestBytes > MAX_REQUEST_BODY) {
+  if (requestBytes > limit) {
     return {
       valid: false,
       level: "error",
-      message: `Encoded request would be ${formatBytes(requestBytes)} — over the hub's 1 MiB body limit, which rejects it outright. Import one resource at a time instead.`,
+      message: `${rawPath ? "The backup" : "Encoded request"} would be ${formatBytes(requestBytes)} — over the hub's ${limitName} body limit, which rejects it outright. Import one resource at a time instead.`,
       payloadBytes,
       requestBytes,
     };
   }
-  if (requestBytes >= REQUEST_WARN_BYTES) {
+  if (requestBytes >= (rawPath ? limit * 0.9 : REQUEST_WARN_BYTES)) {
     return {
       valid: true,
       level: "warn",
-      message: `Shape looks right, but the encoded request is ${formatBytes(requestBytes)} — close to the 1 MiB limit the hub enforces. If it fails, import the resources one at a time.`,
+      message: `Shape looks right, but the ${rawPath ? "backup" : "encoded request"} is ${formatBytes(requestBytes)} — close to the ${limitName} limit the hub enforces. If it fails, import the resources one at a time.`,
       payloadBytes,
       requestBytes,
     };

@@ -29,6 +29,37 @@ data class HubEndpoint(
 }
 
 /**
+ * True when [other] is the same physical hub: its hubId when both sides know one, otherwise the
+ * exact host:port. A hub that changed address via DHCP still matches by hubId.
+ */
+fun HubEndpoint.isSameHubAs(other: HubEndpoint): Boolean {
+    if (hubId.isNotBlank() && other.hubId.isNotBlank()) return hubId == other.hubId
+    return host == other.host && webUiPort == other.webUiPort
+}
+
+/**
+ * Apply the saved settings belonging to this exact hub, and nothing else.
+ *
+ * Credentials are never taken from a different saved hub, even when only one hub is saved or the
+ * caller passes a candidate built from discovery. Returns a copy whose [basicAuthHeader] is either
+ * this hub's own saved credential or null.
+ */
+fun HubEndpoint.withSavedHubSettings(saved: HubEndpoint?): HubEndpoint {
+    if (saved == null || !isSameHubAs(saved)) return copy(basicAuthHeader = null)
+    return copy(
+        // Same address keeps the saved port (SSDP answers on 8080 while the
+        // user may have connected to another port). A hub seen at a new
+        // address keeps the address it answered on.
+        webUiPort = if (host == saved.host) saved.webUiPort else webUiPort,
+        hubId = saved.hubId.ifBlank { hubId },
+        basicAuthHeader = saved.basicAuthHeader,
+    )
+}
+
+fun HubEndpoint.withSavedHubSettings(saved: List<HubEndpoint>): HubEndpoint =
+    withSavedHubSettings(saved.firstOrNull { isSameHubAs(it) })
+
+/**
  * Domain representation of a hub activity parsed from `/api/activity-config`.
  */
 @Serializable
@@ -39,11 +70,20 @@ data class HubActivity(
     val type: Int = 1,
     val activityOrder: Int = 0,
     val roles: List<HubRole> = emptyList(),
+    /** The activity's ImageKey ("Activity/<name>.png"), or null. docs/REMOTE_IMAGES.md */
+    val imageKey: String? = null,
 ) {
     val typeLabel: String
         get() = ACTIVITY_TYPE_LABELS[type] ?: "Activity"
 
+    /** The name the hub stores this activity's own icon under, or null. */
+    val imageName: String?
+        get() = imageKey?.let { ACTIVITY_IMAGE_KEY.matchEntire(it)?.groupValues?.get(1) }
+            ?.takeUnless { it.endsWith("_small") }
+
     companion object {
+        private val ACTIVITY_IMAGE_KEY = Regex("""Activity/([A-Za-z0-9_-]{1,96})\.png""")
+
         val ACTIVITY_TYPE_LABELS = mapOf(
             1 to "Watch TV",
             2 to "Watch a movie",
@@ -145,9 +185,24 @@ data class ResolvedButtonAction(
     val doublePressDeviceName: String? = null,
     val doublePressCommand: String? = null,
     val doublePressFunctionId: Int = 0,
+    /** #369: the press runs this sequence instead of sending one command. */
+    val pressSequenceId: Int? = null,
+    val pressSequenceName: String? = null,
+    /** #369: the hold runs this sequence instead of sending one command. */
+    val holdSequenceId: Int? = null,
+    val holdSequenceName: String? = null,
 ) {
-    val hasHold: Boolean get() = !holdCommand.isNullOrBlank() && !holdDeviceId.isNullOrBlank()
-    val summaryText: String get() = "$pressDeviceName · $pressCommand"
+    val hasHold: Boolean
+        get() = (!holdCommand.isNullOrBlank() && !holdDeviceId.isNullOrBlank()) || holdSequenceId != null
+    val summaryText: String
+        get() = when {
+            pressSequenceId != null -> "Runs “${pressSequenceName ?: "sequence"}”"
+            pressCommand.isNotBlank() -> "$pressDeviceName · $pressCommand"
+            // #542: a key that only does something when held.
+            holdSequenceId != null -> "No press · Hold: runs “${holdSequenceName ?: "a sequence"}”"
+            hasHold -> "No press · Hold: $holdDeviceName · $holdCommand"
+            else -> "No press"
+        }
 }
 
 /**
@@ -194,6 +249,12 @@ data class WizardButtonMapping(
     val doublePressDeviceId: String? = null,
     val doublePressCommandName: String? = null,
     val doublePressFunctionId: Int = 0,
+    /** #369: press runs this sequence (deviceId/commandName then blank). */
+    val pressSequenceId: Int? = null,
+    val pressSequenceName: String? = null,
+    /** #369: hold runs this sequence instead of a hold command. */
+    val holdSequenceId: Int? = null,
+    val holdSequenceName: String? = null,
     val source: ButtonMappingSource = ButtonMappingSource.DEFAULT,
     val extra: Boolean = false,
 )

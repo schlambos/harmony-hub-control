@@ -14,6 +14,7 @@ import {
   authProbeFailureMessage,
   authDisabledMessage,
   formatBytes,
+  hubMemorySummary,
   hubVersionSummary,
 } from "../public/js/views/system-model.js";
 
@@ -228,6 +229,24 @@ describe("hubVersionSummary", () => {
     assert.equal(hubVersionSummary(null, null), "");
   });
 });
+
+describe("hubMemorySummary", () => {
+  it("formats 32 MB and 64 MB Harmony Hub memory sizes in plain words", () => {
+    assert.equal(hubMemorySummary("30036 kB"), "32 MB (30036 kB)");
+    assert.equal(hubMemorySummary("29676 kB"), "32 MB (29676 kB)");
+    assert.equal(hubMemorySummary("62524 kB"), "64 MB (62524 kB)");
+    assert.equal(hubMemorySummary("61196 kB"), "64 MB (61196 kB)");
+  });
+
+  it("formats smaller, larger, missing, and unexpected values cleanly", () => {
+    assert.equal(hubMemorySummary(""), "—");
+    assert.equal(hubMemorySummary(null), "—");
+    assert.equal(hubMemorySummary("0 kB"), "—");
+    assert.equal(hubMemorySummary("19556 kB"), "19 MB (19556 kB)");
+    assert.equal(hubMemorySummary("16384000 kB"), "15.6 GB (16384000 kB)");
+    assert.equal(hubMemorySummary("unknown"), "unknown");
+  });
+});
 import {
   canonicalTimeZone,
   browserTimeZone,
@@ -401,23 +420,46 @@ function extractCStringMacro(src, name) {
 
 describe("system status syslog filter (#194)", () => {
   it("drops noisy connect.statedigest?get 304 poll lines while keeping real codex/mqtt logs", () => {
-    const cSrc = fs.readFileSync(path.join(REPO_ROOT, "payload/source/codex_webui.c"), "utf8");
-    const tailCmd = extractCStringMacro(cSrc, "SYSTEM_LOG_TAIL");
+    const hSrc = fs.readFileSync(path.join(REPO_ROOT, "payload/source/webui/sysconfig.h"), "utf8");
+    const cSrc = fs.readFileSync(path.join(REPO_ROOT, "payload/source/webui/sysconfig.c"), "utf8");
+    const macroSrc = `${hSrc}\n${cSrc}`;
+    const tailCmd = extractCStringMacro(macroSrc, "SYSTEM_LOG_TAIL");
     assert.ok(tailCmd, "SYSTEM_LOG_TAIL macro exists");
 
-    // Extract the syslog pipeline from render_system_status_json.
-    const fnMatch = cSrc.match(/static void render_system_status_json[\s\S]*?^}/m);
+    // Extract the syslog pipeline from render_system_status_json. The RAM log
+    // sections now live in one macro in sysconfig.h, which is what the
+    // function calls; the syslog half of it is what this test exercises.
+    const fnMatch = cSrc.match(/^void render_system_status_json\([\s\S]*?^}/m);
     assert.ok(fnMatch, "render_system_status_json exists");
-    const syslogMacro = extractCStringMacro(cSrc, "SYSTEM_SYSLOG_FILTER");
-    let pipeline;
-    if (syslogMacro) {
-      assert.ok(fnMatch[0].includes("SYSTEM_SYSLOG_FILTER"), "render_system_status_json uses SYSTEM_SYSLOG_FILTER");
-      pipeline = `${syslogMacro} | ${tailCmd}`;
-    } else {
-      const m = fnMatch[0].match(/"(logread[^"]+)"\s*SYSTEM_LOG_TAIL/);
-      assert.ok(m, "found logread pipeline in render_system_status_json");
-      pipeline = m[1].replace(/\\\\/g, "\\") + tailCmd;
-    }
+    const sectionsMacro = extractCStringMacro(macroSrc, "SYSTEM_RAM_LOG_SECTIONS");
+    assert.ok(sectionsMacro, "SYSTEM_RAM_LOG_SECTIONS macro exists");
+    assert.ok(
+      fnMatch[0].includes("sys_ram_log_sections"),
+      "render_system_status_json uses the direct log reads",
+    );
+    // The filter itself now lives in sysread.c, which the C suite in
+    // tools/sysread-test exercises against a stub logread.
+    const sysreadSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "payload/source/webui/sysread.c"),
+      "utf8",
+    );
+    assert.ok(
+      sysreadSrc.includes("connect.statedigest?get"),
+      "the direct syslog filter drops state-digest poll noise",
+    );
+    assert.ok(
+      sysreadSrc.includes("codex") && sysreadSrc.includes("mqtt"),
+      "the direct syslog filter keeps codex and mqtt lines",
+    );
+    const syslogMacro = extractCStringMacro(macroSrc, "SYSTEM_SYSLOG_FILTER");
+    assert.ok(syslogMacro, "SYSTEM_SYSLOG_FILTER macro exists");
+    const sectionsDef = hSrc.match(/#define\s+SYSTEM_RAM_LOG_SECTIONS[\s\S]*?\n\n/);
+    assert.ok(sectionsDef, "SYSTEM_RAM_LOG_SECTIONS is defined in sysconfig.h");
+    assert.ok(
+      sectionsDef[0].includes("SYSTEM_SYSLOG_FILTER"),
+      "the RAM sections carry the syslog filter",
+    );
+    const pipeline = `${syslogMacro} | ${tailCmd}`;
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-194-"));
     try {

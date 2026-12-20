@@ -7,8 +7,15 @@ TEST_DIR=$(mktemp -d "${TMPDIR:-/tmp}/harmony-json-semantic.XXXXXX")
 trap 'rm -rf "$TEST_DIR"' EXIT HUP INT TERM
 
 CC=${CC:-cc}
-"$CC" -O2 -DCODEX_WEBUI_SEMANTIC_TEST \
-    -I"$REPO_ROOT/payload/source" \
-    "$REPO_ROOT/payload/source/codex_webui.c" \
-    -o "$TEST_DIR/activity-json-semantic-smoke"
+LIB_SOURCES=$(grep -v '/main\.c$' "$REPO_ROOT/payload/source/webui/SOURCES")
+# shellcheck disable=SC2086
+(
+  cd "$REPO_ROOT"
+  "$CC" -std=gnu99 -O2 \
+      -I"$REPO_ROOT/payload/source" \
+      -I"$REPO_ROOT/payload/source/webui" \
+      "$REPO_ROOT/tools/semantic-selftest/test_semantic.c" \
+      $LIB_SOURCES \
+      -o "$TEST_DIR/activity-json-semantic-smoke"
+)
 "$TEST_DIR/activity-json-semantic-smoke"

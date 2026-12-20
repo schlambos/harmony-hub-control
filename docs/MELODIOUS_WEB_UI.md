@@ -114,8 +114,7 @@ tiles `#23302A` on `#A8E6C8`, the hub tile `#1E3329`, the sheet key
 
 The old token names (`--surface-*`, `--accent-*`, `--status-*`, `--key-face`
 …) stay as aliases onto the new palette until every view is ported, then
-they're removed. This is the same trick `tokens.css` already uses for the
-vendored editor.
+they're removed.
 
 Type uses the system font stack: Roboto on Android (the app's own font), SF
 on Apple, Segoe on Windows. That costs 0 bytes. Sizes follow the app:
@@ -234,7 +233,7 @@ on Apple, Segoe on Windows. That costs 0 bytes. Sizes follow the app:
   Light 2, Plug 1, Plug 2 and + / −, globally and per activity.
 - **Activities:**
   - reorder (Move up and Move down in the ⋮ menu);
-  - the vendored advanced editor;
+  - the advanced editor (`js/views/advanced-editor*.js`);
   - pressing a non-running activity's keys. This stays as "Try the buttons"
     in the activity menu, which opens `#remote/<id>` without starting it.
 - **Remote:** the send log, the resolved command for every key, and "All
@@ -284,8 +283,11 @@ such as `#devices/<id>`, so you can bookmark it.
 
 - The running activity's card has On-screen buttons, Open remote and
   Turn off. Each other activity's row has Start and a ⋮ menu: Edit, Set
-  up buttons, On-screen buttons, Try the buttons (its remote, without
-  starting it), Advanced editor, Move up, Move down and Delete.
+  up buttons, On-screen buttons, Favorite channels (only for an activity
+  that changes channels on a device; see
+  [REMOTE_IMAGES.md](REMOTE_IMAGES.md#edit-favorite-channels)), Try the
+  buttons (its remote, without starting it), Advanced editor, Move up, Move
+  down and Delete.
 - **+** opens the setup wizard.
 
 <table>
@@ -338,9 +340,46 @@ such as `#devices/<id>`, so you can bookmark it.
   custom NTP server, sign-in, the hub's software version, Home Assistant
   discovery and reboot.
 
+### Reading the logs
+
+The System page's **Logs** section shows the hub's own logs, which live in RAM
+(`/var/volatile`) and are capped with one rotation each — so they only cover
+the current boot:
+
+| Section | Path | Cap |
+| --- | --- | --- |
+| Startup log | `/var/volatile/codex-init.log` | 32 KiB + `.1` |
+| Recovery log | `/var/volatile/codex-recovery.log` | 32 KiB + `.1` |
+| Bluetooth keyboard log | `/var/volatile/codex-bthid-keyboard.log` | 32 KiB + `.1` |
+| IR event log | `/var/volatile/codex-ir-events.log` | 64 KiB + `.1` |
+| Local service syslog | the hub's 256 KiB syslog ring | ring |
+
+**Before the last reboot** is the one file Melodious keeps on flash,
+`/data/codex/last-boot.log` (32 KiB): a line per boot (time, Melodious
+version, kernel) and every error-level Melodious line, appended in batches.
+That is where to look when a hub restarted and the RAM logs are empty — it is
+the evidence that would otherwise be lost with them. It is never written on an
+IR send or a state poll, so an idle hub writes nothing between boots. See
+[API.md](API.md#where-melodious-logs).
+
+### Saving says "cross-site request refused"
+
+Every save is refused with this (HTTP 403) only when the web app is reached
+through your own reverse proxy and the proxy rewrites the `Host` header:
+the hub compares the browser's `Origin` with the `Host` it receives, and
+the two no longer match. Make the proxy pass the original `Host` through
+unchanged — with nginx, `proxy_set_header Host $host;` (use `$http_host`
+when your proxy address carries a non-standard port). Opening the web app
+directly at the hub's own address (`http://<hub>:8080`) always works. The
+shipped Docker/Unraid container already passes `Host` through (older
+container builds rewrote it, so update the container if saves fail there).
+The [gateway README](../web-gateway/README.md) covers the same point for
+proxying to the hub.
+For the maintained Docker images, see [DonPablo1010/melodious-web-gateway](https://github.com/DonPablo1010/melodious-web-gateway).
+
 <table>
 <tr><td align="center"><img src="screenshots/web/remotes-pairing.png" alt="Remotes page with paired Smart Control and Touch, showing the pairing UI" width="200"><br><sub>Remotes</sub></td><td align="center"><img src="screenshots/web/onscreen-buttons.png" alt="The on-screen buttons editor for Touch" width="200"><br><sub>On-screen buttons</sub></td><td align="center"><img src="screenshots/web/hold-command-picker.png" alt="The hold-command picker with device chips and command search" width="200"><br><sub>Hold command</sub></td><td align="center"><img src="screenshots/web/two-screen-remotes.png" alt="A Harmony Touch and a Harmony 950 paired at the same time" width="200"><br><sub>Two remotes with screens</sub></td></tr>
-<tr><td align="center"><img src="screenshots/web/home-control-buttons.png" alt="A Harmony Elite or 950's dot buttons and + / − rocker" width="200"><br><sub>Home control buttons</sub></td><td align="center"><img src="screenshots/web/remote-background.png" alt="A screen remote's Background card" width="200"><br><sub>Background</sub></td><td align="center"><img src="screenshots/web/remotes-add-keys.png" alt="A remote with no keys for some activities, with Add its keys" width="200"><br><sub>Add its keys</sub></td><td align="center"><img src="screenshots/web/system-ntp.png" alt="The time zone and custom NTP server on the System page" width="200"><br><sub>Time zone and NTP</sub></td></tr>
+<tr><td align="center"><img src="screenshots/web/home-control-buttons.png" alt="A Harmony 950's dot buttons and + / − rocker" width="200"><br><sub>Home control buttons</sub></td><td align="center"><img src="screenshots/web/remote-background.png" alt="A screen remote's Background card" width="200"><br><sub>Background</sub></td><td align="center"><img src="screenshots/web/remotes-add-keys.png" alt="A remote with no keys for some activities, with Add its keys" width="200"><br><sub>Add its keys</sub></td><td align="center"><img src="screenshots/web/system-ntp.png" alt="The time zone and custom NTP server on the System page" width="200"><br><sub>Time zone and NTP</sub></td></tr>
 </table>
 
 <details>

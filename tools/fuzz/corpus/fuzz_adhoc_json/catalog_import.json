@@ -1,0 +1,1 @@
+{"deviceId":"12345","commands":[{"name":"PowerToggle","keycode":"NEC:0x20DF10EF","raw":""}],"protocols":[{"__type":"IrProtocol","Id-":674,"Name":"RC5-Test","CarrierFrequency":36000,"KeyCode":{"Bits":14},"IRSegments":[{"Type":"Mark"}],"CodeSegments":null}]}

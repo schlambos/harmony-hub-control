@@ -28,6 +28,7 @@ private class FakeTokenStore(var stored: CatalogTokens? = null) : TokenStore {
 private class FakeHttp(
     private val accepted: Set<String>,
     private val refreshStatus: Int = 200,
+    private val signinStatus: Int = 401,
     val order: MutableList<String> = mutableListOf(),
 ) : CatalogHttp {
     var signinCalls = 0
@@ -49,7 +50,7 @@ private class FakeHttp(
         return if (bearer in accepted) {
             CatalogHttpResponse(200, buildJsonObject { put("AccountId", "fixture-account") })
         } else {
-            CatalogHttpResponse(401, buildJsonObject { })
+            CatalogHttpResponse(signinStatus, buildJsonObject { })
         }
     }
 
@@ -95,6 +96,68 @@ private fun callbackLauncher(order: MutableList<String>): SignInLauncher =
         }
     }
 
+/** Browser sign-in whose userinfo answer and Harmony sign-in are stubbed for the terms check. */
+private class TouFakeHttp(
+    private val userinfoStatus: Int = 200,
+    private val userinfoPayload: JsonElement? = buildJsonObject { put("harmony_tou_accepted", false) },
+    private val userinfoThrows: Boolean = false,
+    val order: MutableList<String> = mutableListOf(),
+) : CatalogHttp {
+    var signinBody: JsonElement? = null
+    var claimBody: JsonElement? = null
+
+    override suspend fun get(url: String): CatalogHttpResponse =
+        throw AssertionError("unexpected GET $url")
+
+    override suspend fun get(
+        url: String,
+        bearer: String?,
+        extraHeaders: Map<String, String>,
+        authenticated: Boolean,
+    ): CatalogHttpResponse {
+        assertEquals("$USERINFO_URL?client_id=$DEFAULT_CLIENT_ID", url)
+        assertEquals("prompt-acc", bearer)
+        assertTrue(authenticated)
+        order.add("userinfo")
+        if (userinfoThrows) throw java.io.IOException("network down")
+        return CatalogHttpResponse(userinfoStatus, userinfoPayload)
+    }
+
+    override suspend fun postJson(
+        url: String,
+        payload: JsonElement,
+        bearer: String?,
+        extraHeaders: Map<String, String>,
+    ): CatalogHttpResponse {
+        assertEquals("prompt-acc", bearer)
+        return when (url) {
+            CHANGECLAIMS_URL -> {
+                claimBody = payload
+                order.add("changeclaims")
+                CatalogHttpResponse(200, buildJsonObject { })
+            }
+            HARMONY_SIGNIN_URL -> {
+                signinBody = payload
+                order.add("signin")
+                CatalogHttpResponse(200, buildJsonObject { put("AccountId", "fixture-account") })
+            }
+            else -> throw AssertionError("unexpected POST $url")
+        }
+    }
+
+    override suspend fun postForm(url: String, fields: Map<String, String>): CatalogHttpResponse {
+        assertEquals(OAUTH_TOKEN_URL, url)
+        order.add("exchange")
+        return CatalogHttpResponse(200, buildJsonObject {
+            put("access_token", "prompt-acc")
+            put("id_token", "prompt-id")
+            put("refresh_token", "prompt-ref")
+        })
+    }
+
+    override fun clearCookies() { order.add("clearCookies") }
+}
+
 class CatalogServiceTest {
 
     @Test
@@ -125,13 +188,21 @@ class CatalogServiceTest {
 
     @Test
     fun `failed refresh prompts once and a refused prompt sign-in never loops`(): Unit = runBlocking {
-        val http = FakeHttp(accepted = emptySet(), refreshStatus = 400)
+        val http = FakeHttp(accepted = emptySet(), refreshStatus = 400, signinStatus = 403)
         val store = FakeTokenStore(CatalogTokens("dead-acc", "dead-id", "dead-ref"))
         val service = CatalogService(http, store, callbackLauncher(http.order))
         val error = assertThrows(CatalogError::class.java) {
             runBlocking { service.signIn() }
         }
-        assertTrue(error.message!!.contains("Harmony rejected the bootstrap"))
+        // The prompt sign-in already ran, so the refusal must not promise
+        // it will run next (#607); it points at Logitech/the account instead.
+        assertEquals(
+            "Logitech refused the sign-in; this is on Logitech's side or your account. " +
+                "Check you can sign in at https://www.logitech.com/my-account, then try again later (HTTP 403)",
+            error.message,
+        )
+        assertFalse(error.message!!.contains("will run next"))
+        assertFalse(error.message!!.contains("bootstrap"))
         assertEquals(
             listOf("signin:dead-acc", "refresh:dead-ref", "prompt", "exchange", "signin:prompt-acc", "clearCookies"),
             http.order,
@@ -139,6 +210,128 @@ class CatalogServiceTest {
         assertEquals(1, http.refreshCalls)
         assertEquals(1, http.exchangeCalls)
         assertFalse(service.status().signedIn)
+    }
+
+    @Test
+    fun `a refused saved sign-in keeps the browser hint and a refused renewal says sign in again`(): Unit = runBlocking {
+        // Saved sign-in refused: the browser sign-in really does run next
+        // (ensureSession falls through to it), so the current hint stays.
+        val http = FakeHttp(accepted = emptySet(), refreshStatus = 403, signinStatus = 403)
+        val savedError = assertThrows(CatalogError::class.java) {
+            runBlocking {
+                harmonySignin(http, CatalogTokens("saved-acc", "saved-id", "saved-ref"))
+            }
+        }
+        assertEquals(
+            "Harmony rejected the bootstrap: HTTP 403 -- the saved sign-in may have expired; " +
+                "the browser sign-in will run next",
+            savedError.message,
+        )
+
+        // Renewal refusal (CatalogOAuth's rejectedMessage): checked for the
+        // same #607 mistake. It never promises a browser step that already
+        // ran -- both callers swallow this error (ensureSession falls
+        // through to the browser sign-in, the retry path replaces it), and
+        // "sign in again" is the right advice either way.
+        val renewalError = assertThrows(CatalogError::class.java) {
+            runBlocking {
+                oauthRefresh(http, CatalogTokens("saved-acc", "saved-id", "saved-ref"))
+            }
+        }
+        assertEquals(
+            "Logitech rejected the renewal: HTTP 403 -- the saved sign-in may have expired; sign in again",
+            renewalError.message,
+        )
+    }
+
+    @Test
+    fun `a refused sign-in after the browser step points at Logitech's live account page`(): Unit = runBlocking {
+        // https://accounts.logi.com answers 404 (checked 2026-12-16); the
+        // account page that opens is https://www.logitech.com/my-account.
+        val error = assertThrows(CatalogError::class.java) {
+            runBlocking {
+                harmonySignin(
+                    FakeHttp(accepted = emptySet(), signinStatus = 403),
+                    CatalogTokens("fresh-acc", "fresh-id"),
+                    afterBrowserSignIn = true,
+                )
+            }
+        }
+        assertTrue(
+            error.message!!.contains(
+                "sign in at https://www.logitech.com/my-account, then try again later (HTTP 403)"
+            )
+        )
+        assertFalse(error.message!!.contains("accounts.logi.com"))
+    }
+
+    @Test
+    fun `unaccepted terms are offered before sign-in and accepting signs in with the access token only`(): Unit = runBlocking {
+        val http = TouFakeHttp()
+        val service = CatalogService(
+            http, FakeTokenStore(), callbackLauncher(http.order),
+            confirmTouAccept = { touUrl ->
+                assertEquals(HARMONY_TOU_URL, touUrl)
+                http.order.add("offer")
+                true
+            },
+        )
+        assertTrue(service.signIn().signedIn)
+        assertEquals(listOf("prompt", "exchange", "userinfo", "offer", "changeclaims", "signin"), http.order)
+        assertEquals(
+            buildJsonObject {
+                put("harmony_data_consent", kotlinx.serialization.json.JsonPrimitive(false))
+                put("harmony_optin_accepted", kotlinx.serialization.json.JsonPrimitive(false))
+                put("harmony_tou_accepted", kotlinx.serialization.json.JsonPrimitive(true))
+                put("client_id", DEFAULT_CLIENT_ID)
+            },
+            http.claimBody,
+        )
+        // The id_token is deleted, as in Logitech's app: access token only.
+        assertEquals(
+            buildJsonObject { put("access_token", "prompt-acc") },
+            http.signinBody,
+        )
+    }
+
+    @Test
+    fun `refusing the terms stops the sign-in with a plain message and never signs in`(): Unit = runBlocking {
+        val http = TouFakeHttp()
+        val service = CatalogService(
+            http, FakeTokenStore(), callbackLauncher(http.order),
+            confirmTouAccept = { false },
+        )
+        val error = assertThrows(CatalogError::class.java) {
+            runBlocking { service.signIn() }
+        }
+        assertEquals(
+            "Logitech's Harmony terms need accepting before device codes can be downloaded. " +
+                "You can accept them here or in Logitech's Harmony app.",
+            error.message,
+        )
+        assertEquals(listOf("prompt", "exchange", "userinfo", "clearCookies"), http.order)
+    }
+
+    @Test
+    fun `accepted terms go straight through and a failed userinfo call falls back to the old flow`(): Unit = runBlocking {
+        for (http in listOf(
+            TouFakeHttp(userinfoPayload = buildJsonObject { put("harmony_tou_accepted", true) }),
+            TouFakeHttp(userinfoStatus = 500, userinfoPayload = buildJsonObject { }),
+            TouFakeHttp(userinfoThrows = true),
+        )) {
+            val service = CatalogService(
+                http, FakeTokenStore(), callbackLauncher(http.order),
+                confirmTouAccept = { throw AssertionError("should not be offered") },
+            )
+            assertTrue(service.signIn().signedIn)
+            assertEquals(
+                buildJsonObject {
+                    put("access_token", "prompt-acc")
+                    put("id_token", "prompt-id")
+                },
+                http.signinBody,
+            )
+        }
     }
 
     @Test

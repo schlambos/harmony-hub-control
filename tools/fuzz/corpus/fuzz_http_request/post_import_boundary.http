@@ -1,0 +1,7 @@
+POST /api/import?target=bundle HTTP/1.1
+Host: 192.168.1.10:8080
+Origin: http://192.168.1.10:8080
+Content-Type: application/json
+Content-Length: 2097152
+
+{"format":"harmony-owner-bundle-v3"}

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- White glyphs for a dark notification shade (#476); see values/colors.xml. -->
+    <color name="notification_button_icon">#FFFFFFFF</color>
+</resources>

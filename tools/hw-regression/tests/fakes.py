@@ -147,6 +147,8 @@ class FakeHubState:
 
         # Activities, Maps, Devices
         self.current_activity_id = "-1"
+        self.activity_transition_reads = 0
+        self.pending_activity: tuple[str, int] | None = None
         self.restricted_activity_ids: set[str] = set()
         self.activities: list[dict[str, Any]] = [
             {"Id-": "1001", "Name": "Synth Activity One"},
@@ -697,6 +699,13 @@ class FakeHubTransport(HubTransport):
             return HttpResult(status=200, body=payload_str)
 
         if path == "/api/activity-state":
+            if st.pending_activity is not None:
+                activity_id, reads = st.pending_activity
+                if reads:
+                    st.pending_activity = (activity_id, reads - 1)
+                else:
+                    st.current_activity_id = activity_id
+                    st.pending_activity = None
             hbus_reply = json.dumps(
                 {
                     "cmd": "harmony.engine?getCurrentActivity",
@@ -716,7 +725,10 @@ class FakeHubTransport(HubTransport):
                     body=json.dumps({"ok": False, "restricted": True, "activityId": act_id}),
                     error="HTTP 409",
                 )
-            st.current_activity_id = act_id
+            if st.activity_transition_reads:
+                st.pending_activity = (act_id, st.activity_transition_reads)
+            else:
+                st.current_activity_id = act_id
             return HttpResult(status=200, body=json.dumps({"ok": True, "activityId": act_id, "reply": "{}"}))
 
         if path == "/api/activity-config":

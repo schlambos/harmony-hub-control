@@ -53,7 +53,7 @@ editor produces must pass the validation rules below before it is saved.
 - **Single save transaction:** Saves go through `POST /api/activity-save`,
   which writes `ActivityList`, `MapList`, and `FunctionList` with new etags,
   reloads the engine, and publishes a new configuration revision. The
-  advanced editor's "Refresh remote locally" republishes the stored setup
+  advanced editor's "Refresh remote" republishes the stored setup
   again without changing it. Device
   screen generation (`POST /api/device-screen`) and Home Assistant device
   updates (`POST /api/ha-devices`) use the same plugin save and publish
@@ -88,6 +88,7 @@ rooted Harmony Touch) confirmed how each control type behaves:
 - **Number pad (`SoftRemoteButton`, `FunctionGroupType: 2`):**
   - Tapping a digit on the Touch's number pad sends a single
     `control.button?fire` with `functionGroupType: 2` and no `release`.
+    The number pad can't do a long press. Add an on-screen button with the digit instead.
 - **Gestures (`GestureRemoteButton`):**
   - The Touch never sends `SwipeUp`, `SwipeDown`, `SwipeLeft`, `SwipeRight`,
     or `Tap` to the hub.
@@ -119,7 +120,15 @@ only. Editors work to these rules:
 - Carry through untouched everything the editor does not own: hard buttons,
   the number pad, client, channel and bookmark actions, image fields,
   unknown fields, and key order.
-- Labels are text only. Custom icons need the cloud and are out of scope.
+- Labels are text only. A button's icon is the remote's own, chosen from
+  the built-in set and written as `ButtonAction.FunctionId-` (#310); a
+  picture of your own needs the cloud and is out of scope. The icon picker
+  shows a picture of each of the 98 icons, redrawn by @HGBaum (CC0,
+  `tools/webui-sim/public/icons/screen/`), with his description of each;
+  the remote still draws its own. An id without a picture shows a short
+  text mark. The pictures are built into the web bundle by
+  `tools/screen_icons.mjs` (the hub serves no loose files) and into the
+  Android app as PNG assets.
 - New `ButtonId`, `ButtonMapId-`, and `SequenceId` values are allocated
   above every existing value in the `MapList` and are never reused while
   live.
@@ -128,8 +137,8 @@ only. Editors work to these rules:
 
 | Map | Owned | Carried through |
 | --- | --- | --- |
-| `16417Activity<id>` | On-screen buttons, hard keys, gestures (Web/Desktop Touch & HA Control Studio, `#touch/<id>`); on-screen buttons and sequences (native Android app) | Number pad, Touch-only actions (and sequences in Web/Desktop) |
-| `16417Device<id>` made on the hub | The whole map, built from the device's commands (`POST /api/device-screen` or `POST /api/ha-devices`), with self-long on one-shot commands | Map and button IDs |
+| `16417Activity<id>` | On-screen buttons, hard keys, gestures and sequences (Web/Desktop Touch & HA Control Studio, `#touch/<id>`); on-screen buttons and sequences (native Android app) | Number pad, Touch-only actions, and a sequence with a step that isn't a command or a wait |
+| `16417Device<id>` made on the hub | The whole map, built from the device's commands (`POST /api/device-screen` or `POST /api/ha-devices`), with self-long on one-shot commands; its rows' name, icon, place and hidden state are kept across a rebuild | Map and button IDs |
 | `16417Device<id>` made by Logitech | Nothing | The whole map |
 | `16414Activity<id>`, `16422Activity<id>`, `16423Activity<id>` | Hard keys (the same editor from Settings → Remotes, `#touch/<id>/<EquadID>`) | Everything else |
 | `16414Root`, `16422Root`, `16423Root` | The three activity buttons of that remote (Settings → Remotes → Activity buttons, `#activitybuttons/<EquadID>`) | Other buttons |
@@ -175,9 +184,16 @@ the Touch) and with `Dvr` spelled `DVR`.
   `EventType: 2`, auto-default for `PowerToggle`, `PlayPause`, `Mute`,
   `SkipForward`, `SkipBack`, `Run`, `Activate`, `Press`), and Short +
   Separate Long. One-shot fires exactly once at release (<600ms) or once at
-  the 2nd hold (≥600ms) on both hard and soft rows. The hard-key sheet uses
-  the same device/command picker as an on-screen button for the separate
-  hold command, and won't save Custom Hold until one is chosen.
+  the 2nd hold (≥600ms) on both hard and soft rows. Both on-screen buttons
+  (Web, Desktop, Android) and hard keys (including Smart Control and Companion
+  hard number keys) allow Separate Hold / Custom Hold to pick a device
+  command, **Start an activity** (`ButtonActivityAction`, `EventType: 2`),
+  or **Run a sequence** (`ButtonSequenceAction`, `EventType: 2`), and won't
+  save Custom Hold until a hold target is chosen. A hard key's press can
+  itself be **Run a sequence** (`ButtonSequenceAction`, `EventType: 1`) on
+  every remote with hard keys — Smart Control, Companion, 950/Touch/Elite —
+  in the web Hard keys editor, the activity wizard, and the Android
+  wizard; the sequence is copied into that remote's own map.
 - Gestures (`SwipeUp/Down/Left/Right`, `Tap` plus Hold/Double-tap) resolve
   locally on the Touch against `16417Device<id>` (P18). The editor runs the
   lookup simulator live, warns on raw toggles (no hub one-shot on gestures)
@@ -193,16 +209,29 @@ the Touch) and with `Dvr` spelled `DVR`.
 An on-screen button is a `SoftRemoteButton` whose `FunctionGroupType` is not
 2 (the number pad). Its editable fields are its label (`TextOnRemote`, text
 only), its press, long-press and double-press actions, and its menu slot.
-Press uses `EventType: 0`; long uses `EventType: 2`. Actions an editor can
-assign are a device command or a sequence in the same map. Buttons that
-switch to another activity, and home control and program actions, keep
-working and pass through; an editor does not create them. Never use
+Press uses `EventType: 0`; long uses `EventType: 2`. Short press actions an
+editor can assign are a device command or a sequence in the same map; long-press
+actions (`ButtonLongPressAction`, `EventType: 2`) can be a device command,
+an activity start (`ButtonActivityAction`), or a sequence (`ButtonSequenceAction`).
+Buttons whose short press switches to another activity, and home control and
+program actions, keep working and pass through; an editor does not create them as
+short-press actions. Never use
 `ButtonHomeControlAction` on activity or device maps (only `Root` honors
 it); always use `ButtonCommandAction`.
 
 A sequence lives in its map's `Sequences`. Its steps are device commands and
-delays only, run in `Order`. Deleting a sequence deletes the buttons that
-run it.
+delays only, run in `Order`. A command step's `Duration` is how long the hub
+holds it, in milliseconds, and `null` for a tap; a delay's `Duration` is
+seconds. Deleting a sequence deletes the buttons that run it and clears a
+hold that ran it.
+
+The engine looks a sequence up in the pressed button's own map only, so an
+activity can hold copies of one sequence in several maps (one per remote),
+sometimes under different `SequenceId`s. The web editor
+(`sequence-model.js`) treats copies with the same id or the same content as
+one sequence: an edit rewrites every copy and each keeps its own id, a
+delete removes every copy, and a new sequence goes into the edited remote's
+map and is copied into another remote's map when one of its keys runs it.
 
 Gestures are `GestureRemoteButton` entries keyed by `ButtonKey`:
 `SwipeUp`, `SwipeDown`, `SwipeLeft`, `SwipeRight`, and `Tap`. Their press
@@ -262,12 +291,15 @@ the hub validator over the same fixtures, so the two copies cannot drift.
 Activities → ⋮ → On-screen buttons (`#touch/<activityId>`) opens one
 activity's Touch screen. The running activity's card and the Remote
 tab's header have the same shortcut, so a running activity's on-screen
-buttons are one tap away. The editor's tabs are on-screen buttons, hard keys and gestures; the device
+buttons are one tap away. The editor's tabs are on-screen buttons, hard keys, gestures and sequences; the device
 picker groups Home Assistant devices, and each binding has a press mode. The
-web and desktop editor does not create or edit sequences (it leaves existing
-sequences untouched); creating and editing sequences (**New sequence**) is in
-the native Android app (`melodious-*.apk`, not a phone browser), while hard
-keys and gestures are edited in the web and desktop app. The experimental iOS
+**Sequences** tab creates, edits and deletes the activity's sequences: steps
+are added, removed and reordered, a wait steps by half a second, and a
+command can be held (**Hold for**, 0.5 to 5 s, IR and Bluetooth devices
+only). A remote without a screen has the same tab next to its keys
+(`#touch/<id>/<remote>`), and its sequences are stored in that remote's
+hard-key map. The native Android app (`melodious-*.apk`) edits sequences
+too; gestures are edited in the web and desktop app. The experimental iOS
 baseline app is control-only. Its model is
 `tools/webui-sim/public/js/views/touch-model.js`; it reads the activity's
 `16417Activity<id>` map and writes the whole `MapList` back through
@@ -311,7 +343,7 @@ graph for every kind of edit.
 A save writes the resources, reloads the engine, then waits for the activity
 engine before it answers. An activity that is starting can hold the engine
 for a long time. `codex_webui` gives the whole save 120 s, while the plugin's
-engine-ready wait ends by the clock after 25 s, leaving room for the writes
+engine-ready wait ends by the clock after 8 s, leaving room for the writes
 and the reload, and then answers; a slow engine is reported rather than
 treated as a failure. With an activity running, saves have taken over 45 s
 on hardware. If the plugin still hasn't answered after 120 s, `codex_webui`

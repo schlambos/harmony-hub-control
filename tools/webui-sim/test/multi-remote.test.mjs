@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "../../..");
 const patch = JSON.parse(readFileSync(join(ROOT, "payload/helpers/hal_multiremote_patch.json"), "utf8"));
-const webui = readFileSync(join(ROOT, "payload/source/codex_webui.c"), "utf8");
+const webui = readFileSync(join(ROOT, "payload/source/webui/routes_remotes.c"), "utf8");
 const rcs = readFileSync(join(ROOT, "payload/scripts/rcS.local"), "utf8");
 const sim = readFileSync(join(ROOT, "tools/webui-sim/server.mjs"), "utf8");
 

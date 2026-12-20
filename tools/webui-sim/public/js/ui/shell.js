@@ -16,10 +16,67 @@ export function snackbar(text, { error = false } = {}) {
   const host = document.getElementById("snackbars");
   if (!host) return;
   clearTimeout(snackTimer);
+  busyNote = null;
   host.innerHTML = `<div class="snackbar${error ? " is-error" : ""}" role="${error ? "alert" : "status"}">${escapeHtml(text)}</div>`;
   snackTimer = setTimeout(() => {
     host.innerHTML = "";
   }, error ? 8000 : 4000);
+}
+
+/* -- Busy saves ------------------------------------------------------------- */
+
+/** Why a save that reloads the hub's engine is slow (about 20 s). */
+export const ENGINE_RELOAD_NOTE = "Saving to the hub. It reloads its engine, so this takes about 20 seconds.";
+
+let busyNote = null;
+
+/**
+ * A busy status that stays until `end()` (a snackbar goes after 4 s, well
+ * before a save that reloads the hub's engine is done), for a save started
+ * from a menu or a button with no label of its own to change (#310). A
+ * snackbar shown meanwhile (the result) replaces it. Returns end().
+ */
+export function snackbarBusy(text) {
+  const host = document.getElementById("snackbars");
+  if (!host) return () => {};
+  clearTimeout(snackTimer);
+  const mine = {};
+  busyNote = mine;
+  host.innerHTML = `<div class="snackbar is-busy" role="status" aria-live="polite">${spinner()}${escapeHtml(text)}</div>`;
+  return () => {
+    if (busyNote !== mine) return;
+    busyNote = null;
+    host.innerHTML = "";
+  };
+}
+
+/**
+ * Show a sheet's save as busy for as long as it runs (#310): the button says
+ * "Saving…" with a spinner, every control in `root` is off, `root` is marked
+ * aria-busy and its [data-saving-note] says why it takes a while. `end()`
+ * puts everything back, as it was, for a save that failed.
+ */
+export function beginSave(root, { button, label = "Saving…", note = ENGINE_RELOAD_NOTE } = {}) {
+  const controls = [...root.querySelectorAll("button, input, select, textarea")];
+  const wasDisabled = controls.map((control) => control.disabled);
+  controls.forEach((control) => { control.disabled = true; });
+  const markup = button ? button.innerHTML : "";
+  if (button) button.innerHTML = `${spinner()}${escapeHtml(label)}`;
+  root.setAttribute("aria-busy", "true");
+  const noteBox = root.querySelector("[data-saving-note]");
+  if (noteBox) {
+    noteBox.textContent = note;
+    noteBox.hidden = false;
+  }
+  return function end() {
+    controls.forEach((control, i) => { control.disabled = wasDisabled[i]; });
+    if (button) button.innerHTML = markup;
+    root.removeAttribute("aria-busy");
+    if (noteBox) {
+      noteBox.textContent = "";
+      noteBox.hidden = true;
+    }
+  };
 }
 
 /* -- Bottom sheet (centred card on wide screens) --------------------------- */
@@ -59,9 +116,16 @@ let dialogCount = 0;
  * Ask before something that can't be undone. Resolves true for the confirm
  * button; Cancel, Esc and the scrim resolve false. Cancel has focus first.
  * With `cancel: false` it only tells: one button, which has focus.
+ * A `signal` that aborts closes the dialog and resolves false without an
+ * answer: the view that opened it is gone, and a modal stranded over the
+ * next view would block it until somebody presses OK.
  */
-export function confirmDialog({ title, text, confirmLabel, destructive = false, cancel = true }) {
+export function confirmDialog({ title, text, confirmLabel, destructive = false, cancel = true, signal = null }) {
   return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve(false);
+      return;
+    }
     const id = `mDialog${(dialogCount += 1)}`;
     const dialog = document.createElement("dialog");
     dialog.className = "m-dialog";
@@ -82,7 +146,12 @@ export function confirmDialog({ title, text, confirmLabel, destructive = false, 
       answer = Boolean(button?.dataset.answer);
       dialog.close();
     });
+    const dismiss = () => {
+      if (dialog.open) dialog.close();
+    };
+    signal?.addEventListener?.("abort", dismiss, { once: true });
     dialog.addEventListener("close", () => {
+      signal?.removeEventListener?.("abort", dismiss);
       dialog.remove();
       resolve(answer);
     });
@@ -210,6 +279,34 @@ export function sectionLabel(text, { muted = false } = {}) {
 
 export function iconTile(name, { size = 44, tone = "" } = {}) {
   return `<span class="m-tile${tone ? ` m-tile--${tone}` : ""}" style="--tile:${size}px">${icon(name, { size: Math.round(size * 0.5) })}</span>`;
+}
+
+// Activity images the hub didn't have this session. The screens rebuild
+// their HTML on every state poll; without this each rebuild would ask the hub
+// for the same missing image again.
+const missingImages = new Set();
+
+/** An icon tile with an image over it (an activity's own icon). The icon
+    shows while the image loads, and stays if the image fails. */
+export function imageTile(url, fallbackIcon, { size = 44, tone = "" } = {}) {
+  if (!url || missingImages.has(url)) return iconTile(fallbackIcon, { size, tone });
+  return `<span class="m-tile m-tile--image${tone ? ` m-tile--${tone}` : ""}" style="--tile:${size}px">${icon(fallbackIcon, { size: Math.round(size * 0.5) })}<img class="m-tile-img" src="${escapeHtml(url)}" alt="" loading="lazy" decoding="async"></span>`;
+}
+
+// A tile image that can't load (not on the hub yet) leaves its icon and is
+// not asked for again until images change (the activity editor says so
+// after it stores an icon). Load errors don't bubble, so listen in
+// the capture phase.
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("error", (event) => {
+    const target = event.target;
+    if (target?.tagName === "IMG" && target.classList?.contains("m-tile-img")) {
+      const src = target.getAttribute("src");
+      if (src) missingImages.add(src);
+      target.remove();
+    }
+  }, true);
+  document.addEventListener("melodious:images-changed", () => missingImages.clear());
 }
 
 export function statusDot(live) {

@@ -1,0 +1,2785 @@
+{
+ "account_uri": "svcs.myharmony.com/res/account/REDACTED",
+ "devices": {
+  "hue-00:0d:6f:ff:fe:17:6a:94-01": {
+   "capabilities": {
+    "battery": false,
+    "class": "bulb",
+    "dimLevel": true,
+    "dimUpDown": false,
+    "edit": 0,
+    "hueSat": true,
+    "temp": true,
+    "xy": true
+   },
+   "gatewayDeviceId": "58",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "AE 280 C",
+   "name": "Bedroom 2",
+   "type": "lamp"
+  },
+  "hue-00:17:88:01:00:ed:a2:83-0b": {
+   "capabilities": {
+    "battery": false,
+    "class": "bulb",
+    "dimLevel": true,
+    "dimUpDown": false,
+    "edit": 0,
+    "hueSat": true,
+    "temp": true,
+    "xy": true
+   },
+   "gatewayDeviceId": "19",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "LCT001",
+   "name": "Stove",
+   "type": "lamp"
+  },
+  "hue-00:17:88:01:06:a9:8e:93-0b": {
+   "capabilities": {
+    "battery": false,
+    "class": "bulb",
+    "dimLevel": true,
+    "dimUpDown": false,
+    "edit": 0,
+    "hueSat": false,
+    "temp": false,
+    "xy": false
+   },
+   "gatewayDeviceId": "34",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "LWA002",
+   "name": "Hallway 1",
+   "type": "lamp"
+  },
+  "hue-00:17:88:01:06:c5:94:22-0b": {
+   "capabilities": {
+    "battery": false,
+    "class": "bulb",
+    "dimLevel": true,
+    "dimUpDown": false,
+    "edit": 0,
+    "hueSat": false,
+    "temp": false,
+    "xy": false
+   },
+   "gatewayDeviceId": "33",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "LWA002",
+   "name": "Hallway 2",
+   "type": "lamp"
+  },
+  "hue-00:17:88:01:08:d6:e8:56-0b": {
+   "capabilities": {
+    "battery": false,
+    "class": "bulb",
+    "dimLevel": true,
+    "dimUpDown": false,
+    "edit": 0,
+    "hueSat": true,
+    "temp": true,
+    "xy": true
+   },
+   "gatewayDeviceId": "50",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "LCL001",
+   "name": "Matt's strip",
+   "type": "lamp"
+  },
+  "hue-00:17:88:01:08:d7:79:84-0b": {
+   "capabilities": {
+    "battery": false,
+    "class": "bulb",
+    "dimLevel": true,
+    "dimUpDown": false,
+    "edit": 0,
+    "hueSat": true,
+    "temp": true,
+    "xy": true
+   },
+   "gatewayDeviceId": "38",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "LCL001",
+   "name": "Kitchen cabinets",
+   "type": "lamp"
+  },
+  "hue-00:17:88:01:08:da:82:71-0b": {
+   "capabilities": {
+    "battery": false,
+    "class": "bulb",
+    "dimLevel": true,
+    "dimUpDown": false,
+    "edit": 0,
+    "hueSat": false,
+    "temp": false,
+    "xy": false
+   },
+   "gatewayDeviceId": "41",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "LWA008",
+   "name": "Matt's closet",
+   "type": "lamp"
+  },
+  "hue-00:17:88:01:09:ba:f1:c1-0b": {
+   "capabilities": {
+    "battery": false,
+    "class": "bulb",
+    "dimLevel": true,
+    "dimUpDown": false,
+    "edit": 0,
+    "hueSat": true,
+    "temp": true,
+    "xy": true
+   },
+   "gatewayDeviceId": "61",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "LCL001",
+   "name": "Matt's desk",
+   "type": "lamp"
+  },
+  "hue-00:17:88:01:0c:6e:b2:4d-0b": {
+   "capabilities": {
+    "battery": false,
+    "class": "bulb",
+    "dimLevel": true,
+    "dimUpDown": false,
+    "edit": 0,
+    "hueSat": true,
+    "temp": true,
+    "xy": true
+   },
+   "gatewayDeviceId": "46",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "LCA007",
+   "name": "Bedroom 1",
+   "type": "lamp"
+  },
+  "hue-00:17:88:01:0d:67:e5:c8-0b": {
+   "capabilities": {
+    "battery": false,
+    "class": "bulb",
+    "dimLevel": true,
+    "dimUpDown": false,
+    "edit": 0,
+    "hueSat": true,
+    "temp": true,
+    "xy": true
+   },
+   "gatewayDeviceId": "52",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "LCA007",
+   "name": "Living Room 1",
+   "type": "lamp"
+  },
+  "hue-00:17:88:01:0d:75:3c:22-0b": {
+   "capabilities": {
+    "battery": false,
+    "class": "bulb",
+    "dimLevel": true,
+    "dimUpDown": false,
+    "edit": 0,
+    "hueSat": false,
+    "temp": false,
+    "xy": false
+   },
+   "gatewayDeviceId": "54",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "LWA025",
+   "name": "Bathroom 1",
+   "type": "lamp"
+  },
+  "hue-00:17:88:01:0d:75:3c:2b-0b": {
+   "capabilities": {
+    "battery": false,
+    "class": "bulb",
+    "dimLevel": true,
+    "dimUpDown": false,
+    "edit": 0,
+    "hueSat": false,
+    "temp": false,
+    "xy": false
+   },
+   "gatewayDeviceId": "56",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "LWA025",
+   "name": "Bathroom 3",
+   "type": "lamp"
+  },
+  "hue-00:17:88:01:0d:75:3c:58-0b": {
+   "capabilities": {
+    "battery": false,
+    "class": "bulb",
+    "dimLevel": true,
+    "dimUpDown": false,
+    "edit": 0,
+    "hueSat": false,
+    "temp": false,
+    "xy": false
+   },
+   "gatewayDeviceId": "55",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "LWA025",
+   "name": "Bathroom 2",
+   "type": "lamp"
+  },
+  "hue-00:17:88:01:0f:ff:bf:f5-0b": {
+   "capabilities": {
+    "battery": false,
+    "class": "bulb",
+    "dimLevel": true,
+    "dimUpDown": false,
+    "edit": 0,
+    "hueSat": true,
+    "temp": true,
+    "xy": true
+   },
+   "gatewayDeviceId": "60",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "LCA015",
+   "name": "Living Room 2",
+   "ts": 1785074697,
+   "type": "lamp"
+  },
+  "hue-5c:02:72:ff:fe:a9:f7:2f-01": {
+   "capabilities": {
+    "battery": false,
+    "class": "bulb",
+    "dimLevel": true,
+    "dimUpDown": false,
+    "edit": 0,
+    "hueSat": true,
+    "temp": true,
+    "xy": true
+   },
+   "gatewayDeviceId": "42",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "AE 280 C",
+   "name": "Kitchen 1",
+   "type": "lamp"
+  },
+  "hue-5c:02:72:ff:fe:b3:4e:71-01": {
+   "capabilities": {
+    "battery": false,
+    "class": "bulb",
+    "dimLevel": true,
+    "dimUpDown": false,
+    "edit": 0,
+    "hueSat": true,
+    "temp": true,
+    "xy": true
+   },
+   "gatewayDeviceId": "43",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "AE 280 C",
+   "name": "Kitchen 2",
+   "type": "lamp"
+  },
+  "hue-84:fd:27:ff:fe:69:7b:b7-01": {
+   "capabilities": {
+    "battery": false,
+    "class": "bulb",
+    "dimLevel": true,
+    "dimUpDown": false,
+    "edit": 0,
+    "hueSat": true,
+    "temp": true,
+    "xy": true
+   },
+   "gatewayDeviceId": "44",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "AE 280 C",
+   "name": "Kitchen 3",
+   "type": "lamp"
+  },
+  "hue-e2:0d:b9:ff:fe:0a:c0:ca-0a": {
+   "capabilities": {
+    "battery": false,
+    "class": "bulb",
+    "dimLevel": true,
+    "dimUpDown": false,
+    "edit": 0,
+    "hueSat": false,
+    "temp": false,
+    "xy": false
+   },
+   "gatewayDeviceId": "57",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "Connected A-19 60W Equivalent  ",
+   "name": "Hallway 3",
+   "type": "lamp"
+  },
+  "hue-e2:0d:b9:ff:fe:0a:d6:10-0a": {
+   "capabilities": {
+    "battery": false,
+    "class": "bulb",
+    "dimLevel": true,
+    "dimUpDown": false,
+    "edit": 0,
+    "hueSat": false,
+    "temp": false,
+    "xy": false
+   },
+   "gatewayDeviceId": "59",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "Connected A-19 60W Equivalent  ",
+   "name": "Living Room 2",
+   "ts": 1785074697,
+   "type": "lamp"
+  },
+  "hueScene-3YekdrOFzcyNaKh": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 254,
+       "ct": 156,
+       "on": true
+      },
+      "uri": "lights/38/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-3YekdrOFzcyNaKh",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Living room: Energize",
+   "ts": 1616643654,
+   "type": "extScene"
+  },
+  "hueScene-4oJvgfacnbHz6O7": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 137,
+       "on": true,
+       "xy": [
+        0.1485,
+        0.2184
+       ]
+      },
+      "uri": "lights/38/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-4oJvgfacnbHz6O7",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Living room: Arctic aurora",
+   "ts": 1616643655,
+   "type": "extScene"
+  },
+  "hueScene-7IB4to1BUUGhGYn": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 1,
+       "on": true
+      },
+      "uri": "lights/36/state"
+     },
+     {
+      "body": {
+       "bri": 1,
+       "on": true
+      },
+      "uri": "lights/24/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-7IB4to1BUUGhGYn",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Mudroom: Nightlight",
+   "ts": 1616643656,
+   "type": "extScene"
+  },
+  "hueScene-7RtcHlarvIqfsv-": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/33/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/34/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-7RtcHlarvIqfsv-",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Hallway: Bright",
+   "ts": 1616643657,
+   "type": "extScene"
+  },
+  "hueScene-8KgDhMBOLFsnSve": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/22/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/4/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/7/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/41/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-8KgDhMBOLFsnSve",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Outside: Bright",
+   "ts": 1616643656,
+   "type": "extScene"
+  },
+  "hueScene-EqcpJ2pmvOhaY5W": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 144,
+       "ct": 447,
+       "on": true
+      },
+      "uri": "lights/38/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-EqcpJ2pmvOhaY5W",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Living room: Relax",
+   "ts": 1616643655,
+   "type": "extScene"
+  },
+  "hueScene-FuMUVBMKyftcBh-": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 254,
+       "on": true,
+       "xy": [
+        0.4577,
+        0.41
+       ]
+      },
+      "uri": "lights/39/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true,
+       "xy": [
+        0.4577,
+        0.41
+       ]
+      },
+      "uri": "lights/40/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-FuMUVBMKyftcBh-",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Matt's room: Bright",
+   "ts": 1616643659,
+   "type": "extScene"
+  },
+  "hueScene-G-xRLbFpcoOz2ol": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 254,
+       "on": true,
+       "xy": [
+        0.4577,
+        0.41
+       ]
+      },
+      "uri": "lights/42/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true,
+       "xy": [
+        0.4577,
+        0.41
+       ]
+      },
+      "uri": "lights/43/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/29/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-G-xRLbFpcoOz2ol",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Kitchen: Nightlight",
+   "ts": 1616643658,
+   "type": "extScene"
+  },
+  "hueScene-G9bu212mFDtIDzl": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 77,
+       "on": true
+      },
+      "uri": "lights/35/state"
+     },
+     {
+      "body": {
+       "bri": 77,
+       "on": true
+      },
+      "uri": "lights/37/state"
+     },
+     {
+      "body": {
+       "bri": 77,
+       "on": true
+      },
+      "uri": "lights/28/state"
+     },
+     {
+      "body": {
+       "bri": 77,
+       "on": true
+      },
+      "uri": "lights/23/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-G9bu212mFDtIDzl",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Basment: Dimmed",
+   "ts": 1616643656,
+   "type": "extScene"
+  },
+  "hueScene-J0KnTcKHMYWWH63": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/5/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/9/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/11/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/6/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-J0KnTcKHMYWWH63",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Bathroom: Dimmed",
+   "ts": 1616643658,
+   "type": "extScene"
+  },
+  "hueScene-KY4lOALNySbP6L2": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 1,
+       "on": true
+      },
+      "uri": "lights/22/state"
+     },
+     {
+      "body": {
+       "bri": 1,
+       "on": true
+      },
+      "uri": "lights/4/state"
+     },
+     {
+      "body": {
+       "bri": 1,
+       "on": true
+      },
+      "uri": "lights/7/state"
+     },
+     {
+      "body": {
+       "bri": 1,
+       "on": true
+      },
+      "uri": "lights/41/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-KY4lOALNySbP6L2",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Outside: Nightlight",
+   "ts": 1616643656,
+   "type": "extScene"
+  },
+  "hueScene-LuCyqCuD6M-o4NV": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/36/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/24/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-LuCyqCuD6M-o4NV",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Mudroom: Bright",
+   "ts": 1616643657,
+   "type": "extScene"
+  },
+  "hueScene-MLI8tiQuRJtX0nB": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/5/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/9/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/11/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/6/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-MLI8tiQuRJtX0nB",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Bathroom: Nightlight",
+   "ts": 1616643658,
+   "type": "extScene"
+  },
+  "hueScene-Neg0sDd2aqH62ZY": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 77,
+       "on": true
+      },
+      "uri": "lights/22/state"
+     },
+     {
+      "body": {
+       "bri": 77,
+       "on": true
+      },
+      "uri": "lights/4/state"
+     },
+     {
+      "body": {
+       "bri": 77,
+       "on": true
+      },
+      "uri": "lights/7/state"
+     },
+     {
+      "body": {
+       "bri": 77,
+       "on": true
+      },
+      "uri": "lights/41/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-Neg0sDd2aqH62ZY",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Outside: Dimmed",
+   "ts": 1616643656,
+   "type": "extScene"
+  },
+  "hueScene-OTwyaHlfJ74EbBH": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 254,
+       "on": true,
+       "xy": [
+        0.4577,
+        0.41
+       ]
+      },
+      "uri": "lights/42/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true,
+       "xy": [
+        0.4577,
+        0.41
+       ]
+      },
+      "uri": "lights/43/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/29/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-OTwyaHlfJ74EbBH",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Kitchen: Bright",
+   "ts": 1616643658,
+   "type": "extScene"
+  },
+  "hueScene-QPw1dMRkVDDwmWt": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 199,
+       "on": true,
+       "xy": [
+        0.4639,
+        0.4512
+       ]
+      },
+      "uri": "lights/38/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-QPw1dMRkVDDwmWt",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Living room: Savanna sunset",
+   "ts": 1616643655,
+   "type": "extScene"
+  },
+  "hueScene-SR3fbVIEaFETIxH": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 254,
+       "ct": 346,
+       "on": true
+      },
+      "uri": "lights/38/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-SR3fbVIEaFETIxH",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Living room: Read",
+   "ts": 1616643655,
+   "type": "extScene"
+  },
+  "hueScene-T1ceka17jqJkUix": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 1,
+       "on": true
+      },
+      "uri": "lights/17/state"
+     },
+     {
+      "body": {
+       "bri": 1,
+       "on": true
+      },
+      "uri": "lights/2/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-T1ceka17jqJkUix",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Pantry: Nightlight",
+   "ts": 1616643657,
+   "type": "extScene"
+  },
+  "hueScene-XMMk3Hh5dH-kME1": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 77,
+       "ct": 367,
+       "on": true
+      },
+      "uri": "lights/38/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-XMMk3Hh5dH-kME1",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Living room: Dimmed",
+   "ts": 1616643654,
+   "type": "extScene"
+  },
+  "hueScene-YSZaj4h8AkQwRNA": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 214,
+       "on": true,
+       "xy": [
+        0.4345,
+        0.2809
+       ]
+      },
+      "uri": "lights/38/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-YSZaj4h8AkQwRNA",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Living room: Spring blossom",
+   "ts": 1616643655,
+   "type": "extScene"
+  },
+  "hueScene-dbXMkIRGTkJMEMJ": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 254,
+       "ct": 233,
+       "on": true
+      },
+      "uri": "lights/38/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-dbXMkIRGTkJMEMJ",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Living room: Concentrate",
+   "ts": 1616643655,
+   "type": "extScene"
+  },
+  "hueScene-dskV5G5ijr6QHq2": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/17/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/2/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-dskV5G5ijr6QHq2",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Pantry: Bright",
+   "ts": 1616643657,
+   "type": "extScene"
+  },
+  "hueScene-f0y6rqerjkljE3f": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 254,
+       "ct": 367,
+       "on": true
+      },
+      "uri": "lights/38/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-f0y6rqerjkljE3f",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Living room: Bright",
+   "ts": 1616643654,
+   "type": "extScene"
+  },
+  "hueScene-gyt43y7bypuzjAo": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 254,
+       "on": true,
+       "xy": [
+        0.4577,
+        0.41
+       ]
+      },
+      "uri": "lights/39/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true,
+       "xy": [
+        0.4577,
+        0.41
+       ]
+      },
+      "uri": "lights/40/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-gyt43y7bypuzjAo",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Matt's room: Nightlight",
+   "ts": 1616643659,
+   "type": "extScene"
+  },
+  "hueScene-jBF1kT36RZ2ykAC": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 254,
+       "on": true,
+       "xy": [
+        0.4577,
+        0.41
+       ]
+      },
+      "uri": "lights/42/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true,
+       "xy": [
+        0.4577,
+        0.41
+       ]
+      },
+      "uri": "lights/43/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/29/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-jBF1kT36RZ2ykAC",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Kitchen: Dimmed",
+   "ts": 1616643658,
+   "type": "extScene"
+  },
+  "hueScene-lfGIb2ZqBtePkUo": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 1,
+       "on": true
+      },
+      "uri": "lights/35/state"
+     },
+     {
+      "body": {
+       "bri": 1,
+       "on": true
+      },
+      "uri": "lights/37/state"
+     },
+     {
+      "body": {
+       "bri": 1,
+       "on": true
+      },
+      "uri": "lights/28/state"
+     },
+     {
+      "body": {
+       "bri": 1,
+       "on": true
+      },
+      "uri": "lights/23/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-lfGIb2ZqBtePkUo",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Basment: Nightlight",
+   "ts": 1616643656,
+   "type": "extScene"
+  },
+  "hueScene-m7Ts3pBcn7doTJk": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 1,
+       "on": true,
+       "xy": [
+        0.561,
+        0.4042
+       ]
+      },
+      "uri": "lights/38/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-m7Ts3pBcn7doTJk",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Living room: Nightlight",
+   "ts": 1616643654,
+   "type": "extScene"
+  },
+  "hueScene-mPxuiZd2BVpTHSz": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 254,
+       "on": true,
+       "xy": [
+        0.4577,
+        0.41
+       ]
+      },
+      "uri": "lights/39/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true,
+       "xy": [
+        0.4577,
+        0.41
+       ]
+      },
+      "uri": "lights/40/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-mPxuiZd2BVpTHSz",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Matt's room: Dimmed",
+   "ts": 1616643659,
+   "type": "extScene"
+  },
+  "hueScene-nPTEcGRcGRlDTyr": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 77,
+       "on": true
+      },
+      "uri": "lights/36/state"
+     },
+     {
+      "body": {
+       "bri": 77,
+       "on": true
+      },
+      "uri": "lights/24/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-nPTEcGRcGRlDTyr",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Mudroom: Dimmed",
+   "ts": 1616643656,
+   "type": "extScene"
+  },
+  "hueScene-nSSf0Xfsbt0Xe8C": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 123,
+       "on": true,
+       "xy": [
+        0.6003,
+        0.3798
+       ]
+      },
+      "uri": "lights/38/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-nSSf0Xfsbt0Xe8C",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Living room: Tropical twilight",
+   "ts": 1616643655,
+   "type": "extScene"
+  },
+  "hueScene-nc65nejP3Ia0MS7": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/35/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/37/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/28/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/23/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-nc65nejP3Ia0MS7",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Basment: Bright",
+   "ts": 1616643656,
+   "type": "extScene"
+  },
+  "hueScene-o-PdCBQR068jqjl": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/5/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/9/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/11/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/6/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-o-PdCBQR068jqjl",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Bathroom: Bright",
+   "ts": 1616643658,
+   "type": "extScene"
+  },
+  "hueScene-okayTypHvYTiqld": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 77,
+       "on": true
+      },
+      "uri": "lights/17/state"
+     },
+     {
+      "body": {
+       "bri": 77,
+       "on": true
+      },
+      "uri": "lights/2/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-okayTypHvYTiqld",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Pantry: Dimmed",
+   "ts": 1616643657,
+   "type": "extScene"
+  },
+  "hueScene-p1YQkfXkg-56xeD": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 1,
+       "on": true,
+       "xy": [
+        0.4577,
+        0.41
+       ]
+      },
+      "uri": "lights/19/state"
+     },
+     {
+      "body": {
+       "bri": 1,
+       "on": true
+      },
+      "uri": "lights/3/state"
+     },
+     {
+      "body": {
+       "bri": 1,
+       "on": true,
+       "xy": [
+        0.4577,
+        0.41
+       ]
+      },
+      "uri": "lights/20/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-p1YQkfXkg-56xeD",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Dans room: Nightlight",
+   "ts": 1616643659,
+   "type": "extScene"
+  },
+  "hueScene-tV-BiwaPk3O8NKC": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/33/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/34/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-tV-BiwaPk3O8NKC",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Hallway: Dimmed",
+   "ts": 1616643657,
+   "type": "extScene"
+  },
+  "hueScene-wIR73ropGb79Ky9": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 77,
+       "on": true,
+       "xy": [
+        0.4577,
+        0.41
+       ]
+      },
+      "uri": "lights/19/state"
+     },
+     {
+      "body": {
+       "bri": 77,
+       "on": true
+      },
+      "uri": "lights/3/state"
+     },
+     {
+      "body": {
+       "bri": 77,
+       "on": true,
+       "xy": [
+        0.4577,
+        0.41
+       ]
+      },
+      "uri": "lights/20/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-wIR73ropGb79Ky9",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Dans room: Dimmed",
+   "ts": 1616643659,
+   "type": "extScene"
+  },
+  "hueScene-x-qqEBwMUVhONG3": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/33/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/34/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-x-qqEBwMUVhONG3",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Hallway: Nightlight",
+   "ts": 1616643657,
+   "type": "extScene"
+  },
+  "hueScene-y6a9Q4dMHQOBTF2": {
+   "capabilities": {
+    "battery": false,
+    "edit": 0
+   },
+   "data": {
+    "cmds": [
+     {
+      "body": {
+       "bri": 254,
+       "on": true,
+       "xy": [
+        0.4577,
+        0.41
+       ]
+      },
+      "uri": "lights/19/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true
+      },
+      "uri": "lights/3/state"
+     },
+     {
+      "body": {
+       "bri": 254,
+       "on": true,
+       "xy": [
+        0.4577,
+        0.41
+       ]
+      },
+      "uri": "lights/20/state"
+     }
+    ],
+    "hueAppVersion": "2"
+   },
+   "gatewayDeviceId": "hueScene-y6a9Q4dMHQOBTF2",
+   "gatewayId": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "manufacturer": "Philips",
+   "model": "hue",
+   "name": "Dans room: Bright",
+   "ts": 1616643658,
+   "type": "extScene"
+  }
+ },
+ "enableXMPP": 1,
+ "gateways": {
+  "2f402f80-da50-11e1-9b23-0017884d56a3": {
+   "name": "Philips hue (192.168.0.247:80)",
+   "product": "hue Bridge",
+   "secret": [],
+   "status": "ok",
+   "type": "hue",
+   "udn": "2f402f80-da50-11e1-9b23-0017884d56a3",
+   "urlBase": "http://192.168.0.247:80/"
+  },
+  "smartthings/z1CW-EWtaebLfRjI_yH5RQ": {
+   "callbackUrl": "http://192.168.0.230:8222/api/harmony.automation?smartthingscb",
+   "manufacturer": "SmartThings",
+   "model": "SmartThings",
+   "name": "SmartThings",
+   "secret": "REDACTED",
+   "status": "ok",
+   "type": "smartthings",
+   "udn": "smartthings/z1CW-EWtaebLfRjI_yH5RQ",
+   "urlBase": "https://graph-na04-useast2.api.smartthings.com:443"
+  }
+ },
+ "groups": {
+  "all-extScenes-group": {
+   "all": true,
+   "auto": true,
+   "deviceIds": [
+    "hueScene-m7Ts3pBcn7doTJk",
+    "hueScene-3YekdrOFzcyNaKh",
+    "hueScene-XMMk3Hh5dH-kME1",
+    "hueScene-f0y6rqerjkljE3f",
+    "hueScene-YSZaj4h8AkQwRNA",
+    "hueScene-SR3fbVIEaFETIxH",
+    "hueScene-EqcpJ2pmvOhaY5W",
+    "hueScene-4oJvgfacnbHz6O7",
+    "hueScene-QPw1dMRkVDDwmWt",
+    "hueScene-dbXMkIRGTkJMEMJ",
+    "hueScene-nSSf0Xfsbt0Xe8C",
+    "hueScene-KY4lOALNySbP6L2",
+    "hueScene-Neg0sDd2aqH62ZY",
+    "hueScene-8KgDhMBOLFsnSve",
+    "hueScene-G9bu212mFDtIDzl",
+    "hueScene-nc65nejP3Ia0MS7",
+    "hueScene-lfGIb2ZqBtePkUo",
+    "hueScene-7IB4to1BUUGhGYn",
+    "hueScene-nPTEcGRcGRlDTyr",
+    "hueScene-LuCyqCuD6M-o4NV",
+    "hueScene-dskV5G5ijr6QHq2",
+    "hueScene-T1ceka17jqJkUix",
+    "hueScene-okayTypHvYTiqld",
+    "hueScene-tV-BiwaPk3O8NKC",
+    "hueScene-x-qqEBwMUVhONG3",
+    "hueScene-7RtcHlarvIqfsv-",
+    "hueScene-G-xRLbFpcoOz2ol",
+    "hueScene-OTwyaHlfJ74EbBH",
+    "hueScene-jBF1kT36RZ2ykAC",
+    "hueScene-o-PdCBQR068jqjl",
+    "hueScene-MLI8tiQuRJtX0nB",
+    "hueScene-J0KnTcKHMYWWH63",
+    "hueScene-y6a9Q4dMHQOBTF2",
+    "hueScene-wIR73ropGb79Ky9",
+    "hueScene-p1YQkfXkg-56xeD",
+    "hueScene-FuMUVBMKyftcBh-",
+    "hueScene-mPxuiZd2BVpTHSz",
+    "hueScene-gyt43y7bypuzjAo"
+   ],
+   "groupType": "extScene",
+   "name": "SCENES",
+   "sceneIds": [],
+   "type": "extScene"
+  },
+  "all-lamps-group": {
+   "all": true,
+   "auto": true,
+   "deviceIds": [
+    "hue-5c:02:72:ff:fe:a9:f7:2f-01",
+    "hue-5c:02:72:ff:fe:b3:4e:71-01",
+    "hue-00:17:88:01:08:da:82:71-0b",
+    "hue-00:17:88:01:06:a9:8e:93-0b",
+    "hue-00:0d:6f:ff:fe:17:6a:94-01",
+    "hue-00:17:88:01:08:d7:79:84-0b",
+    "hue-00:17:88:01:06:c5:94:22-0b",
+    "hue-00:17:88:01:00:ed:a2:83-0b",
+    "hue-84:fd:27:ff:fe:69:7b:b7-01",
+    "hue-00:17:88:01:0c:6e:b2:4d-0b",
+    "hue-00:17:88:01:08:d6:e8:56-0b",
+    "hue-00:17:88:01:09:ba:f1:c1-0b",
+    "hue-00:17:88:01:0d:67:e5:c8-0b",
+    "hue-00:17:88:01:0d:75:3c:22-0b",
+    "hue-00:17:88:01:0d:75:3c:58-0b",
+    "hue-00:17:88:01:0d:75:3c:2b-0b",
+    "hue-e2:0d:b9:ff:fe:0a:c0:ca-0a",
+    "hue-e2:0d:b9:ff:fe:0a:d6:10-0a",
+    "hue-00:17:88:01:0f:ff:bf:f5-0b"
+   ],
+   "groupType": "lamp",
+   "name": "LIGHTS",
+   "sceneIds": [],
+   "type": "lamp"
+  },
+  "all-plugs-group": {
+   "all": true,
+   "auto": true,
+   "deviceIds": [],
+   "groupType": "plug",
+   "name": "PLUGS",
+   "sceneIds": [],
+   "type": "lamp"
+  }
+ },
+ "id": "7de00ba4ffc855210fe442a0",
+ "maps": [],
+ "programs": {
+  "hueScene-3YekdrOFzcyNaKh": {
+   "activityId": "hueScene-3YekdrOFzcyNaKh",
+   "devices": [
+    "hueScene-3YekdrOFzcyNaKh"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-3YekdrOFzcyNaKh": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-3YekdrOFzcyNaKh": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-4oJvgfacnbHz6O7": {
+   "activityId": "hueScene-4oJvgfacnbHz6O7",
+   "devices": [
+    "hueScene-4oJvgfacnbHz6O7"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-4oJvgfacnbHz6O7": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-4oJvgfacnbHz6O7": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-7IB4to1BUUGhGYn": {
+   "activityId": "hueScene-7IB4to1BUUGhGYn",
+   "devices": [
+    "hueScene-7IB4to1BUUGhGYn"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-7IB4to1BUUGhGYn": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-7IB4to1BUUGhGYn": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-7RtcHlarvIqfsv-": {
+   "activityId": "hueScene-7RtcHlarvIqfsv-",
+   "devices": [
+    "hueScene-7RtcHlarvIqfsv-"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-7RtcHlarvIqfsv-": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-7RtcHlarvIqfsv-": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-8KgDhMBOLFsnSve": {
+   "activityId": "hueScene-8KgDhMBOLFsnSve",
+   "devices": [
+    "hueScene-8KgDhMBOLFsnSve"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-8KgDhMBOLFsnSve": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-8KgDhMBOLFsnSve": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-EqcpJ2pmvOhaY5W": {
+   "activityId": "hueScene-EqcpJ2pmvOhaY5W",
+   "devices": [
+    "hueScene-EqcpJ2pmvOhaY5W"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-EqcpJ2pmvOhaY5W": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-EqcpJ2pmvOhaY5W": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-FuMUVBMKyftcBh-": {
+   "activityId": "hueScene-FuMUVBMKyftcBh-",
+   "devices": [
+    "hueScene-FuMUVBMKyftcBh-"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-FuMUVBMKyftcBh-": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-FuMUVBMKyftcBh-": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-G-xRLbFpcoOz2ol": {
+   "activityId": "hueScene-G-xRLbFpcoOz2ol",
+   "devices": [
+    "hueScene-G-xRLbFpcoOz2ol"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-G-xRLbFpcoOz2ol": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-G-xRLbFpcoOz2ol": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-G9bu212mFDtIDzl": {
+   "activityId": "hueScene-G9bu212mFDtIDzl",
+   "devices": [
+    "hueScene-G9bu212mFDtIDzl"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-G9bu212mFDtIDzl": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-G9bu212mFDtIDzl": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-J0KnTcKHMYWWH63": {
+   "activityId": "hueScene-J0KnTcKHMYWWH63",
+   "devices": [
+    "hueScene-J0KnTcKHMYWWH63"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-J0KnTcKHMYWWH63": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-J0KnTcKHMYWWH63": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-KY4lOALNySbP6L2": {
+   "activityId": "hueScene-KY4lOALNySbP6L2",
+   "devices": [
+    "hueScene-KY4lOALNySbP6L2"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-KY4lOALNySbP6L2": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-KY4lOALNySbP6L2": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-LuCyqCuD6M-o4NV": {
+   "activityId": "hueScene-LuCyqCuD6M-o4NV",
+   "devices": [
+    "hueScene-LuCyqCuD6M-o4NV"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-LuCyqCuD6M-o4NV": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-LuCyqCuD6M-o4NV": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-MLI8tiQuRJtX0nB": {
+   "activityId": "hueScene-MLI8tiQuRJtX0nB",
+   "devices": [
+    "hueScene-MLI8tiQuRJtX0nB"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-MLI8tiQuRJtX0nB": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-MLI8tiQuRJtX0nB": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-Neg0sDd2aqH62ZY": {
+   "activityId": "hueScene-Neg0sDd2aqH62ZY",
+   "devices": [
+    "hueScene-Neg0sDd2aqH62ZY"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-Neg0sDd2aqH62ZY": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-Neg0sDd2aqH62ZY": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-OTwyaHlfJ74EbBH": {
+   "activityId": "hueScene-OTwyaHlfJ74EbBH",
+   "devices": [
+    "hueScene-OTwyaHlfJ74EbBH"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-OTwyaHlfJ74EbBH": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-OTwyaHlfJ74EbBH": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-QPw1dMRkVDDwmWt": {
+   "activityId": "hueScene-QPw1dMRkVDDwmWt",
+   "devices": [
+    "hueScene-QPw1dMRkVDDwmWt"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-QPw1dMRkVDDwmWt": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-QPw1dMRkVDDwmWt": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-SR3fbVIEaFETIxH": {
+   "activityId": "hueScene-SR3fbVIEaFETIxH",
+   "devices": [
+    "hueScene-SR3fbVIEaFETIxH"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-SR3fbVIEaFETIxH": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-SR3fbVIEaFETIxH": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-T1ceka17jqJkUix": {
+   "activityId": "hueScene-T1ceka17jqJkUix",
+   "devices": [
+    "hueScene-T1ceka17jqJkUix"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-T1ceka17jqJkUix": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-T1ceka17jqJkUix": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-XMMk3Hh5dH-kME1": {
+   "activityId": "hueScene-XMMk3Hh5dH-kME1",
+   "devices": [
+    "hueScene-XMMk3Hh5dH-kME1"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-XMMk3Hh5dH-kME1": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-XMMk3Hh5dH-kME1": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-YSZaj4h8AkQwRNA": {
+   "activityId": "hueScene-YSZaj4h8AkQwRNA",
+   "devices": [
+    "hueScene-YSZaj4h8AkQwRNA"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-YSZaj4h8AkQwRNA": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-YSZaj4h8AkQwRNA": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-dbXMkIRGTkJMEMJ": {
+   "activityId": "hueScene-dbXMkIRGTkJMEMJ",
+   "devices": [
+    "hueScene-dbXMkIRGTkJMEMJ"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-dbXMkIRGTkJMEMJ": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-dbXMkIRGTkJMEMJ": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-dskV5G5ijr6QHq2": {
+   "activityId": "hueScene-dskV5G5ijr6QHq2",
+   "devices": [
+    "hueScene-dskV5G5ijr6QHq2"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-dskV5G5ijr6QHq2": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-dskV5G5ijr6QHq2": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-f0y6rqerjkljE3f": {
+   "activityId": "hueScene-f0y6rqerjkljE3f",
+   "devices": [
+    "hueScene-f0y6rqerjkljE3f"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-f0y6rqerjkljE3f": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-f0y6rqerjkljE3f": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-gyt43y7bypuzjAo": {
+   "activityId": "hueScene-gyt43y7bypuzjAo",
+   "devices": [
+    "hueScene-gyt43y7bypuzjAo"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-gyt43y7bypuzjAo": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-gyt43y7bypuzjAo": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-jBF1kT36RZ2ykAC": {
+   "activityId": "hueScene-jBF1kT36RZ2ykAC",
+   "devices": [
+    "hueScene-jBF1kT36RZ2ykAC"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-jBF1kT36RZ2ykAC": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-jBF1kT36RZ2ykAC": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-lfGIb2ZqBtePkUo": {
+   "activityId": "hueScene-lfGIb2ZqBtePkUo",
+   "devices": [
+    "hueScene-lfGIb2ZqBtePkUo"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-lfGIb2ZqBtePkUo": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-lfGIb2ZqBtePkUo": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-m7Ts3pBcn7doTJk": {
+   "activityId": "hueScene-m7Ts3pBcn7doTJk",
+   "devices": [
+    "hueScene-m7Ts3pBcn7doTJk"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-m7Ts3pBcn7doTJk": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-m7Ts3pBcn7doTJk": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-mPxuiZd2BVpTHSz": {
+   "activityId": "hueScene-mPxuiZd2BVpTHSz",
+   "devices": [
+    "hueScene-mPxuiZd2BVpTHSz"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-mPxuiZd2BVpTHSz": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-mPxuiZd2BVpTHSz": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-nPTEcGRcGRlDTyr": {
+   "activityId": "hueScene-nPTEcGRcGRlDTyr",
+   "devices": [
+    "hueScene-nPTEcGRcGRlDTyr"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-nPTEcGRcGRlDTyr": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-nPTEcGRcGRlDTyr": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-nSSf0Xfsbt0Xe8C": {
+   "activityId": "hueScene-nSSf0Xfsbt0Xe8C",
+   "devices": [
+    "hueScene-nSSf0Xfsbt0Xe8C"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-nSSf0Xfsbt0Xe8C": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-nSSf0Xfsbt0Xe8C": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-nc65nejP3Ia0MS7": {
+   "activityId": "hueScene-nc65nejP3Ia0MS7",
+   "devices": [
+    "hueScene-nc65nejP3Ia0MS7"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-nc65nejP3Ia0MS7": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-nc65nejP3Ia0MS7": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-o-PdCBQR068jqjl": {
+   "activityId": "hueScene-o-PdCBQR068jqjl",
+   "devices": [
+    "hueScene-o-PdCBQR068jqjl"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-o-PdCBQR068jqjl": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-o-PdCBQR068jqjl": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-okayTypHvYTiqld": {
+   "activityId": "hueScene-okayTypHvYTiqld",
+   "devices": [
+    "hueScene-okayTypHvYTiqld"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-okayTypHvYTiqld": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-okayTypHvYTiqld": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-p1YQkfXkg-56xeD": {
+   "activityId": "hueScene-p1YQkfXkg-56xeD",
+   "devices": [
+    "hueScene-p1YQkfXkg-56xeD"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-p1YQkfXkg-56xeD": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-p1YQkfXkg-56xeD": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-tV-BiwaPk3O8NKC": {
+   "activityId": "hueScene-tV-BiwaPk3O8NKC",
+   "devices": [
+    "hueScene-tV-BiwaPk3O8NKC"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-tV-BiwaPk3O8NKC": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-tV-BiwaPk3O8NKC": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-wIR73ropGb79Ky9": {
+   "activityId": "hueScene-wIR73ropGb79Ky9",
+   "devices": [
+    "hueScene-wIR73ropGb79Ky9"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-wIR73ropGb79Ky9": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-wIR73ropGb79Ky9": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-x-qqEBwMUVhONG3": {
+   "activityId": "hueScene-x-qqEBwMUVhONG3",
+   "devices": [
+    "hueScene-x-qqEBwMUVhONG3"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-x-qqEBwMUVhONG3": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-x-qqEBwMUVhONG3": {
+      "on": true
+     }
+    }
+   }
+  },
+  "hueScene-y6a9Q4dMHQOBTF2": {
+   "activityId": "hueScene-y6a9Q4dMHQOBTF2",
+   "devices": [
+    "hueScene-y6a9Q4dMHQOBTF2"
+   ],
+   "disabled": false,
+   "start-end-1": {
+    "end": {
+     "hueScene-y6a9Q4dMHQOBTF2": {
+      "on": false
+     }
+    },
+    "start": {
+     "hueScene-y6a9Q4dMHQOBTF2": {
+      "on": true
+     }
+    }
+   }
+  }
+ },
+ "scenes": [],
+ "scenes2": {
+  "hueScene-3YekdrOFzcyNaKh": {
+   "name": "Living room: Energize",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-4oJvgfacnbHz6O7": {
+   "name": "Living room: Arctic aurora",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-7IB4to1BUUGhGYn": {
+   "name": "Mudroom: Nightlight",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-7RtcHlarvIqfsv-": {
+   "name": "Hallway: Bright",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-8KgDhMBOLFsnSve": {
+   "name": "Outside: Bright",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-EqcpJ2pmvOhaY5W": {
+   "name": "Living room: Relax",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-FuMUVBMKyftcBh-": {
+   "name": "Matt's room: Bright",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-G-xRLbFpcoOz2ol": {
+   "name": "Kitchen: Nightlight",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-G9bu212mFDtIDzl": {
+   "name": "Basment: Dimmed",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-J0KnTcKHMYWWH63": {
+   "name": "Bathroom: Dimmed",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-KY4lOALNySbP6L2": {
+   "name": "Outside: Nightlight",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-LuCyqCuD6M-o4NV": {
+   "name": "Mudroom: Bright",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-MLI8tiQuRJtX0nB": {
+   "name": "Bathroom: Nightlight",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-Neg0sDd2aqH62ZY": {
+   "name": "Outside: Dimmed",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-OTwyaHlfJ74EbBH": {
+   "name": "Kitchen: Bright",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-QPw1dMRkVDDwmWt": {
+   "name": "Living room: Savanna sunset",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-SR3fbVIEaFETIxH": {
+   "name": "Living room: Read",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-T1ceka17jqJkUix": {
+   "name": "Pantry: Nightlight",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-XMMk3Hh5dH-kME1": {
+   "name": "Living room: Dimmed",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-YSZaj4h8AkQwRNA": {
+   "name": "Living room: Spring blossom",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-dbXMkIRGTkJMEMJ": {
+   "name": "Living room: Concentrate",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-dskV5G5ijr6QHq2": {
+   "name": "Pantry: Bright",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-f0y6rqerjkljE3f": {
+   "name": "Living room: Bright",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-gyt43y7bypuzjAo": {
+   "name": "Matt's room: Nightlight",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-jBF1kT36RZ2ykAC": {
+   "name": "Kitchen: Dimmed",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-lfGIb2ZqBtePkUo": {
+   "name": "Basment: Nightlight",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-m7Ts3pBcn7doTJk": {
+   "name": "Living room: Nightlight",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-mPxuiZd2BVpTHSz": {
+   "name": "Matt's room: Dimmed",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-nPTEcGRcGRlDTyr": {
+   "name": "Mudroom: Dimmed",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-nSSf0Xfsbt0Xe8C": {
+   "name": "Living room: Tropical twilight",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-nc65nejP3Ia0MS7": {
+   "name": "Basment: Bright",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-o-PdCBQR068jqjl": {
+   "name": "Bathroom: Bright",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-okayTypHvYTiqld": {
+   "name": "Pantry: Dimmed",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-p1YQkfXkg-56xeD": {
+   "name": "Dans room: Nightlight",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-tV-BiwaPk3O8NKC": {
+   "name": "Hallway: Dimmed",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-wIR73ropGb79Ky9": {
+   "name": "Dans room: Dimmed",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-x-qqEBwMUVhONG3": {
+   "name": "Hallway: Nightlight",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  },
+  "hueScene-y6a9Q4dMHQOBTF2": {
+   "name": "Dans room: Bright",
+   "sceneDeviceType": "lamp",
+   "type": "external"
+  }
+ },
+ "unknownDevices": []
+}

@@ -94,10 +94,10 @@ class ProbeTests(unittest.TestCase):
             self.assertIn(method, ("GET", "POST"))
             self.assertNotIn(ACCOUNT, shown)
             self.assertIn(ACCOUNT, real)
-            self.assertTrue(real.startswith("https://lb-svcs.myharmony.com/"), real)
-        self.assertIn("https://lb-svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/Account/acct-secret-123/ProtocolList",
+            self.assertTrue(real.startswith("https://svcs.myharmony.com/"), real)
+        self.assertIn("https://svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/Account/acct-secret-123/ProtocolList",
                       [p[3] for p in plan])
-        self.assertIn("https://lb-svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json/GetGlobalDevicesByAccountAndGlobalDeviceID?accountId=acct-secret-123",
+        self.assertIn("https://svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json/GetGlobalDevicesByAccountAndGlobalDeviceID?accountId=acct-secret-123",
                       [p[3] for p in plan])
         del ops[probe.DEVICE_PROTOCOL_LIST]
         self.assertNotIn(probe.DEVICE_PROTOCOL_LIST, {p[0] for p in probe.attempts(ops, ACCOUNT, 9001)})
@@ -115,7 +115,7 @@ class ProbeTests(unittest.TestCase):
             probe.JsonClient, probe.ensure_session = saved
         text = out.getvalue()
         self.assertIn("Needs: Philips RC5 13 Bit Toggle (41)", text)
-        self.assertIn("Philips RC5 13 Bit Toggle (41): FETCHED from DeviceManager/ProtocolList (GET https://lb-svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/Account/{accountId}/ProtocolList)", text)
+        self.assertIn("Philips RC5 13 Bit Toggle (41): FETCHED from DeviceManager/ProtocolList (GET https://svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/Account/{accountId}/ProtocolList)", text)
         self.assertNotIn(ACCOUNT, text)
         self.assertNotIn(ACCOUNT, dumps)
         self.assertIn("Philips RC5 13 Bit Toggle", dumps)

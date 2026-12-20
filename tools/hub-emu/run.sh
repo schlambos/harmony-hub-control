@@ -21,9 +21,10 @@ elif [ ! -f "$HERE/build/codex_webui.mips" ] || [ "$REBUILD" = "--rebuild" ]; th
     sh "$REPO/tools/embed_activity_ui.sh"
     echo "== cross-compiling real binaries (MIPS32 BE, production recipe) =="
     (cd "$REPO" && zig cc -target mips-linux-musleabi -Os -static -s -Wl,-T,build/discard-mips-pdr.ld \
-        -I payload/source -o "$HERE/build/codex_webui.mips" payload/source/codex_webui.c)
+        -I payload/source -I payload/source/webui -o "$HERE/build/codex_webui.mips" $(cat payload/source/webui/SOURCES))
     (cd "$REPO" && zig cc -target mips-linux-musleabi -mcpu=mips32 -Os -static -s -Wl,-T,build/discard-mips-pdr.ld \
-        -o "$HERE/build/codex_hbus.mips" payload/source/codex_hbus.c)
+        -I payload/source/webui \
+        -o "$HERE/build/codex_hbus.mips" payload/source/codex_hbus.c payload/source/webui/hub_hbus.c)
 fi
 file "$HERE/build/codex_webui.mips" | grep -q "ELF 32-bit MSB.*MIPS" || {
     echo "codex_webui.mips is not a MIPS32 BE binary" >&2

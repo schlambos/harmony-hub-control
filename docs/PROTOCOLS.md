@@ -103,6 +103,24 @@ IR payloads carry a compact timing blob (carrier period, pre-silence, minimum
 repeats, then mark/space durations). The hub's IR learning (`ir.cap`) returns a
 captured blob in the same shape. See `API.md` for the web UI's IR endpoints.
 
+To check IR without a configured device, run this on the hub:
+
+```sh
+/data/codex/bin/codex_hbus "$(cat /data/codex/hub_id)" ir.test '{"time":3,"ports":7}'
+```
+
+Pass `time` in seconds and the `ports` mask directly, without a `hbusData`
+wrapper. Use `7` for all outputs or `1`, `2` and `4` to test them separately.
+This queues a built-in test pattern through the same `/dev/i2s` driver as
+ordinary sends, bypassing device configuration and command codes. A `200`
+confirms queueing only; it cannot tell whether the driver or an emitter worked.
+For a hub with no visible IR, compare the `ath_i2s` interrupt count in
+`/proc/interrupts` before and after a test. Driver initialization failures, if
+any, appear in `dmesg`; send failures can appear in `logread`. On stock hub
+firmware 4.15.600, `md5sum /lib/modules/2.6.31-g89d565c/ath_i2s.ko` should
+report `328dc78a0f0510ba6154fce9629c21a5`. A matching HAL hash alone does not
+verify the driver.
+
 ### Engine verbs (handled by the control engine)
 
 | Category | Examples | Purpose |

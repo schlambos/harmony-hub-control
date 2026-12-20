@@ -1,0 +1,46 @@
+# Home Assistant automation: re-send a step the hub reported as failed.
+#
+# While the MQTT bridge is on, the hub publishes one message on
+# <base topic>/activity/outcome each time an activity starts or stops (see
+# "Start and stop outcomes" in docs/HOME_ASSISTANT.md). When a start of
+# "Watch TV" reports a failed step on "Living Room TV", this waits 10 seconds
+# and sends that same command again through the hub's remote entity.
+#
+# Change these to match your hub:
+#   - harmony/hub: your MQTT base topic (Settings > MQTT)
+#   - Watch TV: the activity name
+#   - Living Room TV: the device name as the hub calls it
+#   - 10 seconds: how long the device needs before it will accept the command
+#   - remote.harmony_hub: your hub's remote entity
+#
+# "Failed" here means the hub saw the step fail. A step the hub sent or queued
+# counts as sent, because the hub cannot confirm a device obeyed it. If the
+# device simply ignored a command, no message names it.
+automation:
+  - alias: "Retry a failed step when Watch TV starts"
+    mode: single
+    trigger:
+      - platform: mqtt
+        topic: harmony/hub/activity/outcome
+    condition:
+      - condition: template
+        value_template: >-
+          {{ trigger.payload_json.type == 'activity'
+             and trigger.payload_json.what == 'start'
+             and trigger.payload_json.activity == 'Watch TV'
+             and (trigger.payload_json.failed
+                  | selectattr('device', 'eq', 'Living Room TV')
+                  | list | length) > 0 }}
+    action:
+      - delay: "00:00:10"
+      - repeat:
+          for_each: >-
+            {{ trigger.payload_json.failed
+               | selectattr('device', 'eq', 'Living Room TV') | list }}
+          sequence:
+            - service: remote.send_command
+              target:
+                entity_id: remote.harmony_hub
+              data:
+                device: "{{ repeat.item.device }}"
+                command: "{{ repeat.item.command }}"

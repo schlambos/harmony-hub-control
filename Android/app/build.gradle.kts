@@ -13,8 +13,8 @@ android {
         applicationId = "app.melodious"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "2.5.0"
+        versionCode = 12
+        versionName = "2.6.0-rc6"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -70,6 +70,8 @@ dependencies {
     implementation(libs.androidx.compose.foundation)
     implementation(libs.androidx.compose.material.icons.extended)
 
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
+    testImplementation(libs.androidx.compose.ui.test.junit4)
     testImplementation(libs.junit)
     testImplementation("org.robolectric:robolectric:4.16.1")
 }

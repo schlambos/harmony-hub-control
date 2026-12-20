@@ -82,6 +82,23 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(args.wifi_password, "test secret")
         self.assertEqual(args.ssid, " test ")
 
+    def test_usb_tde_enable_delegates_to_wizard_bridge(self):
+        import wizard_bridge
+
+        with patch.object(wizard_bridge, "run_wizard_bridge", return_value=0) as run:
+            tool.main(["--action", "usb-tde-enable", "--yes", "--usb-backend", "hidapi", "--usb-device-path", "/dev/hidraw9"])
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[:5], ["--action", "usb-tde-enable", "--confirm-action", "usb-tde-enable", "--backend"])
+        self.assertIn("hidapi", argv)
+        self.assertEqual(argv[argv.index("--device-path") + 1], "/dev/hidraw9")
+
+    def test_usb_tde_enable_requires_yes_without_terminal(self):
+        import wizard_bridge
+
+        with patch.object(sys.stdin, "isatty", return_value=False), patch.object(wizard_bridge, "run_wizard_bridge", side_effect=AssertionError):
+            with self.assertRaises(SystemExit):
+                tool.main(["--action", "usb-tde-enable"])
+
     def test_host_alias_conflict(self):
         with self.assertRaises(SystemExit):
             tool.lan_args(tool.parse_args(["--hub-host", "a", "--hub-ip", "b"]), False)
@@ -135,6 +152,45 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(usb.resolve_local_path("firmware with spaces.hfw2"), Path("firmware with spaces.hfw2"))
         self.assertEqual(lan.resolve_input_path("custom/dropbearmulti"), Path("custom/dropbearmulti"))
 
+    def test_root_uses_a_chosen_local_dropbear_without_downloading(self):
+        pinned = (Path(__file__).resolve().parents[3] / "payload" / "bin" / "dropbearmulti").read_bytes()
+        with tempfile.TemporaryDirectory() as temp:
+            chosen = Path(temp) / "dropbearmulti"
+            chosen.write_bytes(pinned)
+            fetch = Mock(side_effect=AssertionError("must not download"))
+            with patch.object(lan.dropbear_source, "fetch", fetch), contextlib.redirect_stdout(io.StringIO()) as out:
+                tool.main(["--action", "lan-root", "--dry-run", "--dropbearmulti", str(chosen),
+                           "--private-key", str(Path(temp) / "missing/key")])
+            self.assertIn("dropbearmulti_sha256=3403183654a48993dcf66d7180954c88664b7044747276b617640aebe7a43ff2", out.getvalue())
+            fetch.assert_not_called()
+            self.assertEqual(sorted(p.name for p in Path(temp).iterdir()), ["dropbearmulti"])
+
+    def test_a_dry_run_never_fetches_dropbear(self):
+        with tempfile.TemporaryDirectory() as temp:
+            fetch = Mock(side_effect=AssertionError("dry run must not download"))
+            with patch.object(lan, "SCRIPT_DIR", Path(temp)), patch.object(lan.dropbear_source, "fetch", fetch),                     contextlib.redirect_stdout(io.StringIO()) as out:
+                tool.main(["--action", "lan-root", "--dry-run", "--private-key", str(Path(temp) / "missing/key")])
+            self.assertIn("not downloaded in a dry run", out.getvalue())
+            fetch.assert_not_called()
+
+    def test_the_pinned_build_streams_from_memory_in_chunks(self):
+        pinned = (Path(__file__).resolve().parents[3] / "payload" / "bin" / "dropbearmulti").read_bytes()
+        with tempfile.TemporaryDirectory() as temp:
+            pub = Path(temp) / "key.pub"
+            pub.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest\n")
+            manifest, chunks = lan.build_payload(pinned, pub, 1400)
+            self.assertEqual(manifest["files"][0]["path"], "/data/rootssh/bin/dropbearmulti")
+            self.assertEqual(manifest["files"][0]["sha256"], hashlib.sha256(pinned).hexdigest())
+            self.assertGreater(len(chunks), 100)
+            self.assertEqual(list(Path(temp).iterdir()), [pub], "the payload was never written to disk")
+
+    def test_launcher_passes_the_release_and_no_dropbear_path_by_default(self):
+        argv = tool.lan_args(tool.parse_args(["--action", "lan-root", "--hub-host", "192.0.2.1",
+                                                            "--dropbear-release", "desktop-v2.6.0"]), False)
+        self.assertIn("--dropbear-release", argv)
+        self.assertEqual(argv[argv.index("--dropbear-release") + 1], "desktop-v2.6.0")
+        self.assertNotIn("--dropbearmulti", argv)
+
     def test_invalid_options_rejected(self):
         with contextlib.redirect_stderr(io.StringIO()):
             for parser, argv in ((tool.parse_args, ["--show-ssids", "--hide-ssids"]), (tool.parse_args, ["--force"]), (lan.parse_args, ["--ssh-wait", "0"]), (usb.parse_args, ["--lan-port", "70000"]), (usb.parse_args, ["--firmware-packets-per-chunk", "0"])):
@@ -168,6 +224,14 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(lan.extract_attr(reply, "errorcode"), "200")
         self.assertEqual(json.loads(lan.extract_payload(reply)), {"ok": True})
         self.assertIn("next", transport.receive_iq("next", 1))
+
+    def test_xmpp_coalesced_self_closing_reply(self):
+        transport = lan.XmppTransport("unused", 5222)
+        transport.sock = FakeSocket(
+            b"<iq id='other'/><iq id='wanted'><oa/></iq>"
+        )
+        reply = transport.receive_iq("wanted", 1)
+        self.assertIn("wanted", reply)
 
     def test_xmpp_truncated_reply_fails(self):
         transport = lan.XmppTransport("unused", 5222)

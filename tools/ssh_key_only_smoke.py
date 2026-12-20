@@ -68,7 +68,8 @@ class KeyOnlySsh(unittest.TestCase):
 
     def run_block(self):
         block = dropbear_block()
-        others = set(re.findall(r"(?<![\w$])/[\w./-]+", block)) - {DROPBEAR, CONF, SBIN, "/dev/null", "/bin/sh"}
+        # init.sh writes the wrapper to SBIN + ".codex-new" and renames it in.
+        others = set(re.findall(r"(?<![\w$])/[\w./-]+", block)) - {DROPBEAR, CONF, SBIN, SBIN + ".codex-new", "/dev/null", "/bin/sh"}
         self.assertEqual(others, set(), "the block names paths this test doesn't redirect")
         r = subprocess.run(["/bin/sh", "-c", self.relocate(block) + "echo boot-continues\n"],
                            capture_output=True, text=True, env={"PATH": f"{self.bin}:/usr/bin:/bin"})

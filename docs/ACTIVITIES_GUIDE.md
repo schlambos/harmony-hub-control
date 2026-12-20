@@ -9,9 +9,8 @@ Start with [Adding Devices & Importing IR Codes](DEVICES_AND_CODES_GUIDE.md).
 Get each device's power, inputs and timing working directly first. An
 activity cannot fix an incorrect code or an input that was never configured.
 
-This guide covers **macOS, Windows, and Linux Desktop apps and browsers**
-(Linux Desktop app: **Not fully tested, needs confirmation**),
-plus the **Android app and Android browser**. Screenshots are clean
+This guide covers the **Desktop app** on macOS, Windows, and Linux (from
+source), the **Android app**, and **browsers** on all four platforms. Screenshots are
 simulator examples; they do not certify real equipment or remote hardware.
 
 ## Contents
@@ -45,12 +44,12 @@ Prefer separate On/Off and direct input commands wherever possible.
 | Task | Desktop on Windows / Linux / macOS and Web UI | Native Android app |
 | --- | --- | --- |
 | Create an activity | **Name → Devices → Inputs → Buttons → Review** | **Name → Devices → Inputs → Start & end → Buttons**, then **Save activity** |
-| Assign ordinary buttons | 36-key wizard, with **Press** and **Hold** picker | Wizard command picker for the ordinary press |
-| Add custom holds, edit per-remote differences | Web/Desktop wizard or **Settings → Remotes** button editor | Open the hub's Web UI in your phone's browser |
-| On-screen buttons | **On-screen buttons** editor (keeps existing sequences as they are) | **On-screen buttons & sequences** |
-| Create or edit sequences | Not available in Web, Desktop or a phone browser (assign existing sequences on Home control buttons, or use the native Android app) | **On-screen buttons & sequences** → **New sequence** |
+| Assign ordinary buttons | 36-key wizard, with **Press** and **Hold** picker | Wizard button picker (Press and Hold, command or sequence) |
+| Add custom holds, edit per-remote differences | Web/Desktop Hard keys editor or **Settings → Remotes** button editor | Open the hub's Web UI in your phone's browser for per-remote differences |
+| On-screen buttons | **On-screen buttons** editor | **Buttons & sequences** |
+| Create or edit sequences | **On-screen buttons** editor → **Sequences** tab → **New sequence**, for any remote | **Buttons & sequences** → **New sequence**, for any remote |
 | Remote screen gestures and Home control buttons | Web/Desktop editors | Use the phone's browser |
-| Reorder power and add start/end steps | **Advanced editor**; extra actions use **Advanced JSON** | Guided **Start & end** step |
+| Reorder power and add start/end steps | Guided in the wizard's **Inputs** step; raw JSON in the **Advanced editor** | Guided **Start & end** step |
 | Time restrictions and remote pairing | Web/Desktop | Use the phone's browser |
 
 The Web UI is `http://<hub address>:8080/` on your local network. The same
@@ -93,11 +92,17 @@ rather than accepting the first TV or receiver automatically.
    own **Plays games** or **Plays music & media** job.
 4. Add **Changes channels** when a cable box/tuner supplies channels, and
    **Keyboard / typing** if you use a compatible typing device.
-5. Check **Turning on** in Web/Desktop. New activities normally start the
+5. For a device that should simply follow the activity, choose **Add another
+   job → Also turn on with this activity**, then choose that device. It turns
+   on when the activity starts and off when it ends, with no input switching
+   and no button suggestions. You can add as many of these as you need, for
+   example a Philips TV's Ambilight exposed through Home Assistant plus a
+   bias light. They turn on last.
+6. Check **Turning on** in Web/Desktop. New activities normally start the
    screen, then sound, then player. Use the **− / +** controls to adjust
    waits between devices. These are separate from each device's Warm-up
    time. Existing activities keep their saved order/waits.
-6. Choose **Next: inputs**.
+7. Choose **Next: inputs**.
 
 ![Devices step with Screen, Sound / volume, player and startup waits](screenshots/guides/wizard-devices-1280.png)
 
@@ -111,6 +116,7 @@ Screen and Sound / volume. A device is still powered only once.
 | **Plays movies & shows**, **Plays games**, **Plays music & media** | Player navigation, menu/back and appropriate playback controls |
 | **Changes channels** | Channel up/down and number buttons; explicitly check Guide because it may follow the player instead |
 | **Keyboard / typing** | The device for keyboard entry |
+| **Also turn on with this activity** | Power only: turns on/off with the activity, no input, no button suggestions; reusable for many devices |
 
 These are suggestions based on the commands that actually exist. Check
 the Buttons step: an unmapped key is not proof the role was saved wrongly.
@@ -160,17 +166,21 @@ them, so they stay off the Touch and Elite.
 3. Repeat for **OK**, arrows, Back, Menu, Guide, play/pause and any other
    controls you use. A row saying **Not set** needs an assignment only if
    you want to use it.
-4. On Android, the wizard picker changes the ordinary press only. For
-   custom holds and the other options below, use Web/Desktop, including
-   the hub's Web UI on your Android phone.
+4. On Android, the wizard picker has **Press** and **Hold** chips. The
+   press-behavior choices below (Standard, One-shot) are Web/Desktop only,
+   including the hub's Web UI on your Android phone.
 
 **Different action on a hold, Web/Desktop:**
 
 1. Open a mapped key, for example **Guide**. Set its **Press** action first.
 2. Select the **Hold** tab, choose the device, and choose a different
    command such as the streamer's `Home`.
-3. The picker closes after choosing a command. Reopen the row to check
-   both assignments. This remains a draft until **Save activity**.
+3. The picker stays open, so you can check both tabs. Press **Done** to
+   close it. This remains a draft until **Save activity**.
+
+On Android, picking the first press for a key keeps the sheet open, so
+you can pick the **Hold** chip straight away. After that, picking closes
+the sheet.
 
 ![Guide button's Hold tab with a search for Home](screenshots/guides/wizard-hold-1280.png)
 
@@ -267,19 +277,27 @@ Choose **One-shot** for toggles, **Standard** for repeatable steps, or
 **Separate Hold** for a distinct hold action.
 
 **Sequences (several commands with waits between them):**
-- **Native Android app (`melodious-*.apk`):** the only client that creates
-  and edits activity sequences. Open **Activities → your activity's ⋮ →
-  On-screen buttons & sequences**, scroll to **Sequences**, use **New
-  sequence** to add commands and waits, then use **Add button** → **Run a
-  sequence** and **Save**. It edits on-screen buttons and sequences, not
-  the Web/Desktop editor's Hard keys or Gestures tabs.
+- **Native Android app (`melodious-*.apk`):** open **Activities → your
+  activity's ⋮ → Buttons & sequences**, scroll to **Sequences**, use
+  **New sequence** to
+  add commands and waits, then use **Add button** → **Run a sequence** and
+  **Save**. Sequences work on every remote, screen or not: on a hub with
+  no screen remote they are stored in the activity's hard-key map. The
+  activity wizard's button picker also offers **Run a sequence** as a
+  hard key's press or hold. Gestures are edited in the Web/Desktop editor.
 - **Web UI (including Chrome or another browser on Android) and Desktop app
   (macOS, Windows, Linux):** the **On-screen buttons** editor (**Remote & HA
-  controls**) offers **Add a button** for single-command buttons only and
-  has no **New sequence** option. Existing sequences stay untouched on the
-  hub (and can still be assigned under **Settings → Remotes → Home control
-  buttons**). For a multi-step action without the native Android app, you
-  can also push a Home Assistant script as a device command.
+  controls**) has a **Sequences** tab. **New sequence** opens the step
+  editor: **+ Command** and **+ Wait** add steps, the arrows reorder them,
+  a wait steps by half a second, and **Hold for** keeps a command pressed
+  (see below). Tap a sequence to edit or delete it; deleting one also
+  removes the buttons and keys that ran it. To run a sequence, pick **Run a
+  sequence** as a hard key's press or hold in the **Hard keys** tab (or the
+  activity wizard's button picker), as an on-screen button's hold, or
+  under **Settings → Remotes → Home control buttons**. **Add a button**
+  itself offers single-command presses only; an on-screen button whose
+  press runs a sequence is made in the Android app. Nothing reaches the
+  hub until **Save to hub**.
 - **iOS app (experimental baseline):** control only; no on-screen button or
   sequence editor.
 
@@ -289,14 +307,19 @@ whenever any activity device has digit commands (`0`–`9`), even if a
 streaming player without digits handles the main navigation keys. Because
 the physical remote's `123` number-pad firmware sends single-tap `fire`
 events only (never `press`/`hold`), holding a key on the `123` pad cannot
-trigger a long-press. To hold a digit or trigger an LG Quick Access
-shortcut (`1`–`9`) in Web, Desktop (Windows, Linux, macOS) or Android, add
-an ordinary on-screen button instead:
-- **Home Assistant (`ha-melodious`) or IR with a direct app/input command:**
-  choose the digit (`1`–`9`) as the press command, select **Separate Hold**,
-  and pick the target command (such as `App Netflix` or `Input HDMI 2`) as
-  the hold command. A short tap sends the digit; holding ≥ 600 ms launches
-  the app or input.
+trigger a long-press. The number pad can't do a long press. Add an on-screen button with the digit instead.
+- **Ordinary on-screen button (Touch, Ultimate, Elite, 950):**
+  choose **Add a button**, pick the digit (`1`–`9`) as the press command,
+  select **Separate Hold**, and pick a device command (such as
+  `App Netflix` or `Input HDMI 2`), **Start an activity**, or **Run a
+  sequence** as the hold action. A short tap sends the digit; holding
+  ≥ 600 ms runs the hold action.
+- **Hard number keys (Smart Control, Companion):** open the remote's
+  **Hard keys** editor, pick a number key (`Number0`–`Number9`), and set
+  **Custom Hold** to a device command, **Start an activity**, or **Run a
+  sequence**. The press itself can also be **Run a sequence**, on any
+  hard key, in the Hard keys editor or the activity wizard's button
+  picker.
 - **IR-controlled TV detecting a held digit directly:** choose the TV's
   digit command (`1`–`9`) with **Standard** press behavior so holding the
   on-screen button transmits a continuous IR hold to the TV.
@@ -325,9 +348,11 @@ For **Companion, Elite and 950**, use Web/Desktop or an Android browser:
 1. Open **Settings → Remotes**. In the relevant remote's **Home control
    buttons** card, choose **Every activity** for global controls, or a
    specific activity for its own overrides.
-2. Select a button. Companion uses **Light 1**, **Light 2**, **Plug 1** and
-   **Plug 2**; the 950 uses physical-dot labels **• 1 dot** through
-   **•••• 4 dots**. Follow what is printed on your remote.
+2. Select a button. **Follow what is printed on your remote:** the
+   Companion uses **Light 1**, **Light 2**, **Plug 1** and **Plug 2**; the
+   Elite shows its light-bulb and plug icons (**Light 1**, **Plug 1**,
+   **Light 2**, **Plug 2**, top-left to bottom-right as printed); the 950
+   uses physical-dot labels **• 1 dot** through **•••• 4 dots**.
 3. On **Press**, choose a Home Assistant light/plug command, activity or
    sequence. Set **Long press** only after setting a press action.
 4. On that button's **+** and **−** tabs, choose commands such as
@@ -360,6 +385,12 @@ power. For wake-only devices such as a [Nintendo Switch 2](SWITCH2_WAKE.md), Pow
 fires the BLE wake burst at activity start while Power Off is a no-op
 (sleep is handled by TV HDMI-CEC standby or the console itself).
 
+A start or end step can use any device on the hub, not only the activity's
+own: under **+ Command** the activity's devices come first and the rest are
+under **Other devices**. A device used only in a step isn't turned on or off
+by the activity. End steps run when you turn everything off and also when
+you switch to another activity.
+
 ### Android: guided Start & end
 
 Open the activity's editor and go to **Start and end** (`Step 4 of 5`, reached via **Next: start & end**):
@@ -381,26 +412,74 @@ Open the activity's editor and go to **Start and end** (`Step 4 of 5`, reached v
 ### Web/Desktop: Advanced editor
 
 1. Open **Activities → your activity's ⋮ → Advanced editor**, then select
-   the activity in the ordered list.
-2. In **Devices & inputs**, find its device roles. Set **Power on order**,
-   **Power off order**, and **Delay after power on (ms)**. These are the
-   activity's order and inter-device waits; **1,000 ms = 1 second**.
-3. For separate remote maps, select **Remote buttons**, then **Remote
-   surface**. Prefer **Settings → Remotes** for guided per-remote key edits;
-   the advanced editor exposes raw surface-specific assignments.
-4. For extra start/end commands, **Advanced JSON** exposes the **Selected
-   Activity object**, including its entry/leave actions. There is **no
-   guided Add command start/end list in this web editor**. Prefer Android's
-   Start & end step if you are not comfortable with the activity schema.
-   Do not invent device/function IDs or replace a whole object with an
-   example from another hub.
-5. If editing JSON, use **Apply JSON to working copy**, inspect the result,
-   then **Save to hub** or **Save & refresh remote**. Applying JSON alone
-   does not save it. Keep the backup until you have tested both start and end.
+   the activity in the list (on a phone it is one line you can swipe).
+2. On **Setup**, each device has **Turns on step N** and **Turns off step
+   N** with arrows, and **Wait after turning on (ms)** with − and +. These
+   are the activity's order and waits between devices; **1,000 ms = 1
+   second**. Moving a device renumbers the others.
+3. On **Buttons**, choose a remote (Smart Control, Touch screen, Companion,
+   Keyboard), then tap a key's **Press**, **Hold** or **Double press** to
+   pick a command or a sequence. Prefer **Settings → Remotes** for guided
+   per-remote key edits.
+4. For extra start/end commands the guided way is the wizard, not this
+   editor: **Setup** lists the steps and links to **Edit in Activity
+   setup**. **Edit as JSON** opens the **JSON (expert)** tab, where
+   `EnterActions` and `LeaveActions` are in **The activity**. Do not invent
+   device/function IDs or replace a whole object with an example from
+   another hub.
+5. JSON goes into the activity as you type it, so there is no Apply button.
+   While a pane holds JSON that isn't valid, its error shows below it with
+   the line and column, and Save waits.
+6. Press **Save** or **Save & refresh remote**. What happened shows next to
+   the button: "Saving… this can take 20 seconds", then "Saved at 14:02",
+   or why it didn't save. Keep the backup until you have tested both start
+   and end.
 
-![Advanced editor with device roles, input routing and per-remote/JSON tabs](screenshots/guides/advanced-editor-1280.png)
+When Save is blocked by something that would break a remote (a device the
+hub no longer has, a button with no ID or nothing to do, a missing remote
+map or keyboard map, a press of a sequence its map doesn't have, a missing
+control-group map), **Fix and save…** lists every change it will make,
+including any in other activities, and makes them only if you confirm.
+Opening an activity never changes anything.
 
-![Advanced device roles showing power on/off order and delays in milliseconds](screenshots/guides/advanced-power-order-1280.png)
+![Fix and save listing each change, with the blocked reason in the save bar behind it](screenshots/guides/advanced-fix-and-save-1280.png)
+
+Each activity needs its own name: Home Assistant and MQTT find activities
+by name, so an empty name or one another activity has (in any case) blocks
+Save, with **Rename**. **⋮ → Duplicate** names the copy "Name (2)".
+
+The editor has no **New blank activity**: make new activities with
+**Activity setup**, or duplicate one here.
+
+![Advanced editor with its Setup, Buttons, Control groups and JSON tabs](screenshots/guides/advanced-editor-1280.png)
+
+### Hold a command as a start step
+
+Some commands only work held down. An LG webOS TV, for example, opens the
+app assigned to a Quick Access slot when you hold a digit key (1 to 9) on
+its own remote. The hub can send that held digit by itself when an
+activity starts, with no other system in the middle:
+
+1. Assign the app to a digit on the TV first, with the TV's own remote
+   (LG Quick Access: open the app, then hold the digit to save it there).
+2. Add the digit as a start step. On Android that is **When this activity
+   starts → + Command** on the **Start and end** step; on Web/Desktop it
+   is the same list on the wizard's **Inputs** step. Pick the TV's digit
+   command, for example `1`.
+3. On that step, step **Hold for** up to about **1.5 s**.
+4. Save and start the activity. After the TV is on and on the right
+   input, the hub holds the digit and the TV opens the app.
+
+Hold for runs from 0.5 to 5 seconds in half-second steps, on start steps,
+end steps and sequence steps.
+The hub stays busy for the whole hold, which is why 5 seconds is the cap.
+It works with IR and Bluetooth devices. A network device (Home
+Assistant, Android TV, native webOS, Switch 2 wake) cannot be held this
+way, so the stepper is turned off there: for the LG example, use the
+TV's IR or Bluetooth device in Melodious, not the native webOS network
+device. If 1.5 s does not open the app, add a **+ Wait** before the held
+digit so the TV has finished booting, then try a little more or less
+hold time.
 
 ### When a start step sometimes does not run
 
@@ -419,6 +498,14 @@ the step's `sent` line afterwards. These lines name silent skips:
 - `activity step no change: SetValue Power=Off ... (already Off)`: normal.
   When an activity ends, the hub asks every device for Power=Off a second
   time after it has already turned it off.
+- `activity step no change: SetValue ... (skipped: <reason>)`: the device was
+  in the activity but the hub had nothing to send for it, and the reason says
+  why. `the device's power is manual` means the device has no power-on
+  command, so listing it in the activity ("turns on last", "Also turn on with
+  this activity") runs nothing. A Home Assistant script, scene or button uses
+  its one action as its power-on automatically (existing ones are repaired
+  on hub start), so it runs each time an activity starts with it and not
+  when the activity ends.
 
 Ending an activity logs `activity stop requested`, one `activity stop step
 sent` per power-off, and `activity stop finished` with the error code. If a
@@ -500,6 +587,11 @@ normally add these on their own; the button is the manual fallback.
 
 #### If the remote says "Place remote on cradle" or "account conflict"
 
+Start with the normal order for a new remote with a screen: pair it, hold
+**Off** for about 15 seconds to restart it, then set it on its powered
+cradle near the hub ([SETUP_GUIDE.md](SETUP_GUIDE.md#pairing-a-remote-with-a-screen-in-this-order)).
+The rest of this section is for when that doesn't work.
+
 A screen remote that was set up on another hub, or that has never
 finished its first sync with this one, can pair over the radio and
 then refuse to go further. Depending on the model it sits on **Place
@@ -514,6 +606,21 @@ its cradle is fine) while it pulls the hub's activities and maps on
 its first sync. For a never-activated Harmony Ultimate the cradle is
 required for that first sync, not just convenient
 ([SETUP_GUIDE.md](SETUP_GUIDE.md)).
+
+If it still won't finish, **Settings → Remotes → Remote setup diagnostics**
+checks the hub's saved setup, then watches for five minutes what the remote
+asks the hub for and says where setup stops: the remote never asked, the hub
+answered and the remote stopped, the remote and hub disagree about the
+account, something failed while it synced, or it completed. A hub that
+Logitech's cloud set up (as an Extender, setup mode 2) and that was rooted
+afterwards shows its setup mode as the problem: **Repair hub setup** in that
+card saves a copy of the hub's setup file, changes the mode to 3 and restarts
+the hub once — with the cloud blocker on, which the card checks first. Click **Start
+5-minute check**, lift the remote off its powered cradle for 15 seconds, set it
+back, and watch. **Download redacted diagnostics** saves one text file to
+attach to a GitHub issue; the hub masks email addresses, Wi-Fi names and
+passwords, MAC and IP addresses and account, remote and webhook ids before
+anything is kept. No SSH or log capture is needed.
 
 ## Everyday troubleshooting
 
@@ -555,7 +662,7 @@ make it discrete.
 Let a screen remote finish its automatic pull sync, near the hub and
 **without a USB cable attached**. During sync, old labels may run newly
 saved actions, so do not rapidly tap a moved screen button. If needed,
-open **Advanced editor → Refresh remote locally** to republish the stored
+open **Advanced editor → Refresh remote** to republish the stored
 configuration without changing it. Check pairing/connectivity if nothing
 changes; see [local sync details](TOUCH_EDITOR.md#how-the-touch-gets-its-screens).
 
@@ -580,7 +687,10 @@ to ramp while held.
 Wait for a clear save confirmation. If another client edited the setup,
 reopen the latest version and retry your changes. If starting is refused
 only at certain times, inspect **Time restrictions** and the hub's time
-zone. Do not reset/reinstall the hub to solve a button map or timing issue.
+zone. If the hub restarts about 20 seconds after Save and the old setting comes
+back, check its power: a monitor's or laptop's USB port can't always feed it
+while it writes ([INSTALL.md](INSTALL.md#power-the-hub-from-its-own-adapter)).
+Do not reset/reinstall the hub to solve a button map or timing issue.
 
 When everything works, take a new backup and keep a note of the working
 input choices. Your activity is ready for everyday use.

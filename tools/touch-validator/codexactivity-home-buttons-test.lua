@@ -18,18 +18,28 @@ local repoRoot = scriptDir .. "../.."
 local NULL = setmetatable({}, { __tostring = function() return "null" end })
 local function noop() return nil end
 
+-- Captured so the reload tests below can reach the worker (for its
+-- reloadRequestedResources upvalue) and swap sendMessage for a faithful
+-- stock config_new dispatch.
+local workerFn, systemStub
 package.preload["system"] = function()
-  return {
+  systemStub = {
     uuid = noop,
     sleep = noop,
     blockingSleep = noop,
     jiffies = function() return { tomillis = function() return 1000 end } end,
-    -- start() must not run the worker loop here.
-    addTask = function() return {} end,
+    -- start() must not run the worker loop here; a reload helper, though,
+    -- runs to completion so engineReload._sendOne sees its answer.
+    addTask = function(name, fn)
+      if name == "codexactivity" then workerFn = fn end
+      if name == "codexactivity-reload" then fn() end
+      return {}
+    end,
     taskStatus = function() return "dead" end,
     isMessageRegistered = function() return true end,
     sendMessage = function() return true end,
   }
+  return systemStub
 end
 package.preload["json"] = function()
   return { null = NULL, encode = function() return "{}" end, decode = noop }
@@ -38,7 +48,12 @@ package.preload["log"] = function()
   local logger = { notice = noop, error = noop, warning = noop, debug = noop, info = noop }
   return { logger = function() return logger end }
 end
-package.preload["tasks.harmonywebservices.core.resourcemanager"] = function() return {} end
+package.preload["tasks.harmonywebservices.core.resourcemanager"] = function()
+  return {
+    isAnySyncInProgress = function() return false end,
+    getResource = function() return nil, "missing" end,
+  }
+end
 package.preload["tasks.harmonywebservices.core.statedigest"] = function()
   return { instance = function() return { configVersion = 0, stateVersion = 0 } end }
 end
@@ -59,21 +74,39 @@ end
 local SEND = { "SendCommand" }
 local NOTHING = { "SendDelay" }
 
--- Stand-in for userconfigreader: like the engine, the AutomationConfig pass
--- removes Ha1-Ha4 from the root map, rebuilds the keys AutomationConfig
--- binds and always adds the rocker buttons.
-local reader = {}
+-- Stand-in for userconfigreader.getAutomationConfiguration, following the
+-- stock pass (re/luaworks userconfigreader.lua) in the respects the hooks
+-- depend on: no scenes, no pass at all; otherwise Ha1-Ha4 come out of the
+-- root of the first Companion equad its RF info lists (`guiness`, 16422
+-- unless a test says otherwise), and only when AutomationConfig has maps
+-- does it add its stock RockerUp/RockerDown buttons and the buttons
+-- AutomationConfig binds (HOME_CONTROL_n), as parsed button objects.
+local reader = { guiness = "16422", stockRockerUp = nil, stockRockerDown = nil }
+local AUTOMATION_KEYS = { HOME_CONTROL_0 = "Ha1", HOME_CONTROL_1 = "Ha2", HOME_CONTROL_2 = "Ha3", HOME_CONTROL_3 = "Ha4" }
 function reader.getAutomationConfiguration(jsonData, account)
-  local map = account.buttonMaps["16422Root"]
-  if not map then return true end
+  if not jsonData or not jsonData.scenes then return true end
+  local map = account.buttonMaps and account.buttonMaps[reader.guiness .. "Root"]
+  if not map or type(map.buttons) ~= "table" then return true end
   local root = map.buttons
   for _, key in ipairs({ "Ha1", "Ha2", "Ha3", "Ha4" }) do root[key] = nil end
-  for key, bound in pairs(jsonData.bound or {}) do root[key] = bound end
-  root.RockerUp = button({ "RockerUp" })
-  root.RockerDown = button({ "RockerDown" })
+  if jsonData.maps then
+    root.RockerUp = button({ "RockerUp" })
+    root.RockerDown = button({ "RockerDown" })
+    reader.stockRockerUp, reader.stockRockerDown = root.RockerUp, root.RockerDown
+    for bmapKey, bound in pairs(jsonData.maps) do
+      local key = AUTOMATION_KEYS[bmapKey]
+      if key then root[key] = bound end
+    end
+  end
   return true
 end
 package.preload["tasks.harmonyengine.loader.userconfigreader"] = function() return reader end
+
+-- An AutomationConfig.json in the shape the stock pass reads: scenes
+-- present (else it returns at once) and maps binding the given keys.
+local function automation(maps)
+  return { scenes = { s = true }, maps = maps or {} }
+end
 
 -- Stand-in for the activity API handler: records what reaches the engine.
 local engineCalls = {}
@@ -189,6 +222,8 @@ writeMapList('{"ButtonMaps":[{"ButtonMapIdentifier":"16422Root","Buttons":[{"But
 check("a Companion root map without home keys needs no reload", hasRootHomeKeys() == false)
 writeMapList(COMPANION_MAP_LIST)
 check("a Companion root map with home keys needs the reload", hasRootHomeKeys() == true)
+writeMapList('{"ButtonMaps":[{"ButtonMapIdentifier":"16423Root","Buttons":[{"ButtonKey":"Ha2"}]}]}')
+check("a 16423 root map with home keys needs the reload", hasRootHomeKeys() == true)
 
 local stockReader = reader.getAutomationConfiguration
 local stockCommand = handler.processButtonCommand
@@ -222,7 +257,7 @@ local light1 = button(SEND, { "SendCommand" })
 local plug1 = button(SEND)
 local logitechPlug = { actions = { { name = "SetValue", parameters = { haDeviceId = "plug-1" } } }, longActions = {} }
 account = { buttonMaps = { ["16422Root"] = { buttons = { Ha1 = light1, Ha3 = plug1, Menu = button(SEND) } } } }
-local result = reader.getAutomationConfiguration({ bound = { Ha3 = logitechPlug } }, account)
+local result = reader.getAutomationConfiguration(automation({ HOME_CONTROL_2 = logitechPlug }), account)
 local root = account.buttonMaps["16422Root"].buttons
 check("the MapList's own home keys come back after the AutomationConfig pass",
   result == true and root.Ha1 == light1 and root.Ha2 == nil and root.Ha4 == nil and root.Menu ~= nil)
@@ -233,22 +268,35 @@ check("the engine's rocker buttons stay", root.RockerUp ~= nil and root.RockerDo
 
 -- A key with no MapList assignment keeps its AutomationConfig binding, so
 -- buttons set up elsewhere keep working as they are.
-local onlyBinding = { Ha4 = logitechPlug }
+local onlyBinding = { HOME_CONTROL_3 = logitechPlug }
 account = { buttonMaps = { ["16422Root"] = { buttons = { Ha1 = light1 } } } }
-reader.getAutomationConfiguration({ bound = onlyBinding }, account)
+reader.getAutomationConfiguration(automation(onlyBinding), account)
 root = account.buttonMaps["16422Root"].buttons
 check("a key only AutomationConfig binds keeps that binding",
   root.Ha4 == logitechPlug and root.Ha1 == light1)
 
-reader.getAutomationConfiguration({}, account)
+reader.getAutomationConfiguration(automation(), account)
 check("a binding AutomationConfig no longer has doesn't come back",
   root.Ha4 == nil and root.Ha1 == light1, tostring(root.Ha4))
 
 -- After a Melodious assignment was restored, dropping the binding on the
 -- AutomationConfig side keeps the assignment, not the cleared binding.
-reader.getAutomationConfiguration({}, account)
+reader.getAutomationConfiguration(automation(), account)
 check("a restored Melodious assignment survives the binding being cleared",
   root.Ha1 == light1, tostring(root.Ha1))
+
+-- The stock pass rebuilds 16423Root when that is the Companion equad paired,
+-- so its MapList keys are kept the same way (#468).
+account = { buttonMaps = { ["16423Root"] = { buttons = { Ha2 = plug1, Menu = button(SEND) } } } }
+reader.guiness = "16423"
+reader.getAutomationConfiguration(automation({ HOME_CONTROL_1 = logitechPlug }), account)
+reader.guiness = "16422"
+local root23 = account.buttonMaps["16423Root"].buttons
+check("a Melodious assignment wins over a leftover binding on 16423Root",
+  root23.Ha2 == plug1 and root23.Ha1 == nil and root23.Menu ~= nil)
+check("home keys on a 16423 fire once per press, like the 16422",
+  pressAndHold("Ha2", "16423") == "press:Ha2 answered:200 answered:200 release:Ha2",
+  pressAndHold("Ha2", "16423"))
 
 account = { buttonMaps = {} }
 local ranOk = pcall(reader.getAutomationConfiguration, {}, account)
@@ -263,7 +311,7 @@ local function hub(activityId, activityButtons, rootButtons)
   local maps = { ["16422Root"] = { buttons = rootButtons } }
   if activityButtons then maps["16422Activity" .. activityId] = { buttons = activityButtons } end
   account = { currentActivityId = activityId, buttonMaps = maps }
-  reader.getAutomationConfiguration({}, account)
+  reader.getAutomationConfiguration(automation(), account)
 end
 
 local rootMap = {
@@ -338,6 +386,104 @@ check("a held rocker stays on the key it pressed, even when another home key is 
   first.key == "Ha1Up" and held.key == "Ha1Up" and released.key == "Ha1Up" and again.key == "HcUp",
   table.concat({ first.key, held.key, released.key, again.key }, " "))
 
+-- == The boot reload the hooks ask for (#618) ================================
+--
+-- The engine loads MapList (and runs the AutomationConfig pass) before
+-- this plugin starts; start() then asks for one MapList reload so its
+-- wrappers ride that pass. Stock's config_new handler postLoads -- which
+-- re-runs getAutomationConfiguration, the wrapped pass that hands the
+-- account to the key hook -- after a table of resources, but after a lone
+-- string only for ActivityList/DeviceList/ProtocolList. The rc4 split
+-- reload sent a lone "MapList" string, so that pass never ran again:
+-- the key hook had no account, + and - resolved to nothing and stayed
+-- the engine's rocker buttons (dead for Melodious assignments), while
+-- Ha1-Ha4 main presses kept working off the fresh MapList parse.
+-- Drive the plugin's own worker reload path through a faithful stock
+-- dispatch and press the rocker the way the remote does.
+local lastParseButtons
+local function parsedRootButtons()
+  lastParseButtons = {
+    Ha1 = button(SEND), Ha1Up = button(SEND), Ha1Down = button(SEND),
+    Ha4 = button(SEND), HcUp = button(SEND), HcDown = button(SEND),
+    RockerUp = button({ "HomeControlPressAction" }), RockerDown = button({ "HomeControlPressAction" }),
+  }
+  return lastParseButtons
+end
+local reloadAccount, reloadAC = nil, nil
+local function stockLoadMapList()
+  reloadAccount.buttonMaps = { ["16422Root"] = { buttons = parsedRootButtons() } }
+end
+local function stockLoadAutomation()
+  return reader.getAutomationConfiguration(reloadAC, reloadAccount)
+end
+local function stockDispatch(msg, names)
+  if msg ~= "config_new" then return true end
+  if type(names) == "string" then
+    if names == "MapList" then stockLoadMapList()
+    elseif names == "AutomationConfig" then stockLoadAutomation() end
+    if names == "ActivityList" or names == "DeviceList" or names == "ProtocolList" then
+      stockLoadAutomation() -- postLoad's tail
+    end
+  else
+    local hasAC, list = false, {}
+    for _, name in ipairs(names) do
+      if name == "AutomationConfig" then hasAC = true else list[#list + 1] = name end
+    end
+    for _, name in ipairs(list) do
+      if name == "MapList" then stockLoadMapList() end
+    end
+    if hasAC then stockLoadAutomation() end
+    stockLoadAutomation() -- postLoad
+  end
+  return true
+end
+local reloadRequestedResources = findUpvalue(workerFn, "reloadRequestedResources")
+check("the worker's reload path is reachable", type(reloadRequestedResources) == "function")
+local engineAccountIndex = upvalueIndex(homeControlMaps, "engineAccount")
+local function bootAndReload(ac)
+  reloadAC = ac
+  reloadAccount = { currentActivityId = "-1", buttonMaps = { ["16422Root"] = { buttons = parsedRootButtons() } } }
+  account = reloadAccount
+  stockReader(reloadAC, reloadAccount) -- boot pass, before the plugin's wrappers
+  local bootRockerUp = reader.stockRockerUp
+  debug.setupvalue(homeControlMaps, engineAccountIndex, nil)
+  systemStub.sendMessage = stockDispatch
+  local flag = assert(io.open(flagPath, "wb"))
+  flag:write("MapList\n")
+  flag:close()
+  pcall(reloadRequestedResources)
+  systemStub.sendMessage = function() return true end
+  return reloadAccount.buttonMaps["16422Root"].buttons, bootRockerUp
+end
+
+local bootRoot, bootRockerUp = bootAndReload(automation())
+check("the boot MapList reload re-runs the AutomationConfig pass (fresh stock rocker buttons land)",
+  bootRoot.RockerUp == reader.stockRockerUp and bootRoot.RockerUp ~= bootRockerUp,
+  "root RockerUp is the boot pass's or the MapList parse's, not a fresh pass's")
+check("and keeps the MapList Ha1 through that pass",
+  bootRoot.Ha1 ~= nil and bootRoot.Ha1 == lastParseButtons.Ha1, tostring(bootRoot.Ha1))
+check("+ in the root map with no home key pressed sends the fixed +",
+  pressAndHold("RockerUp") == "press:HcUp hold:HcUp hold:HcUp release:HcUp", pressAndHold("RockerUp"))
+press("press", "Ha1")
+check("+ after Light 1 sends its BrightnessUp",
+  pressAndHold("RockerUp") == "press:Ha1Up hold:Ha1Up hold:Ha1Up release:Ha1Up", pressAndHold("RockerUp"))
+check("- after Light 1 sends its BrightnessDown",
+  pressAndHold("RockerDown") == "press:Ha1Down hold:Ha1Down hold:Ha1Down release:Ha1Down", pressAndHold("RockerDown"))
+
+-- The same boot reload with a leftover AutomationConfig binding on Ha1
+-- (#599/#486): the Melodious assignment still wins after the reload, and
+-- + after Light 1 still sends its BrightnessUp.
+local boundRoot, boundBootRockerUp = bootAndReload(automation({ HOME_CONTROL_0 = logitechPlug }))
+check("with a leftover binding, the reload still re-runs the pass",
+  boundRoot.RockerUp == reader.stockRockerUp and boundRoot.RockerUp ~= boundBootRockerUp,
+  "root RockerUp is the boot pass's, not a fresh pass's")
+check("with a leftover binding, the Melodious Ha1 still wins after the reload",
+  boundRoot.Ha1 ~= nil and boundRoot.Ha1 == lastParseButtons.Ha1 and boundRoot.Ha1 ~= logitechPlug,
+  tostring(boundRoot.Ha1))
+press("press", "Ha1")
+check("with a leftover binding, + after Light 1 still sends its BrightnessUp",
+  pressAndHold("RockerUp") == "press:Ha1Up hold:Ha1Up hold:Ha1Up release:Ha1Up", pressAndHold("RockerUp"))
+
 -- == A remote with a screen that has home keys (Elite, 950) ===================
 
 local SCREEN = "16417"
@@ -345,7 +491,7 @@ local function screenHub(activityId, activityButtons, rootButtons)
   local maps = { ["16417Root"] = { buttons = rootButtons }, ["16422Root"] = { buttons = rootMap } }
   if activityButtons then maps["16417Activity" .. activityId] = { buttons = activityButtons } end
   account = { currentActivityId = activityId, buttonMaps = maps }
-  reader.getAutomationConfiguration({}, account)
+  reader.getAutomationConfiguration(automation(), account)
 end
 local screenRoot = {
   HomeControl1 = button(SEND),

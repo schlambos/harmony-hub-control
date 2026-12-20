@@ -8,6 +8,7 @@ from dataclasses import replace
 
 from fakehub import FakeHub
 from helpers import FAST, environment, run
+from melodious_gateway.config import Limits
 
 HOLD = "harmony.engine?holdaction"
 
@@ -143,7 +144,10 @@ def test_client_disconnect_releases_its_hold():
 
 def test_max_duration_ends_a_hold():
     async def scenario():
-        async with environment() as env:
+        # FAST renews every 30 ms; leave room for the post-expiry probe so this
+        # tests the hold deadline independently of the browser's rate limit.
+        limits = Limits(renew_rate_per_second=1 / FAST.hold_heartbeat)
+        async with environment(limits=limits) as env:
             browser = await env.browser()
             await browser.next("hello")
             await browser.call("hold.start", holdId="maxhold001", deviceId="102", command="VolumeUp")

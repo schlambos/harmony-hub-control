@@ -17,10 +17,15 @@
   payload/helpers/codex_flash_free, run from the RAM staging tree and never
   installed; the preflight blocks (BLOCKED_CAPACITY) before writing anything
   when the changed files won't fit on the hub's compressing jffs2.
-  Changed files install as a two-phase commit: each is first written and
-  verified beside its destination as <dest>.codex-new (if flash fills up
+  Changed files normally install as a two-phase commit: each is first written
+  and verified beside its destination as <dest>.codex-new (if flash fills up
   anyway, every copy is removed and nothing live changed), then renamed into
-  place, codex_webui last. Unchanged files are left alone. Originals are
+  place, codex_webui last. When that peak does not fit the free flash, the
+  install switches to a sequential low-flash plan (#411): one file at a time
+  (write, verify, rename), the handoff backup in RAM during the install,
+  older backup generations pruned to the newest when still short, and a
+  file whose new copy alone does not fit freed first (its verified RAM
+  rollback copy already exists). Unchanged files are left alone. Originals are
   copied into RAM first so any later failure restores them with their
   observed modes. The dropbearmulti harmony-hub-root leaves (either build of
   our Dropbear) is hard-linked instead of copied.
@@ -90,6 +95,12 @@ param(
     [int]$Port = 22,
     [string]$SshUser = "root",
     [string]$HubId,
+    # -DropbearMulti <path>: local dropbearmulti file (the offline fallback);
+    # omitted fetches the pinned build from this release, in memory only.
+    [string]$DropbearMulti = "",
+    # -DropbearRelease <tag>: release to fetch Dropbear from, e.g. v2.6.0;
+    # omitted uses this hub zip's version, then the newest release.
+    [string]$DropbearRelease = "",
     [string]$MqttBroker = "",
     [int]$MqttPort = 1883,
     [string]$MqttUser = "",
@@ -133,6 +144,31 @@ param(
 $ErrorActionPreference = "Stop"
 
 $StagePrefix = "/var/volatile/codex-install-"
+# #453: a 32 MB hub cannot hold the staged candidates and the rollback copies
+# in RAM, and it stalls when /var/volatile fills. /cache is the stock mtd5
+# jffs2 partition (the hub's own crash logs live there and Melodious already
+# writes /cache/bin); it is not the install's /data flash budget.
+$CachePath = "/cache"
+$CacheStagePrefix = "/cache/codex-install-"
+# #460: stock's software update writes into /cache too. A firmware download
+# starts with clearCache (it deletes everything in /cache) and then writes
+# /cache/tempOta, /cache/tempOta<version>.zip and, at install time,
+# /cache/ota-update.zip. Staging over one of those would delete a download in
+# progress, and a download starting would delete the staging tree. An OTA
+# artifact already there means /cache is not ours to use. Stock clears /cache
+# before it downloads, so the free space to leave is not a firmware image;
+# keep $CacheMinFreeBytes spare for its crash logs and normal writes.
+# /cache/factoryreset stays on the list: stock hal creates it on
+# sys.factoryreset "1"/"all", and the initramfs erases mtd:data and mtd:cache
+# at the next boot while it is there. The trailing ':' pins the exit to 0 when
+# nothing is found; the leading test keeps a missing /cache a genuine non-zero.
+# Same probe string as install_webui.py.
+$CacheOtaProbe = '[ -d /cache ] && [ -x /cache ] || exit 1; for p in /cache/tempOta /cache/tempOta*.zip /cache/ota-update.zip /cache/ota-update-complete.zip /cache/factoryreset; do [ -e "$p" ] && echo "ota=$p"; done; :'
+$CacheMinFreeBytes = 1024 * 1024
+# A /cache stage costs no RAM, but the install itself still needs this much
+# usable RAM (shells, cp, mv, md5sum, the engine resident): same floor as
+# install_webui.py and the desktop updater (rc4 hub-VM gate).
+$CacheStageRamFloorBytes = 1024 * 1024
 $HandoffRoot = "/data/codex-backups"
 $HandoffBudgetBytes = 256 * 1024
 $HandoffKeep = 3
@@ -150,9 +186,29 @@ $FlashPath = "/data"
 $Jffs2Page = 4096
 $Jffs2NodeHeader = 68
 $Jffs2DirentHeader = 40
-# Flash kept spare on top of the estimate: one 64 KiB erase block plus 5%.
-$FlashMarginBytes = 64 * 1024
-$FlashMarginPercent = 5
+# Flash kept spare on top of the estimate (#452), as install_webui.py. The
+# free figure the hub reports counts space jffs2 will not give to a write:
+# once fewer than its reserved erase blocks are free, a write is refused as
+# soon as the dirty space left to reclaim drops under one erase block plus
+# 1% of the partition (117,964 bytes on the hub's 5 MiB /data with 64 KiB
+# blocks). Measured on a real hub: with 106,496 bytes still reported free
+# not even a 2-byte file could be written, and codexactivity.lua (139,568
+# estimated, about 145,000 real) needed 262,144 reported free to be written
+# beside itself. So keep 128 KiB the hub reports but cannot write, plus 10%
+# for the estimate itself (codex_webui took 954,368 bytes against 884,364
+# estimated).
+$FlashMarginBytes = 128 * 1024
+$FlashMarginPercent = 10
+# Free flash reads low for a few seconds after files are removed (erase
+# blocks waiting to be erased are not counted yet). Before a step gives up
+# on writing the new copy beside the old one, it re-reads up to this many
+# times, this far apart, while the figure is still rising.
+$FlashSettleReads = 3
+$FlashSettleSeconds = 2
+$NoSpaceText = "No space left on device"
+# A rollback restore that runs out of flash removes the new copy first and
+# tries again this many times (a pause for the erase blocks in between).
+$RestoreAttempts = 3
 
 # What harmony-hub-root leaves behind. Its dropbearmulti is our Dropbear
 # ($DropbearBuilds), and its staging folders hold about 0.5 MB of base64
@@ -171,6 +227,95 @@ $DropbearBuilds = @{
     "3733327fd04bca282dbf06f33da0bf6c" = "2025.89"  # plain strip (older), 577296 bytes
     "ceabc15471be6f67f1e13fccd20a9508" = "2025.89"  # .pdr stripped (current), 535652 bytes
 }
+# Same pin as dropbear_source.py and build/pins/dropbearmulti. Dropbear is no
+# longer inside the hub zip (antivirus products quarantine it there): it is
+# fetched from the release when the hub needs it, kept in memory, and checked
+# against this SHA-256. Nothing is written to this computer's disk.
+$DropbearSha256 = "3403183654a48993dcf66d7180954c88664b7044747276b617640aebe7a43ff2"
+$DropbearSize = 535652
+# Bytes it takes on the hub as dropbearmulti.codex-new (same pin as Python).
+$DropbearFlashBytes = 317624
+$DropbearPinMd5 = "ceabc15471be6f67f1e13fccd20a9508"
+$DropbearRepoId = 1313194597
+$DropbearRepoNames = @("schlambos/harmony-hub-control", "schlambos/Melodious")
+$DropbearDownloadFailed = "Couldn't download the Dropbear SSH server from the Melodious release. Check this computer's internet connection, then try again. You can also choose a local dropbearmulti file."
+$DropbearChecksumMismatch = "The Dropbear SSH server that was downloaded is not the build Melodious ships (SHA-256 mismatch). Nothing was used. Download Melodious again, or choose a local dropbearmulti file."
+$DropbearMissingAsset = "The Melodious release has no Dropbear SSH server to download. Download Melodious again, or choose a local dropbearmulti file."
+$script:CandidateDropbearBytes = $null
+
+function Test-DropbearUrl([string]$Url) {
+    try { $u = [Uri]$Url } catch { throw $DropbearDownloadFailed }
+    if ($u.Scheme -cne "https" -or $u.Port -ne 443 -or $u.UserInfo) { throw $DropbearDownloadFailed }
+    $hostName = $u.Host.ToLowerInvariant()
+    $path = $u.AbsolutePath.ToLowerInvariant()
+    if ($hostName -eq "github.com") {
+        $ok = $false
+        foreach ($name in $DropbearRepoNames) { if ($path.StartsWith("/$($name.ToLowerInvariant())/")) { $ok = $true } }
+        if (-not $ok) { throw $DropbearDownloadFailed }
+    } elseif ($hostName -eq "api.github.com") {
+        $ok = $path.StartsWith("/repositories/$DropbearRepoId/")
+        foreach ($name in $DropbearRepoNames) { if ($path.StartsWith("/repos/$($name.ToLowerInvariant())/")) { $ok = $true } }
+        if (-not $ok) { throw $DropbearDownloadFailed }
+    } elseif (@("objects.githubusercontent.com", "raw.githubusercontent.com") -notcontains $hostName) {
+        throw $DropbearDownloadFailed
+    }
+    return $Url
+}
+
+function Find-DropbearAssetUrl([string]$Tag) {
+    # GitHub requires TLS 1.2; Windows PowerShell 5.1 defaults lower.
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+    $base = "https://api.github.com/repositories/$DropbearRepoId/releases"
+    $url = if ($Tag) { "$base/tags/$([Uri]::EscapeDataString($Tag))" } else { "$base?per_page=20" }
+    try {
+        $answer = Invoke-RestMethod -Uri $url -Headers @{ "User-Agent" = "Melodious"; "Accept" = "application/vnd.github+json" } -TimeoutSec 30
+    } catch {
+        throw "$DropbearDownloadFailed ($($_.Exception.Message))"
+    }
+    $releases = if ($answer -is [System.Array]) { $answer } else { @($answer) }
+    foreach ($release in $releases) {
+        foreach ($asset in @($release.assets)) {
+            if ($asset -and $asset.name -ceq "dropbearmulti") {
+                return (Test-DropbearUrl ([string]$asset.browser_download_url))
+            }
+        }
+    }
+    throw $DropbearMissingAsset
+}
+
+function Test-DropbearBytes([byte[]]$Data, [string]$Label) {
+    if (-not $Data -or $Data.Length -eq 0) { throw $DropbearChecksumMismatch }
+    $sha = [System.Security.Cryptography.SHA256]::Create().ComputeHash($Data)
+    $digest = [BitConverter]::ToString($sha).Replace("-", "").ToLowerInvariant()
+    if ($digest -cne $DropbearSha256) { throw $DropbearChecksumMismatch }
+    # The comma keeps PowerShell from unrolling the byte array into objects.
+    return ,$Data
+}
+
+function Resolve-DropbearBytes() {
+    if ($null -ne $script:CandidateDropbearBytes) { return ,$script:CandidateDropbearBytes }
+    if ($DropbearMulti) {
+        if (-not (Test-Path -LiteralPath $DropbearMulti)) {
+            throw "Couldn't read that dropbearmulti file. Choose the file again, or let Melodious download the one it ships."
+        }
+        $script:CandidateDropbearBytes = Test-DropbearBytes ([IO.File]::ReadAllBytes($DropbearMulti)) $DropbearMulti
+        return ,$script:CandidateDropbearBytes
+    }
+    $version = ""
+    $folder = Split-Path -Leaf (Split-Path -Parent $PSCommandPath)
+    if ($folder -match '^melodious-hub-(\d+\.\d+\.\d+(?:-rc[1-9]\d*(?:\.\d+)?)?)$') { $version = $Matches[1] }
+    $tag = if ($DropbearRelease) { $DropbearRelease } elseif ($version) { "v$version" } else { "" }
+    $url = Find-DropbearAssetUrl $tag
+    try {
+        $client = [System.Net.WebClient]::new()
+        $client.Headers.Add("User-Agent", "Melodious")
+        $data = $client.DownloadData($url)
+    } catch {
+        throw "$DropbearDownloadFailed ($($_.Exception.Message))"
+    }
+    $script:CandidateDropbearBytes = Test-DropbearBytes $data $url
+    return ,$script:CandidateDropbearBytes
+}
 
 function Test-HubCopyCurrent([string]$Dest, [string]$Have, [string]$Want) {
     # True when a file with MD5 $Have on the hub can stand for ours ($Want) at
@@ -182,10 +327,18 @@ function Test-HubCopyCurrent([string]$Dest, [string]$Have, [string]$Want) {
     if (-not (($DropbearBuilds.Keys -ccontains $Have) -and ($DropbearBuilds.Keys -ccontains $Want))) { return $false }
     return $DropbearBuilds[$Have] -ceq $DropbearBuilds[$Want]
 }
+# Files a process has open right now: the program a process runs
+# (/proc/<pid>/exe) and the script a shell is reading (/proc/<pid>/fd).
+# Replacing such a file does not give its old copy's flash back until that
+# process stops (rc4 hub-VM gate). Read-only; ':'. Same command as
+# HELD_OPEN_SCAN in install_webui.py.
+$HeldOpenScan = @'
+for e in /proc/[0-9]*/exe /proc/[0-9]*/fd/*; do ls -l "$e" 2>/dev/null; done | awk '{ n = index($0, " -> "); if (n) print "held_open path=" substr($0, n + 4) }'; :
+'@
 # The hub's ls has no -R; a root-tool stage holds files and a chunks/ folder.
 # Same command as ROOT_TOOL_SCAN in install_webui.py.
 $RootToolScan = @'
-for d in /data/codexssh_*_stage; do [ -d "$d" ] || continue; set -- $(ls -l "$d" "$d/chunks" 2>/dev/null | awk '/^-/ {s += $5; n++} END {print s + 0, n + 0}'); echo "root_tool_stage bytes=$1 files=$2 path=$d"; done; for f in /data/rootssh/bin/dropbearmulti /data/codex/bin/dropbearmulti; do [ -f "$f" ] && [ ! -L "$f" ] || continue; set -- $(ls -il "$f"); echo "dropbear_copy inode=$1 links=$3 path=$f"; done
+for d in /data/codexssh_*_stage; do [ -d "$d" ] || continue; set -- $(ls -l "$d" "$d/chunks" 2>/dev/null | awk '/^-/ {s += $5; n++} END {print s + 0, n + 0}'); echo "root_tool_stage bytes=$1 files=$2 path=$d"; done; for f in /data/rootssh/bin/dropbearmulti /data/codex/bin/dropbearmulti; do [ -f "$f" ] && [ ! -L "$f" ] || continue; set -- $(ls -il "$f"); echo "dropbear_copy inode=$1 links=$3 path=$f"; done; :
 '@
 # Logitech's runtime for the Harmony Hub Extender (Zigbee/Z-Wave), installed
 # once an Extender has been connected: about 5 MB. Only measured and reported:
@@ -200,6 +353,39 @@ d=/pkg/moosehead; if [ -d "$d" ] && [ ! -L "$d" ]; then set -- "$d"; while [ $# 
 $RootToolDropbearRemove = @'
 if [ -x /data/codex/bin/dropbear ] && grep /data/codex/bin/dropbear /usr/sbin/dropbear >/dev/null; then rm -f /data/rootssh/bin/dropbearmulti /data/rootssh/bin/dropbear /data/rootssh/bin/dropbearkey && echo removed; fi
 '@
+# #575: trim an oversized /data/codex/last-boot.log as this installer's first
+# hub command, before flash is measured. rc1's breadcrumb never trimmed, so
+# hubs updating from it arrive with a multi-MB log that filled /data; the hub
+# measures "almost no flash" while most of it is this junk. Self-contained
+# (an rc1 hub's own script still has the wc bug), stock applets only, memory
+# bounded by the cap (two counting passes, no arrays: the whole file is never
+# held in memory), and it works on a completely full /data: when the rewrite
+# is refused, the kept tail is already in RAM, the oversized original is
+# removed and only the tail is written back.
+# Same command as TRIM_BREADCRUMB_COMMAND in install_webui.py and
+# trim_breadcrumb_log in desktop/src/hub-update/hub_update.sh.
+$TrimBreadcrumbCommand = @'
+f=/data/codex/last-boot.log
+[ -f "$f" ] || exit 0
+n=$(ls -l "$f" 2>/dev/null | awk '{print $5}')
+case "$n" in ''|*[!0-9]*) exit 0 ;; esac
+[ "$n" -le 32768 ] && exit 0
+t=/var/volatile/codex-breadcrumb.keep
+awk -v max=32768 'FNR == NR { total += length($0) + 1; next }
+  { bytes = length($0) + 1; cum += bytes
+    if (!started && cum - bytes >= total - max) started = 1
+    if (started) print }' "$f" "$f" > "$t" 2>/dev/null || exit 0
+if ! cat "$t" > "$f" 2>/dev/null; then
+  [ "$n" -gt 262144 ] || exit 0
+  rm -f "$f" || exit 0
+  cat "$t" > "$f" 2>/dev/null || rm -f "$f"
+fi
+rm -f "$t"
+m=$(ls -l "$f" 2>/dev/null | awk '{print $5}')
+case "$m" in ''|*[!0-9]*) m=0 ;; esac
+[ "$n" -gt "$m" ] && echo "freed $(( (n - m + 1023) / 1024 )) KB from an oversized log ($f)"
+exit 0
+'@
 
 # What Harmony-NG can leave on a hub (#303, #299): same lists and scan as
 # HARMONY_NG_* in install_webui.py, which explains where each comes from.
@@ -209,21 +395,24 @@ $HarmonyNgRemovableLinks = @("/usr/sbin/dropbearkey")
 $HarmonyNgChmodFix = "chmod +x /opt/luaworks/luaworks /usr/bin/hal /usr/bin/dbus-daemon /usr/sbin/bluetoothd /usr/bin/watchdog"
 $HarmonyNgBackupPrefix = "/data/codex-backups/harmony-ng-"
 $HarmonyNgScan = @'
-for p in /usr/sbin/dropbear /usr/sbin/dropbearkey /usr/sbin/scp /usr/sbin/dropbearmulti; do if [ -L "$p" ]; then t=$(ls -l "$p" | sed 's/.* -> //'); echo "ng_link path=$p target=$t"; fi; done; for p in /data/dropbearmulti /etc/nowatchdog /etc/profile.d/00-harmony.sh /etc/dropbear/authorized_keys; do [ -f "$p" ] && [ ! -L "$p" ] && echo "ng_file path=$p"; done; for p in /data/harmony /data/harmony-backups /data/stock_backup /data/preserved_config; do [ -d "$p" ] && [ ! -L "$p" ] && echo "ng_dir path=$p"; done; for p in /opt/luaworks/luaworks /usr/bin/hal /usr/bin/dbus-daemon /usr/sbin/bluetoothd /usr/bin/watchdog; do [ -f "$p" ] && [ ! -x "$p" ] && echo "ng_noexec path=$p"; done; [ -f /usr/sbin/dropbear ] && [ ! -L /usr/sbin/dropbear ] && grep -E '/data/dropbearmulti|/data/harmony/' /usr/sbin/dropbear >/dev/null 2>&1 && echo 'ng_wrapper path=/usr/sbin/dropbear'; [ -x /data/harmony/init.sh ] && grep /data/harmony/ /etc/init.d/rcS.local >/dev/null 2>&1 && echo 'ng_running path=/etc/init.d/rcS.local'; grep '^root::' /etc/passwd >/dev/null 2>&1 && echo 'ng_blank_password path=/etc/passwd'; :
+for p in /usr/sbin/dropbear /usr/sbin/dropbearkey /usr/sbin/scp /usr/sbin/dropbearmulti; do if [ -L "$p" ]; then t=$(ls -l "$p" | sed 's/.* -> //'); echo "ng_link path=$p target=$t"; fi; done; for p in /data/dropbearmulti /etc/nowatchdog /etc/profile.d/00-harmony.sh /etc/dropbear/authorized_keys; do [ -f "$p" ] && [ ! -L "$p" ] && echo "ng_file path=$p"; done; for p in /data/harmony /data/harmony-backups /data/stock_backup /data/preserved_config; do [ -d "$p" ] && [ ! -L "$p" ] && echo "ng_dir path=$p"; done; for p in /opt/luaworks/luaworks /usr/bin/hal /usr/bin/dbus-daemon /usr/sbin/bluetoothd /usr/bin/watchdog; do [ -f "$p" ] && [ ! -x "$p" ] && echo "ng_noexec path=$p"; done; [ -f /usr/sbin/dropbear ] && [ ! -L /usr/sbin/dropbear ] && (grep '/data/dropbearmulti' /usr/sbin/dropbear >/dev/null 2>&1 || grep '/data/harmony/' /usr/sbin/dropbear >/dev/null 2>&1) && echo 'ng_wrapper path=/usr/sbin/dropbear'; [ -x /data/harmony/init.sh ] && grep /data/harmony/ /etc/init.d/rcS.local >/dev/null 2>&1 && echo 'ng_running path=/etc/init.d/rcS.local'; grep '^root::' /etc/passwd >/dev/null 2>&1 && echo 'ng_blank_password path=/etc/passwd'; :
 '@
 $script:HarmonyNgRemove = [ordered]@{}
 
 # Dead legacy data cleanup, same constants and hub commands as install_webui.py.
 $BackupKeep = 3
+# Low-flash installs (#411) prune backups to the newest generation only,
+# and only when the sequential plan still does not fit without it.
+$LowFlashKeep = 1
 $ResourceBackupRoot = "/data/codex/resource-backups"
 $RepairRemoteMapsFlag = "/data/codex/repair_remote_maps"
 $BinDir = "/data/codex/bin"
-$ManagedBinFiles = @("dropbear", "dropbearkey", "hal_multiremote", "hal_remotes", "MANIFEST.txt")
+$ManagedBinFiles = @("dropbear", "dropbearkey", "dropbearmulti", "hal_multiremote", "hal_remotes", "MANIFEST.txt")
 $BinDirScan = @'
 ls -l /data/codex/bin 2>/dev/null | awk '/^-/ {print "bin_file bytes="$5" name="$NF}'; awk '$1 ~ /^[0-9a-f][0-9a-f][0-9a-f][0-9a-f]/ && length($1) == 32 {print "old_manifest md5="$1" name="$2}' /data/codex/bin/MANIFEST.txt 2>/dev/null; for f in /data/codex/bin/*; do [ -f "$f" ] && [ ! -L "$f" ] && md5sum "$f"; done; :
 '@
 $BackupScan = @'
-for r in /data/codex/resource-backups /data/codex-backups /data/codex/update-backups; do [ -d "$r" ] && [ ! -L "$r" ] || continue; set -- "$r"; while [ $# -gt 0 ]; do d=$1; shift; for e in "$d"/* "$d"/.[!.]*; do if [ -d "$e" ] && [ ! -L "$e" ]; then set -- "$@" "$e"; elif [ -f "$e" ]; then sz=$(ls -l "$e" | awk '{print $5}'); echo "backup_file bytes=$sz path=$e"; fi; done; done; done
+for r in /data/codex/resource-backups /data/codex-backups /data/codex/update-backups; do [ -d "$r" ] && [ ! -L "$r" ] || continue; set -- "$r"; while [ $# -gt 0 ]; do d=$1; shift; for e in "$d"/* "$d"/.[!.]*; do if [ -d "$e" ] && [ ! -L "$e" ]; then set -- "$@" "$e"; elif [ -f "$e" ]; then sz=$(ls -l "$e" | awk '{print $5}'); echo "backup_file bytes=$sz path=$e"; fi; done; done; done; :
 '@
 $NeverRemovePrefixes = @("/data/resources", "/pkg/moosehead", "/usr", "/opt", "/etc", "/pkg", "/cache", "/home")
 
@@ -340,6 +529,58 @@ $SshKeyHint = "hint: the hub refused this SSH key. If the hub was rooted with a 
 $VerdictConfigUncertain = "BLOCKED_CONFIGURATION_UNCERTAINTY"
 $VerdictValidation = "BLOCKED_VALIDATION_FAILURE"
 
+# Plain-English explanations for known failures: what happened, and one
+# concrete next step. The same wording is in desktop/src/plain-errors.js,
+# desktop/src/wizard/flow.js and install_webui.py; the desktop plain
+# errors test proves the copies agree. The technical verdict lines still
+# follow for the log and for tooling that reads them.
+$PlainErrors = @(
+    @{ Key = "tde_gate"; Pattern = "TDE gate|tdeenable|code=203|Firmware download in progress|stuck waiting on Logitech|harmony\.log\?put writer is not ready"; What = "Your hub is stuck waiting on Logitech's servers and local setup did not finish in time."; Next = "Nothing on the hub was changed. Wait a few minutes, then run setup again later. Keep the hub on its wall adapter while setup runs." }
+    @{ Key = "ram_short_staging"; Pattern = "Not enough free RAM for the staged files|staged on /cache flash instead"; What = "The hub does not have enough free memory to hold the whole update at once."; Next = "The installer puts the files on the hub's /cache flash instead, which uses no hub memory, and removes them when it finishes. Keep the hub on its wall adapter." }
+    @{ Key = "batch_install"; Pattern = "so the install runs in [0-9]+ batches|Sending batch [0-9]+ of [0-9]+|installed in smaller batches"; What = "The hub cannot hold the whole update at once, so the installer sends it in smaller batches."; Next = "Keep the hub on its wall adapter and this computer connected until every batch finishes." }
+    @{ Key = "cache_firmware_guard"; Pattern = "Logitech firmware update is staged there|the /cache update check didn't answer|firmware-download guard"; What = "Melodious did not use the hub's /cache space because a Logitech firmware update may be using it."; Next = "Wait for any firmware update to finish, then restart the hub and run the installer again." }
+    @{ Key = "cache_space"; Pattern = "only [0-9]+ bytes are free there|at least [0-9]+ (are left|stay) for the hub's own logs"; What = "The hub's /cache space is too full for a safe update."; Next = "Free space on /cache, then run the installer again. The hub keeps some /cache space for its own logs and firmware updates." }
+    @{ Key = "rollback_capacity"; Pattern = "BLOCKED_ROLLBACK_CAPACITY|not enough free RAM|enough free memory for a safe update|rollback copies of the files|free RAM [^\r\n]*rollback copies \+ margin|this update needs [^\r\n]*bytes of RAM|can't hold this update|cannot hold the files|even one file at a time|alone needs [^\r\n]*bytes of RAM"; What = "The hub does not have enough free memory or /cache space to hold even one of the update's files safely."; Next = "Restart the hub to free memory, free space on /cache, then run the installer again. Nothing was changed." }
+    @{ Key = "capacity_flash"; Pattern = "BLOCKED_CAPACITY|not enough free flash|insufficient free flash|even with older backup generations removed|short by [^\r\n]*bytes"; What = "The hub does not have enough free space on flash for Melodious."; Next = "Free flash space on the hub, then run the installer again. If you no longer use a Harmony Hub Extender, back up and remove its package too. Nothing was changed." }
+    @{ Key = "config_uncertain"; Pattern = "BLOCKED_CONFIGURATION_UNCERTAINTY"; What = "The hub has no clear Melodious setup to update, so the installer cannot tell what to keep."; Next = "Pass the numeric Hub ID, or use a clean install, then run the installer again. Nothing was changed." }
+    @{ Key = "validation"; Pattern = "BLOCKED_VALIDATION_FAILURE|Installer preflight blocked"; What = "A safety check failed before anything was installed."; Next = "Nothing was changed. Read the technical details in the log, fix the cause, then run the installer again." }
+    @{ Key = "webui_unreachable"; Pattern = "did not become reachable|Web UI did not|unreachable on port 8080|did not answer[^\n]*8080|8080[^\n]*did not answer"; What = "Melodious was installed, but the hub web app did not answer on port 8080 in time."; Next = "Wait a minute for the hub to finish restarting on Wi-Fi, then open the web app, or run the installer again. Keep the hub on its wall adapter." }
+    @{ Key = "ssh_upload_dropped"; Pattern = "link to the hub keeps dropping"; What = "The connection to the hub kept dropping while files were being sent to it."; Next = "Move the hub closer to the router or use a wired computer, then try again. Nothing changed on the hub." }
+    @{ Key = "ssh_ended"; Pattern = "ssh exited with (null|\d+)|EPIPE|Broken pipe"; What = "The connection to the hub over SSH ended before the update finished."; Next = "Keep this computer and the hub on the same network and keep the hub plugged in, then try again. If it keeps happening, check the log and try the installer again." }
+    @{ Key = "host_key_changed"; Pattern = "REMOTE HOST IDENTIFICATION|SSH host key changed|Host key verification failed"; What = "The hub security key changed since the last connection."; Next = "If you reset this hub yourself, trust the new key and try again. Otherwise, stop and check that you are connected to your own hub." }
+    @{ Key = "ssh_key_missing"; Pattern = "SSH private key|no SSH key|SSH key (was )?not found"; What = "This computer has no SSH key for signing in to your hub."; Next = "Run the root step again so it creates the key in the .ssh folder on this computer, then try again." }
+    @{ Key = "ssh_key_refused"; Pattern = "Permission denied"; What = "The hub refused the SSH key."; Next = "Use the SSH key that the installer created for this hub, then try again. The key is in the .ssh folder on this computer." }
+    @{ Key = "ssh_unreachable"; Pattern = "couldn't reach the hub over SSH|could not resolve|No route to host|Connection refused"; What = "The hub could not be reached over SSH on port 22."; Next = "Make sure the hub is powered on and on the same network as this computer, then try again." }
+    @{ Key = "no_ssh_client"; Pattern = "no ssh program|OpenSSH client|ENOENT|ssh\.exe"; What = "This computer has no SSH program."; Next = "Add the OpenSSH client, then try again. On Windows, add it in Settings under Optional features." }
+    @{ Key = "no_usb_hid"; Pattern = "No Harmony Hub USB HID|No Harmony Hub[^\n]*USB"; What = "This computer cannot see a Harmony Hub over USB."; Next = "Use a USB cable that carries data, not a charge-only cable. Plug the hub straight into this computer, not through a monitor or a USB hub. Try another USB port. On Windows, try running the app as administrator." }
+    @{ Key = "invalid_ssid"; Pattern = "Invalid Wi-Fi SSID|invalid_ssid"; What = "The Wi-Fi network name is not valid."; Next = "Enter the Wi-Fi network name exactly as it appears on the router, then try again." }
+    @{ Key = "hub_id"; Pattern = "Invalid Hub ID|Hub ID is required|Hub ID[^\n]*(missing|not found|required)|no Hub ID|hub_id[^\n]*(missing|required|not found)"; What = "The hub has no valid Hub ID, so Melodious cannot address it."; Next = "Run the root tool again so it writes the Hub ID, or pass the numeric Hub ID that the root tool printed. Do not guess the Hub ID." }
+    @{ Key = "dropbear_download"; Pattern = "Couldn't download the Dropbear|no Dropbear SSH server to download"; What = "Melodious could not download the small SSH server the hub needs."; Next = "Check this computer's internet connection, then try again. If it stays offline, choose a local dropbearmulti file instead." }
+    @{ Key = "dropbear_checksum"; Pattern = "Dropbear SSH server[^\n]*SHA-256 mismatch|not the build Melodious ships"; What = "The SSH server file Melodious received is not the build it expects, so it was not used."; Next = "Download Melodious again from GitHub, or choose a local dropbearmulti file instead." }
+    @{ Key = "timeout"; Pattern = "timed out|timeout|didn't finish the update in|did not finish in time"; What = "The update took too long and was stopped."; Next = "Keep the hub plugged in and this computer on the same network, then try again. The full log for this run is saved on this computer." }
+)
+$VerdictPlainKey = @{
+    $VerdictCapacity = "capacity_flash"
+    $VerdictRollbackCapacity = "rollback_capacity"
+    $VerdictConfigUncertain = "config_uncertain"
+    $VerdictValidation = "validation"
+}
+
+function Get-PlainError([string]$Text) {
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    foreach ($entry in $PlainErrors) {
+        if ($Text -match $entry.Pattern) { return $entry }
+    }
+    return $null
+}
+
+function Get-PlainText([string]$Key) {
+    foreach ($entry in $PlainErrors) {
+        if ($entry.Key -eq $Key) { return "$($entry.What) $($entry.Next)" }
+    }
+    return ""
+}
+
 $TurnOffScriptPath = "/var/volatile/codex-turn-off.sh"
 $MelodiousOffMarker = "/etc/melodious-off"
 $LegacyMelodiousOffMarker = "/data/codex/melodious-off"
@@ -366,6 +607,7 @@ $GateScriptSpecs = @(
     @("/data/codex/androidtv_service.sh", "755", "runtime", "scripts/androidtv_service.sh"),
     @("/data/codex/webos_service.sh", "755", "runtime", "scripts/webos_service.sh"),
     @("/data/codex/recovery_ap.sh", "755", "runtime", "scripts/recovery_ap.sh"),
+    @("/data/codex/codex_breadcrumb.sh", "755", "runtime", "scripts/codex_breadcrumb.sh"),
     @("/pkg/codexactivity/codexactivity.lua", "644", "plugin", "activity/codexactivity.lua"),
     @("/pkg/codexmqtt/codexmqtt.lua", "644", "plugin", "mqtt/codexmqtt.lua")
 )
@@ -414,7 +656,7 @@ USB_ETH_CONF=/data/codex/usb_eth.conf
 WIFI_WAIT=${CODEX_WIFI_WAIT:-15}
 
 BOOTSTRAP_ALWAYS="/etc/init.d/rcS.local /opt/luaworks/tasks/connectserver/netservicestarter.lua"
-BOOTSTRAP_IF_PRESENT="/data/codex/init.sh /data/codex/offline_egress_guard.sh /data/codex/usb_eth_service.sh /data/codex/androidtv_service.sh /data/codex/webos_service.sh /data/codex/recovery_ap.sh /pkg/codexactivity/codexactivity.lua /pkg/codexmqtt/codexmqtt.lua"
+BOOTSTRAP_IF_PRESENT="/data/codex/init.sh /data/codex/offline_egress_guard.sh /data/codex/usb_eth_service.sh /data/codex/androidtv_service.sh /data/codex/webos_service.sh /data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /pkg/codexactivity/codexactivity.lua /pkg/codexmqtt/codexmqtt.lua"
 
 die() { echo "error=$*"; exit 1; }
 
@@ -1002,8 +1244,15 @@ function Prompt-IfMissing([string]$Value, [string]$Label, [switch]$Required) {
     return $v
 }
 
+function Get-UserHome() {
+    # USERPROFILE on Windows; HOME where pwsh runs on macOS and Linux.
+    if ($env:USERPROFILE) { return $env:USERPROFILE }
+    return $env:HOME
+}
+
 function Resolve-DefaultKeyPath() {
-    $userHome = $env:USERPROFILE
+    $userHome = Get-UserHome
+    if (-not $userHome) { return $null }
     $sshDir = Join-Path $userHome ".ssh"
     if (-not (Test-Path -LiteralPath $sshDir)) { return $null }
     $keys = Get-ChildItem -LiteralPath $sshDir -Filter "harmony_owner_*" -File |
@@ -1017,13 +1266,38 @@ function Test-HubId([string]$Value) {
     return [bool]($Value -match '^[0-9]{4,}$')
 }
 
+function Get-KnownHubsByHost {
+    # Host -> Hub ID for every hub the root tool has handed off on this machine.
+    $found = @{}
+    $knownPath = Join-Path (Join-Path ([string](Get-UserHome)) ".harmony-hub") "known_hubs.json"
+    try {
+        $known = Get-Content -LiteralPath $knownPath -Raw | ConvertFrom-Json
+        foreach ($prop in $known.PSObject.Properties) {
+            $id = [string]$prop.Value.hub_id
+            if ((Test-HubId $id) -and -not $found.ContainsKey([string]$prop.Name)) {
+                $found[[string]$prop.Name] = $id
+            }
+        }
+    } catch {}
+    $lastPath = Join-Path (Join-Path ([string](Get-UserHome)) ".harmony-hub") "last_root.json"
+    try {
+        $last = Get-Content -LiteralPath $lastPath -Raw | ConvertFrom-Json
+        $id = [string]$last.hub_id
+        $host_ = [string]$last.host
+        if ((Test-HubId $id) -and $host_ -and -not $found.ContainsKey($host_)) { $found[$host_] = $id }
+    } catch {}
+    return $found
+}
+
 function Resolve-SavedHubId([string]$HubHost) {
-    $userRoot = $env:USERPROFILE
+    # Only host-scoped records are read. ~/.harmony-hub\hub_id.txt and
+    # harmony_hub_id.txt hold whichever hub was rooted last, with no host and no
+    # hub identity, so a second hub set up from the same machine inherited the
+    # first hub's ID (#428). They are never read here.
+    $userRoot = [string](Get-UserHome)
     $candidatePaths = @(
-        (Join-Path $userRoot ".harmony-hub\known_hubs.json"),
-        (Join-Path $userRoot ".harmony-hub\last_root.json"),
-        (Join-Path $userRoot ".harmony-hub\hub_id.txt"),
-        (Join-Path $ScriptRoot "harmony_hub_id.txt")
+        (Join-Path (Join-Path $userRoot ".harmony-hub") "known_hubs.json"),
+        (Join-Path (Join-Path $userRoot ".harmony-hub") "last_root.json")
     )
     foreach ($path in $candidatePaths) {
         if (-not (Test-Path -LiteralPath $path)) { continue }
@@ -1049,12 +1323,141 @@ function Resolve-SavedHubId([string]$HubHost) {
             }
             continue
         }
-        try {
-            $hubId = (Get-Content -LiteralPath $path -Raw).Trim()
-        } catch { continue }
-        if (Test-HubId $hubId) { return @{ HubId = $hubId; Source = $path } }
     }
     return $null
+}
+
+function Get-HubReportedHubIdCommand {
+    # Remote shell snippet that prints what this hub reports as its own ID.
+    return "cat /data/luaworks/provision/preferences 2>/dev/null || true"
+}
+
+function Get-ReportedHubIds([string]$Text) {
+    # Hub IDs the hub itself reports in its provisioning preferences. cloudAuth
+    # is domain;accountId;globalRemoteId;token: only the third field is a Hub
+    # ID, the second is the Logitech account and is left out so an account
+    # number can never be mistaken for this hub's ID.
+    $ids = New-Object System.Collections.Generic.List[string]
+    $add = {
+        param([string]$Value)
+        $v = $Value.Trim()
+        if ((Test-HubId $v) -and -not $ids.Contains($v)) { $ids.Add($v) }
+    }
+    foreach ($m in [regex]::Matches($Text, '(?i)"?cloudAuth"?\s*[,=:]\s*"?([^"\n\r]+)')) {
+        $parts = $m.Groups[1].Value.Split(';')
+        if ($parts.Count -ge 3) { & $add $parts[2].Trim().Trim('"') }
+    }
+    $keys = "activeRemoteId|active_remote_id|remoteId|remote_id|hubId|hub_id|GlobalRemoteId|globalRemoteId|global_remote_id"
+    foreach ($pattern in @('(?i)"(?:' + $keys + ')"\s*:\s*"?(\d{4,})"?', '(?i)\b(?:' + $keys + ')\s*[,=:]\s*"?(\d{4,})"?')) {
+        foreach ($m in [regex]::Matches($Text, $pattern)) { & $add $m.Groups[1].Value }
+    }
+    return $ids.ToArray()
+}
+
+function Test-HubIdForTarget {
+    # Why this Hub ID must not be written to this hub, or $null when it may be.
+    # The hub's own report wins: when this hub reports the ID, it is this hub's
+    # ID even if the known hubs still list it at another address (DHCP moved
+    # the hub). It is refused as another hub's only when this hub does not
+    # report it: it reports a different one, or none and a known hub at
+    # another address has it.
+    param(
+        [string]$HubId,
+        [string]$HubHost,
+        [string]$Source,
+        [string[]]$ReportedIds,
+        [hashtable]$KnownHubs
+    )
+    if ($ReportedIds -contains $HubId) { return $null }
+    if ($ReportedIds) {
+        return "Hub ID $HubId is not this hub's ID: the hub at $HubHost reports $($ReportedIds -join ', '). This run stopped before writing anything. Re-run with -HubId $($ReportedIds[0])."
+    }
+    $otherHosts = @()
+    foreach ($key in $KnownHubs.Keys) {
+        if (($KnownHubs[$key] -eq $HubId) -and ($key -ne $HubHost)) { $otherHosts += $key }
+    }
+    if ($otherHosts.Count -gt 0) {
+        $first = @($otherHosts | Sort-Object)[0]
+        return "Hub ID $HubId already belongs to the hub at $first. Every hub needs its own Hub ID, so this run stopped before writing anything. Set up the hub at $HubHost with the ID that hub reports, or pass -HubId with it."
+    }
+    if ($Source -eq "saved") {
+        return "Hub ID $HubId came from a saved file on this computer, and the hub at $HubHost does not report it, so it cannot be this hub's ID. This run stopped before writing anything. Pass -HubId with the ID this hub reports."
+    }
+    return $null
+}
+
+function Update-KnownHubsForReportedHubId {
+    # Point the host-scoped records at the host that reports this Hub ID. A
+    # hub that DHCP moved still reports its own ID, but known_hubs.json has
+    # that ID at its old address; the hub itself is the authority, so the
+    # stale entries are replaced with one for $HubHost (other hubs' entries
+    # are kept), and a last_root.json naming a stale host gets the new one.
+    # Best effort: a local file problem must not stop an install the hub
+    # itself verified.
+    param(
+        [string]$HubId,
+        [string]$HubHost,
+        [hashtable]$KnownHubs
+    )
+    $staleHosts = @($KnownHubs.Keys | Where-Object { ($KnownHubs[$_] -eq $HubId) -and ($_ -ne $HubHost) } | Sort-Object)
+    if ($staleHosts.Count -eq 0) { return }
+    $configDir = Join-Path ([string](Get-UserHome)) ".harmony-hub"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    try {
+        $knownPath = Join-Path $configDir "known_hubs.json"
+        $known = $null
+        if (Test-Path -LiteralPath $knownPath) {
+            try { $known = Get-Content -LiteralPath $knownPath -Raw | ConvertFrom-Json } catch { $known = $null }
+        }
+        if ($null -eq $known -or $known -isnot [System.Management.Automation.PSCustomObject]) {
+            $known = [PSCustomObject]@{}
+        }
+        $moved = $null
+        foreach ($staleHost in $staleHosts) {
+            $prop = $known.PSObject.Properties[$staleHost]
+            if ($prop) {
+                if ($null -eq $moved) { $moved = $prop.Value }
+                $known.PSObject.Properties.Remove($staleHost)
+            }
+        }
+        if ($null -eq $moved -or $moved -isnot [System.Management.Automation.PSCustomObject]) {
+            $moved = [PSCustomObject]@{ host = $HubHost; hub_id = $HubId }
+        } else {
+            if ($moved.PSObject.Properties["host"]) {
+                $moved.PSObject.Properties["host"].Value = $HubHost
+            } else {
+                $moved | Add-Member -NotePropertyName "host" -NotePropertyValue $HubHost
+            }
+            if ($moved.PSObject.Properties["hub_id"]) {
+                $moved.PSObject.Properties["hub_id"].Value = $HubId
+            } else {
+                $moved | Add-Member -NotePropertyName "hub_id" -NotePropertyValue $HubId
+            }
+        }
+        $existing = $known.PSObject.Properties[$HubHost]
+        if ($existing) {
+            $existing.Value = $moved
+        } else {
+            $known | Add-Member -NotePropertyName $HubHost -NotePropertyValue $moved
+        }
+        if (-not (Test-Path -LiteralPath $configDir)) { New-Item -ItemType Directory -Path $configDir | Out-Null }
+        [System.IO.File]::WriteAllText($knownPath, (($known | ConvertTo-Json -Depth 10) + "`n"), $utf8NoBom)
+
+        $lastPath = Join-Path $configDir "last_root.json"
+        if (Test-Path -LiteralPath $lastPath) {
+            try {
+                $last = Get-Content -LiteralPath $lastPath -Raw | ConvertFrom-Json
+                if (($last -is [System.Management.Automation.PSCustomObject]) -and ([string]$last.hub_id -eq $HubId) -and ($staleHosts -contains [string]$last.host)) {
+                    $last.PSObject.Properties["host"].Value = $HubHost
+                    [System.IO.File]::WriteAllText($lastPath, (($last | ConvertTo-Json -Depth 10) + "`n"), $utf8NoBom)
+                }
+            } catch {}
+        }
+    } catch {
+        Info "could not update the saved hub records for $HubHost ($($_.Exception.Message)); continuing"
+        return
+    }
+    Info "the hub at $HubHost reports hub id $HubId, so the saved hub records now point $HubId at $HubHost (was $($staleHosts -join ', '))"
 }
 
 function Quote-ProcessArg([string]$Arg) {
@@ -1079,7 +1482,10 @@ function Quote-ProcessArg([string]$Arg) {
 }
 
 function Remote-Quote([string]$Value) {
-    return "'" + ($Value -replace "'", "'`"`"'`"'") + "'"
+    # POSIX single quotes, as Python's shlex.quote: a ' inside becomes '\''.
+    # (It used to become '""'"', which no shell reads as a quote: the
+    # Harmony-NG restore script, the one value with a quote in it, broke.)
+    return "'" + $Value.Replace("'", "'\''") + "'"
 }
 
 function Get-SshArgs() {
@@ -1089,6 +1495,8 @@ function Get-SshArgs() {
         "-o", "IdentitiesOnly=yes",
         "-o", "BatchMode=yes",
         "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ServerAliveInterval=10",
+        "-o", "ServerAliveCountMax=3",
         "$SshUser@$HubHost"
     )
     return $args
@@ -1353,6 +1761,21 @@ $RollbackTotal = 0
 $StagedTotal = 0
 $RamFreeBytes = 0
 $RamRequiredBytes = 0
+# #453: where the candidates and the rollback copies are staged ("ram" under
+# /var/volatile, or "cache" on the mtd5 flash) and the numbers behind it.
+$WorkRoot = ""
+$StagePlacement = "ram"
+$CacheAvail = $null
+$CacheTotal = 0
+$CacheNote = ""
+$CacheOtaNote = ""
+$CacheSpaceNote = ""
+$PlacementShortfall = 0
+# #453 batches: @{ Cands; Where } each; the one installing now, and its index.
+$Batches = @()
+$CurrentBatch = $null
+$BatchIndex = 0
+$PlacementReason = ""
 $Verdict = $VerdictValidation
 $VerdictReasons = [System.Collections.ArrayList]::new()
 $Generations = @{ handoff = 0; resource = 0; settings = 0; update = 0 }
@@ -1370,6 +1793,27 @@ $FlashWritten = 0
 $FlashRequired = 0
 $FlashReleased = 0
 $FlashNote = ""
+# Files a running process has open ($HeldOpenScan): replacing one keeps its
+# old copy's flash until that process stops.
+$HeldOpenPaths = [System.Collections.ArrayList]::new()
+# Capacity plan chosen by Build-Plans (Set-InstallPlan): the normal
+# two-phase commit, or the sequential low-flash install (#411).
+$InstallMode = "two-phase"
+$HandoffOnFlash = $true
+$HandoffRamDir = ""
+$Tier2Dests = @()
+# Destinations whose old copy this run really freed before writing the new
+# one: planned tier 2, or tier 1 that ran out of flash.
+$Tier2Used = [System.Collections.ArrayList]::new()
+$PlanFits = $true
+$PlanPruneCredit = [long]0
+$PlanNeedsPrune = $false
+$PrunedToOne = $false
+$FlashShortfallBytes = [long]0
+$CopiesFlash = [long]0
+# Backup generations by kind from the last scan: kind -> oldest-first
+# (@{Path; Bytes; Files}); update-backups are never listed here.
+$BackupGensByKind = @{}
 # "preflight" when the measured check blocked, "phase1" when a copy failed.
 $CapacityStage = ""
 $RootToolStages = [System.Collections.ArrayList]::new()
@@ -1400,7 +1844,8 @@ $MqttExplicitSupplied = ($PSBoundParameters.ContainsKey("MqttBroker") -or
 
 function New-Candidate([string]$Dest, [string]$Mode, [string]$Kind,
     [string]$Local = $null, [string]$Text = $null,
-    [switch]$Sensitive, [string]$Condition = "always", [byte[]]$Blob = $null) {
+    [switch]$Sensitive, [string]$Condition = "always", [byte[]]$Blob = $null,
+    [scriptblock]$Fetcher = $null, [int]$KnownBytes = 0, [string]$KnownMd5 = "", [int]$KnownFlash = 0) {
     return [PSCustomObject]@{
         Dest = $Dest
         Mode = $Mode
@@ -1409,6 +1854,11 @@ function New-Candidate([string]$Dest, [string]$Mode, [string]$Kind,
         Text = $Text
         # bytes built at install time (the multi-remote hal)
         Blob = $Blob
+        # Fetched at upload time, in memory (Dropbear); Known* plan without it.
+        Fetcher = $Fetcher
+        KnownBytes = $KnownBytes
+        KnownMd5 = $KnownMd5
+        KnownFlash = $KnownFlash
         Sensitive = [bool]$Sensitive
         Condition = $Condition
         Bytes = 0
@@ -1423,13 +1873,28 @@ function New-Candidate([string]$Dest, [string]$Mode, [string]$Kind,
         LinkBytes = 0
         # phase 1 linked it rather than copying the payload
         Linked = $false
+        Staged = $false
     }
 }
 
 function Get-CandidateData($Cand) {
     if ($null -ne $Cand.Blob) { return ,$Cand.Blob }
+    if ($Cand.Fetcher) {
+        $Cand.Blob = & $Cand.Fetcher
+        return ,$Cand.Blob
+    }
     if ($Cand.Local) { return [IO.File]::ReadAllBytes($Cand.Local) }
     return [Text.Encoding]::UTF8.GetBytes([string]$Cand.Text)
+}
+
+function Get-FlashEstimateSize([long]$Size, [string]$Name) {
+    # Safe upper bound before the bytes are fetched: every page stored raw.
+    $total = [long](($Jffs2DirentHeader + [Text.Encoding]::UTF8.GetByteCount($Name) + 3) -band -bnot 3)
+    for ($done = 0; $done -lt $Size; $done += $Jffs2Page) {
+        $page = [Math]::Min($Jffs2Page, $Size - $done)
+        $total += ($Jffs2NodeHeader + $page + 3) -band -bnot 3
+    }
+    return $total
 }
 
 function Get-FlashEstimate([byte[]]$Data, [string]$Name) {
@@ -1461,11 +1926,21 @@ function Format-KB([long]$Value) {
 }
 
 function Add-Candidate($Cand) {
-    $data = Get-CandidateData $Cand
-    $Cand.Bytes = $data.Length
-    $md5 = [System.Security.Cryptography.MD5]::Create()
-    $Cand.Md5 = [BitConverter]::ToString($md5.ComputeHash($data)).Replace("-", "").ToLowerInvariant()
-    $Cand.FlashBytes = Get-FlashEstimate $data (($Cand.Dest.Split('/')[-1]) + $NewSuffix)
+    if ($Cand.KnownBytes -gt 0 -and $Cand.KnownMd5) {
+        $Cand.Bytes = [long]$Cand.KnownBytes
+        $Cand.Md5 = [string]$Cand.KnownMd5
+        if ($Cand.KnownFlash -gt 0) {
+            $Cand.FlashBytes = [long]$Cand.KnownFlash
+        } else {
+            $Cand.FlashBytes = Get-FlashEstimateSize $Cand.Bytes (($Cand.Dest.Split('/')[-1]) + $NewSuffix)
+        }
+    } else {
+        $data = Get-CandidateData $Cand
+        $Cand.Bytes = $data.Length
+        $md5 = [System.Security.Cryptography.MD5]::Create()
+        $Cand.Md5 = [BitConverter]::ToString($md5.ComputeHash($data)).Replace("-", "").ToLowerInvariant()
+        $Cand.FlashBytes = Get-FlashEstimate $data (($Cand.Dest.Split('/')[-1]) + $NewSuffix)
+    }
     $Candidates.Add($Cand) | Out-Null
 }
 
@@ -1639,10 +2114,15 @@ function Build-Inventory() {
     }
     Add-Candidate (New-Candidate "/usr/sbin/dropbear" "755" "binary" -Local (Join-Path $Payload "scripts/dropbear"))
     Add-Candidate (New-Candidate "/usr/sbin/dropbearkey" "755" "binary" -Local (Join-Path $Payload "scripts/dropbearkey"))
+    # Dropbear itself is fetched from the release, in memory, only when the
+    # hub does not already run one of our builds or the root tool's copy can't
+    # be linked. The hub zip no longer carries it (antivirus false positives).
+    Add-Candidate (New-Candidate $DropbearDest "755" "binary" -Fetcher { Resolve-DropbearBytes } -KnownBytes $DropbearSize -KnownMd5 $DropbearPinMd5 -KnownFlash $DropbearFlashBytes)
 
     Add-Candidate (New-Candidate "/data/codex/init.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/init.sh"))
     Add-Candidate (New-Candidate "/data/codex/offline_egress_guard.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/offline_egress_guard.sh"))
     Add-Candidate (New-Candidate "/data/codex/recovery_ap.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/recovery_ap.sh"))
+    Add-Candidate (New-Candidate "/data/codex/codex_breadcrumb.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/codex_breadcrumb.sh"))
     Add-Candidate (New-Candidate "/data/codex/androidtv_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/androidtv_service.sh"))
     Add-Candidate (New-Candidate "/data/codex/webos_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/webos_service.sh"))
     Add-Candidate (New-Candidate "/data/codex/androidtv-input-presets.json" "644" "runtime" -Local (Join-Path $Payload "androidtv/input-presets.json"))
@@ -1740,23 +2220,225 @@ function New-StagingTree() {
     $out = (Invoke-Remote "mkdir $q && chmod 700 $q && echo $q" $null 30000).Trim()
     if ($out -cne $stage) { throw "staging tree creation echoed '$out', expected '$stage'" }
     $script:Stage = $stage
+    $script:WorkRoot = $stage
     KV "staging_dir=$stage"
     Info "mode=0700 owner-only volatile staging; deleted before exit unless rollback needs it"
 }
 
+function Clear-StaleCacheStages() {
+    # Remove /cache staging trees an earlier, crashed install left behind
+    # (install_webui.py sweep_cache_stages; same command). Only this
+    # installer's own /cache/codex-install-<hex> folders, by exact name
+    # shape; nothing else on /cache is ever touched.
+    $cmd = 'for d in /cache/codex-install-*; do [ -d "$d" ] || continue; case "$d" in /cache/codex-install-*) ;; *) continue ;; esac; case "${d#/cache/codex-install-}" in ""|*[!a-z0-9]*) continue ;; esac; rm -rf "$d" && echo "swept=$d"; done; :'
+    $r = Invoke-RemoteRc $cmd $null 60000
+    if ($r.Code -ne 0) { return }
+    foreach ($line in ($r.Out -split "`n")) {
+        $line = $line.Trim()
+        if ($line.StartsWith("swept=")) { KV "cache_stage_swept=$($line.Substring(6))" }
+    }
+}
+
+function New-CacheStagingTree() {
+    # The same private 0700 tree on /cache flash, for a RAM-short hub (#453).
+    Step "Creating private staging tree on flash (/cache)"
+    $root = $CacheStagePrefix + (New-StageSuffix)
+    if ($root -cnotmatch '^/cache/codex-install-[0-9a-z]+$') { throw "unsafe staging path: $root" }
+    $q = Remote-Quote $root
+    $out = (Invoke-Remote "mkdir $q && chmod 700 $q && echo $q" $null 30000).Trim()
+    if ($out -cne $root) { throw "staging tree creation echoed '$out', expected '$root'" }
+    $script:WorkRoot = $root
+    $script:StagePlacement = "cache"
+    KV "staging_dir_flash=$root"
+    Info "mode=0700 owner-only staging on /cache flash; removed when the install ends"
+}
+
+function Measure-Cache() {
+    # Free flash on /cache (mtd5), where a RAM-short hub stages instead.
+    $script:CacheAvail = $null
+    $script:CacheTotal = 0
+    if (-not $FlashHelperRemote) { $script:CacheNote = "no flash probe was staged"; return }
+    $r = Invoke-RemoteRc "$(Remote-Quote $FlashHelperRemote) $CachePath" $null 30000
+    $re = '(?m)^flash type=(0x[0-9a-f]+) total_bytes=(\d+) free_bytes=(\d+) avail_bytes=(\d+) path=(\S+)\s*$'
+    if ($r.Code -ne 0 -or $r.Out -cnotmatch $re -or $Matches[5] -cne $CachePath) {
+        $why = ($r.Err + $r.Out).Trim()
+        if ($why.Length -gt 120) { $why = $why.Substring(0, 120) }
+        if (-not $why) { $why = "exit $($r.Code)" }
+        $script:CacheNote = "the flash probe didn't answer for $CachePath ($why)"
+        return
+    }
+    $total = [long]$Matches[2]
+    $avail = [long]$Matches[4]
+    if ($total -lt 1048576 -or $total -gt 64 * 1048576 -or $avail -gt $total) {
+        $script:CacheNote = "the flash probe reported an unlikely /cache size (total $total, available $avail)"
+        return
+    }
+    $script:CacheTotal = $total
+    $script:CacheAvail = $avail
+    $script:CacheNote = ""
+    # #460: stock's software update uses /cache too: it clears /cache before
+    # a firmware download, writes /cache/tempOta(.zip) and
+    # /cache/ota-update.zip, and its crash logs need room afterwards. A
+    # staged artifact means /cache is not ours to stage in.
+    $script:CacheOtaNote = ""
+    $script:CacheSpaceNote = ""
+    $probe = Invoke-RemoteRc $CacheOtaProbe $null 30000
+    $found = @()
+    if ($probe.Code -eq 0) {
+        foreach ($line in ($probe.Out -split "`n")) {
+            if ($line -cmatch '^ota=(.+)$') { $found += $Matches[1] }
+        }
+    }
+    if ($probe.Code -ne 0) {
+        $why = ($probe.Err + $probe.Out).Trim()
+        if ($why.Length -gt 120) { $why = $why.Substring(0, 120) }
+        if (-not $why) { $why = "exit $($probe.Code)" }
+        $script:CacheOtaNote = "the /cache update check didn't answer ($why)"
+        $script:CacheAvail = $null
+        return
+    }
+    if ($found.Count -gt 0) {
+        $script:CacheOtaNote = "a Logitech firmware update is staged there (" + ($found -join ", ") + ")"
+        $script:CacheAvail = $null
+        return
+    }
+    if ($avail -lt $CacheMinFreeBytes) {
+        $script:CacheSpaceNote = "only $avail bytes are free there; at least $CacheMinFreeBytes are left for the hub's own logs and firmware updates"
+        $script:CacheAvail = $null
+    }
+}
+
+function Get-PlacementCosts($Cands) {
+    # (staged bytes, rollback bytes, flash bytes on /cache) for a set of files.
+    $staged = [long]0; $rollback = [long]0; $cache = [long]0
+    foreach ($cand in $Cands) {
+        $staged += [long]$cand.Bytes
+        $old = [long]0
+        if ($Probe.Contains($cand.Dest)) { $old = [long]$Probe[$cand.Dest]["size"] }
+        if ($cand.Action -eq "replace") {
+            $rollback += $old
+            $cache += [long][Math]::Floor($cand.FlashBytes * $old / [Math]::Max($cand.Bytes, 1))
+        }
+        if (-not $cand.LinkSource) { $cache += [long]$cand.FlashBytes }
+    }
+    return @($staged, $rollback, $cache)
+}
+
+function Get-CapacityPlacement($Costs, [long]$RamFree, $CacheAvail) {
+    # The capacity planner, line for line install_webui.py capacity_placement
+    # (and desktop/src/hub-update.js capacityPlacement): $Costs is one
+    # @(staged, rollback, bytes on /cache) per changed file in install order.
+    # Returns @{ Batches = @(@{ Idx = @(...); Where = "ram"|"cache" }...);
+    # Refused = index of a file that fits nowhere, or -1 }.
+    $fits = {
+        param($Idx)
+        $staged = [long]0; $rollback = [long]0; $onCache = [long]$HandoffBudgetBytes
+        foreach ($i in $Idx) { $staged += [long]$Costs[$i][0]; $rollback += [long]$Costs[$i][1]; $onCache += [long]$Costs[$i][2] }
+        if ($RamFree -ge ($staged + $rollback + $HandoffBudgetBytes + $RamMarginBytes)) { return "ram" }
+        if (($null -ne $CacheAvail) -and ($RamFree -ge $CacheStageRamFloorBytes) -and
+            ([long]$CacheAvail -ge ($onCache + (Get-FlashMargin $onCache) + $CacheMinFreeBytes))) { return "cache" }
+        return ""
+    }
+    $batches = [System.Collections.ArrayList]::new()
+    if ($Costs.Count -eq 0) { return @{ Batches = @(); Refused = -1 } }
+    $batch = @(); $where = ""
+    for ($i = 0; $i -lt $Costs.Count; $i++) {
+        $w = & $fits (@($batch) + $i)
+        if ($w) { $batch = @($batch) + $i; $where = $w; continue }
+        if ($batch.Count -gt 0) { $batches.Add(@{ Idx = @($batch); Where = $where }) | Out-Null }
+        $w = & $fits @($i)
+        if (-not $w) { return @{ Batches = @(); Refused = $i } }
+        $batch = @($i); $where = $w
+    }
+    $batches.Add(@{ Idx = @($batch); Where = $where }) | Out-Null
+    return @{ Batches = @($batches); Refused = -1 }
+}
+
+function Set-Placement() {
+    # Where the candidates and the rollback copies are staged (#453):
+    # Get-CapacityPlacement decides, the same planner as the other two
+    # installers: RAM, else /cache flash, else batches that each fit one of
+    # those. A file that fits nowhere is refused here, before anything is
+    # written.
+    $script:PlacementShortfall = 0
+    $script:PlacementReason = ""
+    $script:Batches = @()
+    $script:StagePlacement = "ram"
+    $active = @(Get-ActiveCandidates)
+    if ($active.Count -eq 0) { return }
+    $costs = @()
+    foreach ($cand in $active) { $costs += ,@(Get-PlacementCosts @($cand)) }
+    $plan = Get-CapacityPlacement $costs $RamFreeBytes $CacheAvail
+    if ($plan.Refused -ge 0) {
+        $cand = $active[$plan.Refused]
+        $staged = $costs[$plan.Refused][0]; $rollback = $costs[$plan.Refused][1]; $cache = $costs[$plan.Refused][2]
+        $ramNeed = $staged + $rollback + $HandoffBudgetBytes + $RamMarginBytes
+        $cacheNeed = $cache + $HandoffBudgetBytes + (Get-FlashMargin ($cache + $HandoffBudgetBytes))
+        $script:PlacementShortfall = [Math]::Max(1, $ramNeed - $RamFreeBytes)
+        $cacheFree = "unknown"
+        if ($null -ne $CacheAvail) { $cacheFree = "$CacheAvail" }
+        $floor = ""
+        if (($null -ne $CacheAvail) -and ($RamFreeBytes -lt $CacheStageRamFloorBytes)) { $floor = "; even a /cache stage needs $CacheStageRamFloorBytes bytes of RAM left for the install" }
+        $script:PlacementReason = "$($cand.Dest) alone needs $ramNeed bytes of RAM ($staged staged + $rollback rollback + $HandoffBudgetBytes handoff + $RamMarginBytes margin; $RamFreeBytes usable) or $cacheNeed bytes of /cache flash ($cacheFree free)$floor"
+        return
+    }
+    $list = @()
+    foreach ($b in $plan.Batches) { $list += ,@{ Cands = @($b.Idx | ForEach-Object { $active[$_] }); Where = $b.Where } }
+    $script:Batches = $list
+    $script:StagePlacement = $list[0].Where
+}
+
 function Send-CandidatesToStage() {
     Step "Uploading candidates to staging"
-    for ($i = 0; $i -lt $Candidates.Count; $i++) {
-        $cand = $Candidates[$i]
+    # Only the files that change are uploaded (#453): an unchanged candidate
+    # never takes a byte of the hub's RAM.
+    $active = @(Get-ActiveCandidates)
+    for ($i = 0; $i -lt $active.Count; $i++) {
+        $cand = $active[$i]
+        if ($cand.LinkSource -and -not $cand.Staged) {
+            Info "not uploading $($cand.Dest): reusing $($cand.LinkSource)"
+            continue
+        }
         $name = "{0:D2}-{1}" -f $i, ($cand.Dest.Split('/')[-1])
         $cand.StagedName = $name
-        $remote = "$Stage/$name"
+        $remote = "$WorkRoot/$name"
         $command = "cat > $(Remote-Quote $remote) && chmod 600 $(Remote-Quote $remote)"
         $timeout = [Math]::Max(90000, 45000 + [int]($cand.Bytes / 12) )
-        Invoke-Remote $command (Get-CandidateData $cand) $timeout | Out-Null
+        $data = Get-CandidateData $cand
         $shown = $cand.Md5
         if ($cand.Sensitive) { $shown = "<hidden>" }
-        KV "staged index=$i dest=$($cand.Dest) bytes=$($cand.Bytes) md5=$shown"
+        # #456: on a weak or flaky link an upload can stall partway and time
+        # out. Resend just this file (partial removed first, md5 checked
+        # after each try) instead of aborting the whole install; only a link
+        # that keeps dropping stops it, saying so plainly.
+        $lastError = $null
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            try {
+                Invoke-Remote $command $data $timeout | Out-Null
+                $got = Get-RemoteMd5 $remote
+                if ($got -cne $cand.Md5) {
+                    if ($cand.Sensitive) { throw "staged sensitive candidate failed md5 verification" }
+                    throw "staged md5 mismatch for $remote after upload"
+                }
+            } catch {
+                $lastError = $_.Exception.Message
+                if ($attempt -lt 3) {
+                    Info "upload of $name attempt $attempt failed; removing the partial file and retrying"
+                    try { Invoke-RemoteRc "rm -f $(Remote-Quote $remote)" $null 30000 | Out-Null } catch {}
+                    Start-Sleep -Seconds 2
+                }
+                continue
+            }
+            $lastError = $null
+            $cand.Staged = $true
+            $watch.Stop()
+            KV "staged index=$i dest=$($cand.Dest) bytes=$($cand.Bytes) md5=$shown secs=$([Math]::Round($watch.Elapsed.TotalSeconds, 2))"
+            break
+        }
+        if ($null -ne $lastError) {
+            throw "upload of $($cand.Dest) to staging failed after 3 attempts: $lastError. The link to the hub keeps dropping, so move the hub closer to the router or use a wired computer, then try again. Nothing changed on the hub."
+        }
     }
 }
 
@@ -1801,12 +2483,13 @@ function Test-StagedMd5() {
     $md5Re = '^[0-9a-f]{32}  .+$'
     $entries = @{}
     $paths = @()
-    foreach ($cand in $Candidates) {
+    foreach ($cand in (Get-ActiveCandidates)) {
         if ($cand.Sensitive) { continue }
-        $entries["$Stage/$($cand.StagedName)"] = $cand.Md5
-        $paths += Remote-Quote "$Stage/$($cand.StagedName)"
+        if ($cand.LinkSource -and -not $cand.Staged) { continue }
+        $entries["$WorkRoot/$($cand.StagedName)"] = $cand.Md5
+        $paths += Remote-Quote "$WorkRoot/$($cand.StagedName)"
     }
-    $out = Invoke-Remote ("md5sum " + ($paths -join " ")) $null 120000
+    $out = if ($paths.Count -gt 0) { Invoke-Remote ("md5sum " + ($paths -join " ")) $null 120000 } else { "" }
     $seen = @{}
     foreach ($line in ($out -split "`n")) {
         $line = $line.Trim()
@@ -1824,9 +2507,10 @@ function Test-StagedMd5() {
     }
     # Sensitive candidates: verify but never print the digest. Require
     # exactly one matched line per expected path; a short response fails.
-    foreach ($cand in $Candidates) {
+    foreach ($cand in (Get-ActiveCandidates)) {
         if (-not $cand.Sensitive) { continue }
-        $remote = "$Stage/$($cand.StagedName)"
+        if ($cand.LinkSource -and -not $cand.Staged) { continue }
+        $remote = "$WorkRoot/$($cand.StagedName)"
         $r = Invoke-RemoteRc ("md5sum " + (Remote-Quote $remote)) $null 60000
         if ($r.Code -ne 0) { throw "staged sensitive candidate failed md5 verification: $($cand.Dest)" }
         $matched = 0
@@ -1976,7 +2660,11 @@ function Get-HarmonyNgRemoveCommand($Links) {
     $sorted = @($Links.Keys | Sort-Object)
     $paths = (@($sorted | ForEach-Object { Remote-Quote $_ })) -join " "
     $restore = @("#!/bin/sh", "# Puts back the Harmony-NG links install_webui.py removed.")
-    foreach ($p in $sorted) { $restore += ("ln -sf " + (Remote-Quote $Links[$p]) + " " + (Remote-Quote $p)) }
+    # Temp name + rename, never ln -sf: -sf unlinks the destination first,
+    # so a full flash would destroy the working link (one is /usr/sbin/dropbear).
+    foreach ($p in $sorted) {
+        $restore += ("rm -f " + (Remote-Quote "$p.codex-new-link") + "; ln -s " + (Remote-Quote $Links[$p]) + " " + (Remote-Quote "$p.codex-new-link") + " && mv -f " + (Remote-Quote "$p.codex-new-link") + " " + (Remote-Quote $p))
+    }
     $restoreArgs = (@($restore | ForEach-Object { Remote-Quote $_ })) -join " "
     return 'B=' + $HarmonyNgBackupPrefix + '$(date +%Y%m%d-%H%M%S); ' +
         'mkdir -p "$B" && ls -l ' + $paths + ' > "$B/links.txt" && ' +
@@ -2036,6 +2724,7 @@ function Stop-WithValidation([string]$Reason) {
 
 function Resolve-HubIdentity() {
     $hubId = $HubId
+    $source = if ($hubId) { "explicit" } else { "" }
     $existing = (Invoke-Remote "cat /data/codex/hub_id 2>/dev/null || true" $null 30000).Trim()
     if (-not $existing -and -not $CleanInstall) {
         # A hub without /data/codex/hub_id has no configuration of ours to
@@ -2047,11 +2736,13 @@ function Resolve-HubIdentity() {
     if (-not $hubId) {
         if ($existing) {
             $hubId = $existing
+            $source = "hub"
             Info "hub id from existing /data/codex/hub_id: $hubId"
         } else {
             $saved = Resolve-SavedHubId $HubHost
             if ($saved) {
                 $hubId = $saved.HubId
+                $source = "saved"
                 Info "hub id from root-tool handoff: $hubId ($($saved.Source))"
             }
         }
@@ -2061,6 +2752,18 @@ function Resolve-HubIdentity() {
             throw "Invalid Hub ID '$hubId'. Re-run the root tool or pass the numeric Hub ID with -HubId."
         }
         throw "Hub ID is required. Re-run the root tool so it writes the handoff file, or pass -HubId with the numeric value printed as hub_id=..."
+    }
+    # Never write another hub's ID to this hub (#428): the ID has to be this
+    # hub's own, and it cannot already belong to a hub we know about. The
+    # hub's own report wins over a stale known_hubs address (DHCP moved it).
+    $reportedText = Invoke-Remote (Get-HubReportedHubIdCommand) $null 30000
+    $reported = @(Get-ReportedHubIds $reportedText)
+    if ($reported.Count -gt 0) { Info "hub reports its own id: $($reported -join ', ')" }
+    $knownHubs = Get-KnownHubsByHost
+    $reason = Test-HubIdForTarget -HubId $hubId -HubHost $HubHost -Source $source -ReportedIds $reported -KnownHubs $knownHubs
+    if ($reason) { Stop-WithValidation $reason }
+    if (($reported -contains $hubId) -and -not $PreflightOnly) {
+        Update-KnownHubsForReportedHubId -HubId $hubId -HubHost $HubHost -KnownHubs $knownHubs
     }
     $script:ResolvedHubId = $hubId
     Info "using hub id $hubId"
@@ -2190,8 +2893,10 @@ function Get-LegacyCleanup() {
         }
         # update-backups generations are counted only, never removed.
     }
+    $script:BackupGensByKind = @{}
     foreach ($kind in $byKind.Keys) {
         $group = @($byKind[$kind] | Sort-Object)
+        $BackupGensByKind[$kind] = @($group | ForEach-Object { @{ Path = $_; Bytes = [long]$gens[$_].Bytes; Files = [long]$gens[$_].Files } })
         for ($i = 0; $i -lt [Math]::Max(0, $group.Count - $BackupKeep); $i++) {
             $gen = $group[$i]
             $LegacyItems.Add(@{ Class = "old_backup"; Path = $gen; Bytes = [long]$gens[$gen].Bytes; Files = [long]$gens[$gen].Files }) | Out-Null
@@ -2211,6 +2916,9 @@ function Get-LegacyCredit() {
             $stages = [long]0
             foreach ($s in $RootToolStages) { $stages += [long][Math]::Floor($s.Bytes * 3 / 5) }
             $credit += (Get-LeftoverCredit) - $stages
+        } elseif ($item.Class -eq "old_backup") {
+            # Measured Hub 1 jffs2 recovery for JSON backups is ~14.5-17.5%.
+            $credit += [long][Math]::Floor([long]$item.Bytes / 8)
         } else {
             $credit += [long][Math]::Floor([long]$item.Bytes * 3 / 5)
         }
@@ -2218,9 +2926,54 @@ function Get-LegacyCredit() {
     return $credit
 }
 
-function Remove-LegacyData() {
+function Get-PruneToOneItems() {
+    # Backup generations beyond the newest one per kind (low-flash only).
+    $items = @()
+    foreach ($kind in $BackupGensByKind.Keys) {
+        $gens = @($BackupGensByKind[$kind])
+        for ($i = 0; $i -lt [Math]::Max(0, $gens.Count - $LowFlashKeep); $i++) {
+            $items += @{ Class = "old_backup"; Path = [string]$gens[$i].Path; Bytes = [long]$gens[$i].Bytes; Files = [long]$gens[$i].Files }
+        }
+    }
+    return $items
+}
+
+function Get-PruneToOneCredit() {
+    # Estimated flash pruning backups to the newest generation frees; same
+    # conservative one-eighth-of-raw estimate as Get-LegacyCredit for
+    # old_backup, excluding paths already counted by Get-LegacyCredit. A real
+    # run re-measures flash after removing them.
+    $legacyPaths = @{}
+    foreach ($item in @($LegacyItems)) { $legacyPaths[[string]$item.Path] = $true }
+    $credit = [long]0
+    foreach ($item in @(Get-PruneToOneItems)) {
+        if (-not $legacyPaths.ContainsKey([string]$item.Path)) {
+            $credit += [long][Math]::Floor([long]$item.Bytes / 8)
+        }
+    }
+    return $credit
+}
+
+function Remove-PruneToOne() {
+    # Remove every backup generation but the newest of each kind. Low-flash
+    # only (#411): the planner asks for this when the sequential install
+    # fits only with the space it frees. Goes through Remove-LegacyData,
+    # so every path is positively identified (Assert-Removable) and logged.
+    $items = @(Get-PruneToOneItems)
+    if ($items.Count -eq 0) { return [long]0 }
+    Info "Free flash is short for this install: keeping only the newest backup generation of each kind (older generations are removed below; download a backup from the web UI first if you need one)."
+    $script:PrunedToOne = $true
+    $script:LegacyItems = [System.Collections.ArrayList]::new()
+    foreach ($item in $items) { $LegacyItems.Add($item) | Out-Null }
+    # Remove-LegacyData rescans at the end, leaving $LegacyItems current.
+    Remove-LegacyData "Removing older backup generations (keeping the newest of each kind)"
+    $script:HandoffDirs.Clear()
+    foreach ($g in @($BackupGensByKind["handoff"])) { $HandoffDirs.Add([string]$g.Path) | Out-Null }
+}
+
+function Remove-LegacyData([string]$Title = "Removing dead legacy data (automatic cleanup)") {
     # Remove every positively identified dead-data item; log each one.
-    Step "Removing dead legacy data (automatic cleanup)"
+    Step $Title
     $removedBytes = [long]0
     foreach ($item in @($LegacyItems)) {
         $path = [string]$item.Path
@@ -2275,6 +3028,23 @@ function Get-ExtenderPackage() {
     }
 }
 
+function Get-HeldOpenFiles() {
+    # Which destinations a running process has open ($HeldOpenScan). Read-only.
+    # A scan that cannot answer leaves the list empty, which is the old
+    # behaviour; the install still measures free flash before every file and
+    # its rollback no longer depends on it (see Restore-ChangedItem).
+    $HeldOpenPaths.Clear()
+    $r = Invoke-RemoteRc $HeldOpenScan $null 60000
+    if ($r.Code -ne 0) { return }
+    $dests = @($Candidates | ForEach-Object { $_.Dest })
+    foreach ($line in ($r.Out -split "`n")) {
+        if ($line.Trim() -cmatch '^held_open path=(/\S*)$' -and ($dests -ccontains $Matches[1])) {
+            $HeldOpenPaths.Add($Matches[1]) | Out-Null
+        }
+    }
+    foreach ($dest in @($HeldOpenPaths | Sort-Object)) { KV "held_open dest=$dest" }
+}
+
 function Test-RootToolDropbearRemovable() {
     # True when the root tool's Dropbear is a separate copy that SSH no longer
     # uses and phase 1 won't link.
@@ -2314,6 +3084,10 @@ function Get-LeftoverCredit() {
 }
 
 function Get-ActiveCandidates() {
+    # While a batch installs (#453: a hub that can't hold the whole update
+    # at once), only that batch's files: staging, rollback copies, the
+    # install and its verification all work on it, as install_webui.py does.
+    if ($null -ne $script:CurrentBatch) { return @($script:CurrentBatch) }
     return @($Candidates | Where-Object { $_.Action -in @("replace", "create") })
 }
 
@@ -2367,6 +3141,127 @@ function Build-Plans() {
     $margin = [long]0
     if ($copies -gt 0) { $margin = Get-FlashMargin $copies }
     $script:FlashRequired = $FlashWritten + $margin
+    $script:CopiesFlash = [long]$copies
+    Set-InstallPlan $copies $handoff
+}
+
+function Test-HeldBinary([string]$Dest) {
+    # A held-open file whose old copy may be freed first (tier 2) by stopping
+    # its program: a binary in /data/codex/bin (install_webui.py held_binary).
+    return $Dest.StartsWith("$BinDir/")
+}
+
+function Get-SequentialFlashPlan($Steps, [long]$Avail) {
+    # The one-file-at-a-time flash forecast, line for line install_webui.py
+    # sequential_flash_plan (and hub_update.sh's flash_short awk). $Steps is
+    # one @(new flash, old flash, held, replace, stoppable) per changed file.
+    # Returns @{ Fits; Tier2 = step indexes; Required }.
+    $cursor = [long]$Avail
+    $netBefore = [long]0
+    $required = [long]0
+    $fits = $true
+    $tier2 = @()
+    for ($i = 0; $i -lt $Steps.Count; $i++) {
+        $newCost = [long]$Steps[$i][0]; $oldFlash = [long]$Steps[$i][1]
+        $held = [bool]$Steps[$i][2]; $replace = [bool]$Steps[$i][3]; $stoppable = [bool]$Steps[$i][4]
+        if ($newCost -eq 0) { $cursor += $oldFlash; $netBefore += $oldFlash; continue }
+        $need1 = $newCost + (Get-FlashMargin $newCost)
+        $need2 = $need1
+        if ($replace) { $need2 = [Math]::Max(0, $newCost - $oldFlash) + (Get-FlashMargin $newCost) }
+        $credit = $oldFlash
+        if ($held -and $stoppable -and $replace -and $cursor -ge $need2) {
+            $tier2 += $i
+            $need = $need2
+        } elseif ($cursor -ge $need1) {
+            $need = $need1
+            if ($held) { $credit = 0 }
+        } elseif ($replace -and $cursor -ge $need2) {
+            $tier2 += $i
+            $need = $need2
+        } else {
+            $fits = $false
+            $need = $need2
+            if ($replace) { $tier2 += $i }
+        }
+        $required = [Math]::Max($required, $need - $netBefore)
+        $netBefore += $credit - $newCost
+        $cursor += $credit - $newCost
+    }
+    return @{ Fits = $fits; Tier2 = @($tier2); Required = [long]$required }
+}
+
+function Set-SequentialPlan([long]$AvailAtStart) {
+    # Tier assignment for the one-file-at-a-time install (Get-SequentialFlashPlan
+    # decides, as install_webui.py). Sets $SeqFits, $SeqTier2, $SeqRequired.
+    $active = @(Get-ActiveCandidates)
+    $steps = @()
+    foreach ($cand in $active) {
+        $newCost = [long]0
+        if (-not $cand.LinkSource) { $newCost = [long]$cand.FlashBytes }
+        $oldFlash = [long]0
+        if ($cand.Action -eq "replace") {
+            $old = [long]$Probe[$cand.Dest]["size"]
+            $oldFlash = [long][Math]::Floor($cand.FlashBytes * $old / [Math]::Max($cand.Bytes, 1))
+        }
+        $held = ($cand.Action -eq "replace") -and ($HeldOpenPaths -ccontains $cand.Dest)
+        $steps += ,@($newCost, $oldFlash, $held, ($cand.Action -eq "replace"), (Test-HeldBinary $cand.Dest))
+    }
+    $plan = Get-SequentialFlashPlan $steps $AvailAtStart
+    $script:SeqFits = $plan.Fits
+    $script:SeqTier2 = @($plan.Tier2 | ForEach-Object { $active[$_].Dest })
+    $script:SeqRequired = $plan.Required
+}
+
+function Set-InstallPlan([long]$Copies, [long]$HandoffFlash) {
+    # Choose the install execution for the measured free flash, like
+    # install_webui.py: two-phase as before; then sequential with the
+    # handoff on flash; then sequential with the handoff in RAM; then the
+    # same with older backups pruned to the newest generation (estimated
+    # here, actually removed and re-measured by a real run). No measured
+    # flash keeps the two-phase commit, exactly as before.
+    $script:InstallMode = "two-phase"
+    $script:HandoffOnFlash = $true
+    $script:Tier2Dests = @()
+    $script:PlanFits = $true
+    $script:PlanPruneCredit = [long]0
+    $script:PlanNeedsPrune = $false
+    $script:FlashShortfallBytes = [long]0
+    if ($null -eq $FlashAvail) { return }
+    if ((Get-ActiveCandidates).Count -eq 0) { return }
+    $credit = Get-LegacyCredit
+    $avail = [long]$FlashAvail
+    if (($avail + $credit) -ge $FlashRequired) { return }
+    Set-SequentialPlan ($avail + $credit - $HandoffFlash)
+    if ($SeqFits) {
+        $script:InstallMode = "sequential"
+        $script:Tier2Dests = @($SeqTier2)
+        $script:FlashRequired = $SeqRequired + $HandoffFlash
+        $script:FlashWritten = $Copies + $HandoffFlash
+        return
+    }
+    Set-SequentialPlan ($avail + $credit)
+    if ($SeqFits) {
+        $script:InstallMode = "sequential"
+        $script:HandoffOnFlash = $false
+        $script:Tier2Dests = @($SeqTier2)
+        $script:FlashRequired = $SeqRequired
+        $script:FlashWritten = $Copies
+        return
+    }
+    $pruneCredit = Get-PruneToOneCredit
+    Set-SequentialPlan ($avail + $credit + $pruneCredit)
+    $script:InstallMode = "sequential"
+    $script:HandoffOnFlash = $false
+    $script:Tier2Dests = @($SeqTier2)
+    $script:FlashRequired = $SeqRequired
+    $script:FlashWritten = $Copies
+    $script:PlanPruneCredit = $pruneCredit
+    if ($SeqFits) {
+        $script:PlanNeedsPrune = ($pruneCredit -gt 0)
+    } else {
+        $script:PlanFits = $false
+        $script:FlashShortfallBytes = [Math]::Max(0, $SeqRequired - ($avail + $credit + $pruneCredit))
+    }
 }
 
 function Get-FlashAfter() {
@@ -2378,19 +3273,28 @@ function Get-FlashAfter() {
 }
 
 function Get-FlashShortfall([long]$Credit = 0) {
-    # Bytes of flash missing for phase 1; 0 when enough or not measured.
+    # Bytes of flash missing for the chosen plan; 0 when it fits or free
+    # flash could not be measured. The planner already counted credits.
     if ($null -eq $FlashAvail) { return [long]0 }
-    return [long][Math]::Max(0, $FlashRequired - $FlashAvail - $Credit)
+    if ($PlanFits) { return [long]0 }
+    return [long][Math]::Max(1, $FlashShortfallBytes)
 }
 
 function Get-UpdateFlashNeed() {
-    # Flash a later codex_webui update needs while both copies exist.
+    # Flash a later codex_webui update needs: updates install one file at
+    # a time, freeing the old copy first when the new one alone does not
+    # fit, so only the growth over the copy on the hub now plus the
+    # margin is needed.
     $webui = $Candidates | Where-Object { $_.Dest -eq $WebuiDest } | Select-Object -First 1
-    return [long]($webui.FlashBytes + (Get-FlashMargin $webui.FlashBytes))
+    $old = [long]0
+    if ($Probe.Contains($WebuiDest)) { $old = [long]$Probe[$WebuiDest]["size"] }
+    $oldFlash = [long][Math]::Floor($webui.FlashBytes * $old / [Math]::Max($webui.Bytes, 1))
+    return [long]([Math]::Max(0, $webui.FlashBytes - $oldFlash) + (Get-FlashMargin $webui.FlashBytes))
 }
 
 function Count-BackupGenerations() {
-    $cmd = 'for d in /data/codex-backups /data/codex/resource-backups /data/codex/update-backups; do [ -d "$d" ] || continue; for n in "$d"/*; do [ -e "$n" ] && echo "$n"; done; done'
+    # Trailing ':' pins the exit to 0 (see install_webui.py): an empty last root would otherwise exit 1.
+    $cmd = 'for d in /data/codex-backups /data/codex/resource-backups /data/codex/update-backups; do [ -d "$d" ] || continue; for n in "$d"/*; do [ -e "$n" ] && echo "$n"; done; done; :'
     $out = Invoke-Remote $cmd $null 30000
     foreach ($line in ($out -split "`n")) {
         $path = $line.Trim()
@@ -2419,14 +3323,23 @@ function Get-HandoffEstimate() {
 function Set-Verdict() {
     if ($Verdict -eq $VerdictConfigUncertain) { return }
     $credit = Get-LegacyCredit
-    if ($RamFreeBytes -lt $RamRequiredBytes) {
+    if ($PlacementShortfall -gt 0) {
         $script:Verdict = $VerdictRollbackCapacity
-        $VerdictReasons.Add("free RAM $RamFreeBytes < rollback copies + margin $RamRequiredBytes") | Out-Null
+        $VerdictReasons.Add($PlacementReason) | Out-Null
+    } elseif (($null -eq $FlashAvail) -and ((Get-ActiveCandidates).Count -gt 0) -and -not $SkipFlashCheck) {
+        # A probe that can't answer is not a measurement (see install_webui.py).
+        $script:Verdict = $VerdictCapacity
+        $script:CapacityStage = "unmeasured"
+        $note = $FlashNote
+        if (-not $note) { $note = "no answer" }
+        $VerdictReasons.Add("free flash on $FlashPath could not be measured ($note)") | Out-Null
     } elseif ((Get-FlashShortfall $credit) -gt 0 -and -not $SkipFlashCheck) {
         $script:Verdict = $VerdictCapacity
         $script:CapacityStage = "preflight"
         $reason = "free flash $FlashAvail < estimated need $FlashRequired"
-        if ($credit -gt 0) { $reason += " (after about $credit freed by automatic legacy cleanup)" }
+        $freed = $credit + $PlanPruneCredit
+        if ($freed -gt 0) { $reason += " (after about $freed freed by automatic cleanup)" }
+        $reason += "; short by $FlashShortfallBytes bytes"
         $VerdictReasons.Add($reason) | Out-Null
     } else {
         $script:Verdict = $VerdictAllowed
@@ -2492,8 +3405,27 @@ function Show-PreflightReport() {
     KV "rollback_total_bytes=$RollbackTotal"
     KV "staged_total_bytes=$StagedTotal"
     KV "ram_free_bytes=$RamFreeBytes"
+    $cacheFree = "unknown"
+    if ($null -ne $CacheAvail) { $cacheFree = "$CacheAvail" }
+    KV "cache_free_bytes=$cacheFree"
+    KV "stage_placement=$StagePlacement"
+    KV "batch_count=$($Batches.Count)"
+    if ($PlacementShortfall -gt 0) { KV "placement_shortfall_bytes=$PlacementShortfall" }
     KV "ram_required_bytes=$RamRequiredBytes"
     KV "flash_required_bytes=$FlashRequired"
+    KV "legacy_credit_bytes=$(Get-LegacyCredit)"
+    KV "install_mode=$InstallMode"
+    $placement = "flash"
+    if (-not $HandoffOnFlash) { $placement = "ram" }
+    KV "handoff_placement=$placement"
+    if ($Tier2Dests.Count -gt 0) { KV "tier2_dests=$($Tier2Dests -join ',')" }
+    if ($PrunedToOne -or $PlanNeedsPrune) {
+        $p1 = "planned"
+        if ($PrunedToOne) { $p1 = "1" }
+        KV "low_flash_prune_to_one=$p1"
+        KV "low_flash_prune_credit_bytes=$PlanPruneCredit"
+    }
+    if ($FlashShortfallBytes -gt 0) { KV "flash_shortfall_bytes=$FlashShortfallBytes" }
     if ($null -ne $FlashAvail) {
         KV "flash_total_bytes=$FlashTotal"
         KV "flash_free_bytes=$FlashAvail"
@@ -2501,6 +3433,23 @@ function Show-PreflightReport() {
     }
     Show-FlashReport
     Info "RAM: free=$RamFreeBytes required=$RamRequiredBytes (rollback copies $RollbackTotal + margin $RamMarginBytes)"
+    if ($StagePlacement -eq "cache") {
+        $costs = Get-PlacementCosts @(Get-ActiveCandidates)
+        Info "$(Get-PlainText 'ram_short_staging') ($($costs[0] + $costs[1] + $HandoffBudgetBytes + $RamMarginBytes) bytes needed, $RamFreeBytes usable; $(Format-KB $CacheAvail) free of $(Format-KB $CacheTotal))."
+    } elseif ($Batches.Count -gt 1) {
+        $cacheShown = "unknown"
+        if ($null -ne $CacheAvail) { $cacheShown = Format-KB $CacheAvail }
+        Info "$(Get-PlainText 'batch_install') Neither RAM ($RamFreeBytes usable) nor /cache flash ($cacheShown free) can hold all $((Get-ActiveCandidates).Count) changed files at once, so the install runs in $($Batches.Count) batches. Each batch is staged, installed and verified on its own, with its own verified rollback copies; a batch that fails rolls back only that batch."
+    }
+    if ($null -eq $CacheAvail -and $CacheNote) {
+        Info "/cache could not be measured ($CacheNote); staging stays in RAM."
+    }
+    if ($null -eq $CacheAvail -and $CacheOtaNote) {
+        Info "$(Get-PlainText 'cache_firmware_guard') ($CacheOtaNote) Staging stays in RAM."
+    }
+    if ($null -eq $CacheAvail -and $CacheSpaceNote) {
+        Info "$(Get-PlainText 'cache_space') ($CacheSpaceNote) Staging stays in RAM."
+    }
     foreach ($reason in $VerdictReasons) {
         KV "verdict_reason=$reason"
         Info "verdict_reason: $reason"
@@ -2513,6 +3462,28 @@ function Show-FlashReport() {
     # stable contract.
     if ($null -eq $FlashAvail) {
         Info "Free flash couldn't be measured ($FlashNote): changed files (about $(Format-KB $FlashWritten) on flash) are written as $NewSuffix copies first, and the install stops with no live changes if flash fills up."
+    } elseif ($InstallMode -eq "sequential") {
+        Info "Flash: $(Format-KB $FlashAvail) free of $(Format-KB $FlashTotal). The changed files are replaced one at a time, so the install needs about $(Format-KB $FlashRequired) at its largest step (not every new copy at once)."
+        if (-not $HandoffOnFlash) {
+            Info "The handoff backup is kept in RAM during this install (no flash) and saved to the hub afterwards only if space then allows."
+        }
+        foreach ($dest in $Tier2Dests) {
+            Info "${dest}: its new copy alone is larger than the flash free at its step, so its old copy (already verified in RAM) is freed first, then the verified new copy is renamed in. The file is absent only inside that step, never partial; a power loss there leaves the hub running over SSH without it until this installer is run again."
+        }
+        if ($PrunedToOne) {
+            Info "Older backup generations were pruned to the newest one of each kind to free flash for this install (see removed_legacy lines)."
+        } elseif ($PlanNeedsPrune) {
+            Info "When this install runs it will prune older backup generations to the newest one of each kind, freeing about $(Format-KB $PlanPruneCredit)."
+        }
+        if ((Get-FlashShortfall) -gt 0 -and $SkipFlashCheck) {
+            Info "-SkipFlashCheck: installing anyway; the install stops and rolls back if flash fills up."
+        }
+        $after = Get-FlashAfter
+        Info "About $(Format-KB $after) will be free afterwards."
+        $updateNeed = Get-UpdateFlashNeed
+        if ($after -lt $updateNeed) {
+            Info "That is less than the $(Format-KB $updateNeed) a later web UI update needs. Free some space before updating (see the README)."
+        }
     } else {
         Info "Flash: $(Format-KB $FlashAvail) free of $(Format-KB $FlashTotal). The changed files need about $(Format-KB $FlashRequired) while old and new copies both exist (an estimate with a safety margin)."
         if ((Get-FlashShortfall) -gt 0 -and $SkipFlashCheck) {
@@ -2556,28 +3527,56 @@ function Show-Verdict() {
     # InstallerCliUX; the verdict= KV line is the stable contract.
     KV "verdict=$Verdict"
     Info "Terminal verdict: $Verdict"
+    $plainKey = $VerdictPlainKey[$Verdict]
+    if ($plainKey) {
+        foreach ($entry in $PlainErrors) {
+            if ($entry.Key -eq $plainKey) { Info "$($entry.What) $($entry.Next)"; break }
+        }
+    }
     if ($Verdict -eq $VerdictAllowed) {
         Info "ALLOWED - validation and RAM headroom are sufficient for the selected mode."
         if ($PreflightOnly) {
             Info "Preflight-only complete: volatile staging will be removed; no persistent changes or service actions were performed."
+        } elseif ($InstallMode -eq "sequential") {
+            Info "Persistent install may proceed after this report: files are replaced one at a time ($NewSuffix copy, verify, rename; codex_webui last), with verified rollback copies in RAM throughout."
         } else {
             Info "Persistent install may proceed after this report ($NewSuffix copies, then same-directory renames)."
         }
+    } elseif ($Verdict -eq $VerdictCapacity -and $CapacityStage -eq "unmeasured") {
+        $note = $FlashNote
+        if (-not $note) { $note = "no answer" }
+        Info "BLOCKED_CAPACITY - the installer couldn't measure the hub's free flash ($note), so it can't tell whether the update fits. Nothing was installed."
+        Info "Restart the hub and run the installer again. If it still can't measure, pass -SkipFlashCheck to install anyway: the install then stops and goes back to the previous software if flash fills up."
     } elseif ($Verdict -eq $VerdictCapacity -and $CapacityStage -eq "preflight") {
         $free = [long]0
         if ($null -ne $FlashAvail) { $free = $FlashAvail }
-        Info "BLOCKED_CAPACITY - not enough free flash: about $(Format-KB $FlashRequired) needed, $(Format-KB $free) free. Nothing was installed."
+        Info "BLOCKED_CAPACITY - not enough free flash: about $(Format-KB $FlashRequired) needed, $(Format-KB $free) free (short by $(Format-KB $FlashShortfallBytes)). Nothing was installed."
         if ($LegacyItems.Count -gt 0) {
             Info "Automatic cleanup removed $(Format-KB (Get-LegacyCredit)) of dead legacy data and it still does not fit."
         }
-        if ($null -ne $MooseheadBytes) {
-            Info "The Harmony Hub Extender package at $ExtenderPackage ($(Format-KB $MooseheadBytes)) is a likely cause of the shortfall. See ""If the hub's flash is full"" in docs/INSTALL.md; don't delete it if you still use an Extender."
+        Info "Free at least $(Format-KB $FlashShortfallBytes) more flash, then run the installer again:"
+        $older = @(Get-PruneToOneItems)
+        $stepNo = 1
+        if ($older.Count -gt 0) {
+            $examples = ($older | Select-Object -First 3 | ForEach-Object { "rm -rf $($_.Path)" }) -join "; "
+            $more = ""
+            if ($older.Count -gt 3) { $more = "; ..." }
+            Info " $stepNo. Delete older Melodious backup generations over SSH, keeping the newest generation of each kind. Over SSH that is, for example: $examples$more. The installer does this itself when an install fits after pruning; while blocked it leaves your backups alone."
+        } else {
+            Info " $stepNo. Delete older Melodious backup generations over SSH, keeping the newest generation of each kind (under /data/codex/resource-backups and /data/codex-backups), after downloading a backup from the web UI if you want to keep one."
         }
-        Info "Otherwise free space on the hub, or pass -SkipFlashCheck to try anyway: the install still stops with no live changes if flash fills up."
+        $stepNo++
+        if ($null -ne $MooseheadBytes) {
+            Info " $stepNo. The Harmony Hub Extender package at $ExtenderPackage ($(Format-KB $MooseheadBytes)) is a likely cause of the shortfall. Back it up and remove it yourself only if you no longer use a Harmony Hub Extender (don't delete it if you still use an Extender); see ""If the hub's flash is full"" in docs/INSTALL.md."
+            $stepNo++
+        }
+        Info " $stepNo. Then run the installer again. Or pass -SkipFlashCheck to try anyway: the install still stops and rolls back to the previous software if flash fills up."
     } elseif ($Verdict -eq $VerdictCapacity) {
         Info "BLOCKED_CAPACITY - flash filled up while writing the new copies; they were removed and no live file changed."
     } elseif ($Verdict -eq $VerdictRollbackCapacity) {
-        Info "BLOCKED_ROLLBACK_CAPACITY - not enough free RAM to hold rollback copies of the files being replaced. No persistent changes."
+        Info "$(Get-PlainText 'rollback_capacity') The hub cannot hold the files this update needs to stage, in RAM or on /cache flash, even one file at a time. Nothing was written."
+        if ($PlacementReason) { Info $PlacementReason }
+        Info "Free memory on the hub (reboot it, or stop what else is running), and free space on /cache (old crashlog-*.json files and Melodious logs live there). Then run the installer again."
     } elseif ($Verdict -eq $VerdictConfigUncertain) {
         Info "BLOCKED_CONFIGURATION_UNCERTAINTY - required configuration state is missing or ambiguous for default upgrade; pass -HubId or use -CleanInstall. No persistent changes."
     } else {
@@ -2592,17 +3591,21 @@ function Add-RollbackCopies() {
     $md5Re = '^[0-9a-f]{32}  .+$'
     # Build rollback records in candidate install order (replaces and creates
     # interleaved) so reverse-order rollback is true reverse install order.
-    for ($i = 0; $i -lt $Candidates.Count; $i++) {
-        $cand = $Candidates[$i]
+    $active = @(Get-ActiveCandidates)
+    for ($i = 0; $i -lt $active.Count; $i++) {
+        $cand = $active[$i]
         if ($cand.Action -eq "replace") {
             $state = $Probe[$cand.Dest]
-            $rb = "$Stage/rb-{0:D2}-{1}" -f $i, ($cand.Dest.Split('/')[-1])
+            $rb = "$WorkRoot/rb-{0:D2}-{1}" -f $i, ($cand.Dest.Split('/')[-1])
             $cmd = "cp -p $(Remote-Quote $cand.Dest) $(Remote-Quote $rb) && chmod 600 $(Remote-Quote $rb) && md5sum $(Remote-Quote $rb)"
             $out = Invoke-Remote $cmd $null 90000
             $last = ($out.Trim() -split "`n")[-1].Trim()
             if ($last -cnotmatch $md5Re) { throw "rollback copy verification failed for $($cand.Dest)" }
             $digest = ($last -split "  ", 2)[0]
             if ($digest -cne $state["md5"]) { throw "rollback copy verification failed for $($cand.Dest)" }
+            $oldFlash = [long][Math]::Floor($cand.FlashBytes * [long]$state["size"] / [Math]::Max($cand.Bytes, 1))
+            $newCost = [long]$cand.FlashBytes
+            if ($cand.LinkSource) { $newCost = [long]0 }
             $Changed.Add(@{
                 Dest = $cand.Dest
                 Mode = $state["mode"]
@@ -2610,6 +3613,9 @@ function Add-RollbackCopies() {
                 Rb = $rb
                 WasAbsent = $false
                 Done = $false
+                # Flash a rollback gives back minus what it needs: restores
+                # run biggest gain first (Invoke-Rollback).
+                FlashDelta = [long]($newCost - $oldFlash)
             }) | Out-Null
             $shown = $state['md5']
             if ($cand.Sensitive) { $shown = "<hidden>" }
@@ -2622,18 +3628,19 @@ function Add-RollbackCopies() {
                 Rb = ""
                 WasAbsent = $true
                 Done = $false
+                FlashDelta = [long]($(if ($cand.LinkSource) { 0 } else { $cand.FlashBytes }))
             }) | Out-Null
         }
     }
 }
 
-function Invoke-HandoffPrune() {
-    # Keep only the newest $HandoffKeep installer handoff generations. Only
+function Invoke-HandoffPrune([int]$Keep = $HandoffKeep) {
+    # Keep only the newest $Keep installer handoff generations. Only
     # installer-owned webui-handoff-<stamp> directories directly under
     # $HandoffRoot are ever removed; other backups are never touched.
-    Step "Pruning installer handoff backups (keeping newest $HandoffKeep)"
+    Step "Pruning installer handoff backups (keeping newest $Keep)"
     $sorted = @($HandoffDirs | Sort-Object)
-    $count = [Math]::Max(0, $sorted.Count - $HandoffKeep)
+    $count = [Math]::Max(0, $sorted.Count - $Keep)
     $pattern = '^' + [regex]::Escape($HandoffRoot) + '/webui-handoff-\d{8}-\d{6}$'
     for ($i = 0; $i -lt $count; $i++) {
         $path = $sorted[$i]
@@ -2644,10 +3651,19 @@ function Invoke-HandoffPrune() {
     if ($count -eq 0) { Info "nothing to prune" }
 }
 
-function New-HandoffBackup() {
-    Step "Creating bounded handoff backup"
+function New-HandoffBackup([string]$Root = $HandoffRoot) {
+    # Bounded handoff backup under $Root (default flash). With a root under
+    # the RAM staging tree this is the low-flash variant (#411): same
+    # contents, format, and budget, no flash used; Save-RamHandoff saves it
+    # to flash after a successful install when space allows. Returns the
+    # created directory path.
+    if ($Root -eq $HandoffRoot) {
+        Step "Creating bounded handoff backup"
+    } else {
+        Step "Creating bounded handoff backup (RAM, low-flash install)"
+    }
     # Sizes come from the BusyBox probe; the budget guard runs on the hub.
-    $cmd = "S=`$(date -u +%Y%m%d-%H%M%S); B=$HandoffRoot; " +
+    $cmd = "S=`$(date -u +%Y%m%d-%H%M%S); B=$Root; " +
         'I="$B/.incomplete-webui-handoff-$S"; ' +
         'mkdir -p "$B" || exit 1; mkdir "$I" || exit 1; tot=0; '
     foreach ($path in $HandoffRequiredPaths) {
@@ -2669,7 +3685,52 @@ function New-HandoffBackup() {
         if ($line.StartsWith("handoff=")) { $created = $line.Substring(8).Trim() }
     }
     if (-not $created) { throw "handoff directory rename did not complete" }
-    $HandoffDirs.Add($created) | Out-Null
+    if ($Root -eq $HandoffRoot) { $HandoffDirs.Add($created) | Out-Null }
+    return $created
+}
+
+function New-HandoffRam() {
+    # Handoff backup in the RAM staging tree (low-flash installs).
+    $script:HandoffRamDir = New-HandoffBackup "$Stage/handoff-backups"
+    KV "handoff_ram=$HandoffRamDir"
+}
+
+function Save-RamHandoff() {
+    # Save the RAM handoff backup to flash after a verified install. Best
+    # effort: the install has already succeeded, so failing to keep the
+    # backup only loses the extra manual-recovery copy.
+    if (-not $HandoffRamDir) { return }
+    try {
+        Measure-Flash
+        $est = [long]0
+        if ((Get-ActiveCandidates).Count -gt 0) { $est = [long][Math]::Floor($HandoffEstimate / 2) + 1024 }
+        if ($est -gt 0 -and $null -ne $FlashAvail -and $FlashAvail -lt ($est + (Get-FlashMargin $est))) {
+            KV "handoff_persisted=0"
+            Info "The handoff backup stayed in RAM only: about $(Format-KB ($est + (Get-FlashMargin $est))) of flash would be needed to keep it on the hub and $(Format-KB $FlashAvail) is free. The verified RAM rollback copies protected the install itself; they are gone now, as staging always is."
+            return
+        }
+        $cmd = "S=`$(date -u +%Y%m%d-%H%M%S); B=$HandoffRoot; " +
+            'I="$B/.incomplete-webui-handoff-$S"; ' +
+            'mkdir -p "$B" || exit 1; mkdir "$I" || exit 1; ' +
+            "cp -r $(Remote-Quote $HandoffRamDir)/* `"`$I/`" || { rm -rf `"`$I`"; exit 1; }; " +
+            'mv "$I" "$B/webui-handoff-$S" || { rm -rf "$I"; exit 1; }; ' +
+            'echo "handoff=$B/webui-handoff-$S"'
+        $out = Invoke-Remote $cmd $null 120000
+        $created = $null
+        foreach ($line in ($out.Trim() -split "`n")) {
+            if ($line.StartsWith("handoff=")) { $created = $line.Substring(8).Trim() }
+        }
+        if (-not $created) { throw "handoff directory rename did not complete" }
+        $HandoffDirs.Add($created) | Out-Null
+        KV "handoff_persisted=$created"
+        Info "RAM handoff backup saved to the hub at $created"
+        $keep = $HandoffKeep
+        if ($PrunedToOne) { $keep = $LowFlashKeep }
+        Invoke-HandoffPrune $keep
+    } catch {
+        KV "handoff_persisted=0"
+        Info "warning: the RAM handoff backup could not be kept on the hub ($($_.Exception.Message)); the install itself already succeeded and was verified."
+    }
 }
 
 function Remove-RootToolLeftovers() {
@@ -2714,6 +3775,18 @@ function Add-NewCopyLink($Cand, [string]$New) {
     $why = $r.Err.Trim()
     if (-not $why) { $why = "verification failed" }
     Info "could not link $($Cand.LinkSource) ($why); copying instead"
+    # Its bytes were not staged (the link was expected): fetch and stage this
+    # one file now so the copy below has something to copy.
+    $Cand.LinkSource = ""
+    $Cand.LinkMd5 = ""
+    $Cand.LinkBytes = 0
+    $name = "00-" + ($Cand.Dest.Split('/')[-1])
+    $Cand.StagedName = $name
+    $remote = "$WorkRoot/$name"
+    $data = Get-CandidateData $Cand
+    Invoke-Remote "cat > $(Remote-Quote $remote) && chmod 600 $(Remote-Quote $remote)" $data 180000 | Out-Null
+    if ((Get-RemoteMd5 $remote) -cne $Cand.Md5) { throw "staged md5 mismatch for $remote after upload" }
+    $Cand.Staged = $true
     return $false
 }
 
@@ -2724,7 +3797,7 @@ function Write-NewCopies() {
         $new = $cand.Dest + $NewSuffix
         $NewCopies.Add($new) | Out-Null
         if ($cand.LinkSource -and (Add-NewCopyLink $cand $new)) { continue }
-        $cmd = "cp $(Remote-Quote "$Stage/$($cand.StagedName)") $(Remote-Quote $new) && " +
+        $cmd = "cp $(Remote-Quote "$WorkRoot/$($cand.StagedName)") $(Remote-Quote $new) && " +
             "chmod $(Remote-Quote $cand.Mode) $(Remote-Quote $new) && md5sum $(Remote-Quote $new)"
         $r = Invoke-RemoteRc $cmd $null 180000
         $last = ($r.Out.Trim() -split "`n")[-1].Trim()
@@ -2757,6 +3830,171 @@ function Install-Sequence() {
     }
 }
 
+function Measure-StepFlash([long]$Need) {
+    # Free flash right now, for one sequential step that wants $Need. A
+    # reading under $Need is taken again ($FlashSettleReads times at most,
+    # while it keeps rising): space freed by the previous step is reported
+    # only once its erase blocks have been erased. $null when the probe
+    # gives no answer; the step then follows the preflight plan.
+    Measure-Flash
+    $avail = $FlashAvail
+    $reads = 0
+    while (($null -ne $avail) -and ($avail -lt $Need) -and ($reads -lt $FlashSettleReads)) {
+        Start-Sleep -Seconds $FlashSettleSeconds
+        Measure-Flash
+        $reads++
+        if (($null -eq $FlashAvail) -or ($FlashAvail -le $avail)) { break }
+        $avail = $FlashAvail
+    }
+    return $avail
+}
+
+function Write-NewCopy($Cand, [string]$New) {
+    # Write and verify <dest>.codex-new; returns "" or the failure reason.
+    if ($Cand.LinkSource) {
+        if (Add-NewCopyLink $Cand $New) { return "" }
+    }
+    $cmd = "cp $(Remote-Quote "$WorkRoot/$($Cand.StagedName)") $(Remote-Quote $New) && " +
+        "chmod $(Remote-Quote $Cand.Mode) $(Remote-Quote $New) && md5sum $(Remote-Quote $New)"
+    $r = Invoke-RemoteRc $cmd $null 180000
+    $last = ($r.Out.Trim() -split "`n")[-1].Trim()
+    $ok = ($r.Code -eq 0) -and ($last -cmatch '^[0-9a-f]{32}  .+$') -and (($last -split "  ", 2)[0] -ceq $Cand.Md5)
+    if (-not $ok) {
+        $reason = $r.Err.Trim()
+        if (-not $reason) { $reason = "copy verification failed" }
+        return $reason
+    }
+    Info "staged dest=$New bytes=$($Cand.Bytes)"
+    return ""
+}
+
+function Invoke-PruneForStep([string]$Dest) {
+    # A write ran out of flash: prune backups to the newest generation of
+    # each kind, once per run. $true when there was something to prune.
+    if ($PrunedToOne) { return $false }
+    if (@(Get-PruneToOneItems).Count -eq 0) { return $false }
+    KV "low_flash_prune_for=$Dest"
+    Remove-PruneToOne | Out-Null
+    return $true
+}
+
+function Clear-OldCopy($Cand) {
+    # Tier 2: stop any running copy and free the old file, whose verified
+    # rollback copy is in RAM, like install_webui.py. The file is emptied
+    # before it is removed: emptying gives the flash back even while
+    # something still has the file open, which removing alone does not (on
+    # Hub 1 a removed codex_webui kept its 892 KB until the update ended).
+    # While the old copy is still executing the hub refuses to empty it
+    # ("Text file busy"), so the command waits for it to go, at most 15 s,
+    # killing it outright after 5. If it never goes, the file is untouched.
+    # Once emptied it is marked done, so any failure restores it.
+    $base = Remote-Quote ($Cand.Dest.Split('/')[-1])
+    $Tier2Used.Add($Cand.Dest) | Out-Null
+    $cmd = "killall $base 2>/dev/null; n=0; " +
+        "until cp /dev/null $(Remote-Quote $Cand.Dest) 2>/dev/null; do n=`$((n+1)); " +
+        "[ `$n -ge 15 ] && exit 1; [ `$n -ge 5 ] && killall -9 $base 2>/dev/null; sleep 1; done; " +
+        "echo emptied"
+    $r = Invoke-RemoteRc $cmd $null 60000
+    if (($r.Code -ne 0) -or (-not $r.Out.Contains("emptied"))) {
+        $why = $r.Err.Trim()
+        if (-not $why) { $why = "no answer" }
+        throw (New-Object InstallFailure "could not free $($Cand.Dest) for its replacement: $($Cand.Dest.Split('/')[-1]) is still running ($why)")
+    }
+    foreach ($item in $Changed) { if ($item.Dest -eq $Cand.Dest) { $item.Done = $true } }
+    $r = Invoke-RemoteRc ("rm -f " + (Remote-Quote $Cand.Dest)) $null 30000
+    if ($r.Code -ne 0) { throw (New-Object InstallFailure "could not free $($Cand.Dest) for its replacement: $($r.Err.Trim())") }
+    KV "tier2_freed=$($Cand.Dest)"
+    Info "freed $($Cand.Dest) before writing its replacement (previous copy verified in RAM)"
+}
+
+function Install-FilesSequentially() {
+    # Low-flash install (#411, #452): replace one file at a time,
+    # codex_webui last, like install_webui.py. Per file: measure free flash
+    # again, then write and verify <dest>.codex-new beside the destination
+    # and rename it over (tier 1). When the measured free flash does not
+    # cover the new copy plus the margin, or the write runs out of flash
+    # anyway, a file being replaced goes tier 2 instead of failing the
+    # install: any running copy is stopped and the old file freed first
+    # (its verified rollback copy is in RAM; marked done immediately, so
+    # any failure restores it), then the new copy is written and renamed
+    # in. A write that still runs out of flash prunes backups to the
+    # newest generation and tries once more. Only then does the step
+    # throw, and every touched file is rolled back from RAM.
+    Step "Installing files one at a time (low-flash sequential install)"
+    foreach ($cand in (Get-ActiveCandidates)) {
+        $new = $cand.Dest + $NewSuffix
+        $NewCopies.Add($new) | Out-Null
+        $replace = ($cand.Action -eq "replace")
+        $newCost = [long]$cand.FlashBytes
+        if ($cand.LinkSource) { $newCost = [long]0 }
+        $need1 = [long]0
+        if ($newCost -gt 0) { $need1 = $newCost + (Get-FlashMargin $newCost) }
+        $avail = Measure-StepFlash $need1
+        # A running binary the plan frees first goes tier 2 whatever the
+        # measurement says, as forecast (install_webui.py).
+        $plannedStop = $replace -and ($Tier2Dests -ccontains $cand.Dest) -and ($HeldOpenPaths -ccontains $cand.Dest) -and (Test-HeldBinary $cand.Dest)
+        if ($null -eq $avail) {
+            $tier2 = ($Tier2Dests -ccontains $cand.Dest)
+        } else {
+            $tier2 = ($replace -and (($avail -lt $need1) -or $plannedStop))
+            $tierShown = 1
+            if ($tier2) { $tierShown = 2 }
+            KV "step_flash dest=$($cand.Dest) free=$avail need=$need1 tier=$tierShown"
+        }
+        $reason = ""
+        if (-not $tier2) {
+            $reason = Write-NewCopy $cand $new
+            if ($reason -and $reason.Contains($NoSpaceText)) {
+                # Out of flash with the old copy still in place. Nothing
+                # live has changed in this step: drop the partial copy and
+                # go on to tier 2 (a new file has no old copy to free, so
+                # it gets the backup prune and one more try).
+                Invoke-RemoteRc ("rm -f " + (Remote-Quote $new)) $null 30000 | Out-Null
+                KV "step_no_space dest=$($cand.Dest) tier=1"
+                Info "$($cand.Dest): not enough flash to write the new copy beside the old one ($reason)"
+                if ($replace) {
+                    $tier2 = $true
+                } elseif (Invoke-PruneForStep $cand.Dest) {
+                    $reason = Write-NewCopy $cand $new
+                }
+            } elseif ($reason) {
+                throw (New-Object InstallFailure "could not write ${new}: $reason")
+            }
+        }
+        if ($tier2) {
+            Clear-OldCopy $cand
+            $reason = Write-NewCopy $cand $new
+            if ($reason -and $reason.Contains($NoSpaceText)) {
+                Invoke-RemoteRc ("rm -f " + (Remote-Quote $new)) $null 30000 | Out-Null
+                KV "step_no_space dest=$($cand.Dest) tier=2"
+                if (Invoke-PruneForStep $cand.Dest) {
+                    $reason = Write-NewCopy $cand $new
+                }
+            }
+        }
+        if ($reason) { throw (New-Object InstallFailure "could not write ${new}: $reason") }
+        $r = Invoke-RemoteRc ("mv -f " + (Remote-Quote $new) + " " + (Remote-Quote $cand.Dest)) $null 60000
+        if ($r.Code -ne 0) { throw (New-Object InstallFailure "rename failed for $($cand.Dest): $($r.Err.Trim())") }
+        $NewCopies.Remove($new)
+        foreach ($item in $Changed) { if ($item.Dest -eq $cand.Dest) { $item.Done = $true } }
+        $shown = $cand.Bytes
+        if ($cand.Linked) { $shown = $cand.LinkBytes }
+        Info "installed dest=$($cand.Dest) mode=$($cand.Mode) bytes=$shown"
+    }
+}
+
+function Restart-AfterRollback() {
+    # Restart services after a rollback freed a running file (tier 2): the
+    # old file is restored but nothing starts it again (init runs at boot
+    # only), so do it here, best effort. Like install_webui.py.
+    if ($Tier2Used.Count -eq 0) { return }
+    try {
+        Start-Services
+    } catch {
+        Info "warning: could not restart services after rollback ($($_.Exception.Message)); reboot the hub or run the installer again"
+    }
+}
+
 function Test-Installed() {
     Step "Verifying installed bytes, hashes, and modes"
     $active = Get-ActiveCandidates
@@ -2782,18 +4020,62 @@ function Test-Installed() {
     Info "installed candidates verified"
 }
 
+function Restore-ChangedItem($Item) {
+    # Put one file back from its verified rollback copy; "" or the reason.
+    # A rollback runs when flash has just run out, so it must not need free
+    # flash: when the original will not fit beside the new copy, the new
+    # copy is removed first (its flash pays for the original), but only
+    # once the rollback copy is checked against the original's MD5. The
+    # file is absent for a moment, never partial. Like install_webui.py.
+    $dest = [string]$Item.Dest
+    $rb = [string]$Item.Rb
+    $mode = [string]$Item.Mode
+    $md5 = [string]$Item.Md5
+    $tmp = $dest + $RestoreSuffix
+    $write = "cp $(Remote-Quote $rb) $(Remote-Quote $tmp) && " +
+        "chmod $(Remote-Quote $mode) $(Remote-Quote $tmp) && " +
+        "mv -f $(Remote-Quote $tmp) $(Remote-Quote $dest)"
+    $r = Invoke-RemoteRc ("rm -f " + (Remote-Quote $tmp) + "; " + $write) $null 180000
+    if ($r.Code -eq 0) { return "" }
+    $reason = ($r.Err + $r.Out).Trim()
+    if (-not $reason) { $reason = "restore failed" }
+    Invoke-RemoteRc ("rm -f " + (Remote-Quote $tmp)) $null 30000 | Out-Null
+    if (-not $reason.Contains($NoSpaceText)) { return $reason }
+    Info "${dest}: no room to write the original beside the new copy; removing the new copy first"
+    $freeFirst = "set -- `$(md5sum $(Remote-Quote $rb)); [ ""`$1"" = $(Remote-Quote $md5) ] && rm -f $(Remote-Quote $tmp) $(Remote-Quote $dest) && $write"
+    for ($attempt = 0; $attempt -lt $RestoreAttempts; $attempt++) {
+        $r = Invoke-RemoteRc $freeFirst $null 180000
+        if ($r.Code -eq 0) { return "" }
+        $reason = ($r.Err + $r.Out).Trim()
+        if (-not $reason) { $reason = "the rollback copy did not match its recorded MD5" }
+        Invoke-RemoteRc ("rm -f " + (Remote-Quote $tmp)) $null 30000 | Out-Null
+        if ((-not $reason.Contains($NoSpaceText)) -or ($attempt -eq $RestoreAttempts - 1)) { break }
+        Start-Sleep -Seconds $FlashSettleSeconds
+    }
+    return $reason
+}
+
 function Invoke-Rollback([string]$Trigger) {
     Step "Rolling back changed paths"
     Info "trigger: $Trigger"
+    if ($Batches.Count -gt 1) {
+        Info "Only batch $($BatchIndex + 1) of $($Batches.Count) is rolled back; the batches before it were installed and verified and stay as they are."
+    }
     $incomplete = $false
     foreach ($path in @(Remove-NewCopies)) {
         $incomplete = $true
         Info "ROLLBACK FAILED could not remove leftover $path"
     }
     $doneItems = @($Changed | Where-Object { $_.Done })
+    # Reverse install order, then biggest flash gain first (the removed new
+    # copy's flash minus the original's): freed space is there before a file
+    # whose original is bigger than its replacement needs it. The index
+    # keeps reverse install order among equals.
     $pending = @($doneItems)
     [Array]::Reverse($pending)
-    foreach ($item in $pending) {
+    $indexed = for ($i = 0; $i -lt $pending.Count; $i++) { @{ Item = $pending[$i]; Index = $i } }
+    $ordered = @($indexed | Sort-Object @{ Expression = { -[long]$_.Item.FlashDelta } }, Index | ForEach-Object { $_.Item })
+    foreach ($item in $ordered) {
         $dest = $item.Dest
         if ($item.WasAbsent) {
             $r = Invoke-RemoteRc ("rm -f " + (Remote-Quote $dest)) $null 30000
@@ -2805,17 +4087,10 @@ function Invoke-Rollback([string]$Trigger) {
             Info "removed new path $dest (original absence recorded)"
             continue
         }
-        # Restore the RAM copy beside the destination with its observed mode,
-        # then rename over it.
-        $tmp = $dest + $RestoreSuffix
-        $cmd = "cp $(Remote-Quote ([string]$item.Rb)) $(Remote-Quote $tmp) && " +
-            "chmod $(Remote-Quote ([string]$item.Mode)) $(Remote-Quote $tmp) && " +
-            "mv -f $(Remote-Quote $tmp) $(Remote-Quote $dest)"
-        $r = Invoke-RemoteRc $cmd $null 180000
-        if ($r.Code -ne 0) {
+        $reason = Restore-ChangedItem $item
+        if ($reason) {
             $incomplete = $true
-            Invoke-RemoteRc ("rm -f " + (Remote-Quote $tmp)) $null 30000 | Out-Null
-            Info "ROLLBACK FAILED restore ${dest}: $(($r.Err + $r.Out).Trim())"
+            Info "ROLLBACK FAILED restore ${dest}: $reason"
             continue
         }
         Info "restored $dest mode=$($item.Mode)"
@@ -2844,16 +4119,34 @@ function Invoke-Rollback([string]$Trigger) {
     Remove-StagingTree
 }
 
+function Remove-BatchStaging() {
+    # Free a verified batch's staged files and rollback copies (#453).
+    if ($WorkRoot -and $WorkRoot -cne $Stage) {
+        $r = Invoke-RemoteRc ("rm -rf " + (Remote-Quote $WorkRoot)) $null 60000
+        if ($r.Code -ne 0) { Info "warning: could not remove the /cache staging tree ${WorkRoot}: $($r.Out.Trim())" } else { KV "staging_removed=$WorkRoot" }
+        $script:WorkRoot = $Stage
+        return
+    }
+    $paths = @()
+    foreach ($cand in @(Get-ActiveCandidates)) { if ($cand.StagedName) { $paths += (Remote-Quote "$WorkRoot/$($cand.StagedName)") } }
+    foreach ($item in $Changed) { if ($item.Rb) { $paths += (Remote-Quote $item.Rb) } }
+    if ($paths.Count -gt 0) { Invoke-RemoteRc ("rm -f " + ($paths -join " ")) $null 60000 | Out-Null }
+}
+
 function Remove-StagingTree() {
     if (-not $Stage -or $script:PreserveStage) { return }
     Step "Cleaning owned staging tree"
-    $r = Invoke-RemoteRc ("rm -rf " + (Remote-Quote $Stage)) $null 60000
-    if ($r.Code -ne 0) {
-        Info "warning: could not remove staging tree ${Stage}: $($r.Out.Trim())"
-    } else {
-        KV "staging_removed=$Stage"
-        $script:Stage = ""
+    foreach ($path in @($Stage, $WorkRoot) | Select-Object -Unique) {
+        if (-not $path) { continue }
+        $r = Invoke-RemoteRc ("rm -rf " + (Remote-Quote $path)) $null 60000
+        if ($r.Code -ne 0) {
+            Info "warning: could not remove staging tree ${path}: $($r.Out.Trim())"
+        } else {
+            KV "staging_removed=$path"
+        }
     }
+    $script:Stage = ""
+    $script:WorkRoot = ""
 }
 
 # ---------------------------------------------------------------- finish
@@ -2862,44 +4155,83 @@ function Invoke-PostWiring() {
     Step "Post-install wiring"
     $binNames = Get-BinManifestNames
     $binChmod = ($binNames | ForEach-Object { "/data/codex/bin/$_" }) -join " "
+    # The Dropbear links and the repair flag (read, then deleted, by
+    # codexactivity.lua) are finished by renaming a temp name into place,
+    # never ln -sf (unlinks the working link first) or a bare : > on a
+    # special builtin: on a full flash either could destroy the links SSH
+    # needs after reboot. A link already pointing at dropbearmulti and a
+    # flag already present are left alone. The stock BusyBox has no sync
+    # applet, so there is no sync to call. Same wiring as install_webui.py.
     $post = "mkdir -p /data/codex/bin /data/codex/modules/usb-net /etc/dropbear /home/root/.ssh /data/codexmqtt /pkg/codexactivity /pkg/codexmqtt; " +
-        "ln -sf dropbearmulti /data/codex/bin/dropbear; " +
-        "ln -sf dropbearmulti /data/codex/bin/dropbearkey; " +
+        "ok=1; " +
+        "for d in dropbear dropbearkey; do " +
+        "t=`$(ls -l /data/codex/bin/`$d 2>/dev/null | sed 's/.* -> //'); " +
+        "if [ `"`$t`" != `"dropbearmulti`" ]; then " +
+        "rm -f /data/codex/bin/`$d.codex-new-link; " +
+        "ln -s dropbearmulti /data/codex/bin/`$d.codex-new-link 2>/dev/null && mv -f /data/codex/bin/`$d.codex-new-link /data/codex/bin/`$d 2>/dev/null || { ok=0; rm -f /data/codex/bin/`$d.codex-new-link; }; " +
+        "fi; done; " +
         "chmod 755 $binChmod /data/codex/init.sh /data/codex/offline_egress_guard.sh " +
-        "/data/codex/recovery_ap.sh /data/codex/androidtv_service.sh /data/codex/webos_service.sh /data/codex/usb_eth_service.sh /usr/sbin/dropbear " +
+        "/data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /data/codex/androidtv_service.sh /data/codex/webos_service.sh /data/codex/usb_eth_service.sh /usr/sbin/dropbear " +
         "/usr/sbin/dropbearkey /etc/init.d/rcS.local; " +
         "chmod 644 /data/codex/modules/usb-net/r8152.ko /data/codex/modules/usb-net/usbnet.ko /data/codex/modules/usb-net/asix.ko /data/codex/modules/usb-net/cdc_ether.ko /data/codex/modules/usb-net/cdc_ncm.ko /data/codex/modules/usb-net/ax88179_178a.ko /data/codex/modules/usb-net/README.md 2>/dev/null || true; " +
         "chmod 600 /data/codexmqtt/config.json 2>/dev/null || true; " +
-        ": > $RepairRemoteMapsFlag; " +
-        "/bin/busybox sync 2>/dev/null || true"
-    Invoke-Remote $post $null 60000 | Out-Null
+        "[ -f $RepairRemoteMapsFlag ] || { cp /dev/null $RepairRemoteMapsFlag.codex-new 2>/dev/null && mv -f $RepairRemoteMapsFlag.codex-new $RepairRemoteMapsFlag 2>/dev/null || ok=0; }; " +
+        "[ `"`$ok`" = `"1`" ] && echo wiring_ok || echo wiring_failed"
+    $out = Invoke-Remote $post $null 60000
+    if ($out -notmatch "wiring_ok") {
+        throw "post-install wiring failed on the hub (the Dropbear SSH links or the repair_remote_maps flag), so SSH might not start after the reboot. Free space on the hub, then run the installer again."
+    }
 }
 
+# codex_webui supervision stand-aside (payload/scripts/recovery_ap.sh):
+# the same RAM hold install_webui.py writes. While it is there the
+# recovery monitor does nothing and counts no restart, so the old copy
+# can never come back mid-update; its expiry (uptime + 900 seconds)
+# covers an installer that died mid-update. Written before the first
+# file an update can stop, again at the start of Start-Services, and
+# removed once Start-Services has the new copy running.
+$WebuiHoldSet = "awk '{ print int(`$1) + 900 }' /proc/uptime > /var/run/codex-webui-hold 2>/dev/null || : > /var/run/codex-webui-hold; "
+$WebuiHoldClear = "rm -f /var/run/codex-webui-hold; "
+function Set-WebuiSupervisionHold() {
+    try { Invoke-RemoteRc "awk '{ print int(`$1) + 900 }' /proc/uptime > /var/run/codex-webui-hold 2>/dev/null || : > /var/run/codex-webui-hold" $null 30000 | Out-Null } catch {}
+}
+function Clear-WebuiSupervisionHold() {
+    try { Invoke-RemoteRc "rm -f /var/run/codex-webui-hold" $null 30000 | Out-Null } catch {}
+}
 function Start-Services() {
     # A running egress guard keeps its old code until the hub restarts: stop it,
     # and the next line (or init.sh's respawn loop) starts the new one. USB
     # Ethernet's worker, if switched on, is replaced without touching the wired
     # path (usb_eth_service.sh restart). Same as install_webui.py.
-    $start = "killall codex_webui 2>/dev/null || true; killall codex_bthid_keyboard 2>/dev/null || true; " +
+    # What the setup doesn't use doesn't run (docs/ARCHITECTURE.md, "What runs
+    # while the hub is idle"): the Bluetooth text runtime is restarted only on a
+    # hub with a keyboard target, and the two network TV service scripts exit at
+    # once on a hub with no such TV.
+    $start = $WebuiHoldSet + "killall codex_webui 2>/dev/null || true; killall codex_bthid_keyboard 2>/dev/null || true; " +
         "gpid=`$(cat /var/run/codex-offline-egress.pid 2>/dev/null); " +
         "case ""`$gpid"" in ''|*[!0-9]*) ;; *) kill ""`$gpid"" 2>/dev/null; sleep 1; " +
         "kill -0 ""`$gpid"" 2>/dev/null && kill -9 ""`$gpid"" 2>/dev/null; " +
         "[ ""`$(cat /var/run/codex-offline-egress.pid 2>/dev/null)"" = ""`$gpid"" ] && rm -f /var/run/codex-offline-egress.pid ;; esac; " +
         "if ! ps | grep '[o]ffline_egress_guard.sh monitor' >/dev/null 2>&1; then " +
-        "/data/codex/offline_egress_guard.sh monitor >> /cache/codex-init.log 2>&1 & fi; " +
+        "/data/codex/offline_egress_guard.sh monitor >> /var/volatile/codex-init.log 2>&1 & fi; " +
         "if [ -x /data/codex/usb_eth_service.sh ] && grep '^ENABLED=1`$' /data/codex/usb_eth.conf >/dev/null 2>&1; then " +
         "/data/codex/usb_eth_service.sh restart >/dev/null 2>&1 & fi; " +
         "if ! ps | grep '[d]ropbear' >/dev/null 2>&1; then /usr/sbin/dropbear -R -p 22; fi; " +
-        "mkdir -p /cache/bin; ln -sf /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard; " +
-        "/data/codex/bin/codex_webui 8080 >> /cache/codex-init.log 2>&1 & " +
-        "/data/codex/bin/codex_bthid_keyboard >> /cache/codex-init.log 2>&1 & " +
+        "mkdir -p /cache/bin; rm -f /cache/bin/bthid_keyboard.codex-new-link; " +
+        "ln -s /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard.codex-new-link 2>/dev/null && " +
+        "mv -f /cache/bin/bthid_keyboard.codex-new-link /cache/bin/bthid_keyboard 2>/dev/null || " +
+        "rm -f /cache/bin/bthid_keyboard.codex-new-link; " +
+        "/data/codex/bin/codex_webui 8080 >> /var/volatile/codex-init.log 2>&1 & " + $WebuiHoldClear +
+        "if [ -s /data/codex/bthid_target ] || [ -s /data/codex/bthid_profile ] || " +
+        "tr ',' '\n' 2>/dev/null < /data/codex/bt-devices.json | grep bdaddr >/dev/null 2>&1; then " +
+        "/data/codex/bin/codex_bthid_keyboard >> /var/volatile/codex-init.log 2>&1 & fi; " +
         "killall codex_androidtv 2>/dev/null || true; " +
         "if [ -x /data/codex/androidtv_service.sh ]; then /data/codex/androidtv_service.sh >/dev/null 2>&1 & fi; " +
         "killall codex_webos 2>/dev/null || true; " +
         "if [ -x /data/codex/webos_service.sh ]; then /data/codex/webos_service.sh >/dev/null 2>&1 & fi; " +
         "sleep 1; " +
-        "/data/codex/bin/codex_hbus $(Remote-Quote $ResolvedHubId) harmony.automation?discover '{""gatewayType"":""codexactivity""}' >> /cache/codex-init.log 2>&1 || true; " +
-        "/data/codex/bin/codex_hbus $(Remote-Quote $ResolvedHubId) harmony.automation?discover '{""gatewayType"":""codexmqtt""}' >> /cache/codex-init.log 2>&1 || true; " +
+        "/data/codex/bin/codex_hbus $(Remote-Quote $ResolvedHubId) harmony.automation?discover '{""gatewayType"":""codexactivity""}' >> /var/volatile/codex-init.log 2>&1 || true; " +
+        "/data/codex/bin/codex_hbus $(Remote-Quote $ResolvedHubId) harmony.automation?discover '{""gatewayType"":""codexmqtt""}' >> /var/volatile/codex-init.log 2>&1 || true; " +
         "ps | grep '[c]odex_webui' || true; ps | grep '[c]odex_bthid_keyboard' || true; ps | grep '[d]ropbear' || true; " +
         "ps | grep '[a]tv_service.sh' || true"
     Write-Host (Invoke-Remote $start $null 90000).Trim()
@@ -2982,7 +4314,7 @@ function Test-TwoScreenAfterReboot() {
     $g2 = if ($gates.Length -ge 3) { $gates.Substring(2, 1) } else { "" }
     if (($active -ne $want) -or ($want -and ($g0 -ne "1" -or $g2 -ne $serial))) {
         $detail = if ($active) { "runs the two-screen hal with gates $gatesLabel" } else { "does not run the two-screen hal" }
-        Info "WARNING: the hub restarted but $detail; see /cache/codex-init.log on the hub"
+        Info "WARNING: the hub restarted but $detail; see /var/volatile/codex-init.log on the hub"
     }
 }
 
@@ -2999,7 +4331,7 @@ function Restart-HubAndWait() {
         KV ("multi_remote_active=" + $(if ($bound) { "yes" } else { "no" }))
         if ($bound -ne ($MultiRemote -eq "on")) {
             $other = if ($MultiRemote -eq "on") { "stock" } else { "multi-remote" }
-            Info "WARNING: the hub restarted but still runs the $other hal; see /cache/codex-init.log on the hub"
+            Info "WARNING: the hub restarted but still runs the $other hal; see /var/volatile/codex-init.log on the hub"
         }
     }
 }
@@ -3367,6 +4699,28 @@ if (-not ($TurnOff -or $TurnOn)) {
     }
 }
 
+# #575: the very first hub command trims an oversized last-boot.log (an rc1
+# hub's untrimmed breadcrumb), before flash is measured and before anything is
+# staged: a hub that has been rebooting every few minutes is repaired inside
+# the one uptime window this run has. Never fatal: a hub whose trim fails is
+# measured as it is, and the installed breadcrumb itself then refuses every
+# append until its cap holds (fail closed).
+function Invoke-TrimBreadcrumbLog {
+    try {
+        $r = Invoke-RemoteRc $TrimBreadcrumbCommand $null 240000
+    } catch {
+        Info "could not trim an oversized last-boot.log ($_); continuing"
+        return
+    }
+    if ($r.Code -ne 0) {
+        Info "could not trim an oversized last-boot.log (exit $($r.Code)); continuing"
+        return
+    }
+    $freed = "$($r.Out)".Trim()
+    if ($freed) { Info $freed }
+}
+
+Invoke-TrimBreadcrumbLog
 Step "Checking SSH"
 $identity = Invoke-Remote "id; uname -a" $null 30000
 Write-Host $identity.Trim()
@@ -3388,23 +4742,30 @@ Info "candidates=$($Candidates.Count) (codex_webui installed last)"
 # volatile staging tree unless an incomplete rollback preserved it.
 trap {
     Remove-StagingTree
+    $plain = Get-PlainError([string]$_)
+    if ($plain) { Info "$($plain.What) $($plain.Next)" }
     throw $_
 }
 
 Get-HarmonyNgLeftovers
+Clear-StaleCacheStages
 New-StagingTree
-Send-CandidatesToStage
 Send-FlashHelper
-Test-StagedMd5
 
 if (-not $PreflightOnly) { Remove-HarmonyNgLinks }
 Invoke-DestinationProbe
 Set-UpgradeGates
 Set-DropbearLink
+# #453: RAM is measured, and where the candidates and the rollback copies are
+# staged is chosen, before a single candidate byte is uploaded. The old order
+# uploaded every candidate into /var/volatile first and only then checked RAM,
+# which is how a 32 MB hub stalled mid-upload.
 Get-RamStatus
 Measure-Flash
+Measure-Cache
 Get-RootToolLeftovers
 Get-ExtenderPackage
+Get-HeldOpenFiles
 
 Count-BackupGenerations
 Get-HandoffEstimate
@@ -3422,6 +4783,13 @@ if (-not $PreflightOnly -and $LegacyItems.Count -gt 0) {
     Remove-LegacyData
     Build-Plans
 }
+if (-not $PreflightOnly -and $PlanNeedsPrune) {
+    # Low-flash only (#411): prune backups to the newest generation, then
+    # re-measure and re-plan on the measured flash before deciding.
+    Remove-PruneToOne
+    Build-Plans
+}
+Set-Placement
 Set-Verdict
 Show-PreflightReport
 
@@ -3454,33 +4822,73 @@ if ((Get-ActiveCandidates).Count -eq 0) {
 }
 
 if (-not $NoApplyCloudRestart) { Read-LoadedModules }
+Set-WebuiSupervisionHold
 try {
-    Add-RollbackCopies
-    New-HandoffBackup
-    Invoke-HandoffPrune
     Ensure-ParentDirs
-    Write-NewCopies
-    Install-Sequence
-    Test-Installed
+    # #453: the candidates and the rollback copies go to the placement the
+    # preflight chose: RAM, or /cache flash on a hub that has no room for
+    # them, or batches that each fit one of those, each staged, installed
+    # and verified on its own (as install_webui.py).
+    for ($bi = 0; $bi -lt $Batches.Count; $bi++) {
+        $script:BatchIndex = $bi
+        $script:CurrentBatch = @($Batches[$bi].Cands)
+        $Changed.Clear()
+        $NewCopies.Clear()
+        if ($Batches[$bi].Where -eq "cache") { New-CacheStagingTree } else { $script:WorkRoot = $Stage; $script:StagePlacement = "ram" }
+        if ($Batches.Count -gt 1) { Step "Batch $($bi + 1) of $($Batches.Count) ($($CurrentBatch.Count) file(s), staged on $($Batches[$bi].Where))" }
+        Send-CandidatesToStage
+        Test-StagedMd5
+        Add-RollbackCopies
+        if ($bi -eq 0) {
+            # The handoff backup is taken once, after the first batch has
+            # been verified on the hub and before anything is installed.
+            if ($InstallMode -eq "sequential" -and -not $HandoffOnFlash) {
+                New-HandoffRam
+            } else {
+                New-HandoffBackup
+                Invoke-HandoffPrune
+            }
+        }
+        if ($InstallMode -eq "sequential") {
+            Install-FilesSequentially
+        } else {
+            Write-NewCopies
+            Install-Sequence
+        }
+        Test-Installed
+        if ($bi -lt $Batches.Count - 1) { Remove-BatchStaging }
+    }
+    # The last batch keeps its rollback copies until wiring and the smoke
+    # test pass; everything after this works on the whole install again.
+    $script:CurrentBatch = $null
+    if ($InstallMode -eq "sequential" -and -not $HandoffOnFlash) { Save-RamHandoff }
 } catch [CapacityAbort] {
     $script:Verdict = $VerdictCapacity
     $script:CapacityStage = "phase1"
     $VerdictReasons.Add($_.Exception.Message) | Out-Null
     KV "verdict_reason=$($_.Exception.Message)"
     Show-Verdict
+    Clear-WebuiSupervisionHold
     Remove-StagingTree
     exit 2
 } catch {
     $err = $_.Exception.Message
     $anyDone = [bool]($Changed | Where-Object { $_.Done })
     if ($anyDone -or $NewCopies.Count -gt 0) {
+        # Services a tier-2 step stopped start again even when the rollback
+        # could not finish (like install_webui.py).
+        $rbErr = ""
         try {
             Invoke-Rollback $err
         } catch {
-            throw $_.Exception.Message
+            $rbErr = $_.Exception.Message
         }
+        Restart-AfterRollback
+        Clear-WebuiSupervisionHold
+        if ($rbErr) { throw $rbErr }
         throw "install failed and was rolled back: $err"
     }
+    Clear-WebuiSupervisionHold
     Remove-StagingTree
     throw
 }

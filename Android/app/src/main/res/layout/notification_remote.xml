@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Six equal touch targets; unmapped keys are hidden at runtime. Tint follows the notification theme. -->
+<!-- Six equal touch targets; unmapped keys are hidden at runtime. Glyph colour is
+     @color/notification_button_icon (values/ dark, values-night/ white): a theme tint
+     taken from the host resolves dark in a dark shade on some OEMs (#476). -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="48dp"

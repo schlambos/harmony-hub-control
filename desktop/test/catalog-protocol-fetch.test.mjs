@@ -46,9 +46,9 @@ const OPS = [
   { Identifier: "DeletionManager/DeleteDevices", Address: `${SVC}/SyncPlatform/DeletionManager.svc/json/`, Name: "DeleteDevices" },
   { Identifier: "AccountManager/GetMyHousehold", Address: `${SVC}/HarmonyPlatform/AccountManager.svc/json/`, Name: "GetMyHousehold" },
 ];
-const UAD = `https://lb-svcs.myharmony.com/UserAccountDirectorPlatform/UserAccountDirector.svc/json2/Account/${ACCOUNT}`;
-const DELETE_URL = "https://lb-svcs.myharmony.com/SyncPlatform/DeletionManager.svc/json/DeleteDevices";
-const HOUSEHOLD_URL = "https://lb-svcs.myharmony.com/HarmonyPlatform/AccountManager.svc/json2/GetMyHousehold";
+const UAD = `${SVC}/UserAccountDirectorPlatform/UserAccountDirector.svc/json2/Account/${ACCOUNT}`;
+const DELETE_URL = `${SVC}/SyncPlatform/DeletionManager.svc/json/DeleteDevices`;
+const HOUSEHOLD_URL = `${SVC}/HarmonyPlatform/AccountManager.svc/json2/GetMyHousehold`;
 const HUB_REMOTE = { "Id-": 15390924, SkinId: 106, IsActiveRemote: true };
 
 /** Logitech as the live probe showed it: the account's ProtocolList holds the protocols of the account's devices. */

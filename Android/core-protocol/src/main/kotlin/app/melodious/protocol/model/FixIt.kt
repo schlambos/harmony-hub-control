@@ -18,8 +18,14 @@ data class FixItDevice(
     val haInfo: HaDeviceInfo? = null,
     /** "Living Room TV is already on · on HDMI 1", "… is off" or "State unknown". */
     val haHint: String? = null,
+    /** True when the hub tracks this device's input, so the sheet can offer the send-nothing correction. */
+    val tracked: Boolean = false,
+    /** The input the hub believes the device is on, or null when it has none yet (#307). */
+    val trackedInput: String? = null,
+    /** The device's own input names, in the hub's order: what the correction can be set to. */
+    val inputs: List<String> = emptyList(),
 ) {
-    val hasAnyFix: Boolean get() = powerOn != null || powerToggle != null || inputCommand != null
+    val hasAnyFix: Boolean get() = powerOn != null || powerToggle != null || inputCommand != null || tracked
 }
 
 object FixIt {
@@ -29,6 +35,12 @@ object FixIt {
     /**
      * [powerOverrides] carries each device's configured power commands (its PowerFeature), which beat
      * name guessing: some devices power on with "Home" and off with "Sleep".
+     *
+     * [trackedInputs] is what the hub believes each device is on (`GET /api/device-state`). A device
+     * in it carries [FixItDevice.tracked] and [FixItDevice.trackedInput], so the sheet can offer
+     * "the hub thinks this is on X, it's really on Y" without sending anything. A relative-input
+     * device needs that most: it has no discrete `Input<Name>` command, so there is no input button
+     * to resend.
      */
     fun devicesFor(
         activity: HubActivity,
@@ -36,6 +48,7 @@ object FixIt {
         roleLabel: (String) -> String,
         powerOverrides: Map<String, DeviceSettings> = emptyMap(),
         haState: HaStateEnvelope? = null,
+        trackedInputs: Map<String, String?>? = null,
     ): List<FixItDevice> {
         val byId = devices.associateBy { it.id }
         return activity.roles
@@ -47,6 +60,7 @@ object FixIt {
                 val configured = powerOverrides[device.id]?.takeIf { it.hasPowerFeature }
                 fun named(name: String) = device.commands.firstOrNull { it.name.equals(name, ignoreCase = true) }
                 val haInfo = haState?.let { HaState.describe(device, it) }
+                val tracked = trackedInputs != null && trackedInputs.containsKey(device.id) && device.inputs.isNotEmpty()
                 FixItDevice(
                     device = device,
                     roleLabels = roles.map { roleLabel(it.roleType) }.distinct(),
@@ -64,6 +78,9 @@ object FixIt {
                     inputCommand = inputName?.let { inputCommandFor(device, it) },
                     haInfo = haInfo,
                     haHint = HaState.fixItHint(device, haInfo),
+                    tracked = tracked,
+                    trackedInput = if (tracked) trackedInputs?.get(device.id) else null,
+                    inputs = device.inputs,
                 )
             }
     }

@@ -17,6 +17,7 @@ import {
   saveOutcome,
   setCommand,
   setLabel,
+  setSequence,
   touchSavePayload,
 } from "../public/js/views/touch-model.js";
 import { validateMapList } from "../public/js/views/remote-model.js";
@@ -436,5 +437,67 @@ describe("touchSavePayload", () => {
     assert.equal(digit2.ButtonAction.CommandName, "2");
     assert.equal(digit2.ButtonAction.EventType, 0);
     assert.equal(digit2.ButtonLongPressAction, null);
+  });
+});
+
+describe("sequence press on an on-screen button (#465)", () => {
+  /* A sequence living in the screen's own map, as one created in the
+     Sequences tab would. */
+  function withSequence(cfg) {
+    const map = mapOf(cfg, SCREEN);
+    map.Sequences = [...(map.Sequences ?? []), {
+      SequenceId: 501,
+      Name: "TurnOnAmp",
+      Actions: [
+        { __type: "ButtonCommandAction", "DeviceId-": Number(device().Device["Id-"]), CommandName: "PowerOn", Order: 1, EventType: 0, Id: 0 },
+        { __type: "ButtonDelayAction", Duration: 1, Order: 2 },
+      ],
+    }];
+    return cfg;
+  }
+
+  it("a new button can run a sequence, and the writer puts ButtonSequenceAction on it", () => {
+    const cfg = withSequence(config());
+    const draft = addButton(readTouchScreen(cfg, SCREEN), {
+      label: "Amp on", kind: "sequence", sequenceId: "501", name: "TurnOnAmp",
+    });
+    const row = draft.rows.find((r) => r.label === "Amp on");
+    assert.deepEqual(row.action, { kind: "sequence", sequenceId: "501", name: "TurnOnAmp" });
+    assert.equal(row.pressMode, "standard");
+
+    const saved = buildTouchMapList(cfg, draft, { now: NOW });
+    const savedMap = saved.ButtonMaps.find((m) => m.ButtonMapIdentifier === `16417Activity${SCREEN}`);
+    const btn = savedMap.Buttons.find((b) => b.TextOnRemote === "Amp on");
+    assert.ok(btn, "the new button is in the saved map");
+    assert.equal(btn.__type, "SoftRemoteButton");
+    assert.equal(btn.ButtonAction.__type, "ButtonSequenceAction");
+    assert.equal(String(btn.ButtonAction.SequenceId), "501");
+    assert.equal(btn.ButtonLongPressAction, null);
+    assert.deepEqual(validateMapList(saved, cfg), []);
+
+    // Read back: kind sequence, not locked, same press.
+    const reread = readTouchScreen({ ...cfg, mapList: saved }, SCREEN).rows.find((r) => r.label === "Amp on");
+    assert.equal(reread.action.kind, "sequence");
+    assert.equal(reread.action.sequenceId, "501");
+    assert.equal(reread.locked, false);
+  });
+
+  it("an existing command button switched to a sequence writes the sequence, not the stale command", () => {
+    const cfg = withSequence(config());
+    const base = readTouchScreen(cfg, SCREEN);
+    const first = base.rows.find((r) => !r.locked && r.action.kind === "command");
+    assert.ok(first);
+    const draft = setSequence(base, first.key, { sequenceId: "501", name: "TurnOnAmp" });
+    const row = draft.rows.find((r) => r.key === first.key);
+    assert.equal(row.action.kind, "sequence");
+    assert.equal(row.pressMode, "standard");
+    assert.equal(row.longPress, null);
+
+    const saved = buildTouchMapList(cfg, draft, { now: NOW });
+    const savedMap = saved.ButtonMaps.find((m) => m.ButtonMapIdentifier === `16417Activity${SCREEN}`);
+    const btn = savedMap.Buttons.find((b) => b.ButtonId === first.buttonId);
+    assert.equal(btn.ButtonAction.__type, "ButtonSequenceAction");
+    assert.equal(String(btn.ButtonAction.SequenceId), "501");
+    assert.deepEqual(validateMapList(saved, cfg), []);
   });
 });

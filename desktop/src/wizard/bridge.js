@@ -70,6 +70,7 @@ const READONLY_BRIDGE_ACTIONS = new Set([
 ]);
 
 const MUTATING_BRIDGE_ACTIONS = new Set([
+  "enable-xmpp",
   "usb-wifi-connect",
   "usb-factory-reset",
   "usb-flash-firmware",
@@ -219,6 +220,7 @@ function buildBridgeArgs(options = {}) {
     email = "",
     noReboot = false,
     ignoreSavedHubId = false,
+    dropbearRelease = "",
   } = options;
 
   const cleanAction = String(action || "probe").trim();
@@ -363,6 +365,10 @@ function buildBridgeArgs(options = {}) {
     args.push("--ignore-saved-hub-id");
   }
 
+  if (String(dropbearRelease || "").trim()) {
+    args.push("--dropbear-release", String(dropbearRelease).trim());
+  }
+
   if (sshWait !== undefined && sshWait !== null && Number(sshWait) !== 120) {
     const numSshWait = Number(sshWait);
     if (!Number.isFinite(numSshWait) || numSshWait < 5 || numSshWait > 600) {
@@ -409,6 +415,7 @@ function runWizardBridge({
   email = "",
   noReboot = false,
   ignoreSavedHubId = false,
+  dropbearRelease = "",
   stdinJson = null,
   pythonPath = resolvePythonExecutable(),
   bridgePath = DEFAULT_BRIDGE_SCRIPT,
@@ -446,6 +453,7 @@ function runWizardBridge({
         email,
         noReboot,
         ignoreSavedHubId,
+        dropbearRelease,
       });
     } catch (err) {
       reject(err);

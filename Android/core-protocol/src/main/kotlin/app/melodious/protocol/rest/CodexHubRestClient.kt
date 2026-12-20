@@ -10,6 +10,9 @@ import app.melodious.protocol.model.HaStateEnvelope
 import app.melodious.protocol.model.HubConfigSnapshot
 import app.melodious.protocol.model.HubEndpoint
 import app.melodious.protocol.model.IrCaptureAnalysis
+import app.melodious.protocol.model.HubRestoreSupport
+import app.melodious.protocol.model.OwnerBundleRestore
+import app.melodious.protocol.model.OwnerBundleRestoreResult
 import app.melodious.protocol.model.SavedBtDevice
 import app.melodious.protocol.model.SavedBtScript
 import app.melodious.protocol.catalog.BUILTIN_HUB_PROTOCOLS
@@ -42,6 +45,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.net.URLEncoder
 import java.util.Base64
 import java.util.concurrent.TimeUnit
 
@@ -85,8 +89,17 @@ class CodexHubRestClient(
         .readTimeout(150, TimeUnit.SECONDS)
         .build()
 
+    // /api/activity-run waits for codex_hbus, whose reply deadline is 95 s.
+    // The ordinary 20 s read deadline can expire after the hub has acted.
+    private val activityClient: OkHttpClient = httpClient.newBuilder()
+        .readTimeout(100, TimeUnit.SECONDS)
+        .build()
+
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val REMOTE_IMAGE_NAME = Regex("[A-Za-z0-9_-]{1,96}")
+        private const val REMOTE_IMAGE_MAX_BYTES = 512 * 1024
+        private val PNG_SIGNATURE = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
         private val ACTIVITY_ID_REGEX = Regex(""""(?:current)?activityId"\s*:\s*"?(-?\d+)"?""", RegexOption.IGNORE_CASE)
         private val RESULT_ID_REGEX = Regex(""""result"\s*:\s*"?(-?\d+)"?""", RegexOption.IGNORE_CASE)
         private val ACTIVITY_STATUS_REGEX = Regex(""""activityStatus"\s*:\s*"?(\d+)""", RegexOption.IGNORE_CASE)
@@ -158,6 +171,26 @@ class CodexHubRestClient(
                 if (slot > 0 && equad.isNotEmpty() && equad != "0") equad else null
             }
         }
+
+        internal fun irSendFailureMessage(result: JsonObject): String {
+            val needsPairing = result["needsPairing"] as? JsonObject
+            val kind = (needsPairing?.get("kind") as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            val reason = (needsPairing?.get("reason") as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            when {
+                kind == "bt-keyboard" && (reason.isEmpty() || reason == "bt-not-connected") ->
+                    return "the device isn't connected over Bluetooth; check that it's on and in range, or reconnect it in Settings › Bluetooth keyboard"
+                (kind == "bluetooth" && (reason.isEmpty() || reason == "bt-not-connected")) || reason == "bt-not-connected" ->
+                    return "the device isn't connected over Bluetooth; check that it's on and in range, or pair it again from the hub's web page"
+                (kind == "ip-register" && (reason.isEmpty() || reason == "ip-reauth")) || reason == "ip-reauth" ->
+                    return "the device no longer accepts commands from this hub; pair it again from the hub's web page"
+            }
+            val reply = (result["reply"] as? JsonPrimitive)
+                ?.takeIf { it.isString }
+                ?.contentOrNull
+                ?.trim()
+                .orEmpty()
+            return reply.ifEmpty { "the hub did not send it" }
+        }
     }
 
     /**
@@ -226,6 +259,7 @@ class CodexHubRestClient(
                 endpoint = endpoint,
                 path = "/api/activity-run",
                 fields = mapOf("activityId" to activityId),
+                client = activityClient,
             )
         }
 
@@ -271,8 +305,65 @@ class CodexHubRestClient(
             postJson(endpoint, "/api/device-screen", app.melodious.protocol.model.DeviceTouchScreens.requestBody(deviceId, remove), writerClient)
         }
 
+    /** Patches the device's hard keys, or resets them to the hub's defaults. */
+    suspend fun saveDeviceKeys(
+        endpoint: HubEndpoint,
+        deviceId: String,
+        changes: Map<String, String?>,
+        reset: Boolean,
+    ): JsonObject = withContext(Dispatchers.IO) {
+        val body = app.melodious.protocol.model.DeviceTouchScreens.keyRequestBody(deviceId, changes, reset)
+        postJson(endpoint, "/api/device-screen", body, writerClient)
+    }
+
+    /**
+     * `POST /api/device-screen` with row edits (#310): the name, icon, place and hidden state of the
+     * rows the editor shows. The hub rebuilds the screen from the device's commands and applies them,
+     * so they survive the next rebuild or Home Assistant push.
+     */
+    suspend fun saveDeviceScreenRows(
+        endpoint: HubEndpoint,
+        deviceId: String,
+        rows: List<app.melodious.protocol.model.DeviceScreenRow>,
+    ): JsonObject = withContext(Dispatchers.IO) {
+        val body = app.melodious.protocol.model.DeviceTouchScreens.rowRequestBody(deviceId, rows)
+        postJson(endpoint, "/api/device-screen", body, writerClient)
+    }
+
+    /**
+     * `GET /api/device-state`: what the hub believes each device is on. One entry per device the hub
+     * tracks, its input or null when the hub has none yet; devices that report their own state
+     * (Home Assistant, network TVs) are not in it. An older hub answers with an empty map.
+     */
+    suspend fun getDeviceState(endpoint: HubEndpoint): Map<String, String?> = withContext(Dispatchers.IO) {
+        val tracked = getJson(endpoint, "/api/device-state")["trackedInputs"] as? JsonObject
+            ?: return@withContext emptyMap()
+        tracked.mapValues { (_, value) -> (value as? JsonPrimitive)?.contentOrNull }
+    }
+
+    /**
+     * `POST /api/device-state`: tell the hub what a device is really on. Sends nothing: no infrared,
+     * no Bluetooth, no network command; only the hub's own record changes (#307).
+     */
+    suspend fun setTrackedState(endpoint: HubEndpoint, deviceId: String, value: String): JsonObject =
+        withContext(Dispatchers.IO) {
+            postJson(
+                endpoint,
+                "/api/device-state",
+                buildJsonObject {
+                    put("deviceId", deviceId)
+                    put("state", "Input")
+                    put("value", value)
+                },
+                writerClient,
+            )
+        }
+
     /**
      * `POST /api/ir-send`: Dispatches a single IR or Bluetooth HID command through the hub.
+     *
+     * Plain taps always answer HTTP 200 with `ok: true`; `sent: false` means the hub did not send
+     * the command (see `docs/API.md` "Send failures"), while older hubs omit `sent`.
      */
     suspend fun irSend(
         endpoint: HubEndpoint,
@@ -287,7 +378,11 @@ class CodexHubRestClient(
         )
         if (functionId != null && functionId > 0) fields["functionId"] = functionId.toString()
         if (!activityId.isNullOrBlank()) fields["activityId"] = activityId
-        postFormJson(endpoint, "/api/ir-send", fields)
+        val result = postFormJson(endpoint, "/api/ir-send", fields)
+        if ((result["sent"] as? JsonPrimitive)?.booleanOrNull == false) {
+            throw HubApiException(irSendFailureMessage(result), 200)
+        }
+        result
     }
 
     /**
@@ -664,12 +759,61 @@ class CodexHubRestClient(
         }
 
     /**
-     * `GET /export/bundle`: Downloads the complete `harmony-owner-bundle-v2` JSON backup.
+     * `GET /export/bundle`: Downloads the complete `harmony-owner-bundle-v3` JSON backup
+     * (older hubs send v2; both restore).
      */
     suspend fun downloadOwnerBundle(endpoint: HubEndpoint): String =
         withContext(Dispatchers.IO) {
             getRawText(endpoint, "/export/bundle")
         }
+
+    /**
+     * `POST /api/import?target=bundle`: restores a backup, sending the bundle as the raw
+     * JSON request body (no URL-encoding, up to the hub's 2 MiB limit). The hub decides
+     * what applies: a backup from the same hub restores everything; one from another
+     * hub keeps this hub's identity and Wi-Fi and skips Bluetooth pairings, and brings
+     * the Logitech account files only when [accounts] is set. [devicesOnly] restores
+     * the devices with their functions and protocols and nothing else; [force] restores
+     * on a hub that is not ready yet. A hub older than 2.6 has no such route and
+     * answers 404: restore through the form route there.
+     */
+    suspend fun restoreOwnerBundle(
+        endpoint: HubEndpoint,
+        bundleJson: String,
+        accounts: Boolean = false,
+        devicesOnly: Boolean = false,
+        force: Boolean = false,
+    ): OwnerBundleRestoreResult = withContext(Dispatchers.IO) {
+        val query = buildString {
+            append("target=bundle")
+            if (force) append("&force=1")
+            if (accounts) append("&accounts=1")
+            if (devicesOnly) append("&only=devices")
+        }
+        val reply = postJsonText(endpoint, "/api/import?$query", bundleJson)
+        OwnerBundleRestoreResult(
+            message = reply["message"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            source = reply["source"]?.jsonPrimitive?.contentOrNull ?: "unknown",
+            restored = (reply["restored"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty(),
+            skipped = (reply["skipped"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty(),
+            rebootRecommended = reply["rebootRecommended"]?.jsonPrimitive?.booleanOrNull ?: false,
+        )
+    }
+
+    /**
+     * `GET /api/version` → whether this hub takes a raw restore, and its own id. A hub that
+     * can't say (older, or unreachable here) offers neither.
+     */
+    suspend fun getHubRestoreSupport(endpoint: HubEndpoint): HubRestoreSupport = withContext(Dispatchers.IO) {
+        val version = try {
+            getJson(endpoint, "/api/version")
+        } catch (e: HubApiException) {
+            null
+        } catch (e: IOException) {
+            null
+        }
+        OwnerBundleRestore.support(version)
+    }
 
     /** `GET /export/protocols` → protocol names the hub has. Throws on an unreadable reply. */
     suspend fun getHubProtocolNames(endpoint: HubEndpoint): List<String> = withContext(Dispatchers.IO) {
@@ -744,6 +888,52 @@ class CodexHubRestClient(
         }
     }
 
+    /**
+     * `GET /api/favorites?deviceId=<id>`: the favorite channels a screen remote lists for a
+     * device, and whether the hub runs action tiles. A hub without the route answers 404.
+     */
+    suspend fun getFavorites(endpoint: HubEndpoint, deviceId: String): JsonObject = withContext(Dispatchers.IO) {
+        getJson(endpoint, "/api/favorites?deviceId=${URLEncoder.encode(deviceId, "UTF-8")}")
+    }
+
+    /**
+     * `POST /api/favorites`: replaces a device's favorites with [body]
+     * (`Favorites.saveBody`). The answer is the new list. The hub refuses a list it can't
+     * store with its own message.
+     */
+    suspend fun saveFavorites(endpoint: HubEndpoint, body: JsonObject): JsonObject = withContext(Dispatchers.IO) {
+        postJson(endpoint, "/api/favorites", body)
+    }
+
+    /**
+     * An image the hub stores for the remote (an activity's own icon), as PNG
+     * bytes; null when the hub doesn't hold it (404) or the name isn't one.
+     * docs/REMOTE_IMAGES.md
+     */
+    suspend fun getRemoteImage(endpoint: HubEndpoint, name: String): ByteArray? = withContext(Dispatchers.IO) {
+        if (!REMOTE_IMAGE_NAME.matches(name)) return@withContext null
+        val request = Request.Builder()
+            .url("${endpoint.baseUrl}/api/remote-images/image?name=$name")
+            .apply {
+                endpoint.basicAuthHeader?.let { header("Authorization", it) }
+            }
+            .get()
+            .build()
+        httpClient.newCall(request).execute().use { response ->
+            if (response.code == 404) return@withContext null
+            if (!response.isSuccessful) {
+                throw HubApiException("Image $name: HTTP ${response.code}", response.code)
+            }
+            val body = response.body ?: return@withContext null
+            if (body.contentLength() > REMOTE_IMAGE_MAX_BYTES) return@withContext null
+            val bytes = body.bytes()
+            if (bytes.size > REMOTE_IMAGE_MAX_BYTES || !isPng(bytes)) null else bytes
+        }
+    }
+
+    private fun isPng(bytes: ByteArray): Boolean =
+        bytes.size >= 8 && PNG_SIGNATURE.indices.all { bytes[it] == PNG_SIGNATURE[it] }
+
     private fun getRawText(endpoint: HubEndpoint, path: String): String {
         val request = Request.Builder()
             .url("${endpoint.baseUrl}$path")
@@ -778,6 +968,7 @@ class CodexHubRestClient(
         endpoint: HubEndpoint,
         path: String,
         fields: Map<String, String>,
+        client: OkHttpClient = httpClient,
     ): String {
         val formBody = FormBody.Builder().apply {
             fields.forEach { (k, v) -> add(k, v) }
@@ -791,7 +982,7 @@ class CodexHubRestClient(
             .post(formBody)
             .build()
 
-        httpClient.newCall(request).execute().use { response ->
+        client.newCall(request).execute().use { response ->
             val raw = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 throw HubApiException(extractErrorMessage(raw, response.code), response.code)
@@ -804,8 +995,9 @@ class CodexHubRestClient(
         endpoint: HubEndpoint,
         path: String,
         fields: Map<String, String>,
+        client: OkHttpClient = httpClient,
     ): JsonObject {
-        val raw = postFormRaw(endpoint, path, fields)
+        val raw = postFormRaw(endpoint, path, fields, client)
         if (raw.isBlank()) return JsonObject(mapOf("ok" to JsonPrimitive(true)))
         val parsed = runCatching { jsonParser.parseToJsonElement(raw).jsonObject }
             .getOrElse { return JsonObject(mapOf("ok" to JsonPrimitive(true), "raw" to JsonPrimitive(raw))) }
@@ -821,8 +1013,16 @@ class CodexHubRestClient(
         path: String,
         body: JsonElement,
         client: OkHttpClient = httpClient,
+    ): JsonObject = postJsonText(endpoint, path, body.toString(), client)
+
+    /** POSTs `text` as the JSON body exactly as given (a backup is not re-serialized). */
+    private fun postJsonText(
+        endpoint: HubEndpoint,
+        path: String,
+        text: String,
+        client: OkHttpClient = httpClient,
     ): JsonObject {
-        val requestBody = body.toString().toRequestBody(JSON_MEDIA_TYPE)
+        val requestBody = text.toRequestBody(JSON_MEDIA_TYPE)
         val request = Request.Builder()
             .url("${endpoint.baseUrl}$path")
             .header("Cache-Control", "no-store")
@@ -843,6 +1043,51 @@ class CodexHubRestClient(
             return parsed ?: JsonObject(mapOf("ok" to JsonPrimitive(true)))
         }
     }
+
+    /**
+     * `GET /api/home-control/devices`: the smart-home devices the Logitech app added (#352). They
+     * live in the hub's `AutomationConfig.json`, not in `DeviceList`; each carries what a removal
+     * would clear. A hub without the route answers 404, which the caller may treat as "none".
+     */
+    suspend fun getHomeControlDevices(endpoint: HubEndpoint): List<app.melodious.protocol.model.HomeControlDevice> =
+        withContext(Dispatchers.IO) {
+            app.melodious.protocol.model.HomeControlDevice.fromAnswer(getJson(endpoint, "/api/home-control/devices"))
+        }
+
+    /**
+     * `POST /api/home-control/remove`: removes one of those devices and every reference to it, and
+     * its bridge or account entry when nothing is left on it. The hub backs both resources up
+     * first and puts them back if a save or the engine reload fails.
+     */
+    suspend fun removeHomeControlDevice(endpoint: HubEndpoint, deviceId: String, dryRun: Boolean = false): JsonObject =
+        withContext(Dispatchers.IO) {
+            postJson(
+                endpoint,
+                "/api/home-control/remove",
+                buildJsonObject {
+                    put("deviceId", deviceId)
+                    put("dryRun", dryRun)
+                },
+                writerClient,
+            )
+        }
+
+    /**
+     * `POST /api/home-control/restore`: adds a removed home-control device back (#504) by clearing
+     * its recorded removal, so a bridge that still reports it keeps it instead of the hub sweeping
+     * it out again. References its removal cleared (buttons, activity steps) are not recreated.
+     */
+    suspend fun restoreHomeControlDevice(endpoint: HubEndpoint, deviceId: String): JsonObject =
+        withContext(Dispatchers.IO) {
+            postJson(
+                endpoint,
+                "/api/home-control/restore",
+                buildJsonObject {
+                    put("deviceId", deviceId)
+                },
+                writerClient,
+            )
+        }
 
     private fun extractErrorMessage(raw: String, code: Int): String {
         val jsonErr = runCatching {

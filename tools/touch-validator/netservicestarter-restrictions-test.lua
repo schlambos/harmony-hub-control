@@ -215,6 +215,15 @@ end
 local heactivity = { startActivity = originalStart }
 package.loaded["tasks.harmonyengine.apihandler.activity"] = heactivity
 
+-- Native device class: record actual HID sends and their arguments.
+local hidReports = {}
+local deviceClass = {}
+function deviceClass.sendKbdHidReport(self, command, code, relevant)
+  hidReports[#hidReports + 1] = {self, command, code, relevant}
+  return nil, 505, "Bluetooth device not reachable", self.id
+end
+package.loaded["tasks.harmonyengine.model.device"] = deviceClass
+
 local chunk = assert(loadfile(repoRoot .. "/payload/scripts/netservicestarter.lua"))
 chunk()
 
@@ -413,6 +422,27 @@ if type(hbusStart) == "function" then
   r = hbusStart("harmony.engine?startactivity", nil, { activityId = "100" })
   check("hbus start, error in the check: the stock handler answers", r.code == "200" and #nativeStarts == 4)
 end
+
+-- The early guard must skip physical Bluetooth reports during dummy restore
+-- but keep the stock return contract and leave other transports alone.
+local hidDevice = setmetatable({id = 123}, {__index = deviceClass})
+local btCommand = {transport = 32}
+dummySet = true
+local sent, code, message, deviceId = hidDevice:sendKbdHidReport(btCommand, "report", 1)
+check("dummy activity Bluetooth HID report is suppressed",
+  sent == true and code == 200 and message == "OK" and deviceId == 123 and #hidReports == 0)
+
+local _, rfCode = hidDevice:sendKbdHidReport({transport = 2}, "rf-report", 1)
+check("dummy activity non-Bluetooth HID reports are unchanged",
+  rfCode == 505 and #hidReports == 1)
+
+dummySet = false
+sent, code, message, deviceId = hidDevice:sendKbdHidReport(btCommand, "report", 1)
+local report = hidReports[2]
+check("normal Bluetooth HID report and original result are preserved",
+  sent == nil and code == 505 and message == "Bluetooth device not reachable" and
+  deviceId == 123 and #hidReports == 2 and report[1] == hidDevice and
+  report[2] == btCommand and report[3] == "report" and report[4] == 1)
 
 print(string.format("%d/%d checks passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)

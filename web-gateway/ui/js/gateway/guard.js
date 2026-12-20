@@ -22,6 +22,12 @@ export const UNAVAILABLE_SELECTORS = [
   '#view-devices [data-act="webos-refresh"]',
   "#view-devices [data-unpair-tv]",
   "#view-devices [data-cmd-menu]",
+  // Pairing (upstream #315): "Pair again…" on a device, "Pair…" in the
+  // list's "needs pairing" section, "Pair now" in a remote's or device's banner.
+  '#view-devices [data-act="pair-again"]',
+  "#view-devices [data-pair-device]",
+  "#view-remote [data-pairing-pair]",
+  "#view-devices [data-pairing-pair]",
   '#appbar [data-act="device-menu"]',
   // Activity ⋮ menu: everything but "Try the buttons" edits the setup.
   '.m-menu [data-menu-item]:not([data-menu-item="try"])',

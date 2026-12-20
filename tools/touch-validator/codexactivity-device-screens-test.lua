@@ -168,7 +168,7 @@ package.preload["system"] = function()
     isMessageRegistered = function() return true end,
     sendMessage = function(name, args)
       if name == "config_new" then
-        hub.messages[#hub.messages + 1] = table.concat(args, ",")
+        hub.messages[#hub.messages + 1] = type(args) == "table" and table.concat(args, ",") or tostring(args)
         return hub.configNewResult
       end
       return true
@@ -287,6 +287,12 @@ local function stored(name) return decodeJson(hub.files[name].text) end
 local function screenOf(deviceId)
   for i, map in ipairs(stored("MapList").ButtonMaps) do
     if map.ButtonMapIdentifier == "16417Device" .. deviceId then return map, i end
+  end
+end
+
+local function hardButton(map, key)
+  for _, button in ipairs(map.Buttons) do
+    if button.ButtonKey == key then return button end
   end
 end
 
@@ -491,8 +497,8 @@ for _, button in ipairs(newMap.Buttons) do
   if oldIds[name] then kept = kept and button.ButtonId == oldIds[name] end
   if name == "Sleep" then sleepSlot = button.MenuItem.IndexInMenu end
 end
-check("a rebuild keeps the map and button IDs and adds the new command",
-  rebuilt.ok and rebuilt.changed and kept and sleepSlot == 2 and rebuilt.onScreen == 6, encodeJson(rebuilt))
+check("a rebuild keeps the map and button IDs and adds the new command at the end",
+  rebuilt.ok and rebuilt.changed and kept and sleepSlot == 5 and rebuilt.onScreen == 6, encodeJson(rebuilt))
 
 -- Removing a screen -------------------------------------------------------------
 local removed = screen({ deviceId = "100", remove = true })
@@ -518,6 +524,88 @@ check("a reload the engine rejects restores MapList",
     screenOf(100) == nil, encodeJson(rejected))
 
 -- Home Assistant devices get screens with the device set ------------------------
+do
+  resetHub(seedState())
+  screen({ deviceId = "100" })
+  local original = screenOf(100)
+  local originalMuteId = hardButton(original, "VolumeMute").ButtonId
+  local savedEtag = hub.files.MapList.etag
+  local edit = screen({ deviceId = "100", hardKeys = {
+    Menu = { command = "PowerToggle" },
+    VolumeMute = { command = "InputTv" },
+    PrevChannel = { clear = true },
+  } })
+  local edited = screenOf(100)
+  local menu = hardButton(edited, "Menu")
+  local mute = hardButton(edited, "VolumeMute")
+  check("one key patch saves MapList once, updates the etag, reloads and publishes",
+    edit.ok and edit.changed and #hub.saves == 2 and hub.files.MapList.etag ~= savedEtag and
+      hub.messages[2] == "MapList" and hub.published == 2, encodeJson(edit))
+  check("assigns a new key and uses DeviceList's function ID and one-shot long press",
+    menu and menu.ButtonId > 1878029713 and menu.ButtonAction.CommandName == "PowerToggle" and
+      menu.ButtonAction["DeviceId-"] == 100 and menu.ButtonAction["FunctionId-"] == 116 and
+      menu.ButtonLongPressAction.EventType == 2 and menu.ButtonLongPressAction.CommandName == "PowerToggle")
+  check("reassigns an existing key without changing its ID and clears the previous key",
+    mute and mute.ButtonId == originalMuteId and mute.ButtonAction.CommandName == "InputTv" and
+      mute.ButtonLongPressAction == NULL and not hardButton(edited, "PrevChannel"))
+  check("an explicit clear is stored even with no hard button",
+    edited.MelodiousDeviceKeyOverrides and edited.MelodiousDeviceKeyOverrides.PrevChannel == false)
+
+  local secondPatch = { deviceId = "100", hardKeys = { Info = { command = "Display" } } }
+  local second = screen(secondPatch)
+  local retry = screen(secondPatch)
+  check("a later patch merges with existing choices and retrying it does not write again",
+    second.changed and not retry.changed and #hub.saves == 3 and
+      hardButton(screenOf(100), "Menu") and hardButton(screenOf(100), "Info"))
+
+  savesBefore = #hub.saves
+  for _, case in ipairs({
+    { "foreign command", { deviceId = "100", hardKeys = { Menu = { command = "Home" }, Info = { clear = true } } } },
+    { "screenless remote key", { deviceId = "100", hardKeys = { Number1 = { command = "InputTv" } } } },
+    { "conflicting choices", { deviceId = "100", hardKeys = { Menu = { command = "InputTv", clear = true } } } },
+    { "client function ID", { deviceId = "100", hardKeys = { Menu = { command = "InputTv", functionId = 999 } } } },
+    { "edit and reset in one call", { deviceId = "100", hardKeys = { Menu = { clear = true } }, resetKeys = true } },
+    { "a Logitech screen edit", { deviceId = "200", hardKeys = { Menu = { clear = true } } } },
+  }) do
+    local refusal = screen(case[2])
+    check("refuses " .. case[1] .. " without saving", not refusal.ok and #hub.saves == savesBefore, refusal.error)
+  end
+
+  local updated = stored("DeviceList")
+  table.insert(updated.DevicesWithFeatures[1].Commands, { Name = "Sleep" })
+  hub.files.DeviceList.text = encodeJson(updated)
+  local rederived = screen({ deviceId = "100" })
+  local rebuiltMap = screenOf(100)
+  check("explicit Rebuild keeps per-key choices and derives new soft buttons",
+    rederived.ok and menu and encodeJson(hardButton(rebuiltMap, "Menu")) == encodeJson(menu) and
+      not hardButton(rebuiltMap, "PrevChannel") and rederived.onScreen == 6)
+
+  -- IDs are retained when possible, so compare key/command/slot assignments to a fresh build.
+  local function assignments(map)
+    local rows = {}
+    for _, button in ipairs(map.Buttons) do
+      rows[#rows + 1] = { button.ButtonKey or button.MenuItem.IndexInMenu, button.ButtonAction.CommandName }
+    end
+    return encodeJson(rows)
+  end
+  local reset = screen({ deviceId = "100", resetKeys = true })
+  local defaults = screenOf(100)
+  resetHub(seedState())
+  hub.files.DeviceList.text = encodeJson(updated)
+  screen({ deviceId = "100" })
+  check("Reset drops the markers and restores the same assignments as a fresh Make",
+    reset.ok and reset.changed and not defaults.MelodiousDeviceKeyOverrides and
+      assignments(defaults) == assignments(screenOf(100)))
+
+  screen({ deviceId = "100", hardKeys = { Menu = { command = "InputTv" } } })
+  updated.DevicesWithFeatures[1].Commands = {}
+  hub.files.DeviceList.text = encodeJson(updated)
+  local resetEmpty = screen({ deviceId = "100", resetKeys = true })
+  check("Reset still works after all commands have been deleted from a manually built screen",
+    resetEmpty.ok and resetEmpty.changed and not screenOf(100).MelodiousDeviceKeyOverrides and
+      #screenOf(100).Buttons == 0)
+end
+
 local WEBHOOK = "http://ha.example:8123/api/webhook/melodious-test"
 local function lamp(commands)
   local list = {}
@@ -538,7 +626,7 @@ check("a new Home Assistant device gets a screen",
   added.ok and added.screensChanged and lampMap ~= nil, encodeJson(added))
 check("the screen is saved after the device and reloaded with it",
   table.concat(hub.saves, ",") == "ProtocolList,DeviceList,MapList" and
-    hub.messages[1] == "DeviceList,ProtocolList,MapList", table.concat(hub.saves, ","))
+    table.concat(hub.messages, ",") == "DeviceList,MapList", table.concat(hub.saves, ","))
 local lampKeys, lampSoft = {}, {}
 for _, button in ipairs(lampMap and lampMap.Buttons or {}) do
   if button.ButtonKey then lampKeys[button.ButtonKey] = button.ButtonAction.CommandName
@@ -559,6 +647,26 @@ local fewerMap = screenOf(lampId)
 check("dropping a command only its own screen uses is allowed, and the screen follows",
   fewer.ok and fewer.screensChanged and #fewerMap.Buttons == 3 and
     fewerMap["ButtonMapId-"] == lampMap["ButtonMapId-"], fewer.error or encodeJson(fewerMap))
+
+local managedEdit = screen({ deviceId = lampId, hardKeys = { Menu = { command = "PowerOn" } } })
+local managedReset = screen({ deviceId = lampId, resetKeys = true })
+check("the local key editor refuses managed-device edits and resets", not managedEdit.ok and not managedReset.ok)
+
+-- A saved/imported override must also survive a managed writer rebuild, even
+-- though the managed device cannot be edited through CommitDeviceScreen.
+local managedMaps = stored("MapList")
+for _, candidate in ipairs(managedMaps.ButtonMaps) do
+  if candidate.ButtonMapIdentifier == "16417Device" .. lampId then
+    candidate.MelodiousDeviceKeyOverrides = { Menu = "PowerOn", VolumeUp = false }
+  end
+end
+hub.files.MapList.text = encodeJson(managedMaps)
+local managedRebuild = ha({ lamp({ "PowerOn", "PowerOff", "BrightnessUp", "NightMode" }) })
+local managedMap = screenOf(lampId)
+local managedMenu = hardButton(managedMap, "Menu")
+check("CommitHaDevices reapplies stored key choices while deriving new soft buttons",
+  managedRebuild.ok and managedMenu and managedMenu.ButtonAction.CommandName == "PowerOn" and
+    not hardButton(managedMap, "VolumeUp") and managedMap.Buttons[3].TextOnRemote == "NightMode")
 
 local maps = stored("MapList")
 maps.ButtonMaps[4].Buttons[2] = { __type = "HardRemoteButton", ButtonId = 1878029701, ButtonKey = "VolumeMute",
@@ -592,7 +700,8 @@ hub.files.MapList.text = encodeJson(maps)
 local cleared = ha({})
 check("removing devices removes their screens",
   cleared.ok and #cleared.removed == 2 and screenOf(lampId) == nil and screenOf(movieId) == nil and
-    #stored("MapList").ButtonMaps == 3 and hub.messages[#hub.messages] == "DeviceList,ProtocolList,MapList",
+    #stored("MapList").ButtonMaps == 3 and
+    table.concat(hub.messages, ","):sub(-#("DeviceList,MapList")) == "DeviceList,MapList",
   cleared.error or encodeJson(cleared))
 
 resetHub(seedState({ ButtonMaps = { touchMaps().ButtonMaps[1] } }))
@@ -600,7 +709,195 @@ hub.rfDevices = {}
 local noTouchHa = ha({ lamp() })
 check("a hub without a Touch gets the device and no screen",
   noTouchHa.ok and noTouchHa.screensChanged == false and table.concat(hub.saves, ",") == "ProtocolList,DeviceList" and
-    hub.messages[1] == "DeviceList,ProtocolList", encodeJson(noTouchHa))
+    table.concat(hub.messages, ",") == "DeviceList", encodeJson(noTouchHa))
+
+-- Device-screen rows keep their edits across a rebuild (#310) ----------------
+local function fixture(name)
+  local file = io.open(scriptDir .. "fixtures/" .. name, "r")
+  if not file then return nil end
+  local text = file:read("*a")
+  file:close()
+  return text
+end
+
+-- "0 Screen->Display icon 195 | 1 1->1 icon 0 | ..." for the soft rows.
+local function describe(map)
+  local parts = {}
+  for _, button in ipairs(map and map.Buttons or {}) do
+    if not button.ButtonKey then
+      parts[#parts + 1] = string.format("%d %s->%s icon %d", button.MenuItem.IndexInMenu,
+        button.TextOnRemote, button.ButtonAction.CommandName, button.ButtonAction["FunctionId-"])
+    end
+  end
+  return table.concat(parts, " | ")
+end
+
+do
+  -- A screen nobody edited is built exactly as main builds it.
+  resetHub(seedState())
+  screen({ deviceId = "100" })
+  local madeText = hub.files.MapList.text
+  local untouched = screen({ deviceId = "100" })
+  check("an unedited rebuild saves nothing and is byte-identical to main's map",
+    untouched.ok and untouched.changed == false and madeText == fixture("device-screen-unedited-main.json"),
+    describe(screenOf(100)))
+
+  -- Rename, give an icon, reorder and hide in one save.
+  local edited = screen({ deviceId = "100", rows = {
+    { commandName = "InputTv", index = 0, text = "TV", functionId = 88 },
+    { commandName = "1", index = 1 },
+    { commandName = "PowerToggle", index = 2 },
+    { commandName = "Display", index = 3, functionId = 195 },
+    { commandName = "DmRewind", hidden = true },
+  } })
+  local editedMap = screenOf(100)
+  check("a row edit renames, gives an icon to, reorders and hides rows",
+    edited.ok and edited.changed and edited.rowsEdited == true and edited.onScreen == 4 and
+      describe(editedMap) == "0 TV->InputTv icon 88 | 1 1->1 icon 0 | 2 PowerToggle->PowerToggle icon 116 | " ..
+        "3 Display->Display icon 195",
+    describe(editedMap))
+  check("a hidden row is recorded on the map, not on the screen",
+    editedMap.MelodiousDeviceHiddenRows and editedMap.MelodiousDeviceHiddenRows.dmrewind and
+      editedMap.MelodiousDeviceHiddenRows.dmrewind.hidden == true and
+      not string.find(encodeJson(editedMap.Buttons), "DmRewind", 1, true),
+    encodeJson(editedMap.MelodiousDeviceHiddenRows))
+
+  -- A rebuild from the device's commands keeps every edit.
+  local rebuilt = screen({ deviceId = "100" })
+  check("a rebuild keeps the name, icon, place and hidden rows",
+    rebuilt.ok and rebuilt.changed == false and describe(screenOf(100)) == describe(editedMap),
+    describe(screenOf(100)))
+
+  -- A new command goes at the end; a gone command drops out.
+  local devices = stored("DeviceList")
+  table.insert(devices.DevicesWithFeatures[1].Commands, { ["Id-"] = 39000200, Name = "Sleep",
+    TransportType = 1, ProtocolId = 2 })
+  hub.files.DeviceList.text = encodeJson(devices)
+  local grown = screen({ deviceId = "100" })
+  check("a new command is added at the end with a default row",
+    grown.ok and grown.changed and grown.onScreen == 5 and
+      describe(screenOf(100)) == "0 TV->InputTv icon 88 | 1 1->1 icon 0 | 2 PowerToggle->PowerToggle icon 116 | " ..
+        "3 Display->Display icon 195 | 4 Sleep->Sleep icon 0",
+    describe(screenOf(100)))
+  devices = stored("DeviceList")
+  local without = {}
+  for _, command in ipairs(devices.DevicesWithFeatures[1].Commands) do
+    if command.Name ~= "1" then without[#without + 1] = command end
+  end
+  devices.DevicesWithFeatures[1].Commands = without
+  hub.files.DeviceList.text = encodeJson(devices)
+  local shrunk = screen({ deviceId = "100" })
+  check("a command that is gone drops its row and the rest keep their look",
+    shrunk.ok and shrunk.changed and shrunk.onScreen == 4 and
+      describe(screenOf(100)) == "0 TV->InputTv icon 88 | 1 PowerToggle->PowerToggle icon 116 | " ..
+        "2 Display->Display icon 195 | 3 Sleep->Sleep icon 0",
+    describe(screenOf(100)))
+
+  -- Showing a hidden row again gives it a default row back in its own place.
+  local shown = screen({ deviceId = "100", rows = { { commandName = "DmRewind", hidden = false } } })
+  check("showing a hidden row brings it back with a default look",
+    shown.ok and shown.changed and shown.onScreen == 5 and
+      describe(screenOf(100)) == "0 TV->InputTv icon 88 | 1 PowerToggle->PowerToggle icon 116 | " ..
+        "2 Display->Display icon 195 | 3 DmRewind->DmRewind icon 0 | 4 Sleep->Sleep icon 0" and
+      screenOf(100).MelodiousDeviceHiddenRows == nil,
+    describe(screenOf(100)))
+
+  -- Refusals: nothing is saved.
+  savesBefore = #hub.saves
+  for _, case in ipairs({
+    { "rows that are not an array", { deviceId = "100", rows = "nope" } },
+    { "a row edit that is not an object", { deviceId = "100", rows = { "Display" } } },
+    { "an unexpected field", { deviceId = "100", rows = { { commandName = "Display", colour = "red" } } } },
+    { "a row edit with no command", { deviceId = "100", rows = { { text = "Screen" } } } },
+    { "a command the device doesn't have", { deviceId = "100", rows = { { commandName = "Nope", text = "x" } } } },
+    { "a command that is on a hard key", { deviceId = "100", rows = { { commandName = "VolumeUp", text = "Up" } } } },
+    { "an empty text", { deviceId = "100", rows = { { commandName = "Display", text = "" } } } },
+    { "a text with a control character", { deviceId = "100", rows = { { commandName = "Display", text = "a\nb" } } } },
+    { "a text that is too long", { deviceId = "100", rows = { { commandName = "Display", text = string.rep("x", 65) } } } },
+    { "a function ID that is not a number", { deviceId = "100", rows = { { commandName = "Display", functionId = "195" } } } },
+    { "a function ID above 300", { deviceId = "100", rows = { { commandName = "Display", functionId = 301 } } } },
+    { "a function ID that is not an integer", { deviceId = "100", rows = { { commandName = "Display", functionId = 1.5 } } } },
+    { "a hidden value that is not a boolean", { deviceId = "100", rows = { { commandName = "Display", hidden = "yes" } } } },
+    { "an index past the last row", { deviceId = "100", rows = { { commandName = "Display", index = 9 } } } },
+    { "two rows on one index", { deviceId = "100", rows = {
+      { commandName = "Display", index = 0 }, { commandName = "Sleep", index = 0 } } } },
+    { "the same command twice", { deviceId = "100", rows = {
+      { commandName = "Display", text = "a" }, { commandName = "display", text = "b" } } } },
+    { "an edit that changes nothing", { deviceId = "100", rows = { { commandName = "Display" } } } },
+    { "rows with a remove", { deviceId = "100", remove = true, rows = { { commandName = "Display", text = "x" } } } },
+    { "rows with a key reset", { deviceId = "100", resetKeys = true, rows = { { commandName = "Display", text = "x" } } } },
+    { "rows on a screen Logitech made", { deviceId = "200", rows = { { commandName = "Home", text = "x" } } } },
+    { "rows on a device with no screen", { deviceId = "300", rows = { { commandName = "Home", text = "x" } } } },
+  }) do
+    local refusal = screen(case[2])
+    check("refuses " .. case[1] .. " without saving", not refusal.ok and #hub.saves == savesBefore, refusal.error)
+  end
+
+  -- A key edit and a row edit in one save are both edits.
+  local both = screen({ deviceId = "100", hardKeys = { Menu = { command = "Sleep" } },
+    rows = { { commandName = "Display", text = "Screen" } } })
+  check("a key edit and a row edit go in one save",
+    both.ok and both.keysEdited == true and both.rowsEdited == true and
+      hardButton(screenOf(100), "Menu") ~= nil and describe(screenOf(100)):find("Screen->Display", 1, true) ~= nil,
+    describe(screenOf(100)))
+end
+
+-- The first row edit of a screen keeps the rows that are on it now and
+-- hides the commands that were never on it (#310 finding 3): a device with
+-- 18 commands whose screen shows 9 gets its first rename without the other
+-- 9 suddenly appearing at the end.
+do
+  resetHub(seedState())
+  screen({ deviceId = "100" })
+  local made = screenOf(100)
+  local madeCount = 0
+  for _, button in ipairs(made.Buttons) do
+    if not button.ButtonKey then madeCount = madeCount + 1 end
+  end
+  -- The device gains a command its screen never had.
+  local devices = stored("DeviceList")
+  table.insert(devices.DevicesWithFeatures[1].Commands, { ["Id-"] = 39000201, Name = "SleepTight",
+    TransportType = 1, ProtocolId = 2 })
+  hub.files.DeviceList.text = encodeJson(devices)
+
+  local edited = screen({ deviceId = "100", rows = { { commandName = "InputTv", text = "TV" } } })
+  local after = screenOf(100)
+  check("first row edit: the rows on screen stay, a never-on-screen command is hidden, not appended",
+    edited.ok and edited.changed and edited.onScreen == madeCount and
+      after.MelodiousDeviceHiddenRows and after.MelodiousDeviceHiddenRows.sleeptight ~= nil and
+      after.MelodiousDeviceHiddenRows.sleeptight.hidden == true and
+      not describe(after):find("SleepTight", 1, true) ~= nil and
+      describe(after):find("TV->InputTv", 1, true) ~= nil,
+    edited.error or describe(after))
+
+  -- A plain rebuild afterwards keeps it hidden instead of resurrecting it.
+  local rebuilt = screen({ deviceId = "100" })
+  check("a later rebuild keeps the never-on-screen command hidden",
+    rebuilt.ok and rebuilt.onScreen == madeCount and
+      screenOf(100).MelodiousDeviceHiddenRows.sleeptight ~= nil,
+    rebuilt.error or describe(screenOf(100)))
+end
+
+-- A Home Assistant push leaves the edits alone ---------------------------------
+do
+  resetHub(seedState())
+  local added = ha({ lamp() })
+  local lampId = added.devices and added.devices[1].deviceId
+  local edited = screen({ deviceId = lampId, rows = {
+    { commandName = "PowerOff", text = "Lights off", functionId = 145, index = 0 },
+    { commandName = "PowerOn", hidden = true },
+  } })
+  check("a managed device's rows can be edited",
+    edited.ok and edited.rowsEdited == true and edited.onScreen == 1 and
+      describe(screenOf(lampId)) == "0 Lights off->PowerOff icon 145",
+    edited.error or describe(screenOf(lampId)))
+  local pushed = ha({ lamp({ "PowerOn", "PowerOff", "BrightnessUp", "BrightnessDown", "NightMode" }) })
+  check("a Home Assistant push leaves the row edits intact",
+    pushed.ok and pushed.screensChanged == true and
+      describe(screenOf(lampId)) == "0 Lights off->PowerOff icon 145 | 1 NightMode->NightMode icon 0" and
+      screenOf(lampId).MelodiousDeviceHiddenRows.poweron ~= nil,
+    describe(screenOf(lampId)))
+end
 
 print(string.format("%d/%d checks passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)

@@ -188,8 +188,6 @@ pkg_postinst() {
 		elog "Run them as your own user, not root: they use the harmony_owner_* SSH"
 		elog "key in your ~/.ssh. For USB setup, reconnect the hub after this install"
 		elog "so the new udev rule gives your login session access to it."
-		elog
-		elog "Upstream marks the Linux desktop app and Setup Wizard as not fully tested."
 	fi
 }
 

@@ -49,6 +49,7 @@ fun SettingsTab(
     onOpenHub: () -> Unit,
     onOpenBluetooth: () -> Unit,
     onOpenAdvanced: () -> Unit,
+    onOpenRestore: () -> Unit,
     onAddQuickTile: () -> Unit,
     onAddWidget: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
@@ -59,8 +60,9 @@ fun SettingsTab(
         Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
             ListGroup {
                 val endpoint = state.activeEndpoint
+                val hubName = state.savedHubs.firstOrNull { it.id == state.activeHubId }?.name
                 ListRow(
-                    title = "Hub",
+                    title = hubName ?: "Hub",
                     subtitle = buildString {
                         append(if (state.isConnected) "Connected" else "Not connected")
                         endpoint?.let { append(" · ${it.host}") }
@@ -192,6 +194,14 @@ fun SettingsTab(
                     )
                     GroupDivider()
                     ListRow(
+                        title = "Back up and restore",
+                        subtitle = "Save the hub's setup to a file, or restore one",
+                        showChevron = true,
+                        enabled = state.isConnected,
+                        onClick = onOpenRestore,
+                    )
+                    GroupDivider()
+                    ListRow(
                         title = "Advanced",
                         subtitle = "Hub status, recent commands, IR sweep, SSH recovery",
                         showChevron = true,
@@ -216,7 +226,7 @@ private fun UpdatesSection(state: MelodiousUiState, viewModel: MelodiousViewMode
         ListGroup {
             val app = state.latestApp
             ListRow(
-                title = if (app != null) "Melodious ${app.version} is available" else "Melodious ${state.appVersion}",
+                title = if (app != null) "Melodious ${app.versionLabel} is available" else "Melodious ${state.appVersion}",
                 subtitle = if (app != null) "You have ${state.appVersion}. Install downloads it from GitHub and updates this app."
                 else lastChecked,
                 trailing = if (app != null) {
@@ -247,6 +257,13 @@ private fun UpdatesSection(state: MelodiousUiState, viewModel: MelodiousViewMode
                 subtitle = "Asks GitHub for Melodious's releases. GitHub sees your IP address and this app's version; nothing about your hub is sent.",
                 checked = state.updateChecks == true,
                 onCheckedChange = viewModel::setUpdateChecks,
+            )
+            GroupDivider()
+            SwitchRow(
+                title = "Release candidates",
+                subtitle = "Include release candidates when checking for app or hub updates.",
+                checked = state.updateReleaseCandidates,
+                onCheckedChange = viewModel::setUpdateReleaseCandidates,
             )
             GroupDivider()
             ListRow(

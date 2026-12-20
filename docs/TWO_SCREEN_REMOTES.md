@@ -80,6 +80,9 @@ Settings → Remotes with the first remote asleep.
 
 These three were seen on one Harmony 950 moved to a hub with a Harmony Touch.
 
+The second remote's activity icons and favorite logos come from the hub, not
+from the first remote: see [Adding a second screen remote](REMOTE_IMAGES.md#adding-a-second-screen-remote).
+
 ## How it works
 
 Remotes with a screen talk to the hub over **HOT**: a sequenced, acknowledged
@@ -214,7 +217,7 @@ multi-remote copy stays on the hub for when it goes off.
 
 ## Checking it
 
-- `/cache/codex-init.log`: `codex two-screen hal bound over /usr/bin/hal
+- `/var/volatile/codex-init.log`: `codex two-screen hal bound over /usr/bin/hal
   (setting 1, gates 100)`, or why it was skipped.
 - `hal`'s log: `hal_remotes: gates two-screen=1 multi-remote=0 serial=0`, and
   `hal_remotes: slot 3 uses HOT context 1` when a second remote first speaks.

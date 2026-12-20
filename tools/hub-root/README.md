@@ -11,8 +11,9 @@ explicit POST and USB hbus transports are also available for fresh hubs (below).
 
 ## Before you start
 
-1. Download and extract the whole repository. Keep the Python files and
-   `dropbearmulti` together; do not run from inside the ZIP viewer.
+1. Download and extract the whole repository. Keep the Python files
+   together; do not run from inside the ZIP viewer. The tool fetches Dropbear
+   from the release, or uses `--dropbearmulti <file>` offline.
 2. Install Python 3.10 or newer. LAN rooting also needs the OpenSSH client tools
    `ssh` and `ssh-keygen` in your PATH.
 3. Complete the hub's initial setup in the Harmony phone app and enable XMPP
@@ -83,7 +84,14 @@ A changed SSH host key does not undo the installation. Verify that the IP still
 belongs to your hub before replacing its old `known_hosts` entry. The tool leaves
 that entry alone and prints a warning if the final SSH client fails.
 
-### Bundled Dropbear
+### Dropbear
+
+The packaged tool does not carry `dropbearmulti` (antivirus products
+quarantine it inside downloads). It fetches the pinned build from the
+Melodious release, in memory, when it needs it, and checks it against the
+pinned SHA-256; `--dropbearmulti <file>` is the offline fallback and is
+checked the same way. The copy in this folder is kept for builds, CI and
+source checkouts, and is used when present.
 
 `dropbearmulti` is Dropbear 2025.89 (`dropbear`, `dropbearkey`, `dbclient` and
 `scp` in one static MIPS binary), the same file as Melodious's
@@ -213,6 +221,7 @@ only a power-cycle clears.
 | `usb-preflight` | Reads device information over USB to check the connection |
 | `usb-sysinfo` | Reads `/rf/deviceinfo` |
 | `usb-hub-id` | Reads the provisioned hub ID; add `--save-hub-id` to save it locally |
+| `usb-tde-enable` | Writes `1` to `/tde/enable` over USB (secondary-packet length byte `0x01`), verifies the read-back, and fills an empty `/etc/tdeenable` (598) with content `1`. No reboot is sent |
 | `usb-wifi-status` | Reads the current Wi-Fi state |
 | `usb-wifi-scan` | Lists nearby networks; add `--show-ssids` to show names |
 | `usb-provision-wifi` | Writes Wi-Fi settings |
@@ -273,7 +282,10 @@ For the tested OTA path, the tool writes the contained `ota-update.EzHex` to
 needs to process the upload. A transfer or reboot alone does not confirm that
 the firmware was installed. Do not interrupt power. Check the firmware version
 after boot and, if SSH is still available, inspect `/cache/ota-update.log` for
-verified images and `Done!`. USB recovery on Linux/macOS needs hardware testing.
+`sha1 verified` after both the kernel and root filesystem writes. The updater
+can print `Done!` after a failure, and the Setup Wizard's firmware check only
+reads the version that the hub reports. USB recovery on Linux/macOS needs
+hardware testing.
 
 ## How LAN rooting works
 
@@ -312,6 +324,46 @@ result.
 - `Wrong hubId`: ignore stale saved IDs as shown above; do not guess an ID.
 - Production-mode errors: keep the full error output. A reboot alone is not
   evidence that the TDE gate opened.
+- `203 Firmware download in progress` on the marker write: the stock
+  software-update status (`setup.firmware?status`, `fwStatus.status`) is still
+  2, 4 or 5. It boots at 4. While checking, the hub sets it to 5 and asks
+  Logitech's update service over the network; the status only comes back down
+  to 0/1/3 when that check returns and the engine runs its own reset. With
+  Logitech's cloud gone the check can hang for minutes or die on a partial
+  answer before the reset, leaving the status at 5 for the whole boot
+  (`packageId ""`, `totalBytes 0`, nothing staged — that is the wedged check,
+  not a download). A staged `/cache/tempOta*.zip` instead keeps it at 4,
+  because the boot check skips. The tool waits out a healthy boot check, then
+  settles the status locally on every transport: it runs the stock check the
+  way the boot check itself does (`setup.firmware?check` as caller
+  `packagemgr`, one package, zero retries, so the engine makes no network
+  request at all), which ends in the engine's own `resetStatus()` — 5 back to
+  0 when no package is mid-update. At 4 it first puts a check in flight so
+  the status reaches 5, and on XMPP it restarts the hub once if the check is
+  wedged inside its service-discovery lookup and settles during the next boot
+  check. Nothing on disk is changed, so abandoning root leaves a stock hub
+  (the earlier approach of deleting the staged OTA through
+  `harmony.firmware?packageremove` was wrong: that command is apiLevel 5 and
+  a provisioned hub denies it with `401.2`). A status of 2 is a real download
+  in progress and is left alone. If the hub stays at 203 after that settle or
+  stops answering (the service-discovery lookup wedged against Logitech's
+  servers), the tool restarts the hub automatically over XMPP or USB hbus,
+  waits for it to come back, polls port 8088 tightly, and fires the status,
+  settle and marker write back to back inside the startup window before the
+  discovery call hangs (up to 3 boot attempts). If every attempt fails, it
+  reports plainly that the hub is stuck waiting on Logitech's servers, that
+  nothing on the hub was changed, and to run setup again later. No factory
+  reset is needed for 203, and the WebSocket transport sees the same 203
+  because the gate is in the hub's engine, not the transport. On a hub
+  running a Melodious build that predates the offline settle, the boot check
+  never starts at all while the cloud blocker is on, so a restart does not
+  clear it: update Melodious there, or use `--action usb-tde-enable`.
+- `598 Empty file` when reading `/etc/tdeenable`: the TDE gate is open (the
+  file exists, which is all the stock gate checks) but hal created the marker
+  empty. The tool fills it with content `1` through
+  `connect.jsonfiletransfer?put` and reads it back. No reboot is needed; the
+  `/tde/enable` write takes effect immediately, and a `/sys/reboot` write by
+  itself does not reboot the hub on 4.15.600.
 - USB unavailable: check the data cable, boot time, competing apps, permissions,
   and the selected Python environment. `--usb-backend` can select `winhid`,
   `hidraw`, or `hidapi` explicitly.

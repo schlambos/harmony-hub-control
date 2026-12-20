@@ -493,22 +493,19 @@ button.m-row:focus-visible {
   min-width: 0;
 }
 
+/* A list row's words wrap: a long name or a key with a press, a hold and a
+   double press is read in full, never ended with an ellipsis (#546). */
 .m-row-title {
-  overflow: hidden;
   font-size: var(--fs-body-lg);
   line-height: 22px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .m-row-sub {
-  display: -webkit-box;
-  overflow: hidden;
   color: var(--on-surface-variant);
   font-size: var(--fs-body-sm);
   line-height: 18px;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
 }
 
 .m-row-chevron {
@@ -540,6 +537,27 @@ button.m-row:focus-visible {
   border-radius: calc(var(--tile) * 0.28);
   background: var(--tile-bg, var(--surface-highest));
   color: var(--tile-fg, var(--on-tile));
+}
+
+/* An image over the tile's icon (imageTile): the activity's own icon, or a
+   favorite's logo. The icon is hidden while the image is in the tile, so a
+   transparent image shows only the tile's colour; a failed image is removed
+   (ui/shell.js), which brings the icon back. */
+.m-tile--image {
+  position: relative;
+  overflow: hidden;
+}
+
+.m-tile-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.m-tile--image:has(.m-tile-img) > .ic {
+  visibility: hidden;
 }
 
 .m-tile--primary {
@@ -1274,6 +1292,19 @@ dialog::backdrop {
   animation: snack-in var(--dur-medium) var(--ease-emphasized);
 }
 
+/* A save that reloads the hub's engine: busy until it answers (#310). */
+.snackbar.is-busy {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.snackbar.is-busy .m-spinner {
+  flex: none;
+  width: 18px;
+  height: 18px;
+}
+
 @keyframes snack-in {
   from {
     transform: translateY(12px);
@@ -1705,9 +1736,7 @@ select option {
 .run-card-meta,
 .act-row-name,
 .act-row-meta {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .run-card-name {
@@ -1944,6 +1973,95 @@ details > summary {
   gap: var(--space-2);
 }
 
+/* Remote setup diagnostics (views/remotes.js, views/remote-diagnostics.js):
+   one collapsible card; its rows say what is right and what is not. */
+.remotes-diag > summary {
+  cursor: pointer;
+  color: var(--primary);
+  font-weight: 500;
+}
+
+.remotes-diag-body {
+  display: grid;
+  gap: var(--space-3);
+  margin-top: var(--space-2);
+}
+
+.remotes-diag-body p {
+  margin: 0;
+}
+
+.remotes-diag-body .notice p {
+  margin-top: var(--space-2);
+}
+
+.remotes-diag-rows {
+  display: grid;
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-radius: var(--shape-md);
+  overflow: hidden;
+  background: var(--surface-high);
+}
+
+.remotes-diag-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-1) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  background: var(--card);
+  border-left: 3px solid transparent;
+  font-size: var(--fs-body-sm);
+}
+
+.remotes-diag-label {
+  color: var(--on-surface-variant);
+}
+
+.remotes-diag-value {
+  text-align: right;
+}
+
+.remotes-diag-ok {
+  border-left-color: var(--live);
+}
+
+.remotes-diag-warn {
+  border-left-color: var(--warning);
+}
+
+.remotes-diag-error {
+  border-left-color: var(--on-power-container);
+}
+
+.remotes-diag-lead {
+  margin: 0;
+  font-weight: 500;
+}
+
+.remotes-diag-steps {
+  margin: 0;
+  padding-left: 22px;
+  display: grid;
+  gap: var(--space-2);
+  list-style: decimal;
+  font-size: var(--fs-body-sm);
+  color: var(--on-surface-variant);
+}
+
+.remotes-diag-status {
+  font-weight: 500;
+}
+
+/* "Repair hub setup" (#278): what it will do, then the button. */
+.remotes-diag-repair {
+  display: grid;
+  gap: var(--space-2);
+}
+
 .remotes-window {
   display: flex;
   align-items: center;
@@ -2052,7 +2170,7 @@ canvas.remotes-bg-screen {
 }
 
 /* ============================================================
-   Host classes expected by the vendored activity-ui markup/CSS
+   Shared host classes (section heads, actions, callouts, rows)
    ============================================================ */
 
 .section-head {
@@ -2108,9 +2226,8 @@ canvas.remotes-bg-screen {
   }
 }
 
-/* Generic button (bare <button> and .button anchors inside the editor) */
-.button,
-#view-activities button:not(.activity-tab):not(.btn) {
+/* Generic .button anchors */
+.button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2128,36 +2245,20 @@ canvas.remotes-bg-screen {
   cursor: pointer;
 }
 
-.button:hover,
-#view-activities button:not(.activity-tab):not(.btn):hover {
+.button:hover {
   background: rgba(157, 184, 255, 0.08);
 }
 
-.button.secondary,
-#view-activities button.secondary {
+.button.secondary {
   border-color: transparent;
   background: var(--secondary-container);
   color: var(--on-secondary-container);
 }
 
-.button.danger,
-#view-activities button.danger {
+.button.danger {
   border-color: transparent;
   background: var(--power-container);
   color: var(--on-power-container);
-}
-
-/* Save buttons inside the editor get the filled primary */
-#view-activities .activity-savebar button:not(.secondary):not(.danger):not(.ghost) {
-  border-color: transparent;
-  background: var(--primary);
-  color: var(--on-primary);
-}
-
-#view-activities .activity-hero-actions button {
-  border-color: rgba(255, 255, 255, 0.28);
-  background: rgba(14, 16, 20, 0.55);
-  color: var(--on-surface);
 }
 
 /* -- Reduced motion ------------------------------------------------------- */
@@ -2178,4 +2279,92 @@ canvas.remotes-bg-screen {
   .m-spinner {
     animation-duration: 2.4s;
   }
+}
+
+/* -- On-screen button icons (#310) ------------------------------------------ */
+
+/* One icon's preview: its picture (white strokes, drawn for a dark tile)
+   when the set has one, a short text mark otherwise. */
+.screen-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  height: 32px;
+  padding: 0 var(--space-1);
+  border-radius: var(--shape-sm);
+  background: var(--surface-highest);
+  color: var(--on-surface);
+  font-size: var(--fs-caption);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1;
+}
+
+.screen-icon.has-art {
+  min-width: 40px;
+  height: 40px;
+  padding: 0;
+  /* The pictures are white on dark whatever the theme. */
+  background: #1c1f24;
+}
+
+.screen-icon-art {
+  display: block;
+  width: 28px;
+  height: 28px;
+}
+
+.screen-icon[data-tint="red"] { color: #ff6b6b; }
+.screen-icon[data-tint="green"] { color: #5dd39e; }
+.screen-icon[data-tint="blue"] { color: #6aa9ff; }
+.screen-icon[data-tint="yellow"] { color: #ffd166; }
+.screen-icon[data-tint="purple"] { color: #b794f6; }
+.screen-icon[data-tint="teal"] { color: #4fd1c5; }
+
+.screen-icon-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+  gap: var(--space-2);
+  padding: var(--space-2) 0 var(--space-4);
+}
+
+.screen-icon-choice {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border: 1px solid var(--outline);
+  border-radius: var(--shape-sm);
+  background: transparent;
+  color: var(--on-surface);
+  font: inherit;
+  font-size: var(--fs-caption);
+  text-align: center;
+  cursor: pointer;
+}
+
+.screen-icon-choice[aria-pressed="true"] {
+  border-color: var(--primary);
+  background: var(--state-hover);
+}
+
+.screen-icon-choice:focus-visible {
+  box-shadow: 0 0 0 2px var(--primary);
+}
+
+.screen-icon-name {
+  color: var(--on-surface-variant);
+  overflow-wrap: anywhere;
+}
+
+/* The button that opens the picker, next to a row's name. */
+.touch-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  justify-content: flex-start;
+  width: 100%;
 }

@@ -49,6 +49,13 @@ import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
 
+# Logitech catalog hosts, best first (#470): lb-svcs.myharmony.com no longer
+# resolves to any address (its ELB is gone, probed 2026-12-12), while
+# svcs.myharmony.com answers every catalog path and is the host Discovery
+# itself hands out; cf-svcs.myharmony.com answers them too. Requests try
+# their own host first, then the others in this order, lb-svcs last.
+CATALOG_HOSTS = ("svcs.myharmony.com", "cf-svcs.myharmony.com", "lb-svcs.myharmony.com")
+SERVICE_GONE_MESSAGE = "Logitech has switched off the service Melodious uses to fetch device codes"
 DISCOVERY_URL = "https://cf-svcs.myharmony.com/Discovery/Discovery.svc/json/GetJsonOperations"
 DISCOVERY_CLIENT_TYPE = "Redbull 1.0"
 OAUTH_AUTHORIZE_URL = "https://accounts.logi.com/identity/oauth2/authorize"
@@ -61,7 +68,7 @@ OAUTH_REDIRECT_URI = "com.logitech.harmony://lidsoauth"
 # "code invalid"; the bundle's other twin (the non-myharmony branch)
 # answers "The specified client_id is not valid.", so this is the live one.
 DEFAULT_CLIENT_ID = "9d88df5e-7edf-4288-8634-26721cbe7add"
-HARMONY_SIGNIN_URL = "https://lb-svcs.myharmony.com/CompositeSecurityServices/Security.svc/json2/signin"
+HARMONY_SIGNIN_URL = "https://svcs.myharmony.com/CompositeSecurityServices/Security.svc/json2/signin"
 SEARCH_OPERATION = "DeviceManager/SearchGlobalDevices"
 GLOBAL_DEVICES_OPERATION = "DeviceManager/GetGlobalDevices"
 GLOBAL_LANGUAGE_COMMANDS_OPERATION = "DeviceManager/GetGlobalLanguageCommands"
@@ -118,57 +125,68 @@ class JsonClient:
     def cookies(self) -> dict[str, str]:
         return {c.name: c.value or "" for c in self._jar}
 
+    def _send(self, url: str, build) -> tuple[int, object]:
+        """One request, falling through Logitech's catalog hosts on transport
+        failures only (DNS, connect, timeout). An HTTP answer is the service
+        speaking and is never retried on another host. Only Logitech's own
+        hosts are accepted. If no host answers, say plainly that the service
+        is gone instead of asking the user to try again."""
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        if host != "accounts.logi.com" and host not in CATALOG_HOSTS:
+            raise CatalogError("refusing an unexpected catalog endpoint")
+        candidates = catalog_host_candidates(url)
+        for candidate in candidates:
+            try:
+                with self._opener.open(build(candidate), timeout=self._timeout) as response:
+                    return response.status, _decode(response.read())
+            except urllib.error.HTTPError as error:
+                return error.code, _decode(error.read())
+            except (urllib.error.URLError, OSError):
+                continue
+        if len(candidates) > 1:
+            raise CatalogError(SERVICE_GONE_MESSAGE)
+        raise CatalogError(f"could not reach {urllib.parse.urlsplit(url).netloc}") from None
+
     def get(self, url: str, *, token: str | None = None,
             headers: dict[str, str] | None = None) -> tuple[int, object]:
-        request = urllib.request.Request(url, method="GET")
-        request.add_header("Accept", "application/json")
-        request.add_header("User-Agent", os.environ.get("MELODIOUS_USER_AGENT", "melodious-catalog/1.0"))
-        if token:
-            request.add_header("Authorization", "Bearer " + token)
-        for name, value in (headers or {}).items():
-            request.add_header(name, value)
-        try:
-            with self._opener.open(request, timeout=self._timeout) as response:
-                return response.status, _decode(response.read())
-        except urllib.error.HTTPError as error:
-            return error.code, _decode(error.read())
-        except (urllib.error.URLError, OSError) as error:
-            raise CatalogError(f"could not reach {urllib.parse.urlsplit(url).netloc}: {error}") from None
+        def build(candidate: str) -> urllib.request.Request:
+            request = urllib.request.Request(candidate, method="GET")
+            request.add_header("Accept", "application/json")
+            request.add_header("User-Agent", os.environ.get("MELODIOUS_USER_AGENT", "melodious-catalog/1.0"))
+            if token:
+                request.add_header("Authorization", "Bearer " + token)
+            for name, value in (headers or {}).items():
+                request.add_header(name, value)
+            return request
+        return self._send(url, build)
 
     def post(self, url: str, payload: object, *, token: str | None = None,
              headers: dict[str, str] | None = None) -> tuple[int, object]:
         body = b"" if payload is None else json.dumps(payload).encode("utf-8")
-        request = urllib.request.Request(url, data=body, method="POST")
-        request.add_header("Content-Type", "application/json")
-        request.add_header("Accept", "application/json")
-        request.add_header("User-Agent", os.environ.get("MELODIOUS_USER_AGENT", "melodious-catalog/1.0"))
-        if token:
-            request.add_header("Authorization", "Bearer " + token)
-        for name, value in (headers or {}).items():
-            request.add_header(name, value)
-        try:
-            with self._opener.open(request, timeout=self._timeout) as response:
-                return response.status, _decode(response.read())
-        except urllib.error.HTTPError as error:
-            return error.code, _decode(error.read())
-        except (urllib.error.URLError, OSError) as error:
-            raise CatalogError(f"could not reach {urllib.parse.urlsplit(url).netloc}: {error}") from None
 
+        def build(candidate: str) -> urllib.request.Request:
+            request = urllib.request.Request(candidate, data=body, method="POST")
+            request.add_header("Content-Type", "application/json")
+            request.add_header("Accept", "application/json")
+            request.add_header("User-Agent", os.environ.get("MELODIOUS_USER_AGENT", "melodious-catalog/1.0"))
+            if token:
+                request.add_header("Authorization", "Bearer " + token)
+            for name, value in (headers or {}).items():
+                request.add_header(name, value)
+            return request
+        return self._send(url, build)
 
     def post_form(self, url: str, fields: dict[str, str]) -> tuple[int, object]:
         """One form-encoded POST (the OAuth token endpoint is not JSON)."""
-        request = urllib.request.Request(
-            url, data=urllib.parse.urlencode(fields).encode("utf-8"), method="POST")
-        request.add_header("Content-Type", "application/x-www-form-urlencoded")
-        request.add_header("Accept", "application/json")
-        request.add_header("User-Agent", os.environ.get("MELODIOUS_USER_AGENT", "melodious-catalog/1.0"))
-        try:
-            with self._opener.open(request, timeout=self._timeout) as response:
-                return response.status, _decode(response.read())
-        except urllib.error.HTTPError as error:
-            return error.code, _decode(error.read())
-        except (urllib.error.URLError, OSError) as error:
-            raise CatalogError(f"could not reach {urllib.parse.urlsplit(url).netloc}: {error}") from None
+        data = urllib.parse.urlencode(fields).encode("utf-8")
+
+        def build(candidate: str) -> urllib.request.Request:
+            request = urllib.request.Request(candidate, data=data, method="POST")
+            request.add_header("Content-Type", "application/x-www-form-urlencoded")
+            request.add_header("Accept", "application/json")
+            request.add_header("User-Agent", os.environ.get("MELODIOUS_USER_AGENT", "melodious-catalog/1.0"))
+            return request
+        return self._send(url, build)
 
 
 def _decode(body: bytes) -> object:
@@ -534,8 +552,30 @@ def _swap_host(address: str, hosts: set[str], new_host: str) -> str:
     return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
 
 
+def _with_host(address: str, host: str) -> str:
+    parts = urllib.parse.urlsplit(address)
+    netloc = host + (f":{parts.port}" if parts.port else "")
+    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def catalog_host_candidates(address: str) -> list[str]:
+    """The same address on each catalog host: its own host first, then the rest."""
+    host = (urllib.parse.urlsplit(address).hostname or "").lower()
+    if host not in CATALOG_HOSTS:
+        return [address]
+    return [_with_host(address, h) for h in (host, *[h for h in CATALOG_HOSTS if h != host])]
+
+
+def preferred_catalog_address(address: str) -> str:
+    """Addresses Discovery hands out are used as given (svcs today); only the
+    retired lb-svcs host is moved, to svcs (#470). The fallback order for a
+    dead host is CATALOG_HOSTS, applied by catalog_host_candidates at send."""
+    return _swap_host(address, {"lb-svcs.myharmony.com"}, "svcs.myharmony.com")
+
+
 def load_balancer_address(address: str) -> str:
-    return _swap_host(address, {"svcs.myharmony.com", "cf-svcs.myharmony.com"}, "lb-svcs.myharmony.com")
+    """Legacy name for preferred_catalog_address, kept for existing callers."""
+    return preferred_catalog_address(address)
 
 
 @dataclass(frozen=True)
@@ -545,7 +585,7 @@ class Operation:
     name: str
 
     def endpoint(self, *, json2: bool = False) -> str:
-        address = _swap_host(self.address, {"svcs.myharmony.com"}, "cf-svcs.myharmony.com")
+        address = self.address
         if json2:
             address = address.replace("/json/", "/json2/")
         return address + self.name
@@ -600,7 +640,7 @@ class GlobalCatalogClient:
                 operation = Operation(identifier, sibling.address, fallback_name)
         if operation is None:
             raise CatalogError(f"unknown catalog operation: {identifier}")
-        endpoint = load_balancer_address(operation.endpoint(json2=json2))
+        endpoint = preferred_catalog_address(operation.endpoint(json2=json2))
         status, payload = self._client.post(endpoint, data, token=self._bearer)
         message = payload.get("Message") if isinstance(payload, dict) else None
         if status == 400 and isinstance(message, str) and "Access is denied" in message:
@@ -646,7 +686,7 @@ class GlobalCatalogClient:
         operation = self.operations().get(identifier)
         if operation is None:
             raise CatalogError(f"Logitech's service list has no {identifier} for this sign-in")
-        endpoint = load_balancer_address(
+        endpoint = preferred_catalog_address(
             re.sub(r"\{accountId\}|%7BaccountId%7D", urllib.parse.quote(self._account_id(), safe=""),
                    operation.endpoint(json2=json2), flags=re.IGNORECASE))
         headers = {"x-logitech-api-version": "1"}

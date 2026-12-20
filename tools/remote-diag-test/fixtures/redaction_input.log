@@ -1,0 +1,12 @@
+Dec 11 09:14:50.014 hubhost daemon.notice wpa_supplicant[75]: wlan0: Trying to associate with 02:00:5e:10:20:30 (SSID='Example Home 5G' freq=5180 MHz)
+Dec 11 09:14:50.318 hubhost daemon.notice wpa_supplicant[75]: wlan0: CTRL-EVENT-CONNECTED - Connection to 02:00:5e:10:20:30 completed [id=0 id_str=]
+Dec 11 09:14:50.320 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex account email person@example.invalid accountId=13279029 remoteId=20261111
+Dec 11 09:14:51.002 hubhost user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 3 ] [ cmd: setup.account?getProvisionInfo ] [ accountId: 13279029 ] [ ip: 192.0.2.44 ]
+Dec 11 09:14:51.004 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard blocked resource get sus://product/112/unit/20180726200338-002793/image/latest/SysBuild=4.15.330
+Dec 11 09:14:51.101 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: setup.account {"accountId":"13279029","remoteId":20261111,"email":"hub2@local","ssid":"Example Home 5G","psk":"correct horse battery staple"}
+Dec 11 09:14:51.150 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: setup.firmware check from 198.51.100.7:8088 for 203.0.113.250 via fe80::1c2d:3eff:fe4f:5061 and ::1 and 127.0.0.1
+Dec 11 09:14:51.201 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: harmony.resourcemanager posting to https://hass.example.invalid/api/webhook/Zt3kQ9mWvXyAbCdEf1234567890 token=abcDEF123456
+Dec 11 09:14:51.260 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: harmony.resourcemanager webhook_id=Zt3kQ9mWvXyAbCdEf1234567890 hubId=20261111 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig
+Dec 11 09:14:51.300 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard served local resource 13279029_5f0dd788-ba13-46ee-87ea-012d9018be0d
+Dec 11 09:14:51.350 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codexactivity: statedigest ltcp mode=3 accountId=present discoveryServer=stock isSetupComplete=true replyCode=200
+Dec 11 09:14:51.401 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: setup.sync: version 4.15.600 build 1.2.3.4.5 time 09:14:51.401 pairing with 02-00-5E-10-20-31

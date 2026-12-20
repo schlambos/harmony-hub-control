@@ -117,10 +117,19 @@ Every other key, map, sequence and field is carried through untouched.
   `ButtonKey`.
 - After every MapList load, the AutomationConfig pass
   (`userconfigreader.getAutomationConfiguration`) removes `Ha1`–`Ha4` from
-  `16422Root`, rebuilds them from `AutomationConfig.json` only, and adds
-  `RockerUp` and `RockerDown`. Activity maps keep their keys.
+  the Companion's root map — `16422Root`, or `16423Root` on a hub whose
+  paired Companion reports that equad — rebuilds them from
+  `AutomationConfig.json` only, and adds `RockerUp` and `RockerDown`.
+  Activity maps keep their keys.
 - `processButtonCommand` hands every key with "Rocker" in its name to the home
   automation manager before it reads any button map.
+- A reload this plugin asks for goes out as a table of resources, never a
+  lone string: stock post-loads (and so re-runs the AutomationConfig pass
+  above, whose wrapper hands the account to the key hook) after a table,
+  but after a lone string only for ActivityList, DeviceList and
+  ProtocolList. A lone `MapList` string skipped that pass, the key hook
+  never got an account after the boot reload, and + and − stayed the
+  engine's rocker buttons, which do nothing for these assignments (#618).
 - A key without a long press is sent again on every `hold`, which flips a
   toggle several times.
 - Sequence steps are stored by their `Order`, which must start at 1.
@@ -140,7 +149,7 @@ MapList has Companion home keys.
   - A key with no MapList assignment keeps its AutomationConfig binding,
     which keeps working. The account it gets is remembered for the key
     hook below.
-- **Keys**, around `processButtonCommand`, for `equadId` 16422 only:
+- **Keys**, around `processButtonCommand`, for `equadId` 16422 and 16423:
   - A home key press is remembered as the last home key.
   - A home key that does nothing in the running activity (all its actions are
     delays) is answered `200` for press, hold and release; the engine never
@@ -157,10 +166,14 @@ MapList has Companion home keys.
   same safety rules as the remote-map repair: backup first, only the
   conflicting button's entries, watchdog-fed, engine reload with rollback):
   - On boot, after install, and after the next save of the home buttons,
-    any `AutomationConfig.json` "maps" entry that binds a key the hub's
-    `16422Root` MapList assigns to Melodious is deleted, and `AutomationConfig`
-    is reloaded. A clear in Melodious cannot resurrect the old binding,
-    because the entry is already gone.
+    any `AutomationConfig.json` "maps" entry that binds a key a Companion
+    map assigns to Melodious is deleted, and `AutomationConfig` is
+    reloaded. That is any of `16422Root`/`16423Root` and every
+    `16422Activity<id>`/`16423Activity<id>` override (#468: an assignment
+    saved for one activity, or on the 16423 equad, conflicted just the
+    same but was missed when only `16422Root` was scanned). A clear in
+    Melodious cannot resurrect the old binding, because the entry is
+    already gone.
   - A key with only an AutomationConfig binding (no Melodious assignment,
     including a legacy Logitech `ButtonHomeControlAction` shown as **Set up
     elsewhere**) is never touched and keeps working. Deleting one is only
@@ -170,29 +183,38 @@ MapList has Companion home keys.
 
 ## Harmony Elite and 950
 
-The Elite and the 950 have the same six buttons: four silkscreened with dots
-(`•`, `••`, `•••`, `••••`) instead of Light/Plug text, and a **+ / −** rocker.
-This part is built from the remote's firmware (4.15.330) and the hub's engine
-as read, and was run on a Harmony 950 (skin 112) on 2026-11-13. The Harmony
-Elite (skin 111) shares the firmware and dot cluster and is expected to match,
-but is not hardware-verified here.
+The Elite and the 950 have the same six buttons in the same positions, but
+different silkscreen: the 950 prints dots (`•`, `••`, `•••`, `••••`), the
+Elite prints two light-bulb icons and two plug icons, and both have a
+**+ / −** rocker. This part is built from the remote's firmware (4.15.330)
+and the hub's engine as read, and was run on a Harmony 950 (skin 112) on
+2026-11-13. It is also hardware-confirmed on a Harmony Elite (skin 111):
+@StreneSaco tested all four buttons and + / − on an Elite (#154), and
+@MiQ71 confirmed the assignment, the sync to the physical remote and
+operation, including with no activity running (#445).
 
-<p align="center"><img src="screenshots/web/home-control-buttons.png" alt="Home control buttons for a Harmony Elite or 950: the four dot buttons and the + and − rocker, with what each sends" width="260"><br><sub>Settings → Remotes → Home control buttons on a 950</sub></p>
+<p align="center"><img src="screenshots/web/home-control-buttons.png" alt="Home control buttons for a Harmony 950: the four dot buttons and the + and − rocker, with what each sends" width="260"><br><sub>Settings → Remotes → Home control buttons on a 950</sub></p>
 
-Logitech numbers the `HomeControl` keys column-major while silkscreening the
-dots row-major, so the physical dot buttons map to `HomeControl` keys in a
-crossed order:
+Logitech numbers the `HomeControl` keys column-major while silkscreening
+either remote row-major, so the physical buttons map to `HomeControl` keys
+in a crossed order. The Elite's pairing is Logitech's own factory button
+test in the remote firmware (`testhopsbutton.lua`: `HomeControl1` is the
+Light 1 icon, `HomeControl3` Plug 1, `HomeControl2` Light 2,
+`HomeControl4` Plug 2), and @StreneSaco confirmed the same positions on an
+Elite (#154); the 950's dots were verified on hardware (below).
 
-| Physical | HomeControl key | Old label |
+| Physical (top-left, top-right, bottom-left, bottom-right) | HomeControl key | Old label |
 | --- | --- | --- |
-| `•` 1 dot | `HomeControl1` | Light 1 |
-| `••` 2 dots | `HomeControl3` | Plug 1 |
-| `•••` 3 dots | `HomeControl2` | Light 2 |
-| `••••` 4 dots | `HomeControl4` | Plug 2 |
-| `+` / `−` | `HomeControlPlus` / `HomeControlMinus` (act on the last-pressed dot's `Up`/`Down`, else `HcUp`/`HcDown`) | + / − |
+| Elite Light 1 (bulb, top-left) / 950 `•` 1 dot | `HomeControl1` | Light 1 |
+| Elite Plug 1 (plug, top-right) / 950 `••` 2 dots | `HomeControl3` | Plug 1 |
+| Elite Light 2 (bulb, bottom-left) / 950 `•••` 3 dots | `HomeControl2` | Light 2 |
+| Elite Plug 2 (plug, bottom-right) / 950 `••••` 4 dots | `HomeControl4` | Plug 2 |
+| `+` / `−` | `HomeControlPlus` / `HomeControlMinus` (act on the last-pressed button's `Up`/`Down`, else `HcUp`/`HcDown`) | + / − |
 
-The UI orders the 16417 rows in physical dot order (`• 1 dot` to `•••• 4 dots`,
-keys `HomeControl1`, `HomeControl3`, `HomeControl2`, `HomeControl4`).
+The UI labels the 16417 rows by model, in physical order: the Elite's
+light/plug icons with text labels (Light 1, Plug 1, Light 2, Plug 2) and
+the 950's dots (`• 1 dot` to `•••• 4 dots`), over the same keys
+`HomeControl1`, `HomeControl3`, `HomeControl2`, `HomeControl4`.
 
 Run on the 950 (skin 112), with the buttons set for every activity:
 
@@ -221,15 +243,16 @@ Not yet run on a 950:
 - **Where:** Settings → Remotes, in the screen remote's section, card **Home
   control buttons** (`#homebuttons/screen`, `#homebuttons/screen/<activityId>`).
   The card shows only while a remote with skin 111 (Elite) or 112 (950) is
-  paired. The page follows the Companion's layout with the dot buttons in
-  physical order (`• 1 dot`–`•••• 4 dots`).
+  paired. The page follows the Companion's layout, with each model's buttons
+  in physical order: the Elite's light and plug icons (Light 1, Plug 1,
+  Light 2, Plug 2) or the 950's dots (`• 1 dot`–`•••• 4 dots`).
 - **Keys:** both are remotes with a screen, EquadID `16417`, so the setup
   lives in `16417Root` and `16417Activity<id>`, beside the keys every screen
-  remote has. The dot buttons map to `HomeControl1`, `HomeControl3`,
+  remote has. Their buttons map to `HomeControl1`, `HomeControl3`,
   `HomeControl2`, and `HomeControl4` as tabled above; + and − are
-  `HomeControlPlus` and `HomeControlMinus` and act on the last-pressed dot's
-  `HomeControl<n>Up`/`HomeControl<n>Down`, or `HcUp`/`HcDown` when the last
-  dot has none.
+  `HomeControlPlus` and `HomeControlMinus` and act on the last-pressed
+  button's `HomeControl<n>Up`/`HomeControl<n>Down`, or `HcUp`/`HcDown` when
+  the last button has none.
 - **A Touch paired to the same hub** shares these maps and has no such keys,
   so it never sends them.
 - **The root map:** a hub whose screen remotes came from a Touch has no

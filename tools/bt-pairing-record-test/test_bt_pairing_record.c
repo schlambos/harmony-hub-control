@@ -19,7 +19,7 @@
 /* write_file_atomic syncs every filesystem; the test checks files, not disk. */
 #define sync() ((void)0)
 #define main codex_webui_main
-#include "../../payload/source/codex_webui.c"
+#include "../webui_test_unity.c"
 #undef main
 
 static int failures, checks;
@@ -93,6 +93,18 @@ static void reset_fixtures(const char *settings) {
     else unlink(path);
     write_linkkeys("AA:BB:CC:DD:EE:01 00112233445566778899AABBCCDDEEFF 0 16\n");
     unlink(BT_ROUTE_LOG);
+    unlink(RESOURCE_RELOAD_FLAG);
+}
+
+/* Removes the engine settings directory itself (the #308 follow-up report:
+ * /data/luaworks/harmonyengine/ did not exist on the hub, so the write
+ * failed silently and nothing was repaired). */
+static void remove_engine_dir(void) {
+    char path[640];
+    snprintf(path, sizeof(path), "%s/engine/settings", TEST_DIR);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/engine", TEST_DIR);
+    rmdir(path);
 }
 
 #define ENGINE_SETTINGS (TEST_DIR "/engine/settings")
@@ -185,6 +197,140 @@ static void test_backup_written(void) {
         closedir(d);
     }
     check("the settings file is copied aside before it is changed", found, "no backup");
+}
+
+/* #308 follow-up (way-lo's report): the engine folder itself can be missing.
+ * The repair must create it (0755, like the stock sibling task folders) and
+ * write the file, instead of failing silently. */
+static void test_missing_parent_dir_is_created(void) {
+    int added;
+    char *after;
+    struct stat st;
+    reset_fixtures(NULL);
+    remove_engine_dir();
+    check("fail-before: the engine folder can be missing entirely",
+        !exists(TEST_DIR "/engine/settings") && !exists(TEST_DIR "/engine"), "still there");
+    added = repair_engine_bt_pairing_records();
+    check("the missing parent directory is created and the record written", added == 1,
+        get(ENGINE_SETTINGS));
+    check("the created directory has the stock 0755 mode",
+        stat(TEST_DIR "/engine", &st) == 0 && (st.st_mode & 0777) == 0755, "wrong mode");
+    after = get(ENGINE_SETTINGS);
+    check("the new file holds the record",
+        strstr(after, "\"btAddresses\":{\"201\":\"AA:BB:CC:DD:EE:01\"}") != NULL, after);
+}
+
+/* A write that cannot happen (here the settings path is blocked by a regular
+ * file where the directory should be) must be logged with its reason through
+ * log_bt_route, not look like "nothing to repair". */
+static void test_write_failure_is_logged(void) {
+    int added;
+    char *log;
+    reset_fixtures(NULL);
+    remove_engine_dir();
+    put(TEST_DIR "/engine", "not a directory\n");
+    unlink(BT_ROUTE_LOG);
+    added = repair_engine_bt_pairing_records();
+    check("a blocked settings write reports failure", added == -1, "did not return -1");
+    log = get(BT_ROUTE_LOG);
+    check("the failed write is logged as pairing_record_write_failed",
+        strstr(log, "pairing_record_write_failed") != NULL, log);
+    check("the log carries the reason",
+        strstr(log, "Not a directory") != NULL, log);
+    unlink(TEST_DIR "/engine");
+}
+
+/* After a successful write the engine must be asked to reload, or it keeps
+ * serving the records it loaded at boot until the next reboot. The existing
+ * hook is the reload flag codexactivity forwards as config_new {"DeviceList"},
+ * which makes harmonyengine re-run postLoad over the settings file. */
+static void test_reload_requested_after_write(void) {
+    int added;
+    reset_fixtures("{\"someOtherKey\":\"keep me\"}\n");
+    unlink(RESOURCE_RELOAD_FLAG);
+    added = repair_engine_bt_pairing_records();
+    check("the record is rebuilt", added == 1, get(ENGINE_SETTINGS));
+    check("a DeviceList reload is requested so the engine re-reads its settings",
+        strstr(get(RESOURCE_RELOAD_FLAG), "DeviceList") != NULL,
+        get(RESOURCE_RELOAD_FLAG));
+}
+
+static void test_no_reload_when_nothing_written(void) {
+    int added;
+    reset_fixtures("{\"btAddresses\":{\"201\":\"AA:BB:CC:DD:EE:01\"}}\n");
+    unlink(RESOURCE_RELOAD_FLAG);
+    added = repair_engine_bt_pairing_records();
+    check("a hub that already has the record writes nothing", added == 0,
+        get(ENGINE_SETTINGS));
+    check("no reload is requested when nothing was written",
+        !exists(RESOURCE_RELOAD_FLAG), get(RESOURCE_RELOAD_FLAG));
+}
+
+/* Boot-time backups run before NTP sets the clock, so their names must say
+ * so (boot + uptime) instead of looking like a genuine 1970 timestamp, and
+ * pruning must keep working across the two namings. */
+static void test_backup_names_and_pruning(void) {
+    char name[320];
+    struct tm boot_tm, now_tm;
+    DIR *d;
+    struct dirent *de;
+    int count;
+    static const char *seeded[] = {
+        "engine-bt-settings-20260101_000001.json",
+        "engine-bt-settings-20260101_000002.json",
+        "engine-bt-settings-20260101_000003.json",
+        "engine-bt-settings-20260101_000004.json",
+        "engine-bt-settings-boot000013_19700101_000013.json",
+        "engine-bt-settings-boot000042_19700101_000042.json",
+    };
+    size_t i;
+
+    memset(&boot_tm, 0, sizeof(boot_tm));
+    boot_tm.tm_year = 70; /* 1970 */
+    boot_tm.tm_mday = 1;
+    boot_tm.tm_hour = 0;
+    boot_tm.tm_min = 0;
+    boot_tm.tm_sec = 13;
+    engine_bt_backup_path(name, sizeof(name), &boot_tm, 13);
+    check("a pre-NTP backup name says boot and carries the uptime",
+        strstr(name, "engine-bt-settings-boot000013_19700101_000013.json") != NULL, name);
+
+    memset(&now_tm, 0, sizeof(now_tm));
+    now_tm.tm_year = 126; /* 2026 */
+    now_tm.tm_mon = 0;
+    now_tm.tm_mday = 7;
+    now_tm.tm_hour = 12;
+    now_tm.tm_min = 30;
+    now_tm.tm_sec = 5;
+    engine_bt_backup_path(name, sizeof(name), &now_tm, 4265);
+    check("a clocked backup keeps the plain timestamp name",
+        strstr(name, "engine-bt-settings-20260107_123005.json") != NULL, name);
+
+    mkdir(TEST_DIR "/backups", 0755);
+    for (i = 0; i < sizeof(seeded) / sizeof(seeded[0]); i++) {
+        char path[640];
+        snprintf(path, sizeof(path), "%s/backups/%s", TEST_DIR, seeded[i]);
+        put(path, "{}\n");
+    }
+    prune_engine_bt_backups();
+    count = 0;
+    d = opendir(TEST_DIR "/backups");
+    if (d) {
+        while ((de = readdir(d)) != NULL) {
+            if (strncmp(de->d_name, "engine-bt-settings-", 19) == 0) count++;
+        }
+        closedir(d);
+    }
+    check("pruning keeps the newest four across both namings", count == 4,
+        "wrong count");
+    check("the oldest clocked backups are pruned first",
+        !exists(TEST_DIR "/backups/engine-bt-settings-20260101_000001.json") &&
+        !exists(TEST_DIR "/backups/engine-bt-settings-20260101_000002.json"),
+        "old backups kept");
+    check("the just-made boot backups survive pruning",
+        exists(TEST_DIR "/backups/engine-bt-settings-boot000013_19700101_000013.json") &&
+        exists(TEST_DIR "/backups/engine-bt-settings-boot000042_19700101_000042.json"),
+        "boot backup pruned");
 }
 
 /* ---- #308: pairing again in Settings -----------------------------------
@@ -386,6 +532,77 @@ static void test_route_survives_wedged_radio(void) {
     printf("  (route answered in %lld ms with a radio that never replies)\n", took);
 }
 
+/* #550: the bthid guard flock had no deadline, so a press queued behind a
+   slow hal call could hold its request child far past the call's own
+   deadline (the #288 unbounded wait in a new form) until the hub answered
+   "hub busy". A holder process keeps the guard; a call with a 2.5 s deadline
+   must answer TIMED_OUT inside it, not wait for the holder. The once() call
+   needs a listener on the LTCP port for its connect to reach the guard. */
+static void test_guard_wait_is_bounded(void) {
+    char lockpath[512], out[2048];
+    int listen_fd, holder_status = 0, caller_status = 0, rc;
+    pid_t holder, listener, caller;
+    long long started, took;
+    struct sockaddr_in addr;
+
+    /* The compiled-in guard path (the test build points it at TEST_DIR). */
+    snprintf(lockpath, sizeof(lockpath), "%s", BTHID_LOCK_PATH);
+
+    listener = fork();
+    if (listener == 0) {
+        int one = 1;
+        listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+        setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(HUB_LTCP_PORT);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) _exit(2);
+        listen(listen_fd, 4);
+        sleep(60);
+        _exit(0);
+    }
+
+    holder = fork();
+    if (holder == 0) {
+        int fd = open(lockpath, O_CREAT | O_RDWR, 0600);
+        if (fd < 0 || flock(fd, LOCK_EX) != 0) _exit(2);
+        sleep(60);
+        _exit(0);
+    }
+    usleep(300000); /* listener bound, holder holding */
+
+    caller = fork();
+    if (caller == 0) {
+        char reply[256];
+        alarm(12); /* the assertion: a bounded wait needs no rescue */
+        rc = hub_ltcp_once("bthid.status", "{}", 2, NULL, reply, sizeof(reply), 0,
+                           hub_ltcp_now_ms() + 2500);
+        _exit(rc == HUB_LTCP_TIMED_OUT ? 42 : rc + 10);
+    }
+    started = now_unix_ms();
+    while (waitpid(caller, &caller_status, WNOHANG) == 0 &&
+           now_unix_ms() - started < 15000) {
+        usleep(100000);
+    }
+    took = now_unix_ms() - started;
+    if (waitpid(caller, &caller_status, WNOHANG) == 0) {
+        kill(caller, SIGKILL);
+        waitpid(caller, &caller_status, 0);
+    }
+    kill(holder, SIGKILL);
+    waitpid(holder, &holder_status, 0);
+    kill(listener, SIGKILL);
+    waitpid(listener, &holder_status, 0);
+
+    check("fail-before: a press queued on the bthid guard waits out its deadline",
+        WIFEXITED(caller_status) && WEXITSTATUS(caller_status) == 42,
+        "the call did not answer TIMED_OUT");
+    check("the guard wait returns inside the call deadline",
+        took < 9000, "the guard wait outlasted the deadline");
+    (void)out;
+}
+
 int main(void) {
     mkdir(TEST_DIR, 0755);
     printf("== #308: the engine's stock Bluetooth pairing record ==\n");
@@ -395,6 +612,12 @@ int main(void) {
     test_adds_into_existing_map();
     test_missing_file_starts_one();
     test_backup_written();
+    printf("== #308 follow-up: missing folder, logged failures, engine reload ==\n");
+    test_missing_parent_dir_is_created();
+    test_write_failure_is_logged();
+    test_reload_requested_after_write();
+    test_no_reload_when_nothing_written();
+    test_backup_names_and_pruning();
     printf("== #308: pairing again in Settings ==\n");
     test_repair_after_pair_again();
     test_pair_repair_waits_for_link_key();
@@ -404,6 +627,8 @@ int main(void) {
     test_timed_runner_returns();
     test_timed_runner_normal_command();
     test_route_survives_wedged_radio();
+    printf("== #550: the bthid guard wait is bounded ==\n");
+    test_guard_wait_is_bounded();
     if (failures) {
         printf("\n%d of %d checks failed\n", failures, checks);
         return 1;

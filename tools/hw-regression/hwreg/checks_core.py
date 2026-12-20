@@ -167,9 +167,9 @@ for p in $(pidof codex_webui 2>/dev/null); do
   fi
 done
 echo "webui_exe_mismatch=$exe_mismatch"
-if [ -f /cache/codex-init.log ]; then
-  restarts=$(grep -c 'offline egress guard exited; restarting' /cache/codex-init.log 2>/dev/null || echo 0)
-  hal_skip=$(grep -c 'hal skipped\\|hal not bound' /cache/codex-init.log 2>/dev/null || echo 0)
+if [ -f /var/volatile/codex-init.log ]; then
+  restarts=$(grep -c 'offline egress guard exited; restarting' /var/volatile/codex-init.log 2>/dev/null || echo 0)
+  hal_skip=$(grep -c 'hal skipped\\|hal not bound' /var/volatile/codex-init.log 2>/dev/null || echo 0)
 else
   restarts=0
   hal_skip=0
@@ -196,7 +196,7 @@ echo "hal_log_warnings=$hal_skip"
     except ValueError:
         guard_restarts = 0
     if guard_restarts > 5:
-        warnings.append(f"offline_egress_guard restarted {guard_restarts} times in /cache/codex-init.log")
+        warnings.append(f"offline_egress_guard restarted {guard_restarts} times in /var/volatile/codex-init.log")
 
     # Verify HTTP API endpoints
     sys_resp = ctx.transport.http_request("GET", "/api/system-status")

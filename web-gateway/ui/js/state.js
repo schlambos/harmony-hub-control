@@ -170,11 +170,9 @@ function viewDevice(entry) {
   // manufacturer; the IP bit says nothing about it (a Roku has 64 too).
   // As upstream PR #286 reads them.
   const isHa = autoId.startsWith("melodious-ha-") || (!hubIp && manufacturer.toLowerCase().includes("home assistant"));
-  // The hub version of remote-model.js (isHaDevice) still takes a transport of
-  // 64 for Home Assistant. `transport` is the value it expects: 64 only for a
-  // Home Assistant device, else the mask without the IP bit (IR when nothing
-  // is left). transportBits keeps the hub's whole mask.
-  const legacyTransport = isHa ? TRANSPORT_IP : (bits & ~TRANSPORT_IP) || TRANSPORT_IR;
+  // Like the hub version, no `transport`: since upstream #312 nothing reads
+  // it (remote-model.js finds Home Assistant by its tag or manufacturer).
+  // transportBits keeps the hub's whole mask.
   return {
     id: String(device["Id-"]),
     name: device.Name || `Device ${device["Id-"]}`,
@@ -182,7 +180,6 @@ function viewDevice(entry) {
     model: device.Model ?? "",
     type: device.DeviceType ?? "",
     typeLabel: device.DeviceTypeDisplayName || device.DeviceType || "",
-    transport: legacyTransport,
     transportBits: bits,
     isBluetooth: (bits & TRANSPORT_BLUETOOTH) !== 0 || hubBt,
     isMelodiousBt: hubBt,

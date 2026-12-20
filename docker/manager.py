@@ -387,7 +387,9 @@ http {{
         location / {{
             proxy_pass {upstream};
             proxy_http_version 1.1;
-            proxy_set_header Host $proxy_host;
+            # The hub refuses a POST whose Origin doesn't name the Host it
+            # receives, so pass the browser's own Host (with its port).
+            proxy_set_header Host $http_host;
             proxy_set_header X-Real-IP $remote_addr;
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
             proxy_set_header X-Forwarded-Proto $scheme;

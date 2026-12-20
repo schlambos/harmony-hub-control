@@ -83,7 +83,7 @@ describe("codexactivity.lua validateGraph (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /5\/5 checks passed/);
+    assert.match(out, /7\/7 checks passed/);
   });
 
   it("builds, rebuilds and removes Touch device screens, and keeps Home Assistant devices' screens", (t) => {
@@ -96,7 +96,7 @@ describe("codexactivity.lua validateGraph (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /45\/45 checks passed/);
+    assert.match(out, /94\/94 checks passed/);
   });
 
   it("owns the hub's Bluetooth keyboard devices apart from the Home Assistant ones", (t) => {
@@ -122,7 +122,7 @@ describe("codexactivity.lua validateGraph (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /18\/18 checks passed/);
+    assert.match(out, /19\/19 checks passed/);
   });
 
   it("keeps the Companion's home keys, and routes its rocker, \"nothing\" and holds", (t) => {
@@ -135,7 +135,7 @@ describe("codexactivity.lua validateGraph (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /44\/44 checks passed/);
+    assert.match(out, /56\/56 checks passed/);
   });
 });
 
@@ -150,10 +150,10 @@ describe("netservicestarter.lua Touch Sync guards (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /68\/68 checks passed/);
+    assert.match(out, /81\/81 checks passed/);
   });
 
-  it("unblocks a never-activated Harmony Ultimate (skin 100) offline without changing Touch (99) or Elite/950 (111/112) (#219)", (t) => {
+  it("unblocks Ultimate first sync (#219) and logs provisioning without changing stock replies or setup (#278)", (t) => {
     const probe = spawnSync("luajit", ["-v"], { encoding: "utf8" });
     if (probe.error || probe.status !== 0) {
       t.skip("luajit is not available");
@@ -163,7 +163,7 @@ describe("netservicestarter.lua Touch Sync guards (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /29\/29 checks passed/);
+    assert.match(out, /100\/100 checks passed/);
   });
 });
 
@@ -178,7 +178,7 @@ describe("netservicestarter.lua activity time restrictions (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /40\/40 checks passed/);
+    assert.match(out, /43\/43 checks passed/);
   });
 });
 

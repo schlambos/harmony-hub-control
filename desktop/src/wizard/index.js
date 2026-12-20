@@ -74,8 +74,9 @@ function hasBundledWizardResources({
       ? pathMod.join(cleanResources, "wizard-python", "python.exe")
       : pathMod.join(cleanResources, "wizard-python", "bin", "python3"),
     pathMod.join(cleanResources, "hub-root", "wizard_bridge.py"),
-    pathMod.join(cleanResources, "hub-root", "dropbearmulti"),
+    pathMod.join(cleanResources, "hub-root", "dropbear_source.py"),
     pathMod.join(cleanResources, "installer", "install_webui.py"),
+    pathMod.join(cleanResources, "installer", "dropbear_source.py"),
     ...INSTALLER_HELPER_NAMES.map((helperName) =>
       pathMod.join(cleanResources, "installer", "payload", "helpers", helperName)
     ),
@@ -458,6 +459,7 @@ async function runWizardAction({
   noReboot = false,
   ignoreSavedHubId = false,
   resetPayload = "1",
+  dropbearRelease = "",
   runBridgeImpl = runWizardBridge,
   onEvent = null,
 } = {}) {
@@ -515,6 +517,7 @@ async function runWizardAction({
       validRemoteId = validatePositiveRemoteId(remoteId);
     }
   } else if (
+    cleanAction === "enable-xmpp" ||
     cleanAction === "lan-root-xmpp" ||
     cleanAction === "usb-root" ||
     cleanAction === "post-root"
@@ -561,6 +564,12 @@ async function runWizardAction({
   // that only trips on a genuine stall (no progress for idleTimeoutMs). The
   // Python side emits a heartbeat per batch of chunks and during the SSH wait.
   let effectiveIdleTimeoutMs = null;
+  if (cleanAction === "enable-xmpp") {
+    // The 8088 toggle can spend most of its time waiting for port 5222 to
+    // open (90 s by default) with no progress output; bound it by wall clock
+    // only, generously.
+    effectiveProcessTimeoutMs = Math.max(effectiveProcessTimeoutMs, 300_000);
+  }
   if (cleanAction === "usb-root" || cleanAction === "lan-root-xmpp" || cleanAction === "post-root") {
     effectiveProcessTimeoutMs = Math.max(effectiveProcessTimeoutMs, 1_200_000);
     effectiveIdleTimeoutMs = 120_000;
@@ -585,6 +594,7 @@ async function runWizardAction({
     accountId: cleanAction === "usb-seed-automation" ? String(accountId || "").trim() : "",
     noReboot: Boolean(noReboot),
     ignoreSavedHubId: Boolean(ignoreSavedHubId),
+    dropbearRelease: String(dropbearRelease || "").trim(),
     stdinJson,
     onEvent,
   });
@@ -606,6 +616,7 @@ function createWizardIpcHandlers({
   isWizardAvailable = () => true,
   pickFirmwareFile = async () => null,
   pickHubZip = async () => null,
+  appVersion = "",
   userAgent = "Melodious",
   detectAndClassifyImpl = detectAndClassify,
   runUsbProbeImpl = runUsbProbe,
@@ -638,6 +649,7 @@ function createWizardIpcHandlers({
       return detectAndClassifyImpl({
         userIntent: args.userIntent ?? "",
         host: args.host ?? "",
+        webUiPort: Number(args.webUiPort) || 8080,
         usbBackend: args.usbBackend ?? "auto",
         usbDevicePath: args.usbDevicePath ?? "",
         skipUsb: Boolean(args.skipUsb),
@@ -712,6 +724,8 @@ function createWizardIpcHandlers({
         noReboot: Boolean(args.noReboot),
         ignoreSavedHubId: Boolean(args.ignoreSavedHubId),
         resetPayload: args.resetPayload ?? "1",
+        // Rooting fetches the same release's Dropbear, never the newest by chance.
+        dropbearRelease: String(appVersion || "").trim() ? `v${String(appVersion).trim()}` : "",
         onEvent: forwardEventToWindow(win),
       });
     },
@@ -754,6 +768,11 @@ function createWizardIpcHandlers({
         hubZipPath: selectedHubZip,
         host: targetHost,
         hubId: validHubId,
+        // The running app's own version: a first-time install must put this
+        // app's matching hub release on the hub, never an older stable (#509).
+        // The SSH key is likewise resolved in the main process by the
+        // installer (renderer-supplied key paths stay forbidden above).
+        appVersion: String(appVersion ?? "").trim(),
         preflightOnly: args.preflightOnly === true,
         removeRootToolLeftovers: args.removeRootToolLeftovers !== false,
         replaceStaleHostKey: args.replaceStaleHostKey === true,
@@ -772,6 +791,7 @@ function registerWizardIpcHandlers({
   isWizardAvailable,
   pickFirmwareFile,
   pickHubZip,
+  appVersion,
   userAgent,
   detectAndClassifyImpl,
   runUsbProbeImpl,
@@ -784,6 +804,7 @@ function registerWizardIpcHandlers({
     isWizardAvailable,
     pickFirmwareFile,
     pickHubZip,
+    appVersion,
     userAgent,
     detectAndClassifyImpl,
     runUsbProbeImpl,

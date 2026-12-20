@@ -1,8 +1,7 @@
 # Activating a factory-fresh hub (no account, no Logitech cloud)
 
 Melodious supports **Windows, Linux and macOS**. Use the
-[desktop Setup Wizard](SETUP_GUIDE.md) (Linux: **Not fully tested,
-needs confirmation**) or the bundled CLI described here.
+[desktop Setup Wizard](SETUP_GUIDE.md) or the bundled CLI described here.
 The wizard is in the Windows and macOS desktop releases from `v2.5.0`;
 Linux runs it from source. The CLI in
 [`tools/hub-root/`](../tools/hub-root/README.md), followed by
@@ -49,9 +48,7 @@ hub over USB, check (and, with approval, update) the firmware, reset,
 join Wi-Fi, open the TDE gate, provision the local account, seed the
 starter config, root, install Melodious, and finish ready to pair a
 remote. Windows and macOS releases bundle Python and the USB backend;
-Linux uses the same wizard from source with dependencies installed
-(Desktop app and Setup Wizard on Linux: **Not fully tested,
-needs confirmation**).
+on Linux, install the dependencies and run the same wizard from source.
 The user guide is [SETUP_GUIDE.md](SETUP_GUIDE.md). This runbook is the
 command-line alternative on all three platforms and the historical
 hardware reference for what each wizard step does. Commands use `python3`;
@@ -248,7 +245,10 @@ The gate that does open pre-provisioning is hal's own `/tde/enable`:
   is silently discarded (this cost us a session).
 - Correct write → read-back `"1"`, `/etc/tdeenable` created,
   `connect.jsonfiletransfer` goes 594 → 200. Root file staging is now
-  possible.
+  possible. No reboot is needed (the write takes effect immediately), and a
+  `/sys/reboot` write by itself does not reboot the hub on 4.15.600 (see
+  Step 2); the final `0x7E` done packet is firmware-flash framing and is not
+  part of this control-file write, which is proven without it.
 - **The marker file can be empty.** On one later hub the gate opened
   (read-back `"1"`, file API 200) but `/etc/tdeenable` read back as 598
   "Empty file". `lan-root`'s TDE pre-check reads that file and wants a
@@ -330,7 +330,7 @@ python3 install_webui.py --hub-host <hub2-ip> --hub-id <remoteId>
 
 Do not pass `--skip-cloud-suppression`. Verify: cloud blocker on, web UI
 on 8080, `codexactivity`/`codexmqtt` discover lines in
-`/cache/codex-init.log`. Then in the web UI author a device and an
+`/var/volatile/codex-init.log`. Then in the web UI author a device and an
 activity, open a pairing window (`/api/remote-pair`), and hold the
 remote's pairing combo (Smart Control: Menu + Mute ~5 s). Proof: the
 remote's press runs the activity (`activityStatus=2`), and the web UI
@@ -352,8 +352,9 @@ maps with the first activity.)*
 
 | Symptom | Cause / fix |
 |---|---|
-| Hub fast-blinking, absent from USB for many minutes after reset | Erase finished but boot hung, or slow erase. Power-cycle via the USB cable (15 s); expect enumeration in ~10–30 s. If USB still doesn't appear after ~3 minutes, unplug for 15 s and replug a second time. Button-held plug-in is the fallback. |
+| Hub fast-blinking, absent from USB for many minutes after reset | Erase finished but boot hung, or slow erase. Power-cycle via the USB cable (15 s); expect enumeration in ~10–30 s. If USB still doesn't appear after ~3 minutes, unplug for 15 s and replug a second time. Button-held plug-in is the fallback. If the light flashes only once every 20 to 30 seconds instead of blinking fast, the hub is probably starting, losing power and starting again: connect it straight to the computer, not through a monitor, dock or USB hub (a hub on a monitor's USB port behaved this way in #444), or run it from its own adapter first. See [INSTALL.md, power](INSTALL.md#power-the-hub-from-its-own-adapter). |
 | `/tde/enable` write accepted, read-back still `"0"`, APIs still 594 | Length byte was `0x00` ("remove marker"). Re-send with length `0x01`. |
+| `harmony.log?put` marker write → `203` "Firmware download in progress" (same over WebSocket) | Stock software-update status is 2/4/5: it boots at 4, reads 5 while checking, and only settles to 0/1/3 when the check returns and the engine resets it. With Logitech's cloud gone the check can hang or die on a partial answer first, leaving status 5 for the whole boot with nothing staged (`packageId ""`, `totalBytes 0`); a staged `/cache/tempOta*.zip` instead keeps it at 4. The root tool settles it locally (`setup.firmware?check` as caller `packagemgr` with zero retries — no network request, no files changed); a status of 2 is a real download and is left alone. If it still stays at 203 or the hub stops answering, the tool restarts the hub over XMPP or USB hbus, waits for it to come back, polls 8088 tightly, and fires status, settle and marker back to back inside the startup window (up to 3 boot attempts); if all attempts fail, it reports that the hub is stuck waiting on Logitech's servers, nothing was changed, and to run setup again later. No factory reset needed. The `203` gate is in the engine, so changing transport cannot avoid it. |
 | `jsonfiletransfer?put` → 598 "Failed to decode json" | That API only accepts valid JSON content. Lua source cannot be staged through it; provision/seed with JSON (Steps 5–6) and let the mode-3 log writer stage code. |
 | WebSocket 401 with the correct hub ID after provisioning | `remoteId` was written as a JSON string. Rewrite preferences with a numeric `remoteId`, reboot. |
 | USB HID enumerated but LTCP stops answering after a reboot | Gadget wedge. USB device-control reboot (`0xFF`, arg `0x00`) re-initializes it; `usb-preflight` confirms. If writes "return no bytes" (typically after an `hbus error frame FF 08 FF 01 01`), the reboot can't get through: power-cycle, wait ~5 min, preflight first. |
@@ -371,11 +372,11 @@ maps with the first activity.)*
 1. **POST-transport full root run is unproven** (smoke-tested only; still
    requires explicit opt-in via `--allow-unproven-post` in `wizard_bridge.py`).
 2. **Standalone `run_harmony_hub_tool.py` CLI parity:** `usb-provision-local`,
-   `usb-seed-automation`, `usb-tde-enable` (with `598` empty-marker fallback),
-   and `usb-factory-reset`'s `0xFF/0x00` device-control reboot + replug
-   guidance are implemented in `tools/hub-root/wizard_bridge.py` (used by the
-   Desktop Setup Wizard), not yet wired as standalone actions in
-   `run_harmony_hub_tool.py`.
+   `usb-seed-automation`, and `usb-factory-reset`'s `0xFF/0x00` device-control
+   reboot + replug guidance are implemented in
+   `tools/hub-root/wizard_bridge.py` (used by the Desktop Setup Wizard), not
+   yet wired as standalone actions in `run_harmony_hub_tool.py`.
+   `usb-tde-enable` (with the `598` empty-marker fallback) is wired in both.
 3. **Android blank-hub root map parity:** the web/desktop activity wizard
    creates `<EquadID>Root` automatically on a blank hub, while Android's
    `ActivityGraphBuilder.kt` does not yet.

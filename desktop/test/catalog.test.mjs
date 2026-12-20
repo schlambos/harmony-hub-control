@@ -37,7 +37,16 @@ const {
   HARMONY_SIGNIN_URL,
   SEARCH_DEVICE_BASE_URL,
   PROTOCOL_LIST_OPERATION,
+  harmonySignin,
   ensureSession,
+  USERINFO_URL,
+  CHANGECLAIMS_URL,
+  HARMONY_TOU_URL,
+  ensureTouAccepted,
+  CATALOG_HOSTS,
+  SERVICE_GONE_MESSAGE,
+  catalogHostCandidates,
+  preferredCatalogAddress,
   loadBalancerAddress,
   parseOperations,
   isValidProtocolRecord,
@@ -186,7 +195,7 @@ test("JSON transport encodes forms, scopes cookies, refuses unexpected endpoints
   assert.equal(new URLSearchParams(calls[0].body).get("code"), "a +&b");
   await client.post(HARMONY_SIGNIN_URL, {}, { token: "fixture-bearer" });
   assert.equal(calls[1].headers.Cookie, undefined, "OAuth cookies never reach Harmony");
-  await client.post("https://lb-svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices", {});
+  await client.post("https://svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices", {});
   assert.equal(calls[2].headers.Cookie, "session=fixture-cookie");
   await client.get(`${SEARCH_DEVICE_BASE_URL}/manf/Sony/model/STR-DG720/iface/IR`);
   assert.equal(calls[3].headers.Cookie, undefined, "model check is anonymous");
@@ -446,7 +455,18 @@ test("ensureSession follows saved -> one silent refresh -> interactive sign-in o
             };
           },
         }),
-      /Harmony rejected the bootstrap/
+      // The prompt sign-in already ran, so the refusal must not promise
+      // it will run next (#607); it points at Logitech/the account instead.
+      (err) => {
+        assert.equal(
+          err.message,
+          "Logitech refused the sign-in; this is on Logitech's side or your account. " +
+            "Check you can sign in at https://www.logitech.com/my-account, then try again later (HTTP 401)"
+        );
+        assert.ok(!err.message.includes("will run next"));
+        assert.ok(!err.message.includes("bootstrap"));
+        return true;
+      }
     );
     assert.deepEqual(order, [
       "signin:dead-acc",
@@ -458,22 +478,234 @@ test("ensureSession follows saved -> one silent refresh -> interactive sign-in o
   }
 });
 
-test("parseOperations and loadBalancerAddress swap svcs/cf-svcs to lb-svcs and /json/ to /json2/", () => {
+test("a refused saved sign-in keeps the browser-sign-in-next hint, and a refused renewal says sign in again (#607)", async () => {
+  // Saved sign-in refused: the browser sign-in really does run next
+  // (ensureSession falls through to it), so the current hint stays.
+  await assert.rejects(
+    () =>
+      harmonySignin(
+        { async post() { return { status: 403, payload: {} }; } },
+        { access_token: "saved-acc", id_token: "saved-id" }
+      ),
+    (err) => {
+      assert.equal(
+        err.message,
+        "Harmony rejected the bootstrap: HTTP 403 -- the saved sign-in may have expired; the browser sign-in will run next"
+      );
+      return true;
+    }
+  );
+
+  // oauth.js renewal refusal: checked for the same #607 mistake. It never
+  // promises a browser step that already ran -- both callers swallow this
+  // error (ensureSession falls through to the browser sign-in, the retry
+  // path replaces it), and "sign in again" is the right advice either way.
+  await assert.rejects(
+    () =>
+      oauthRefresh(
+        { async postForm() { return { status: 403, payload: {} }; } },
+        { access_token: "saved-acc", id_token: "saved-id", refresh_token: "saved-ref" }
+      ),
+    (err) => {
+      assert.equal(
+        err.message,
+        "Logitech rejected the renewal: HTTP 403 -- the saved sign-in may have expired; sign in again"
+      );
+      return true;
+    }
+  );
+});
+
+test("a refused sign-in after the browser step points at Logitech's live account page (#607)", async () => {
+  // https://accounts.logi.com answers 404 (checked 2026-12-16); the account
+  // page that opens is https://www.logitech.com/my-account.
+  await assert.rejects(
+    () =>
+      harmonySignin(
+        { async post() { return { status: 403, payload: {} }; } },
+        { access_token: "fresh-acc", id_token: "fresh-id" },
+        { afterBrowserSignIn: true }
+      ),
+    (err) => {
+      assert.ok(
+        err.message.includes("sign in at https://www.logitech.com/my-account, then try again later (HTTP 403)")
+      );
+      assert.ok(!err.message.includes("accounts.logi.com"));
+      return true;
+    }
+  );
+});
+
+test("an account that has not accepted Logitech's Harmony terms is offered them before sign-in, and accepting signs in with the access token only", async () => {
+  const order = [];
+  const client = {
+    async get(url, { token }) {
+      assert.equal(url, `${USERINFO_URL}?client_id=${DEFAULT_CLIENT_ID}`);
+      assert.equal(token, "prompt-acc");
+      order.push("userinfo");
+      return { status: 200, payload: { harmony_tou_accepted: false } };
+    },
+    async post(url, body, { token }) {
+      if (url === CHANGECLAIMS_URL) {
+        assert.equal(token, "prompt-acc");
+        assert.deepEqual(body, {
+          harmony_data_consent: false,
+          harmony_optin_accepted: false,
+          harmony_tou_accepted: true,
+          client_id: DEFAULT_CLIENT_ID,
+        });
+        order.push("changeclaims");
+        return { status: 200, payload: {} };
+      }
+      assert.equal(url, HARMONY_SIGNIN_URL);
+      // The id_token is deleted, as in Logitech's app: access token only.
+      assert.deepEqual(body, { access_token: "prompt-acc" });
+      order.push("signin");
+      return { status: 200, payload: { AccountId: "acct-tou" } };
+    },
+    async postForm() { throw new Error("should not refresh"); },
+  };
+  const session = await ensureSession(client, {
+    loadTokens: () => null,
+    saveTokens: () => {},
+    signIn: async () => ({
+      tokens: { access_token: "prompt-acc", id_token: "prompt-id", refresh_token: "prompt-ref" },
+    }),
+    confirmTou: async ({ touUrl }) => {
+      assert.equal(touUrl, HARMONY_TOU_URL);
+      order.push("offer");
+      return true;
+    },
+  });
+  assert.equal(session.accountId, "acct-tou");
+  assert.deepEqual(session.tokens, { access_token: "prompt-acc", refresh_token: "prompt-ref" });
+  assert.deepEqual(order, ["userinfo", "offer", "changeclaims", "signin"]);
+});
+
+test("refusing Logitech's Harmony terms stops the sign-in with a plain message and never signs in", async () => {
+  const order = [];
+  const client = {
+    async get() { order.push("userinfo"); return { status: 200, payload: { harmony_tou_accepted: false } }; },
+    async post() { order.push("post"); return { status: 200, payload: { AccountId: "x" } }; },
+    async postForm() { throw new Error("should not refresh"); },
+  };
+  await assert.rejects(
+    () =>
+      ensureSession(client, {
+        loadTokens: () => null,
+        signIn: async () => ({ tokens: { access_token: "prompt-acc", id_token: "prompt-id" } }),
+        confirmTou: async () => false,
+      }),
+    (err) => {
+      assert.equal(
+        err.message,
+        "Logitech's Harmony terms need accepting before device codes can be downloaded. " +
+          "You can accept them here or in Logitech's Harmony app."
+      );
+      return true;
+    }
+  );
+  assert.deepEqual(order, ["userinfo"]);
+});
+
+test("an account that already accepted the terms goes straight to sign-in unchanged, and a failed userinfo call falls back to the same flow", async () => {
+  for (const info of [
+    { status: 200, payload: { harmony_tou_accepted: true } },
+    { status: 500, payload: {} },
+    null, // get throws
+  ]) {
+    const bodies = [];
+    const client = {
+      async get() {
+        if (info === null) throw new Error("network down");
+        return info;
+      },
+      async post(_url, body) { bodies.push(body); return { status: 200, payload: { AccountId: "acct-ok" } }; },
+      async postForm() { throw new Error("should not refresh"); },
+    };
+    const tokens = { access_token: "prompt-acc", id_token: "prompt-id", refresh_token: "prompt-ref" };
+    const out = await ensureTouAccepted(client, tokens, {
+      confirmTou: async () => { throw new Error("should not be offered"); },
+    });
+    assert.deepEqual(out, tokens);
+    const session = await harmonySignin(client, out);
+    assert.equal(session.accountId, "acct-ok");
+    assert.deepEqual(bodies, [{ access_token: "prompt-acc", id_token: "prompt-id" }]);
+  }
+});
+
+test("parseOperations uses Discovery's svcs addresses as given and /json/ to /json2/ (#470)", () => {
   const ops = parseOperations(FIXTURES.discovery);
   assert.ok(ops["DeviceManager/SearchGlobalDevices"]);
   assert.equal(
     ops["DeviceManager/SearchGlobalDevices"].endpoint({ json2: true }),
-    "https://cf-svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices"
+    "https://svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices"
   );
   assert.equal(
-    loadBalancerAddress(
+    preferredCatalogAddress(
       ops["DeviceManager/SearchGlobalDevices"].endpoint({ json2: true })
     ),
-    "https://lb-svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices"
+    "https://svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices"
+  );
+  // The retired lb-svcs host is moved to svcs; foreign hosts are left alone.
+  assert.equal(
+    loadBalancerAddress(
+      "https://lb-svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices"
+    ),
+    "https://svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices"
   );
   assert.equal(
     loadBalancerAddress("http://revue.logitech.com/DigitalHome/tv/GetSupportPolicy2"),
     "http://revue.logitech.com/DigitalHome/tv/GetSupportPolicy2"
+  );
+});
+
+test("catalog host fallback (#470): own host first, then the rest; all-dead says plainly; foreign hosts refused", async () => {
+  assert.deepEqual(CATALOG_HOSTS, ["svcs.myharmony.com", "cf-svcs.myharmony.com", "lb-svcs.myharmony.com"]);
+  assert.deepEqual(
+    catalogHostCandidates("https://lb-svcs.myharmony.com/a/b?x=1"),
+    [
+      "https://lb-svcs.myharmony.com/a/b?x=1",
+      "https://svcs.myharmony.com/a/b?x=1",
+      "https://cf-svcs.myharmony.com/a/b?x=1",
+    ]
+  );
+  assert.deepEqual(
+    catalogHostCandidates("https://untrusted.example/a"),
+    ["https://untrusted.example/a"]
+  );
+
+  const seen = [];
+  const flaky = new JsonClient({
+    fetchImpl: async (url) => {
+      seen.push(new URL(url).hostname);
+      if (!String(url).startsWith("https://cf-svcs.myharmony.com/")) throw new Error("ENOTFOUND");
+      return new Response('{"AccountId":"acct-1"}');
+    },
+  });
+  const ok = await flaky.post(
+    "https://lb-svcs.myharmony.com/CompositeSecurityServices/Security.svc/json2/signin",
+    {},
+    { token: "fixture-bearer" }
+  );
+  assert.equal(ok.status, 200);
+  assert.deepEqual(seen, ["lb-svcs.myharmony.com", "svcs.myharmony.com", "cf-svcs.myharmony.com"]);
+
+  const dead = new JsonClient({
+    fetchImpl: async () => { throw new Error("ENOTFOUND"); },
+  });
+  await assert.rejects(
+    () => dead.post(HARMONY_SIGNIN_URL, {}, { token: "fixture-bearer" }),
+    (err) => err.message === SERVICE_GONE_MESSAGE && !/try again/.test(err.message)
+  );
+  // The new host is on the allowlist; a foreign host on a known path is not.
+  await assert.rejects(
+    () => dead.post("https://untrusted.example/CompositeSecurityServices/Security.svc/json2/signin", {}, { token: "fixture-bearer" }),
+    /unexpected catalog endpoint/
+  );
+  await assert.rejects(
+    () => dead.post("https://svcs.myharmony.com/CompositeSecurityServices/Security.svc/json2/unknown", {}, { token: "fixture-bearer" }),
+    /unexpected catalog endpoint/
   );
 });
 

@@ -13,7 +13,18 @@ import kotlinx.serialization.json.jsonPrimitive
 
 /** One step of a sequence, or the single action of an on-screen button. */
 sealed interface SequenceStep {
-    data class Command(val deviceId: String, val command: String, val functionId: Int = 0) : SequenceStep
+    /**
+     * [holdMs] is how long the hub keeps the command pressed, in milliseconds: the step's
+     * `Duration` on a `CommandActivityAction` / sequence `ButtonCommandAction` (#248). Only
+     * activity start/end steps and sequence steps carry it; a single on-screen button command
+     * never does. Null is a normal tap.
+     */
+    data class Command(
+        val deviceId: String,
+        val command: String,
+        val functionId: Int = 0,
+        val holdMs: Int? = null,
+    ) : SequenceStep
     data class Delay(val seconds: Double) : SequenceStep
 }
 
@@ -23,11 +34,18 @@ sealed interface SoftButtonAction {
     data class RunSequence(val sequenceKey: String) : SoftButtonAction
 }
 
+/** What a long press on an ordinary on-screen button does: device command, start activity, or run sequence. */
+sealed interface SoftHoldAction {
+    data class Command(val step: SequenceStep.Command) : SoftHoldAction
+    data class StartActivity(val activityId: String) : SoftHoldAction
+    data class RunSequence(val sequenceKey: String) : SoftHoldAction
+}
+
 /**
  * An editable on-screen button. [buttonId] and [original] are set for buttons that already exist
  * on the hub, so unknown fields (images, double-press, Logitech-only keys) survive a save.
- * [pressMode] ('standard' | 'oneShot' | 'custom') and [longPress] allow configuring hold
- * semantics on ordinary on-screen buttons (FunctionGroupType 0, #190); when null, P11 defaults
+ * [pressMode] ('standard' | 'oneShot' | 'custom') and [longPress]/[longAction] allow configuring hold
+ * semantics on ordinary on-screen buttons (FunctionGroupType 0, #190, #248); when null, P11 defaults
  * and any existing long-press on [original] apply.
  */
 data class SoftButtonDraft(
@@ -37,6 +55,7 @@ data class SoftButtonDraft(
     val original: JsonObject? = null,
     val pressMode: String? = null,
     val longPress: SequenceStep.Command? = null,
+    val longAction: SoftHoldAction? = null,
 )
 
 /** [key] identifies the sequence inside the editor; existing sequences use their SequenceId. */
@@ -84,11 +103,11 @@ object TouchScreenGraph {
 
     fun read(snapshot: HubConfigSnapshot, activityId: String): TouchScreenDraft {
         val map = maps(snapshot).firstOrNull { it.str("ButtonMapIdentifier") == identifier(activityId) }
-            ?: return TouchScreenDraft(activityId, emptyList(), emptyList())
 
-        val sequences = (map["Sequences"] as? JsonArray).orEmpty().mapNotNull { el ->
-            val seq = el as? JsonObject ?: return@mapNotNull null
-            val id = (seq["SequenceId"] as? JsonPrimitive)?.intOrNull ?: return@mapNotNull null
+        // Sequences live per map, on any remote's map for this activity (#369):
+        // read the screen map's first, then the hard-key remotes', so a hub
+        // with no screen remote still offers its sequences here.
+        val sequences = storedSequences(snapshot, activityId).map { (id, seq) ->
             SequenceDraft(
                 key = id.toString(),
                 name = seq.str("Name").orEmpty().ifBlank { "Sequence" },
@@ -96,6 +115,7 @@ object TouchScreenGraph {
                 sequenceId = id,
             )
         }
+        if (map == null) return TouchScreenDraft(activityId, emptyList(), sequences)
 
         val buttons = (map["Buttons"] as? JsonArray).orEmpty()
             .mapNotNull { it as? JsonObject }
@@ -127,17 +147,20 @@ object TouchScreenGraph {
             .mapNotNull { action ->
                 val type = action.str("__type").orEmpty()
                 when {
-                    type.contains("ButtonCommandAction") -> commandStep(action)
+                    type.contains("ButtonCommandAction") -> commandStep(action, withHold = true)
                     type.contains("ButtonDelayAction") ->
                         (action["Duration"] as? JsonPrimitive)?.doubleOrNull?.let { SequenceStep.Delay(it) }
                     else -> null
                 }
             }
 
-    private fun commandStep(action: JsonObject): SequenceStep.Command? {
+    private fun commandStep(action: JsonObject, withHold: Boolean = false): SequenceStep.Command? {
         val deviceId = action.str("DeviceId-") ?: return null
         val command = action.str("CommandName")?.takeIf { it.isNotBlank() } ?: return null
-        return SequenceStep.Command(deviceId, command, (action["FunctionId-"] as? JsonPrimitive)?.intOrNull ?: 0)
+        // Only sequence steps read a hold time; a button's own command never carries one.
+        val holdMs = if (!withHold) null else (action["Duration"] as? JsonPrimitive)
+            ?.takeUnless { it is JsonNull }?.doubleOrNull?.toInt()?.takeIf { it > 0 }
+        return SequenceStep.Command(deviceId, command, (action["FunctionId-"] as? JsonPrimitive)?.intOrNull ?: 0, holdMs)
     }
 
     /**
@@ -164,10 +187,43 @@ object TouchScreenGraph {
                 mapOf(
                     "SequenceId" to JsonPrimitive(sequenceIds.getValue(seq.key)),
                     "Name" to JsonPrimitive(seq.name.trim().ifBlank { "Sequence" }),
-                    "Actions" to JsonArray(seq.steps.mapIndexed { i, step -> stepJson(step, i) }),
+                    "Actions" to JsonArray(seq.steps.mapIndexed { i, step -> stepJson(step, i, includeHold = true) }),
                 )
             )
         })
+
+        // #369: on a hub with no screen remote there is no 16417 map to hold
+        // sequences. A sequences-only save (no on-screen buttons) writes them
+        // into the activity's hard-key map instead, buttons untouched, so a
+        // Smart Control / Companion key can run them.
+        val hasTouchSibling = all.any { it.str("ButtonMapIdentifier")?.startsWith("16417") == true }
+        if (existing == null && draft.buttons.isEmpty() && !hasTouchSibling) {
+            val target = listOf("16414", "16422", "16423").firstNotNullOfOrNull { prefix ->
+                all.firstOrNull { it.str("ButtonMapIdentifier") == "${prefix}Activity${draft.activityId}" }
+            }
+            if (target != null) {
+                val nowSeq = "/Date(${System.currentTimeMillis()}+0000)/"
+                val newTarget = JsonObject(
+                    target.toMutableMap().apply {
+                        put("Sequences", sequencesJson)
+                        put("DateModified", JsonPrimitive(nowSeq))
+                    }
+                )
+                val mergedSeq = syncSequenceCopies(
+                    all.map { if (it === target) newTarget else it }, newTarget, snapshot, draft, sequencesJson, nowSeq,
+                )
+                val seqActivityName = (snapshot.activityList["Activities"] as? JsonArray).orEmpty()
+                    .mapNotNull { it as? JsonObject }
+                    .firstOrNull { it.str("Id-") == draft.activityId }?.str("Name").orEmpty()
+                return ActivityGraphBuilder.BuiltActivityGraph(
+                    activityId = draft.activityId,
+                    name = seqActivityName,
+                    activityList = snapshot.activityList,
+                    mapList = JsonObject(snapshot.mapList.toMutableMap().apply { put("ButtonMaps", JsonArray(mergedSeq)) }),
+                    functionList = snapshot.functionList,
+                )
+            }
+        }
 
         // P06 #5: slots are fixed. Existing buttons keep the slots they had, as
         // a set: they're handed out in the draft's order, so a Move swaps two
@@ -206,8 +262,8 @@ object TouchScreenGraph {
             } else {
                 freeSlot()
             }
-            val long = if (button.pressMode != null || button.longPress != null) {
-                explicitLongPressFor(button, actionJson)
+            val long = if (button.pressMode != null || button.longPress != null || button.longAction != null) {
+                explicitLongPressFor(button, actionJson, sequenceIds)
             } else {
                 longPressFor(button.original, actionJson)
             }
@@ -231,7 +287,10 @@ object TouchScreenGraph {
                 put("DateModified", JsonPrimitive(now))
             }
         )
-        val merged = if (existing != null) all.map { if (it === existing) newMap else it } else all + newMap
+        val merged = syncSequenceCopies(
+            if (existing != null) all.map { if (it === existing) newMap else it } else all + newMap,
+            newMap, snapshot, draft, sequencesJson, now,
+        )
 
         val activityName = (snapshot.activityList["Activities"] as? JsonArray).orEmpty()
             .mapNotNull { it as? JsonObject }
@@ -245,6 +304,124 @@ object TouchScreenGraph {
         )
     }
 
+    /** The maps an activity's sequences are read from, the screen remote's first. */
+    private val SEQUENCE_MAP_ORDER = listOf("16417", "16414", "16422", "16423")
+
+    /**
+     * The activity's sequences as the hub stores them, one per sequence: a copy in another
+     * remote's map (the same id, or the same content under another id) is the same sequence.
+     */
+    private fun storedSequences(snapshot: HubConfigSnapshot, activityId: String): LinkedHashMap<Int, JsonObject> {
+        val out = LinkedHashMap<Int, JsonObject>()
+        val seenContent = HashSet<String>()
+        for (prefix in SEQUENCE_MAP_ORDER) {
+            val map = maps(snapshot).firstOrNull { it.str("ButtonMapIdentifier") == "${prefix}Activity$activityId" } ?: continue
+            for (el in (map["Sequences"] as? JsonArray).orEmpty()) {
+                val seq = el as? JsonObject ?: continue
+                val id = (seq["SequenceId"] as? JsonPrimitive)?.intOrNull ?: continue
+                if (id in out || !seenContent.add(sequenceContent(seq))) continue
+                out[id] = seq
+            }
+        }
+        return out
+    }
+
+    private fun sequenceContent(sequence: JsonObject): String =
+        JsonObject(sequence.toMutableMap().apply { remove("SequenceId") }).toString()
+
+    private fun runsSequence(action: JsonElement?, ids: Set<Int>): Boolean {
+        val obj = action as? JsonObject ?: return false
+        return obj.str("__type")?.contains("ButtonSequenceAction") == true &&
+            (obj["SequenceId"] as? JsonPrimitive)?.intOrNull in ids
+    }
+
+    /**
+     * The engine looks a sequence up in the pressed button's own map only, so the activity's
+     * other maps (one per remote) hold their own copies, under the same id or, when the web
+     * editor made the copy, under another id with the same content. [written] already has the
+     * draft's sequences; this carries an edit to every other copy (each keeps its id), and
+     * removes a deleted sequence's copies along with the buttons that ran them. A sequence the
+     * draft didn't change leaves its copies exactly as they are.
+     */
+    private fun syncSequenceCopies(
+        maps: List<JsonObject>,
+        written: JsonObject,
+        snapshot: HubConfigSnapshot,
+        draft: TouchScreenDraft,
+        sequencesJson: JsonArray,
+        now: String,
+    ): List<JsonObject> {
+        val originals = storedSequences(snapshot, draft.activityId)
+        if (originals.isEmpty()) return maps
+        val saved = sequencesJson.mapNotNull { it as? JsonObject }
+            .associateBy { (it["SequenceId"] as? JsonPrimitive)?.intOrNull }
+        val edited = HashMap<Int, JsonObject>()
+        val removed = HashSet<Int>()
+        for ((id, original) in originals) {
+            val seq = draft.sequences.firstOrNull { it.sequenceId == id }
+            when {
+                seq == null -> removed += id
+                seq.name.trim().ifBlank { "Sequence" } != original.str("Name").orEmpty().ifBlank { "Sequence" } ||
+                    seq.steps != parseSteps(original["Actions"]) -> saved[id]?.let { edited[id] = it }
+            }
+        }
+        if (edited.isEmpty() && removed.isEmpty()) return maps
+        // A copy is the same sequence when it has the id, or the content, of one the editor read.
+        val idByContent = HashMap<String, Int>()
+        for (prefix in SEQUENCE_MAP_ORDER) {
+            val map = maps(snapshot).firstOrNull { it.str("ButtonMapIdentifier") == "${prefix}Activity${draft.activityId}" } ?: continue
+            for (el in (map["Sequences"] as? JsonArray).orEmpty()) {
+                val seq = el as? JsonObject ?: continue
+                val id = (seq["SequenceId"] as? JsonPrimitive)?.intOrNull ?: continue
+                val source = if (id in originals) id else originals.entries.firstOrNull { sequenceContent(it.value) == sequenceContent(seq) }?.key
+                if (source != null) idByContent.putIfAbsent(sequenceContent(seq), source)
+            }
+        }
+
+        return maps.map { map ->
+            if (map === written || map.str("ActivityId-") != draft.activityId) return@map map
+            val sequences = (map["Sequences"] as? JsonArray).orEmpty()
+            if (sequences.isEmpty()) return@map map
+            var changed = false
+            val gone = HashSet<Int>()
+            val kept = sequences.mapNotNull { el ->
+                val seq = el as? JsonObject ?: return@mapNotNull el
+                val own = (seq["SequenceId"] as? JsonPrimitive)?.intOrNull ?: return@mapNotNull el
+                val source = if (own in originals) own else idByContent[sequenceContent(seq)]
+                when {
+                    source == null -> el
+                    source in removed -> {
+                        gone += own
+                        changed = true
+                        null
+                    }
+                    source in edited -> {
+                        changed = true
+                        JsonObject(edited.getValue(source).toMutableMap().apply { put("SequenceId", JsonPrimitive(own)) })
+                    }
+                    else -> el
+                }
+            }
+            if (!changed) return@map map
+            // A button whose press ran a deleted sequence goes with it; a hold or double press is cleared.
+            val buttons = (map["Buttons"] as? JsonArray).orEmpty().mapNotNull { el ->
+                val button = el as? JsonObject ?: return@mapNotNull el
+                if (gone.isEmpty()) return@mapNotNull el
+                if (runsSequence(button["ButtonAction"], gone)) return@mapNotNull null
+                val clear = listOf("ButtonLongPressAction", "ButtonDoublePressAction").filter { runsSequence(button[it], gone) }
+                if (clear.isEmpty()) el
+                else JsonObject(button.toMutableMap().apply { clear.forEach { put(it, JsonNull) } })
+            }
+            JsonObject(
+                map.toMutableMap().apply {
+                    put("Sequences", JsonArray(kept))
+                    put("Buttons", JsonArray(buttons))
+                    put("DateModified", JsonPrimitive(now))
+                }
+            )
+        }
+    }
+
     private fun slotOf(button: JsonObject?): Int? =
         (button?.get("MenuItem") as? JsonObject)?.get("IndexInMenu")?.jsonPrimitive?.intOrNull
 
@@ -254,29 +431,44 @@ object TouchScreenGraph {
             a.str("CommandName") == b.str("CommandName") &&
             ((a["FunctionId-"] as? JsonPrimitive)?.intOrNull ?: 0) == ((b["FunctionId-"] as? JsonPrimitive)?.intOrNull ?: 0)
 
+    private fun holdActionFromJson(obj: JsonObject?): SoftHoldAction? {
+        if (obj == null) return null
+        return when {
+            obj.str("__type")?.contains("ButtonCommandAction") == true -> commandStep(obj)?.let(SoftHoldAction::Command)
+            obj.str("__type")?.contains("ButtonActivityAction") == true -> obj.str("ActivityId-")?.let(SoftHoldAction::StartActivity)
+            obj.str("__type")?.contains("ButtonSequenceAction") == true ->
+                (obj["SequenceId"] as? JsonPrimitive)?.intOrNull?.toString()?.let(SoftHoldAction::RunSequence)
+            else -> null
+        }
+    }
+
+    private fun explicitHold(button: SoftButtonDraft): SoftHoldAction? =
+        button.longAction ?: button.longPress?.let(SoftHoldAction::Command)
+
     fun pressModeOf(button: SoftButtonDraft): String {
         val cmd = (button.action as? SoftButtonAction.Command)?.step ?: return "standard"
         val oldAction = (button.original?.get("ButtonAction") as? JsonObject)?.let(::commandStep)
         val oldLongObj = button.original?.get("ButtonLongPressAction") as? JsonObject
-        val oldLong = oldLongObj?.let(::commandStep)
+        val oldLong = holdActionFromJson(oldLongObj)
+        val explicitLong = explicitHold(button)
         if (button.pressMode != null) {
             return when (button.pressMode) {
                 "standard" -> "standard"
                 "oneShot" -> "oneShot"
                 "custom" -> {
-                    val lp = button.longPress ?: oldLong
-                    if (lp != null && lp == cmd) "oneShot"
+                    val lp = explicitLong ?: oldLong
+                    if (lp is SoftHoldAction.Command && lp.step == cmd) "oneShot"
                     else if (lp != null || oldLongObj != null) "custom"
                     else "oneShot"
                 }
                 else -> "standard"
             }
         }
-        if (button.longPress != null) {
-            return if (button.longPress == cmd) "oneShot" else "custom"
+        if (explicitLong != null) {
+            return if (explicitLong is SoftHoldAction.Command && explicitLong.step == cmd) "oneShot" else "custom"
         }
-        if (oldLong != null && (oldAction == null || oldLong != oldAction)) {
-            return if (oldLong == cmd) "oneShot" else "custom"
+        if (oldLong != null && (oldAction == null || oldLong !is SoftHoldAction.Command || oldLong.step != oldAction)) {
+            return if (oldLong is SoftHoldAction.Command && oldLong.step == cmd) "oneShot" else "custom"
         }
         if (oldLongObj != null && oldLong == null) return "custom"
         if (oldAction != null && oldAction == cmd) {
@@ -285,26 +477,52 @@ object TouchScreenGraph {
         return ActivityGraphBuilder.recommendedPressMode(cmd.command)
     }
 
-    fun longPressOf(button: SoftButtonDraft): SequenceStep.Command? {
+    fun longActionOf(button: SoftButtonDraft): SoftHoldAction? {
         val cmd = (button.action as? SoftButtonAction.Command)?.step ?: return null
-        val oldLong = (button.original?.get("ButtonLongPressAction") as? JsonObject)?.let(::commandStep)
+        val oldLong = holdActionFromJson(button.original?.get("ButtonLongPressAction") as? JsonObject)
         return when (pressModeOf(button)) {
             "standard" -> null
-            "oneShot" -> cmd
-            "custom" -> button.longPress ?: oldLong
+            "oneShot" -> SoftHoldAction.Command(cmd)
+            "custom" -> explicitHold(button) ?: oldLong
             else -> null
         }
     }
 
-    private fun explicitLongPressFor(button: SoftButtonDraft, actionJson: JsonObject): JsonElement? {
+    fun longPressOf(button: SoftButtonDraft): SequenceStep.Command? =
+        (longActionOf(button) as? SoftHoldAction.Command)?.step
+
+    private fun explicitLongPressFor(button: SoftButtonDraft, actionJson: JsonObject, sequenceIds: Map<String, Int>): JsonElement? {
         if (button.action !is SoftButtonAction.Command) {
             return if (button.original == null) null else JsonNull
         }
         return when (pressModeOf(button)) {
             "standard" -> if (button.original == null) null else JsonNull
             "oneShot" -> JsonObject(actionJson.toMutableMap().apply { put("EventType", JsonPrimitive(2)) })
-            "custom" -> longPressOf(button)?.let { lp ->
-                JsonObject(stepJson(lp, 0).toMutableMap().apply { put("EventType", JsonPrimitive(2)) })
+            "custom" -> when (val lp = longActionOf(button)) {
+                is SoftHoldAction.Command -> JsonObject(stepJson(lp.step, 0).toMutableMap().apply { put("EventType", JsonPrimitive(2)) })
+                is SoftHoldAction.StartActivity -> lp.activityId.toIntOrNull()?.let { actId ->
+                    JsonObject(
+                        mapOf(
+                            "__type" to JsonPrimitive("ButtonActivityAction"),
+                            "ActivityId-" to JsonPrimitive(actId),
+                            "Order" to JsonPrimitive(0),
+                            "EventType" to JsonPrimitive(2),
+                            "Id" to JsonPrimitive(0),
+                        )
+                    )
+                }
+                is SoftHoldAction.RunSequence -> (sequenceIds[lp.sequenceKey] ?: lp.sequenceKey.toIntOrNull())?.let { seqId ->
+                    JsonObject(
+                        mapOf(
+                            "__type" to JsonPrimitive("ButtonSequenceAction"),
+                            "SequenceId" to JsonPrimitive(seqId),
+                            "Order" to JsonPrimitive(0),
+                            "EventType" to JsonPrimitive(2),
+                            "Id" to JsonPrimitive(0),
+                        )
+                    )
+                }
+                null -> null
             }
             else -> if (button.original == null) null else JsonNull
         }
@@ -333,17 +551,19 @@ object TouchScreenGraph {
         }
     }
 
-    private fun stepJson(step: SequenceStep, order: Int): JsonObject = when (step) {
+    private fun stepJson(step: SequenceStep, order: Int, includeHold: Boolean = false): JsonObject = when (step) {
         is SequenceStep.Command -> JsonObject(
-            mapOf(
-                "__type" to JsonPrimitive("ButtonCommandAction"),
-                "DeviceId-" to JsonPrimitive(step.deviceId.toLongOrNull() ?: 0),
-                "CommandName" to JsonPrimitive(step.command),
-                "FunctionId-" to JsonPrimitive(step.functionId),
-                "Order" to JsonPrimitive(order),
-                "EventType" to JsonPrimitive(0),
-                "Id" to JsonPrimitive(0),
-            )
+            buildMap {
+                put("__type", JsonPrimitive("ButtonCommandAction"))
+                put("DeviceId-", JsonPrimitive(step.deviceId.toLongOrNull() ?: 0))
+                put("CommandName", JsonPrimitive(step.command))
+                put("FunctionId-", JsonPrimitive(step.functionId))
+                put("Order", JsonPrimitive(order))
+                put("EventType", JsonPrimitive(0))
+                put("Id", JsonPrimitive(0))
+                // Sequence steps only: Duration in ms when held, null for a tap (#248).
+                if (includeHold) put("Duration", step.holdMs?.let(::JsonPrimitive) ?: JsonNull)
+            }
         )
         is SequenceStep.Delay -> JsonObject(
             mapOf(

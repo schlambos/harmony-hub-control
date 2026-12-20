@@ -1,0 +1,6 @@
+POST /import HTTP/1.1
+Host: 192.168.1.10:8080
+Content-Type: application/x-www-form-urlencoded
+Content-Length: 1048577
+
+target=bundle&payload=%7B%7D

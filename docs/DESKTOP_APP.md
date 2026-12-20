@@ -1,8 +1,7 @@
 # Melodious desktop: setup and Logitech catalog lookup
 
 Melodious runs on **macOS, Windows, and Linux**: the hub's web UI in a
-desktop window, a guided hub setup, and Logitech catalog lookup (Linux
-Desktop app and Setup Wizard: **Not fully tested, needs confirmation**).
+desktop window, a guided hub setup, and Logitech catalog lookup.
 Windows and macOS have desktop downloads; Linux runs from source. The built-in
 Setup Wizard is in the Windows and macOS releases from `v2.5.0`. The bundled
 [CLI](../tools/hub-root/README.md) and
@@ -15,7 +14,14 @@ Setup Wizard is in the Windows and macOS releases from `v2.5.0`. The bundled
 - **Catalog lookup.** In a device's Import codes sheet, the Logitech catalog
   tab gets Sign in, a brand and model search, a results list and Download.
   The downloaded package goes through the existing preview and
-  `/api/catalog-import`. No Python helper, no terminal, no file to copy.
+  `/api/catalog-import`. No Python helper, no terminal, no file to copy. It
+  depends on Logitech's servers, which can fail
+  ([what to do](DEVICES_AND_CODES_GUIDE.md#if-logitechs-catalog-is-unavailable)).
+- **User images.** **App Settings → Logitech account → Sync user images from
+  Logitech** downloads the activity icons and favorite channel logos that
+  Logitech kept and sends them to the hub, which stays offline, so screen
+  remotes show them again ([REMOTE_IMAGES.md](REMOTE_IMAGES.md)). No
+  Logitech sign-in needed.
 - **Setup Wizard.** Takes a hub from the Harmony app's setup, or
   from new, factory reset or second-hand, to rooted and running Melodious,
   over Wi-Fi or USB, with no commands. It ships in releases from
@@ -35,7 +41,7 @@ Setup Wizard is in the Windows and macOS releases from `v2.5.0`. The bundled
     or `Melodious-<version>-x64.dmg`; drag Melodious to Applications.
     Control-click → Open, or System Settings → Privacy & Security → Open
     Anyway. Choose **Allow** for local-network access.
-  - **Linux (Not fully tested, needs confirmation):** [run from source](../desktop/README.md#linux-from-source).
+  - **Linux:** [run from source](../desktop/README.md#linux-from-source).
     Python, USB dependencies, OpenSSH and `unzip` must be installed; no
     Linux desktop download is published. Don't run Electron as root.
 - **First run.** With no hub saved, the app opens the Setup Wizard's Welcome screen
@@ -45,7 +51,7 @@ Setup Wizard is in the Windows and macOS releases from `v2.5.0`. The bundled
 - **Setup Wizard later.** File → **Set Up a New Harmony Hub…** on
   Windows/Linux, or Melodious → **Set Up a New Harmony Hub…** on macOS; the
   **Set up or re-root a hub** card in the **Hub setup** section below
-  **Current hub** in Settings, or the
+  **Current hub** in App Settings, or the
   **Set up a new or unrooted Harmony Hub** card on the connect screen.
 - **Logitech catalog.** Open a device, then Import codes → Logitech
   catalog: (1) **Sign in** — Logitech's sign-in opens in its own
@@ -58,8 +64,9 @@ Setup Wizard is in the Windows and macOS releases from `v2.5.0`. The bundled
   same tab opens a package made with
   `tools/catalog/harmony_catalog.py` (see
   [its README](../tools/catalog/README.md)).
-- **Update hub…** and **Reinstall / repair hub software…** over SSH are
-  described in [INSTALL.md](INSTALL.md#updating).
+- **Update hub…** (in the desktop app's App Settings window) and
+  **Reinstall / Repair Hub Software…** (in that window and in the app's
+  menu) over SSH are described in [INSTALL.md](INSTALL.md#updating).
 
 Limits:
 - Reuse, don't rewrite: the UI is the existing bundle, built by
@@ -78,8 +85,8 @@ Limits:
 ┌──────────────────────── Melodious desktop (Electron) ────────────────────┐
 │ main process (Node)                                                      │
 │  ├─ melodious://app scheme (protocol.handle)                             │
-│  │    /, /index.html, /assets/harmony-shell.{js,css},                    │
-│  │    /assets/activity-ui.{js,css}  → files inside the app               │
+│  │    /, /index.html,                                                    │
+│  │    /assets/harmony-shell.{js,css} → files inside the app              │
 │  │    every other path              → http://<hub>:8080<path>            │
 │  │                                    (+ saved Basic auth)               │
 │  ├─ settings  (hub host and port, client_id override)  settings.json    │
@@ -165,11 +172,11 @@ so it looks like the rest of the app.
   same way.
 - **Hub sign-in:** user name and password, only when the hub asks (401).
   Stored as a Basic header in `safeStorage`.
-- **Settings** (File → Settings… on Windows/Linux, Melodious → Settings…
+- **App Settings** (File → App Settings… on Windows/Linux, Melodious → App Settings…
   on macOS): the hub (change or
   forget), the hub sign-in, Logitech account (signed in or not; Sign out),
-  and an Advanced field for the OAuth client_id (empty means the built-in
-  public one). The shared Settings tab doesn't change.
+  user image sync, updates, an Advanced field for the OAuth client_id (empty means the built-in
+  public one), and an **Open hub Settings** shortcut to the hub's **Settings** tab. The shared Settings tab doesn't change.
 
 ### Catalog client (main process)
 
@@ -182,8 +189,8 @@ refused.
 | PKCE | 48 random bytes → base64url verifier; S256 challenge; 24-byte state |
 | Authorize | `accounts.logi.com/identity/oauth2/authorize`, `scope=openid`, `redirect_uri=com.logitech.harmony://lidsoauth` |
 | Code exchange, refresh | `POST accounts.logi.com/identity/oauth2/token`, form-encoded |
-| Harmony session | `POST lb-svcs…/Security.svc/json2/signin` with `{access_token,id_token}` and the bearer → `AccountId` |
-| Operation table | `POST cf-svcs…/Discovery.svc/json/GetJsonOperations` `{"clientTypeId":"Redbull 1.0"}`, cached for the session; addresses moved to `lb-svcs` as the helper does |
+| Harmony session | `POST svcs…/Security.svc/json2/signin` with `{access_token,id_token}` and the bearer → `AccountId` |
+| Operation table | `POST cf-svcs…/Discovery.svc/json/GetJsonOperations` `{"clientTypeId":"Redbull 1.0"}`, cached for the session; addresses used as Discovery hands them out (`svcs…` today) |
 | Model check (anonymous) | `GET svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchDevice/manf/<m>/model/<n>/iface/IR` → found or not, and the canonical spelling |
 | Search | `DeviceManager/SearchGlobalDevices` (json2) `{manufacturer, modelNumber, deviceType:0, searchType:2, maxResults:50}` |
 | Download | `GetGlobalDevices([id])`, then `GetGlobalLanguageCommands({globalLanguageVersionId:{Value}})`, then the account's `UserAccountDirector/ProtocolList` filtered to the protocols the device's KeyCodes need |
@@ -192,6 +199,13 @@ refused.
 Session handling follows `ensure_session`. It tries the saved tokens first,
 then one silent refresh, and only then asks the user to sign in. A refused
 catalog call ("Access is denied") gets one refresh-and-retry, never a loop.
+
+Catalog hosts (#470): `lb-svcs.myharmony.com` no longer resolves to any
+address. Requests use the host Discovery hands out (`svcs…` today) first,
+then the other Logitech catalog hosts (`cf-svcs…`, then `lb-svcs…` last),
+falling through only on transport failures; if no host answers, the app says
+plainly that Logitech has switched off the service used to fetch device
+codes.
 
 Etiquette, as for the helper:
 - The Logitech account is changed only when the device needs an IR protocol
@@ -240,7 +254,7 @@ window.melodiousDesktop = {
 | Remote, Activities, Devices, Settings and every sub-page | The packaged web shell, unchanged (`docs/MELODIOUS_WEB_UI.md`) |
 | Connect: find hubs, enter address, hub sign-in | New desktop page, built from the shell's CSS components, after the Android `HubConnectScreen` |
 | Setup Wizard: Welcome, Wi-Fi, Install, Done | Same cross-platform page, in wizard mode (`desktop/src/wizard/flow.js`); every screen is in [SETUP_GUIDE.md](SETUP_GUIDE.md), captured by `desktop/scripts/capture-oob-screenshots.mjs` |
-| Desktop settings (File → Settings… or Melodious → Settings…) | Same page, in settings mode |
+| Desktop App Settings (File → App Settings… or Melodious → App Settings…) | Same page, in app-settings mode |
 | Logitech sign-in | Logitech's own page in a separate window; it closes itself on success |
 | Import codes → Logitech catalog | Shared tab: in the app it gains the account line, search, results and Download; on the hub it keeps "Open a catalog package…" |
 
@@ -270,7 +284,7 @@ The catalog tab in the app, top to bottom:
 | Reused | From |
 | --- | --- |
 | The whole UI | `tools/webui-sim/public/` through `tools/package_harmony_shell.sh` → `tools/webui-sim/build/{index.html,harmony-shell.js,harmony-shell.css}` |
-| The advanced editor | `tools/webui-sim/public/vendor/activity-ui.{js,css}` (byte-identical to `payload/web/`) |
+| The advanced editor | `tools/webui-sim/public/js/views/advanced-editor*.js`, inside `harmony-shell.js` |
 | Serving the bundle and forwarding everything else | the production-preview server used for the web UI's screenshots (the model; rewritten as a `protocol.handle` handler) |
 | Catalog preview and import | `js/logitech-catalog.js` (`catalogRows`, `hubProtocolNames`, `describeCatalogRows`), the catalog tab in `js/views/device-import.js`, `importCatalog` in `js/api.js`, the hub's `/api/catalog-import` |
 | Catalog client | `tools/catalog/harmony_catalog.py`, ported to Node, with the strict callback check |
@@ -313,8 +327,8 @@ bundle copy, catalog package or token is ever committed.
 - CSP, set by the scheme handler on `index.html`:
   `default-src 'none'; script-src 'self' 'sha256-<the page's one inline script>'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://cdn.jsdelivr.net https://data.jsdelivr.com; form-action 'self'; base-uri 'none'; frame-src 'none'; object-src 'none'`.
   - The hash is worked out from the bundled page at startup.
-  - `'unsafe-inline'` for styles is needed: the shell and the vendored
-    editor use `style=` attributes.
+  - `'unsafe-inline'` for styles is needed: the shell uses `style=`
+    attributes.
   - `connect-src` is the IRDB allowlist the smoke test already polices.
 - Navigation is locked to `melodious://app`. Any other top-level
   navigation is cancelled. `window.open` and `target=_blank` links open
@@ -376,23 +390,32 @@ bundle copy, catalog package or token is ever committed.
 - Update checks happen only if you choose "Check daily" (asked once) or
   click Check now / File → Check for Updates… (Windows/Linux) or
   Melodious → Check for Updates… (macOS). A check is one request
-  to `api.github.com/repos/schlambos/harmony-hub-control/releases`, which
+  to `api.github.com/repositories/1313194597/releases`, which
   shows GitHub your IP address and the app's version, plus
   `GET /api/version` on your hub. Nothing downloads until you choose
   an update. On macOS, Install and Restart fetches the matching zip and
   `SHA256SUMS.txt` from that release (redirects only within GitHub).
   Windows opens the release page for a new installer; Linux source users
-  update their checkout. Turn checks off in Settings → Updates.
-- **Update hub…** (Settings → Updates, when a newer hub release is out)
-  downloads `melodious-hub-<v>.zip` and `SHA256SUMS.txt` from that release.
-  It then talks to your hub over SSH with `~/.ssh/harmony_owner_*`, the
-  installer's key, using your `~/.ssh/known_hosts`. Nothing about the update
-  goes anywhere but GitHub and your hub.
-- **Reinstall / repair hub software…** (Settings → Updates and the menu,
-  whatever version the hub runs) does the same from a source you pick: the
+  update their checkout. Turn checks off in the desktop app's Settings
+  window (App Settings… in the Melodious menu on macOS or the File menu on
+  Windows/Linux), under Updates.
+- **Update hub…** (in that App Settings window, when a newer hub release is out)
+  downloads `melodious-hub-<v>.zip` and `SHA256SUMS.txt` from that release, or
+  lets you pick a `melodious-hub-<v>.zip` already on this computer with
+  **Choose a Hub Zip…**. It then talks to your hub over SSH with
+  `~/.ssh/harmony_owner_*`, the installer's key, using your
+  `~/.ssh/known_hosts`. On a second computer without that key, Melodious asks
+  for it when the update starts and offers **Choose SSH Key…** to copy the
+  private key from the computer that rooted the hub into `~/.ssh/`. Nothing
+  about the update goes anywhere but GitHub and your hub.
+- **Reinstall / Repair Hub Software…** (in that App Settings window and in the
+  Melodious menu on macOS or the File menu on Windows/Linux, whatever
+  version the hub runs) does the same from a source you pick: the
   latest GitHub release, downloaded and checked the same way, or a
   `melodious-hub-<v>.zip` on this computer, which is read locally and
-  downloads nothing.
+  downloads nothing. You can choose the source and compare versions first;
+  if this computer does not have `~/.ssh/harmony_owner_*` yet, Melodious
+  offers **Choose SSH Key…** before the update runs.
 - Otherwise the app makes no network request on its own except the SSDP
   search when the connect screen opens, and `/api/system-status` checks of
   hubs that answer it.

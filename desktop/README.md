@@ -1,10 +1,9 @@
 # Melodious desktop (`desktop/`)
 
 The Melodious web app in a desktop window on macOS, Windows, and Linux,
-plus hub Setup Wizard and Logitech catalog lookup (Linux Desktop
-app and Setup Wizard: **Not fully tested, needs confirmation**). Windows and
-macOS releases include the wizard from `v2.5.0`; Linux can run it from
-source. The bundled CLI works on all three platforms. The
+with a Setup Wizard for the hub and Logitech catalog lookup. Windows and
+macOS releases include the wizard from `v2.5.0`; on Linux, run the app and
+wizard from source. The bundled CLI works on all three platforms. The
 plan and its security model are in [`docs/DESKTOP_APP.md`](../docs/DESKTOP_APP.md);
 user guides are [Setup Guide](../docs/SETUP_GUIDE.md) and
 [install and first run](../docs/DESKTOP_APP.md#install-and-first-run-user-guide).
@@ -187,8 +186,6 @@ npm run test:dist:win
   and verifies Welcome and the File-menu wizard entry. No hub is needed.
 
 ## Linux from source
-
-**Status: Not fully tested, needs confirmation.**
 
 Install your distribution's Node.js/Electron runtime dependencies, Python 3
 with venv support, OpenSSH client (`ssh`, `ssh-keygen`), `unzip` (hub release

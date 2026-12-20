@@ -6,6 +6,7 @@
 // Run after ./run.sh:  node tools/hub-emu/qa.mjs
 
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 
 const API = process.env.API ?? "http://127.0.0.1:8788";
@@ -304,11 +305,24 @@ check(
   screenRejected.status === 422 && /no device 0/.test(screenRejected.json?.error ?? ""),
   `got ${screenRejected.status} ${screenRejected.text.slice(0, 160)}`,
 );
+const hardKeys = { Menu: { command: 'Input "HDMI" }' }, Info: { clear: true } };
+const keysEdited = await req(API, "/api/device-screen", jsonBody({ deviceId: "40000001", hardKeys }));
+const keysReset = await req(API, "/api/device-screen", jsonBody({ deviceId: "40000001", resetKeys: true }));
+const badKeys = await req(API, "/api/device-screen", jsonBody({ deviceId: "40000001", hardKeys: [] }));
+check(
+  "POST /api/device-screen forwards key choices and reset, and refuses a non-object patch",
+  keysEdited.status === 200 && keysEdited.json?.keysEdited === true &&
+    keysReset.status === 200 && keysReset.json?.keysEdited === true && badKeys.status === 400,
+  `${keysEdited.text} ${keysReset.text} ${badKeys.text}`,
+);
 const screenEvents = ((await req(CTRL, "/events")).json?.events ?? []).filter((e) => e.kind.startsWith("device-screen"));
 check(
-  "the writer saw a dry run, a removal and a rejection",
-  screenEvents.length === 3 && screenEvents[0].dryRun === true && screenEvents[1].remove === true &&
-    screenEvents[2].kind === "device-screen-rejected",
+  "the writer saw a dry run, a removal, a rejection, an unmodified key patch and a reset",
+  screenEvents.length === 5 && screenEvents[0].dryRun === true && screenEvents[1].remove === true &&
+    screenEvents[2].kind === "device-screen-rejected" &&
+    screenEvents[3].hardKeys?.Menu?.command === hardKeys.Menu.command &&
+    screenEvents[3].hardKeys?.Info?.clear === true && screenEvents[3].resetKeys === false &&
+    screenEvents[4].hardKeys == null && screenEvents[4].resetKeys === true,
   JSON.stringify(screenEvents),
 );
 
@@ -377,13 +391,73 @@ const stale = await req(
 );
 check("save with stale baseRevision -> 409 with current revision", stale.status === 409 && typeof stale.json?.revision === "string", `got ${stale.status}`);
 
+const partialMaps = structuredClone(configAfter.json.mapList);
+partialMaps.ButtonMaps[0].Buttons[0].ButtonKey = "QA_Partial_Key";
+const partialSave = await req(
+  API,
+  "/api/activity-save",
+  jsonBody({
+    baseRevision: configAfter.json.revision,
+    mapList: partialMaps,
+  }),
+);
+check(
+  "partial save (mapList alone) -> 200 with mapChanged=true and activity/function unchanged",
+  partialSave.status === 200 && partialSave.json?.saved === true &&
+    partialSave.json?.activityChanged === false &&
+    partialSave.json?.mapChanged === true &&
+    partialSave.json?.functionChanged === false,
+  partialSave.text.slice(0, 200),
+);
+const configPartial = await req(API, "/api/activity-config");
+check(
+  "partial save updated MapList and kept ActivityList/FunctionList unchanged",
+  configPartial.json?.mapList?.ButtonMaps?.[0]?.Buttons?.[0]?.ButtonKey === "QA_Partial_Key" &&
+    JSON.stringify(configPartial.json?.activityList) === JSON.stringify(configAfter.json?.activityList) &&
+    JSON.stringify(configPartial.json?.functionList) === JSON.stringify(configAfter.json?.functionList),
+);
+const partialStale = await req(
+  API,
+  "/api/activity-save",
+  jsonBody({
+    baseRevision: configAfter.json.revision, // stale after partialSave
+    mapList: config.json.mapList,
+  }),
+);
+check(
+  "partial save against changed base -> 409 with reload instruction",
+  partialStale.status === 409 && /reload/i.test(partialStale.json?.error ?? ""),
+  partialStale.text.slice(0, 200),
+);
+
+const largeConfig = structuredClone(configPartial.json);
+largeConfig.activityList.Activities[0].Name = "QA Large Save";
+largeConfig.activityList.Activities[0].Notes = "x".repeat(1100 * 1024);
+const largeBody = JSON.stringify({
+  baseRevision: configPartial.json.revision,
+  activityList: largeConfig.activityList,
+});
+check("the changed save is between 1 and 2 MiB", Buffer.byteLength(largeBody) > 1024 * 1024 && Buffer.byteLength(largeBody) < 2 * 1024 * 1024);
+const largeSave = await req(API, "/api/activity-save", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: largeBody,
+});
+check("changed save between 1 and 2 MiB -> 200 saved", largeSave.status === 200 && largeSave.json?.saved === true && largeSave.json?.activityChanged === true, largeSave.text.slice(0, 200));
+
 console.log("\n== box resource limits ==");
 const big = await req(API, "/api/activity-save", {
   method: "POST",
   headers: { "Content-Type": "application/json" },
+  body: `{"pad":"${"x".repeat(2100 * 1024)}"}`,
+});
+check("activity-save body over 2 MiB -> 413", big.status === 413, `got ${big.status}`);
+const ordinaryBig = await req(API, "/api/ha-devices", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
   body: `{"pad":"${"x".repeat(1100 * 1024)}"}`,
 });
-check("body over the box's 1 MiB MAX_REQUEST_BODY -> 413", big.status === 413, `got ${big.status}`);
+check("ordinary routes keep the 1 MiB MAX_REQUEST_BODY -> 413", ordinaryBig.status === 413, `got ${ordinaryBig.status}`);
 
 console.log("\n== control plane (out-of-band) ==");
 const events = await req(CTRL, "/events");
@@ -406,7 +480,7 @@ check("reset returned engine to PowerOff (-1)", replyReset?.data?.result === "-1
 console.log("\n== compact read-only System status ==");
 const systemStatus = await req(API, "/api/system-status");
 const expectedSystemKeys = [
-  "authMode", "firmware", "logs", "memTotal", "memory",
+  "authMode", "firmware", "lastBoot", "logs", "memTotal", "memory",
   "mounts", "ok", "processes", "uname", "uptime",
 ];
 check(
@@ -433,6 +507,7 @@ check(
     systemStatus.json?.logs?.includes("--- recovery log (newest lines) ---") &&
     systemStatus.json?.logs?.includes("hub-emu fake recovery") &&
     systemStatus.json?.logs?.includes("--- local service syslog (newest lines) ---") &&
+    systemStatus.json?.lastBoot?.includes("boot melodious=2.5.0 kernel=2.6.31-g89d565c") &&
     systemStatus.json?.authMode === "open on local network",
   systemStatus.text.slice(0, 300),
 );
@@ -551,6 +626,14 @@ check(
 );
 const expBundle = await req(API, "/export/bundle");
 check(
+  "GET /export/bundle omits the Logitech account files while sign-in is off, and says why",
+  expBundle.status === 200 &&
+    expBundle.json?.accountFiles === "omitted-signin-off" &&
+    !Object.keys(expBundle.json?.files ?? {}).some((k) => k.startsWith("account/")) &&
+    !expBundle.text.includes("account/preferences"),
+  expBundle.text.slice(0, 200)
+);
+check(
   "GET /export/bundle redacts both secrets",
   expBundle.status === 200 &&
     expBundle.text.includes("__REDACTED__") &&
@@ -646,13 +729,32 @@ check(
   rebootForm.status === 200 && rebootForm.text.includes("Rebooting now."),
   rebootForm.text.slice(0, 160)
 );
-checkFormPost("POST /system action=reboot", rebootForm, "Rebooting now.");
+check(
+  "POST /system action=reboot returns the small reboot message",
+  rebootForm.status === 200 &&
+    rebootForm.headers["content-type"]?.startsWith("text/html") &&
+    rebootForm.headers.connection?.toLowerCase() === "close" &&
+    rebootForm.text.includes("<div class='msg'>Rebooting now.</div>") &&
+    !rebootForm.text.includes("<section id='view-overview'") &&
+    Buffer.byteLength(rebootForm.text) < 4096,
+  `status=${rebootForm.status} bytes=${Buffer.byteLength(rebootForm.text)}`
+);
 const aliveAfterReboot = await req(API, "/api/activity-state");
 check(
   "container survived the reboot request (stub never signals PID 1)",
   aliveAfterReboot.status === 200 && aliveAfterReboot.json?.ok === true
 );
-const statusAfter = await req(CTRL, "/status");
+// The reboot runs 3 s after the answer; poll up to 6 s for it to be recorded.
+async function waitForRebootCount(count) {
+  let status;
+  for (let i = 0; i < 30; i++) {
+    status = await req(CTRL, "/status");
+    if (status.json?.rebootCount >= count) break;
+    await sleep(200);
+  }
+  return status;
+}
+const statusAfter = await waitForRebootCount(1);
 check("reboot request was recorded (rebootCount 1)", statusAfter.json?.rebootCount === 1, JSON.stringify(statusAfter.json));
 const cloudRebootForm = await req(API, "/system", form({ action: "cloud_reboot", cloudBlocker: "on" }));
 check(
@@ -663,7 +765,7 @@ check(
 checkFormPost("POST /system action=cloud_reboot", cloudRebootForm, "Cloud blocker enabled. Rebooting now.");
 const expCloud3 = await req(API, "/export/cloud");
 check("cloud_reboot kept the blocker at 1", expCloud3.text.trim() === "1");
-const statusAfter2 = await req(CTRL, "/status");
+const statusAfter2 = await waitForRebootCount(2);
 check("second reboot request recorded (rebootCount 2)", statusAfter2.json?.rebootCount === 2, JSON.stringify(statusAfter2.json));
 
 console.log("\n== auth: set, observed, then cleared by reset ==");
@@ -748,7 +850,7 @@ const version = await req(API, "/api/version");
 check(
   "GET /api/version -> 200 melodious version, api level and features",
   version.status === 200 && version.json?.ok === true && version.json?.product === "melodious" &&
-    /^\d+\.\d+\.\d+$/.test(version.json?.version ?? "") && version.json?.api >= 1 &&
+    /^\d+\.\d+\.\d+(?:-rc[1-9]\d*(?:\.\d+)?)?$/.test(version.json?.version ?? "") && version.json?.api >= 1 &&
     version.json?.update?.protocol === 0 && version.json?.features?.includes("activity-save"),
   version.text.slice(0, 200),
 );
@@ -778,11 +880,14 @@ for (const [route, body] of [
   ["/api/update-apply", form({ restart: "0" })],
   ["/api/update-check-state", form({ available: "1" })],
 ]) {
-  const r = await req(API, route, { ...body, headers: { ...body.headers, Origin: "http://evil.example" } });
-  removed.push(`${route} ${r.status}`);
+  /* Cross-site posts are refused 403 before routing (B2); a direct post
+     with no Origin proves the route itself is gone (404). */
+  const cross = await req(API, route, { ...body, headers: { ...body.headers, Origin: "http://evil.example" } });
+  const direct = await req(API, route, body);
+  removed.push(`${route} cross=${cross.status} direct=${direct.status}`);
 }
-check("unsigned install routes and the update-check record answer 404",
-  removed.every((line) => line.endsWith(" 404")), removed.join(" | "));
+check("unsigned install routes refuse cross-site posts and answer 404 directly",
+  removed.every((line) => line.includes("cross=403") && line.endsWith("direct=404")), removed.join(" | "));
 const checkStateGet = await req(API, "/api/update-check-state");
 check("GET /api/update-check-state -> 404", checkStateGet.status === 404, `got ${checkStateGet.status}`);
 const hbusAfter = hbusEntry(await req(API, "/api/update-status"));
@@ -975,6 +1080,348 @@ check(
       JSON.stringify(afterDelete?.mapList?.ButtonMaps) === JSON.stringify(originalMaps),
     deleted.text.slice(0, 200),
   );
+}
+
+// ---- Backup and restore, on the real MIPS binary: the raw JSON route, the v3
+// bundle, same hub vs another hub, the old form route. The emulator has no
+// activity plugin, so it never reports ready: restores here use force=1, and
+// the unforced one is checked for its 503. ----
+{
+  const rawPost = (query, text, type = "application/json") =>
+    req(API, `/api/import${query}`, { method: "POST", headers: { "Content-Type": type }, body: text });
+  const exp = await req(API, "/export/bundle");
+  const bundle = exp.json;
+  const ver = await req(API, "/api/version");
+  check(
+    "backup: a v3 bundle with its format version and the source hub id",
+    exp.status === 200 && bundle?.format === "harmony-owner-bundle-v3" && bundle?.formatVersion === 3 &&
+      typeof bundle?.source?.hubId === "string" && bundle.source.hubId === ver.json?.hubId && ver.json.hubId !== "",
+    exp.text.slice(0, 160),
+  );
+  check(
+    "backup: /api/version offers import-raw",
+    ver.json?.features?.includes("import-raw") === true,
+  );
+  const notReady = await rawPost("?target=bundle", exp.text);
+  check(
+    "raw restore: refused with a JSON 503 and the hub's reason while the hub is not ready",
+    notReady.status === 503 && notReady.json?.ok === false && /starting up|plugin/.test(notReady.json?.error ?? ""),
+    notReady.text.slice(0, 200),
+  );
+  const same = await rawPost("?target=bundle&force=1", exp.text);
+  check(
+    "same hub: the hub's own export restores through the raw route and says so",
+    same.status === 200 && same.json?.ok === true && same.json?.source === "same-hub" &&
+      same.json?.restored?.length > 0,
+    same.text.slice(0, 300),
+  );
+  check(
+    "same hub: a bundle exported with sign-in off names the omitted account files as skipped",
+    same.json?.skipped?.includes("Logitech account files (not in this backup)"),
+    same.text.slice(0, 300),
+  );
+  const wifiBefore = (await req(API, "/export/wifi")).text;
+  const foreign = JSON.stringify({ ...bundle, source: { hubId: "99999999" } });
+  const other = await rawPost("?target=bundle&force=1", foreign);
+  check(
+    "other hub: Wi-Fi is skipped and the hub says it kept its own identity",
+    other.status === 200 && other.json?.source === "other-hub" &&
+      other.json?.skipped?.some((line) => /^Wi-Fi/.test(line)) &&
+      (await req(API, "/export/wifi")).text === wifiBefore &&
+      (await req(API, "/api/version")).json?.hubId === bundle.source.hubId,
+    other.text.slice(0, 300),
+  );
+  const withBt = JSON.stringify({
+    ...bundle, source: { hubId: "99999999" },
+    files: { ...bundle.files, "bt-devices.json": '{"version":1,"devices":[{"name":"Other hub keyboard","address":"AA:BB:CC:DD:EE:02"}]}' },
+  });
+  const otherBt = await rawPost("?target=bundle&force=1", withBt);
+  const btAfter = await req(API, "/export/bluetooth");
+  check(
+    "other hub: its Bluetooth pairings are skipped and not written",
+    otherBt.status === 200 && otherBt.json?.skipped?.some((line) => /^Bluetooth/.test(line)) &&
+      !btAfter.text.includes("Other hub keyboard"),
+    otherBt.text.slice(0, 300),
+  );
+  const accountBundle = JSON.stringify({
+    ...bundle, source: { hubId: "99999999" },
+    files: { ...bundle.files, "account/preferences": '{"remoteId":99999999,"authToken":"MASKED"}', "account/policymgr.json": "{}" },
+  });
+  const noAccounts = await rawPost("?target=bundle&force=1", accountBundle);
+  check(
+    "other hub: the account files are left out unless the option is ticked",
+    noAccounts.status === 200 && noAccounts.json?.skipped?.some((line) => /^Logitech account files/.test(line)),
+    noAccounts.text.slice(0, 300),
+  );
+  const padded = JSON.stringify({
+    ...bundle, files: { ...bundle.files, "resources/CD_1.json": JSON.stringify({ pad: "x".repeat(1_300_000) }) },
+  });
+  check("a bundle over 1 MiB is bigger than a form POST of it could carry", padded.length > 1_300_000);
+  const big = await rawPost("?target=bundle&force=1", padded);
+  check(
+    "size: a bundle over 1.3 MB restores through the raw route",
+    big.status === 200 && big.json?.ok === true,
+    big.text.slice(0, 200),
+  );
+  const tooBig = await rawPost("?target=bundle&force=1", JSON.stringify({ ...bundle, pad: "x".repeat(2_200_000) }));
+  check("size: a body over the 2 MiB raw limit is refused (413)", tooBig.status === 413, `got ${tooBig.status}`);
+  const formBig = await req(API, "/import", form({ target: "bundle", force: "1", payload: padded }));
+  check("size: the same bundle through the form route is refused (413, over 1 MiB once encoded)", formBig.status === 413, `got ${formBig.status}`);
+  const v2 = JSON.stringify({
+    format: "harmony-owner-bundle-v2",
+    files: Object.fromEntries(Object.entries(bundle.files).filter(([key]) => !key.includes("/") && !/^(timezone|ntp_servers|two_screen|multi_remote)/.test(key))),
+  });
+  const oldForm = await req(API, "/import", form({ target: "bundle", force: "1", payload: v2 }));
+  check(
+    "old bundle: a v2 bundle restores through the old form route with the old message",
+    oldForm.status === 200 && oldForm.text.includes("Backup bundle imported. Reboot when ready if Wi-Fi settings changed."),
+    oldForm.text.slice(0, 200),
+  );
+  const oldRaw = await rawPost("?target=bundle&force=1", v2);
+  check("old bundle: the same v2 bundle through the raw route reports an unknown source", oldRaw.status === 200 && oldRaw.json?.source === "unknown", oldRaw.text.slice(0, 200));
+  const formType = await rawPost("?target=bundle", "x=1", "application/x-www-form-urlencoded");
+  check("raw restore: a non-JSON content type is refused (403)", formType.status === 403, `got ${formType.status}`);
+  const noWifi = await rawPost("?target=wifi", "network={}");
+  check("raw restore: Wi-Fi stays on the form route (400)", noWifi.status === 400, `got ${noWifi.status}`);
+  const devicesOnly = await rawPost("?target=bundle&only=devices&force=1", exp.text);
+  check(
+    "devices only: restores the three lists and nothing else",
+    devicesOnly.status === 200 && devicesOnly.json?.restored?.length === 1 &&
+      /protocols/.test(devicesOnly.json.restored[0]),
+    devicesOnly.text.slice(0, 300),
+  );
+  await req(CTRL, "/reset", { method: "POST" });
+}
+
+// == home-control devices added in the Logitech app (#352) ==================
+// The removal itself runs in codexactivity.lua (luajit tests); the emulated
+// writer only stands in for it, so these prove codex_webui's plumbing: the
+// routes exist, the op reaches the writer, its reply is the body, and the
+// same-origin JSON and deviceId checks apply.
+{
+  const version = await req(API, "/api/version");
+  check(
+    "GET /api/version advertises home-control-devices",
+    version.json?.features?.includes("home-control-devices"),
+    version.text.slice(0, 200),
+  );
+
+  const list = await req(API, "/api/home-control/devices");
+  check(
+    "GET /api/home-control/devices answers the writer's list",
+    list.status === 200 && list.json?.ok === true && Array.isArray(list.json?.devices),
+    list.text.slice(0, 200),
+  );
+
+  const noBody = await req(API, "/api/home-control/remove", jsonBody({}));
+  check(
+    "POST /api/home-control/remove without a deviceId is a 400",
+    noBody.status === 400 && noBody.json?.ok === false,
+    noBody.text.slice(0, 200),
+  );
+
+  const badId = await req(API, "/api/home-control/remove", jsonBody({ deviceId: 'a"b' }));
+  check(
+    "POST /api/home-control/remove refuses an id with a quote or backslash",
+    badId.status === 400 && badId.json?.ok === false,
+    badId.text.slice(0, 200),
+  );
+
+  const crossSite = await req(API, "/api/home-control/remove", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "http://evil.example" },
+    body: JSON.stringify({ deviceId: "hue-1" }),
+  });
+  check(
+    "POST /api/home-control/remove refuses a cross-site Origin",
+    crossSite.status === 403 && crossSite.json?.ok === false,
+    crossSite.text.slice(0, 200),
+  );
+
+  const notJson = await req(API, "/api/home-control/remove", {
+    method: "POST",
+    headers: { "Content-Type": "text/plain" },
+    body: JSON.stringify({ deviceId: "hue-1" }),
+  });
+  check(
+    "POST /api/home-control/remove takes only application/json",
+    notJson.status === 403 && notJson.json?.ok === false,
+    notJson.text.slice(0, 200),
+  );
+
+  const removed = await req(API, "/api/home-control/remove", jsonBody({ deviceId: "hue-1" }));
+  check(
+    "POST /api/home-control/remove reaches the writer and passes its reply on",
+    removed.status === 200 && removed.json?.ok === true && removed.json?.deviceId === "hue-1",
+    removed.text.slice(0, 200),
+  );
+
+  const restoreNoBody = await req(API, "/api/home-control/restore", jsonBody({}));
+  check(
+    "POST /api/home-control/restore without a deviceId is a 400",
+    restoreNoBody.status === 400 && restoreNoBody.json?.ok === false,
+    restoreNoBody.text.slice(0, 200),
+  );
+
+  const restoreCrossSite = await req(API, "/api/home-control/restore", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "http://evil.example" },
+    body: JSON.stringify({ deviceId: "hue-1" }),
+  });
+  check(
+    "POST /api/home-control/restore refuses a cross-site Origin",
+    restoreCrossSite.status === 403 && restoreCrossSite.json?.ok === false,
+    restoreCrossSite.text.slice(0, 200),
+  );
+
+  const restored = await req(API, "/api/home-control/restore", jsonBody({ deviceId: "hue-1" }));
+  check(
+    "POST /api/home-control/restore reaches the writer and passes its reply on",
+    restored.status === 200 && restored.json?.ok === true && restored.json?.deviceId === "hue-1",
+    restored.text.slice(0, 200),
+  );
+}
+
+console.log("\n== the flash breadcrumb is never written on an IR send or a poll ==");
+// A simulated hour of the two high-rate paths the log-noise review measured
+// (20 IR sends a minute, a state poll every 3 s), sampled once per five-minute
+// breadcrumb flush interval. The real codex_webui runs here under qemu, so
+// this is the hub's own binary, not a mock.
+const breadcrumbStat = () => {
+  try {
+    return execFileSync("docker", [
+      "exec", "hub-emu",
+      "sh", "-c", "ls -l --time-style=+%s /data/codex/last-boot.log 2>/dev/null || echo missing",
+    ], { encoding: "utf8" }).trim();
+  } catch {
+    return null;
+  }
+};
+const before = breadcrumbStat();
+if (before === null) {
+  console.log("  skip  breadcrumb write count (docker exec unavailable)");
+} else {
+  const devices2 = config.json.deviceList.DevicesWithFeatures;
+  const irDev = devices2.find((d) => Number(d.Device?.Transport ?? 1) !== 32) ?? irDevice;
+  const cmd = irDev?.Commands?.[0]?.Name ?? "PowerToggle";
+  let sends = 0;
+  let polls = 0;
+  for (let interval = 0; interval < 12; interval++) {
+    for (let i = 0; i < 10; i++) {
+      const r = await req(API, "/api/ir-send", form({ deviceId: String(irDev.Device["Id-"]), command: cmd }));
+      if (r.status === 200) sends++;
+    }
+    for (let i = 0; i < 10; i++) {
+      const r = await req(API, "/api/activity-state");
+      if (r.status === 200) polls++;
+    }
+  }
+  const after = breadcrumbStat();
+  check(
+    `a simulated hour of use (${sends} IR sends, ${polls} state polls) left /data/codex/last-boot.log untouched`,
+    after === before,
+    `before=${before} after=${after}`,
+  );
+}
+
+console.log("\n== remote setup diagnostics (#422, #380, #278): the real binary, its capture process and its logread ==");
+// The capture forks twice, takes a lock, follows `logread -f` through a pipe
+// and ends by itself: all of which the hub's own libc has to do, so this is
+// the one place that proves it. logread is the stub in stubs/logread.
+const dockerSh = (script) => {
+  try {
+    return execFileSync("docker", ["exec", "hub-emu", "sh", "-c", script], { encoding: "utf8" }).trim();
+  } catch {
+    return null;
+  }
+};
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const diagGet = (query = "") => req(API, `/api/remotes/diagnostics${query}`);
+const diagPost = (data) => req(API, "/api/remotes/diagnostics", jsonBody(data));
+const logreadProcesses = () => dockerSh(
+  "n=0; for p in /proc/[0-9]*; do case \"$(tr '\\000' ' ' < $p/cmdline 2>/dev/null)\" in 'sleep 3600'*) n=$((n+1));; esac; done; echo $n",
+);
+async function waitForDiag(predicate, ms) {
+  const until = Date.now() + ms;
+  let last;
+  while (Date.now() < until) {
+    last = await diagGet("?lines=1");
+    if (predicate(last.json)) return last;
+    await sleepMs(300);
+  }
+  return last;
+}
+const PRIVATE = ["13279029", "person@example.invalid", "Example Home 5G", "192.0.2.44", "02:00:5e:10:20:30"];
+
+const dg0 = await diagGet();
+check(
+  "GET /api/remotes/diagnostics -> 200 with a verdict and the capture idle",
+  dg0.status === 200 && dg0.json?.ok === true && typeof dg0.json?.verdict?.code === "string" && dg0.json?.capture?.state === "idle",
+  dg0.text.slice(0, 200),
+);
+check(
+  "it lists the paired remotes by slot, kind and skin, and never a radio id",
+  dg0.json?.checks?.remotes?.read === true && dg0.json.checks.remotes.paired.length === 2 && !/RFID|1000000001|2000000001/.test(dg0.text),
+  JSON.stringify(dg0.json?.checks?.remotes),
+);
+check(
+  "the production limits: 300 seconds and 64 KiB",
+  dg0.json?.capture?.maxSeconds === 300 && dg0.json?.capture?.maxBytes === 65536,
+);
+const dgForm = await req(API, "/api/remotes/diagnostics", form({ action: "start" }));
+check("POST /api/remotes/diagnostics form-encoded -> 403 (JSON only)", dgForm.status === 403, `got ${dgForm.status}`);
+const dgCross = await req(API, "/api/remotes/diagnostics", {
+  method: "POST",
+  headers: { "Content-Type": "application/json", Origin: "https://evil.example.invalid" },
+  body: JSON.stringify({ action: "start" }),
+});
+check("POST /api/remotes/diagnostics from another site -> 403", dgCross.status === 403, `got ${dgCross.status}`);
+const dgBad = await diagPost({ action: "explode" });
+check("POST /api/remotes/diagnostics with an unknown action -> 400", dgBad.status === 400, `got ${dgBad.status}`);
+check("none of those started a capture", (await diagGet()).json?.capture?.state === "idle");
+
+if (dockerSh("echo up") === null) {
+  console.log("  skip  capture lifecycle (docker exec unavailable)");
+} else {
+  dockerSh("echo running > /var/volatile/hub-emu-logread-mode");
+  const start1 = await diagPost({ action: "start" });
+  check("POST start -> 200, started, capture running", start1.status === 200 && start1.json?.started === true && start1.json?.capture?.state === "running", start1.text.slice(0, 200));
+  const start2 = await diagPost({ action: "start" });
+  check("a second start -> already running, nothing else started", start2.json?.started === false && start2.json?.alreadyRunning === true);
+  const live = await waitForDiag((j) => (j?.capture?.lines ?? 0) >= 4, 10000);
+  check("the live lines arrive", live.json?.capture?.lines >= 4, live.text.slice(0, 300));
+  check("lines from before the capture began are not kept", !live.text.includes("STALE-HISTORY") && live.json?.capture?.markerSeen === true);
+  check("the remote's setup lines are kept", live.json?.lines?.some((l) => /getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200/.test(l)));
+  check("no private value survives: account id, email, Wi-Fi name, IP, MAC", PRIVATE.every((p) => !live.text.includes(p)), PRIVATE.filter((p) => live.text.includes(p)).join(", "));
+  check("what was masked is visible as such", live.json?.lines?.some((l) => l.includes("<accountId>") && l.includes("<email>") && l.includes("<ssid>") && l.includes("<ip>") && l.includes("<mac>")));
+  check("the verdict follows: the remote asked and began to sync", live.json?.verdict?.code === "syncing", live.json?.verdict?.code);
+  check("the radio is not read while a capture runs", live.json?.checks?.remotes?.skipped === true);
+  check("one logread is running", logreadProcesses() === "1", `got ${logreadProcesses()}`);
+
+  const restart = await diagPost({ action: "start", restart: true });
+  check("start with restart -> started again", restart.json?.started === true && restart.json?.alreadyRunning === false, restart.text.slice(0, 200));
+  await sleepMs(1500);
+  check("the restart left exactly one logread, not two", logreadProcesses() === "1", `got ${logreadProcesses()}`);
+
+  const stop = await diagPost({ action: "stop" });
+  check("POST stop -> stopped", stop.status === 200 && stop.json?.capture?.state === "stopped", stop.text.slice(0, 200));
+  await sleepMs(1500);
+  check("no logread is left behind after stop", logreadProcesses() === "0", `got ${logreadProcesses()}`);
+  check("and the verdict says the sync did not finish", stop.json?.verdict?.code === "sync_unfinished", stop.json?.verdict?.code);
+
+  dockerSh("echo sync-end > /var/volatile/hub-emu-logread-mode");
+  const t0 = Date.now();
+  await diagPost({ action: "start" });
+  const finished = await waitForDiag((j) => j?.capture?.state && j.capture.state !== "running", 20000);
+  check(
+    "when the remote ends its sync the capture ends by itself, long before five minutes",
+    finished.json?.capture?.state === "done" && Date.now() - t0 < 20000 && finished.json?.verdict?.code === "completed",
+    `${finished.json?.capture?.state} ${finished.json?.verdict?.code} after ${Date.now() - t0} ms`,
+  );
+  await sleepMs(1000);
+  check("and takes its logread with it", logreadProcesses() === "0", `got ${logreadProcesses()}`);
+  check("the capture is in RAM and under 64 KiB", Number(dockerSh("wc -c < /var/volatile/codex-remote-diag.log")) <= 65536 && dockerSh("ls /var/volatile/codex-remote-diag.log") !== null);
+  dockerSh("rm -f /var/volatile/hub-emu-logread-mode");
 }
 
 const finalReset = await req(CTRL, "/reset", { method: "POST" });

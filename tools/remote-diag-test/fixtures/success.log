@@ -1,0 +1,17 @@
+Dec 11 09:15:01.900 hubhost user.notice wpa_supplicant[75]: WPA: Group rekeying completed with 02:00:5e:10:20:30 [GTK=CCMP]
+Dec 11 09:15:02.101 hubhost user.debug hal[342]: libhal_hbus_command: > [cmd : setup.account?getProvisionInfo] [id : 3]
+Dec 11 09:15:02.105 hubhost user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 3 ] [ cmd: setup.account?getProvisionInfo ]
+Dec 11 09:15:02.109 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200
+Dec 11 09:15:02.110 hubhost user.notice luaworks[326]: cs.c.engine [33]: processMessage(res): [ transport: ltcp ] [ id: 3 ] [ cmd: setup.account?getProvisionInfo ] [ errorCode: 200 ] [ errorString: OK ]
+Dec 11 09:15:02.400 hubhost user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: true ] [ cmd: connect.statedigest?get ]
+Dec 11 09:15:02.402 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codexactivity: statedigest ltcp mode=3 accountId=present discoveryServer=stock isSetupComplete=true replyCode=200
+Dec 11 09:15:02.700 hubhost user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 5 ] [ cmd: proxy.resource?get ]
+Dec 11 09:15:02.703 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard blocked resource get sus://product/112/unit/20180726200338-002793/image/latest/SysBuild=4.15.330
+Dec 11 09:15:03.100 hubhost user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 6 ] [ cmd: setup.sync?begin ]
+Dec 11 09:15:03.300 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard served local resource ActivityList
+Dec 11 09:15:03.420 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard served local resource DeviceList
+Dec 11 09:15:03.540 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard served local resource MapList
+Dec 11 09:15:03.660 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard served local resource Context
+Dec 11 09:15:03.700 hubhost user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 12 ] [ cmd: control.button?press ]
+Dec 11 09:15:05.000 hubhost user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 9 ] [ cmd: setup.sync?end ]
+Dec 11 09:15:05.001 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard acknowledged local-only sync setup.sync?end

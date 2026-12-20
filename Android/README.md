@@ -79,6 +79,16 @@ command-line tools and `adb` if they're missing, runs the unit tests,
 builds a debug APK and installs it. Building needs JDK 17 or 21 and
 the Android SDK.
 
+**Which JDK.** The script picks one itself and says which: your
+`JAVA_HOME` when it is a Java 17 or 21, then `/usr/libexec/java_home`,
+then Homebrew's `openjdk@17`, then Android Studio's bundled JBR. It
+goes by the version each one reports, not by the path: a Homebrew
+`openjdk@21` prefix can hold a newer runtime, and the Kotlin compiler
+does not build with it. When nothing usable is installed it stops and
+says so instead of starting a build that cannot work. To point it
+somewhere else, set `MELODIOUS_JDK_CANDIDATES` to a colon-separated
+list of java homes.
+
 **What it does.** The app finds the hub with SSDP and then a scan of
 the subnet, or you type its address. It uses the same API on port
 8080, plus the hub's WebSocket on port 8088 for live state and
@@ -99,17 +109,31 @@ press-and-hold. On top of the web app's features it adds:
 - **SSH recovery** (Settings → Advanced): with your SSH key, check the
   hub, clear the web sign-in or restart Melodious's services. The key
   isn't saved.
+- **Favorite channels and action tiles** (Activities → ⋮ → Favorite
+  channels): the channels a remote with a screen lists for an activity,
+  each with a number, a name and a picture, and action tiles, which run a
+  device command instead of tuning. See
+  [docs/REMOTE_IMAGES.md](../docs/REMOTE_IMAGES.md#edit-favorite-channels).
+- **Back up and restore** (Settings → Back up and restore): save the
+  hub's full backup to a file, or pick one and restore it. Before
+  anything is sent, the screen says whether the backup is from this hub
+  or another one and what will be skipped. "Also bring the Logitech
+  account files" is off unless you turn it on. Afterwards it shows what
+  the hub restored and skipped, and whether to restart the hub.
 - **Logitech catalog**: sign in with Chrome, search, preview and
   import — or open a `harmony-catalog-*.json` package made on a
   computer. See [docs/ANDROID_CATALOG.md](../docs/ANDROID_CATALOG.md).
-- **On-screen buttons**: the app edits on-screen buttons and
-  sequences; hard keys and gestures are edited in the web app (see
+- **On-screen buttons and sequences**: the app edits on-screen buttons and
+  creates activity sequences for any remote (stored in the hard-key map
+  when the hub has no screen remote). Hard keys — including a sequence as
+  a key's press or hold — are set in the activity wizard's Buttons step;
+  gestures and per-remote key differences are edited in the web app (see
   [docs/TOUCH_EDITOR.md](../docs/TOUCH_EDITOR.md)).
 
 Some things are web-only: adding and deleting devices, Edit details,
 device inputs, Find codes, Fetch from RemoteCentral, Type a code, the
-IR lab, the advanced editor, reordering activities, and the Wi-Fi,
-MQTT, Backup and System pages.
+IR lab, the advanced editor, reordering activities, restoring a single
+file (devices only is in the app), and the Wi-Fi, MQTT and System pages.
 
 ### Screenshots
 

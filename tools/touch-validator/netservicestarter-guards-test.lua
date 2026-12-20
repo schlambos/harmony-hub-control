@@ -57,6 +57,12 @@ local fakeIo = {
       local pos = 1
       return {
         read = function(_, fmt)
+          if type(fmt) == "number" then
+            if pos > #body then return nil end
+            local chunk = body:sub(pos, pos + fmt - 1)
+            pos = pos + #chunk
+            return chunk
+          end
           if fmt ~= "*l" then return body end
           if pos > #body then return nil end
           local nl = body:find("\n", pos, true)
@@ -78,10 +84,15 @@ package.loaded["os"] = setmetatable({
   time = function(...) if fakeNow and select("#", ...) == 0 then return fakeNow end return realOs.time(...) end,
 }, { __index = realOs })
 
+-- Watchdog/yield counters: serving a remote image must tickle the watchdog
+-- and yield while it reads, or a slow remote starves /usr/bin/watchdog (#463).
+local watchdogTicks, yields = 0, 0
 package.preload["system"] = function()
   local s = anything()
   rawset(s, "io", fakeIo)
   rawset(s, "getFirmwareVersion", function() return "4.15.600" end)
+  rawset(s, "tiggleWatchDog", function() watchdogTicks = watchdogTicks + 1 end)
+  rawset(s, "yield", function() yields = yields + 1 end)
   return s
 end
 package.preload["json"] = function() return { encode = encode, decode = noop, null = {} } end
@@ -101,7 +112,20 @@ package.preload["tasks.connectserver.core.utils"] = function()
   }
 end
 package.preload["tasks.connectserver.core.engine"] = function()
-  return { registerMessage = function(mime, _, fn) handlers[mime] = fn end }
+  return {
+    registerMessage = function(mime, _, fn) handlers[mime] = fn end,
+    processMessage = function(message)
+      local digest = require("tasks.harmonywebservices.core.statedigest"):instance()
+      local current = tonumber(message.params and message.params.current_version)
+      local code = current == tonumber(digest.stateVersion) and "304" or "200"
+      return message.id, { data = {
+        cmd = message.cmd,
+        errorCode = code,
+        errorString = "OK",
+        body = code == "200" and digest or nil,
+      } }
+    end,
+  }
 end
 package.preload["tasks.mfg.core.mfgdata"] = function() return { hasNetwork = false } end
 -- Resources the stub resource manager has, by name.
@@ -190,6 +214,44 @@ check("blocker on, clock unset: falls back to the stock answer", r.native ~= nil
 blocker, fakeNow, nativeCalls = "0", 1792850000, {}
 r = getTime("harmony.engine?getTime", nil, {})
 check("blocker off: the time is the stock answer", r.native ~= nil and #nativeCalls == 1)
+
+-- A screen remote compares the state digest's tz/tzOffset before resyncing
+-- its clock. Even when the POSIX rule was already saved, a stale zero offset
+-- must move the version so the remote receives the digest instead of a 304.
+local digestModule = package.loaded["tasks.harmonywebservices.core.statedigest"]
+local digestSaved = false
+local digest = {
+  tz = "CET-1CEST,M3.5.0,M10.5.0/3",
+  tzOffset = 0,
+  stateVersion = 41,
+  configVersion = 1,
+  contentVersion = 1,
+  isSetupComplete = true,
+  saveStateDigest = function() digestSaved = true end,
+}
+package.loaded["tasks.harmonywebservices.core.statedigest"] = {
+  instance = function() return digest end,
+}
+local previousBlocker, previousNow = blocker, fakeNow
+local previousConf = files["/data/codex/timezone.conf"]
+blocker, fakeNow = "1", 1794657600 -- 2026-11-14 12:00 UTC, Amsterdam CET
+files["/data/codex/timezone.conf"] = "Europe/Amsterdam\nCET-1CEST,M3.5.0,M10.5.0/3"
+local engine = require("tasks.connectserver.core.engine")
+local _, digestReply = engine.processMessage({
+  id = "tz-1",
+  transport = "ltcp",
+  cmd = "connect.statedigest?get",
+  params = { current_version = 41 },
+})
+local digestBody = type(digestReply.data) == "table" and digestReply.data.body or nil
+check("saved Amsterdam winter zone: the digest serves CET and UTC+1 before the version check",
+  digestReply.data.errorCode == "200" and type(digestBody) == "table" and
+  digestBody.tz == "CET-1CEST,M3.5.0,M10.5.0/3" and digestBody.tzOffset == 3600 and
+  digestBody.stateVersion == 42 and digestSaved,
+  encode(digestReply))
+package.loaded["tasks.harmonywebservices.core.statedigest"] = digestModule
+blocker, fakeNow = previousBlocker, previousNow
+files["/data/codex/timezone.conf"] = previousConf
 
 -- Device content files (CD_<device>), as the Touch asks for them mid-sync.
 local getResource = handlers["proxy.resource?get"]
@@ -385,15 +447,70 @@ stored.bg_json = { etag = '"j"', hetag = "1", resource = { not_a = "path" } }
 r = getResource("proxy.resource?get", nil, { uri = BUCKET .. "bg_json.png" })
 check("a store entry that isn't an image file: 404", r.data.code == "404" and r.binary == nil, encode(r))
 
+-- Serving is capped where a slow remote's fetch stays well inside the hub
+-- watchdog's 15 s: at the ~7 KB/s an Elite pulls pictures at, 64 KiB is
+-- about 9 s (#463). Bigger than that is not sent at all.
 stored.bg_big = { etag = '"big"', hetag = "1", resource = "resources/bg_big.png" }
-files["/data/resources/bg_big.png"] = string.rep("x", 512 * 1024 + 1)
+files["/data/resources/bg_big.png"] = string.rep("x", 64 * 1024 + 1)
 r = getResource("proxy.resource?get", nil, { uri = BUCKET .. "bg_big.png" })
-check("background over 512 KiB: not sent", r.data.code == "404" and r.binary == nil, encode(r))
+check("background over 64 KiB: not sent", r.data.code == "404" and r.binary == nil, encode(r))
+
+stored.bg_mid = { etag = '"mid"', hetag = "1", resource = "resources/bg_mid.png" }
+files["/data/resources/bg_mid.png"] = png .. string.rep("y", 40 * 1024)
+local ticksBefore, yieldsBefore = watchdogTicks, yields
+-- On the hub the handler runs in a luaworks task; yield only counts there.
+local resumed, served = coroutine.resume(coroutine.create(function()
+  return getResource("proxy.resource?get", nil, { uri = BUCKET .. "bg_mid.png" })
+end))
+r = resumed and served or r
+check("background under the serving cap: sent whole",
+  r.data.code == "200" and r.binary == files["/data/resources/bg_mid.png"], encode(r.data))
+check("serving a large image tickles the watchdog and yields while reading it",
+  watchdogTicks > ticksBefore and yields > yieldsBefore,
+  "ticks " .. ticksBefore .. "->" .. watchdogTicks .. ", yields " .. yieldsBefore .. "->" .. yields)
 
 r = getResource("proxy.resource?get", nil, { uri = BUCKET .. "..%2Fbg_1.png" })
 check("a name outside [A-Za-z0-9_-]: blocked", r.data.code == "404" and r.binary == nil, encode(r))
 r = getResource("proxy.resource?get", nil, { uri = "https://images.example.invalid/DefaultImages/111/bg_1.png" })
-check("only the UserImages bucket is answered", r.data.code == "404" and r.binary == nil, encode(r))
+check("DefaultImages is not answered", r.data.code == "404" and r.binary == nil, encode(r))
+
+-- Activity icons: the remote fetches <BaseImageUri>Activity/<name>.png and
+-- <name>_small.png (the activity's ImageKey), stored as <name>.png.
+local ACT = "https://images.example.invalid/Activity/"
+stored["1_act-a"] = { etag = '"act"', hetag = "5", resource = "resources/1_act-a.png" }
+files["/data/resources/1_act-a.png"] = png .. "a"
+stored["1_act-a_small"] = { etag = '"act-s"', hetag = "6", resource = "resources/1_act-a_small.png" }
+files["/data/resources/1_act-a_small.png"] = png .. "as"
+
+r = getResource("proxy.resource?get", nil, { uri = ACT .. "1_act-a.png" })
+check("saved activity icon: 200 with the PNG as binary payload",
+  r.data.code == "200" and r.data.etag == '"act"' and r.data.hetag == "5" and
+  r.binary == png .. "a" and r.data.resource == nil, encode(r))
+r = getResource("proxy.resource?get", nil, { uri = ACT .. "1_act-a_small.png" })
+check("saved activity icon thumbnail: served", r.data.code == "200" and r.binary == png .. "as", encode(r))
+r = getResource("proxy.resource?get", nil, { uri = ACT .. "1_not-saved.png" })
+check("activity icon the hub doesn't hold: 404", r.data.code == "404" and r.binary == nil, encode(r))
+r = getResource("proxy.resource?get", nil, { uri = ACT .. "..%2F1_act-a.png" })
+check("activity icon name outside [A-Za-z0-9_-]: blocked", r.data.code == "404" and r.binary == nil, encode(r))
+r = getResource("proxy.resource?get", nil, { uri = ACT .. "sub/1_act-a.png" })
+check("activity icon in a subfolder: blocked", r.data.code == "404" and r.binary == nil, encode(r))
+
+-- Favorite channel logos: content-image://1.0/image/<uuid>.png;maxX=..;maxY=..
+-- stored as ci_<uuid>.png, one file for every requested size.
+stored["ci_0bab-11"] = { etag = '"logo"', hetag = "9", resource = "resources/ci_0bab-11.png" }
+files["/data/resources/ci_0bab-11.png"] = png .. "l"
+r = getResource("proxy.resource?get", nil, { uri = "content-image://1.0/image/0bab-11.png;maxX=54;maxY=54" })
+check("saved channel logo with size hints: 200 with the PNG",
+  r.data.code == "200" and r.data.etag == '"logo"' and r.binary == png .. "l" and
+  r.data.uri == "content-image://1.0/image/0bab-11.png;maxX=54;maxY=54", encode(r))
+r = getResource("proxy.resource?get", nil, { uri = "content-image://1.0/image/0bab-11.png" })
+check("saved channel logo without size hints: served", r.data.code == "200" and r.binary == png .. "l", encode(r))
+r = getResource("proxy.resource?get", nil, { uri = "content-image://1.0/image/ffff-00.png;maxX=54;maxY=54" })
+check("channel logo the hub doesn't hold: 404", r.data.code == "404" and r.binary == nil, encode(r))
+r = getResource("proxy.resource?get", nil, { uri = "content-image://1.0/image/..%2Fbg_1.png;maxX=54" })
+check("channel logo name outside [A-Za-z0-9-]: blocked", r.data.code == "404" and r.binary == nil, encode(r))
+r = getResource("proxy.resource?get", nil, { uri = "content-image://1.0/station/0bab-11/image;maxX=40;maxY=40" })
+check("other content-image paths: blocked", r.data.code == "404" and r.binary == nil, encode(r))
 
 -- Melodious turned off (/etc/melodious-off, and legacy /data/codex/melodious-off):
 -- even with cloud_blocker.conf = "1" and restrictions/timezone files present,

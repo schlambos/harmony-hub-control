@@ -342,7 +342,7 @@ describe("codex_webui /api/ha-state C handlers", () => {
 #define HA_STATE_FILE "${stateFile.replace(/\\/g, "\\\\")}"
 #define HA_STATE_LOCK_FILE "${lockFile.replace(/\\/g, "\\\\")}"
 #define CODEX_WEBUI_NO_MAIN 1
-#include "codex_webui.c"
+#include "webui_test_unity.c"
 
 static void run_post(const char *body, size_t len, char *out, size_t outlen) {
     int sv[2];
@@ -438,7 +438,7 @@ int main(void) {
     try {
       execFileSync(
         "cc",
-        ["-std=c99", "-O2", "-I", path.join(ROOT, "payload/source"), "-o", harnessBin, harnessC],
+        ["-std=gnu99", "-O2", "-I", path.join(ROOT, "payload/source"), "-I", path.join(ROOT, "payload/source/webui"), "-I", path.join(ROOT, "tools"), "-o", harnessBin, harnessC],
         { stdio: "pipe" },
       );
       execFileSync(harnessBin, [], { stdio: "pipe" });

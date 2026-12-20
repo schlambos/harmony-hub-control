@@ -16,6 +16,7 @@ Provides:
     `usb-tde-enable` (/tde/enable length-mode "1" + 598 fallback),
     `usb-provision-local` (mode 3, strictly positive integer remoteId),
     `usb-seed-automation` (AutomationConfig via proxy.resource?put),
+    `enable-xmpp` (8088 automation-config XMPP toggle),
     `lan-root-xmpp`, `usb-root`, and experimental `post-root`
     (gated behind `--allow-unproven-post`).
 
@@ -60,6 +61,7 @@ READONLY_ACTIONS = (
 )
 
 MUTATING_ACTIONS = (
+    "enable-xmpp",
     "usb-wifi-connect",
     "usb-factory-reset",
     "usb-flash-firmware",
@@ -1350,12 +1352,16 @@ def run_usb_flash_firmware_action(
                     transport = usb.UsbHbusTransport(usb_args)
                     verify_reply = transport.call("connect.sysinfo?get", {}, timeout=8)
                 verify_summary = summarize_sysinfo_reply(verify_reply, mask=mask)
-                post_reboot_fw = str(verify_summary.get("fwVer") or "")
-                if post_reboot_fw:
-                    post_reboot_verified = post_reboot_fw == REQUIRED_FIRMWARE
+                reported_fw = str(verify_summary.get("fwVer") or "")
+                if reported_fw:
+                    post_reboot_fw = reported_fw
+                if reported_fw == REQUIRED_FIRMWARE:
+                    post_reboot_verified = True
                     break
             except Exception:
-                time.sleep(1.0)
+                pass  # USB and HBus can come back at different times.
+            # The old firmware can still answer before the OTA reboot begins.
+            time.sleep(1.0)
 
         emit(
             {
@@ -1855,6 +1861,9 @@ def wait_for_usb_log_writer_ready(
     timeout_s: float = 60.0,
     mask: bool = True,
     emit: Callable[[dict[str, Any]], None],
+    host: str = "",
+    hbus_port: int = lan.DEFAULT_HBUS_PORT,
+    hub_id: str = "",
 ) -> tuple[bool, dict[str, Any] | None]:
     """Wait until mode-3 harmony.log?put answers 200 over USB hbus before staging Lua code.
 
@@ -1875,6 +1884,34 @@ def wait_for_usb_log_writer_ready(
     deadline = time.monotonic() + max(0.0, float(timeout_s))
     last_code = ""
     last_exc: Exception | None = None
+    settle_attempted = False
+    settle_ok = False
+    reboot_attempted = False
+    lan_host = host if (host and lan.is_port_open(host, hbus_port, timeout=0.5)) else ""
+
+    def _run_reboot_race() -> tuple[bool, dict[str, Any] | None]:
+        prev_hook = lan.PROGRESS_HOOK
+        lan.PROGRESS_HOOK = emit
+        try:
+            with silence_library_stdout():
+                lan.recover_from_wedged_boot(
+                    None,
+                    lan_host,
+                    lan.DEFAULT_XMPP_PORT,
+                    hbus_port,
+                    lan.DEFAULT_DOMAIN,
+                    hub_id,
+                    usb_args=usb_args,
+                )
+            emit({"type": "progress", "step": "usb-log-writer-ready", "status": "ok"})
+            return True, None
+        except SystemExit as exc:
+            msg = mask_free_text(str(exc), mask)
+            emit({"type": "progress", "step": "usb-log-writer-ready", "status": "failed", "error": msg})
+            return False, {"ok": False, "error": msg, "usbWedge": False}
+        finally:
+            lan.PROGRESS_HOOK = prev_hook
+
     while True:
         try:
             with silence_library_stdout():
@@ -1891,7 +1928,68 @@ def wait_for_usb_log_writer_ready(
                 return True, None
             last_code = code
             last_exc = None
+            if code == "203" and not settle_attempted:
+                # 203 here is the stock software-update gate, not a writer
+                # that is still loading: the hub's update check is wedged or
+                # still in flight against Logitech's dead cloud and can sit
+                # at status 5 for the whole boot (#402: usb-root code=203
+                # until ~20 minutes had passed). Settle it locally over the
+                # same USB transport instead of waiting it out.
+                settle_attempted = True
+                emit(
+                    {
+                        "type": "step",
+                        "step": "usb-log-writer-ready",
+                        "message": "Hub answered 203 (software-update check in progress); settling its update status locally over USB",
+                    }
+                )
+                try:
+                    with silence_library_stdout():
+                        settle_transport = lan.JsonRootTransport(usb.UsbHbusTransport(usb_args))
+                        settle_ok = lan.settle_fw_download_status(settle_transport, "", 0)
+                    emit(
+                        {
+                            "type": "progress",
+                            "step": "usb-log-writer-ready",
+                            "status": "settled" if settle_ok else "settle_incomplete",
+                        }
+                    )
+                except Exception as settle_exc:  # noqa: BLE001
+                    settle_ok = False
+                    emit(
+                        {
+                            "type": "progress",
+                            "step": "usb-log-writer-ready",
+                            "status": "settle_failed",
+                            "error": mask_free_text(str(settle_exc), mask),
+                        }
+                    )
+                if settle_ok:
+                    # The settle succeeded; keep polling briefly to verify 200.
+                    deadline = max(deadline, time.monotonic() + 60.0)
+                else:
+                    # Check if a real status-2 download is running before rebooting.
+                    fw_status = None
+                    try:
+                        with silence_library_stdout():
+                            st_tr = lan.JsonRootTransport(usb.UsbHbusTransport(usb_args))
+                            fw_info = lan.read_fw_status_info(st_tr)
+                            fw_status = fw_info.get("status") if fw_info else None
+                    except Exception:  # noqa: BLE001
+                        fw_status = None
+                    if fw_status == 2:
+                        msg = lan.FW_DOWNLOAD_203_GUIDANCE
+                        emit({"type": "progress", "step": "usb-log-writer-ready", "status": "failed", "error": msg})
+                        return False, {"ok": False, "error": msg, "usbWedge": False}
+                    reboot_attempted = True
+                    return _run_reboot_race()
+            elif code == "203" and settle_attempted and not reboot_attempted:
+                reboot_attempted = True
+                return _run_reboot_race()
         except Exception as exc:
+            if settle_attempted and not reboot_attempted and lan._is_connection_or_timeout_error(exc):
+                reboot_attempted = True
+                return _run_reboot_race()
             if is_usb_wedge_error(str(exc)):
                 msg = mask_free_text(str(exc), mask)
                 emit(
@@ -1915,12 +2013,82 @@ def wait_for_usb_log_writer_ready(
         if last_exc is not None
         else f"code={last_code or '?'}"
     )
-    msg = (
-        f"Mode-3 harmony.log?put writer is not ready over USB ({detail}). "
-        "Ensure local mode-3 provisioning succeeded and the hub has finished booting."
-    )
+    if last_code == "203":
+        msg = lan.FW_DOWNLOAD_203_GUIDANCE
+    else:
+        msg = (
+            f"Mode-3 harmony.log?put writer is not ready over USB ({detail}). "
+            "Ensure local mode-3 provisioning succeeded and the hub has finished booting."
+        )
     emit({"type": "progress", "step": "usb-log-writer-ready", "status": "failed", "error": msg})
     return False, {"ok": False, "error": msg, "usbWedge": False}
+
+
+def run_enable_xmpp_action(
+    *,
+    host: str,
+    hbus_port: int,
+    xmpp_port: int,
+    xmpp_enable_wait: int,
+    domain: str,
+    hub_id: str,
+    ignore_saved_hub_id: bool,
+    mask: bool,
+    emit: Callable[[dict[str, Any]], None],
+) -> tuple[bool, dict[str, Any]]:
+    """Turn on the hub's XMPP service (port 5222) through the 8088 toggle.
+
+    The LAN root tool already does this inside a root run, but the wizard's
+    detect step used to dead-end a provisioned hub with XMPP off at "enable
+    XMPP in the Harmony app" — an app that no longer works — so users had to
+    find the bundled CLI's `--action enable-xmpp` by hand (#402). This is the
+    same 8088 automation-config write the Harmony app performed, nothing more:
+    it flips enableXMPP and waits for the port. Safe to abandon partway: the
+    hub keeps a standard, user-visible setting either way.
+    """
+    clean_host = (host or "").strip()
+    if not clean_host:
+        emit({"type": "error", "step": "enable-xmpp", "code": "missing_host", "message": "--hub-host is required for --action enable-xmpp."})
+        return False, {"ok": False, "code": "missing_host", "error": "--hub-host is required for --action enable-xmpp."}
+    emit(
+        {
+            "type": "step",
+            "step": "enable-xmpp",
+            "message": f"Enabling the hub's XMPP service (port {xmpp_port}) through the 8088 automation-config toggle",
+        }
+    )
+    hub_ids = [hub_id.strip()] if hub_id.strip() else []
+    try:
+        with silence_library_stdout():
+            hub_ids = lan.collect_xmpp_enable_hub_ids(
+                clean_host,
+                hbus_port,
+                hub_ids,
+                ignore_saved=ignore_saved_hub_id,
+                use_global_saved=False,
+            )
+            ok = lan.enable_xmpp_with_websocket(
+                clean_host,
+                hbus_port,
+                domain,
+                hub_ids,
+                xmpp_port,
+                max(5, xmpp_enable_wait),
+            )
+    except Exception as exc:  # noqa: BLE001
+        msg = mask_free_text(str(exc), mask)
+        emit({"type": "progress", "step": "enable-xmpp", "status": "failed", "error": msg})
+        return False, {"ok": False, "error": msg, "xmppPortOpen": False}
+    port_open = lan.is_port_open(clean_host, xmpp_port, timeout=3.0)
+    summary = {
+        "ok": bool(ok and port_open),
+        "action": "enable-xmpp",
+        "host": mask_ip(clean_host) if mask else clean_host,
+        "xmppPort": xmpp_port,
+        "xmppPortOpen": bool(port_open),
+    }
+    emit({"type": "progress", "step": "enable-xmpp", "status": "ok" if summary["ok"] else "failed", "xmpp": summary})
+    return bool(summary["ok"]), summary
 
 
 def run_root_action(
@@ -1938,6 +2106,8 @@ def run_root_action(
     ignore_saved_hub_id: bool,
     mask: bool,
     emit: Callable[[dict[str, Any]], None],
+    dropbear_multi: str = "",
+    dropbear_release: str = "",
 ) -> tuple[bool, dict[str, Any]]:
     clean_host = (host or "").strip()
     if not clean_host:
@@ -1974,14 +2144,15 @@ def run_root_action(
             timeout_s=60.0,
             mask=mask,
             emit=emit,
+            host=clean_host,
+            hbus_port=hbus_port,
+            hub_id=hub_id,
         )
         if not log_ready and log_err is not None:
             return False, log_err
 
     priv_path = pathlib.Path(private_key).expanduser() if private_key.strip() else lan.default_key_path()
     pub_path = pathlib.Path(pubkey).expanduser() if pubkey.strip() else pathlib.Path(str(priv_path) + ".pub")
-    dropbear_path = SCRIPT_DIR / "dropbearmulti"
-
     lan_argv = [
         "--host",
         clean_host,
@@ -1995,8 +2166,6 @@ def run_root_action(
         str(xmpp_port),
         "--hbus-port",
         str(hbus_port),
-        "--dropbearmulti",
-        str(dropbear_path),
         "--private-key",
         str(priv_path),
         "--pubkey",
@@ -2005,6 +2174,13 @@ def run_root_action(
         str(max(5, ssh_wait)),
         "--no-shell",
     ]
+    chosen_dropbear = dropbear_multi.strip()
+    if chosen_dropbear:
+        lan_argv.extend(["--dropbearmulti", chosen_dropbear])
+    elif (SCRIPT_DIR / "dropbearmulti").is_file():
+        lan_argv.extend(["--dropbearmulti", str(SCRIPT_DIR / "dropbearmulti")])
+    if dropbear_release.strip():
+        lan_argv.extend(["--dropbear-release", dropbear_release.strip()])
     if transport_mode in ("usb", "post") or ignore_saved_hub_id:
         lan_argv.append("--ignore-saved-hub-id")
     if hub_id.strip():
@@ -2049,9 +2225,18 @@ def run_root_action(
         if isinstance(exc, KeyboardInterrupt):
             raise
         msg = mask_free_text(str(exc), mask)
-        wedge = is_usb_wedge_error(str(exc))
-        emit({"type": "progress", "step": action, "status": "failed", "error": msg, "usbWedge": wedge, "experimental": experimental})
-        return False, {"ok": False, "transport": transport_mode, "experimental": experimental, "error": msg, "usbWedge": wedge}
+        # Staging exhausted its post-reboot USB retries: this is not a wedge
+        # (the hub is fine and nothing was installed), so do not send the
+        # user down the unplug-and-wait wedge path. The message itself tells
+        # them how to retry over Wi-Fi (LAN Root in Troubleshooting).
+        staging_failed = "USB staging did not finish" in str(exc)
+        wedge = False if staging_failed else is_usb_wedge_error(str(exc))
+        result: dict[str, Any] = {"ok": False, "transport": transport_mode, "experimental": experimental, "error": msg, "usbWedge": wedge}
+        if staging_failed:
+            result["code"] = "usb_staging_failed"
+            result["retryOverWifi"] = True
+        emit({"type": "progress", "step": action, "status": "failed", "error": msg, "usbWedge": wedge, "experimental": experimental, **({"code": "usb_staging_failed", "retryOverWifi": True} if staging_failed else {})})
+        return False, result
     finally:
         lan.PROGRESS_HOOK = None
 
@@ -2072,6 +2257,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout-ms", type=int, default=12000)
     parser.add_argument("--hbus-port", type=int, default=8088)
     parser.add_argument("--xmpp-port", type=int, default=5222)
+    parser.add_argument("--xmpp-enable-wait", type=int, default=90)
+    parser.add_argument("--domain", default="svcs.myharmony.com")
     parser.add_argument("--ssh-port", type=int, default=22)
     parser.add_argument("--webui-port", type=int, default=8080)
     parser.add_argument("--ssh-wait", type=int, default=120)
@@ -2095,6 +2282,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-reboot", action="store_true")
     parser.add_argument("--private-key", default="")
     parser.add_argument("--pubkey", default="")
+    parser.add_argument("--dropbear-multi", default="", help="Local dropbearmulti file (offline fallback)")
+    parser.add_argument("--dropbear-release", default="", help="Release tag to fetch Dropbear from, e.g. desktop-v2.6.0")
     parser.add_argument("--hub-id", default="")
     parser.add_argument("--ignore-saved-hub-id", action="store_true")
 
@@ -2384,6 +2573,30 @@ def run_wizard_bridge(
             )
             return 0 if ok else 1
 
+        if args.action == "enable-xmpp":
+            ok, xmpp_res = run_enable_xmpp_action(
+                host=args.hub_host,
+                hbus_port=args.hbus_port,
+                xmpp_port=args.xmpp_port,
+                xmpp_enable_wait=args.xmpp_enable_wait,
+                domain=args.domain,
+                hub_id=args.hub_id or args.remote_id,
+                ignore_saved_hub_id=args.ignore_saved_hub_id,
+                mask=args.mask,
+                emit=emit,
+            )
+            emit(
+                {
+                    "type": "result",
+                    "action": args.action,
+                    "ok": ok,
+                    "masked": args.mask,
+                    "elapsedMs": int((time.time() - started_at) * 1000),
+                    "xmpp": xmpp_res,
+                }
+            )
+            return 0 if ok else 1
+
         if args.action in ("lan-root-xmpp", "usb-root", "post-root"):
             ok, root_res = run_root_action(
                 action=args.action,
@@ -2399,6 +2612,8 @@ def run_wizard_bridge(
                 ignore_saved_hub_id=args.ignore_saved_hub_id,
                 mask=args.mask,
                 emit=emit,
+                dropbear_multi=args.dropbear_multi,
+                dropbear_release=args.dropbear_release,
             )
             emit(
                 {

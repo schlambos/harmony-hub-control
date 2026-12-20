@@ -71,6 +71,8 @@ object RemoteNotification {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+            // Monochrome alpha shape (single white fill): the system tints the
+            // small icon itself, so it reads in light and dark shades (#476).
             .setSmallIcon(R.drawable.ic_stat_melodious)
             .setContentTitle(activity.name)
             .setContentText(subtitle)
