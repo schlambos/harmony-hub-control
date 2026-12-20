@@ -11430,12 +11430,12 @@ static const char *bt_type_label(const char *type) {
     if (strcmp(type, "fire") == 0) return "Fire TV / media keys";
     if (strcmp(type, "ps3") == 0) return "PlayStation 3";
     if (strcmp(type, "wii") == 0) return "Nintendo Wii";
-    if (strcmp(type, "xgimi-projector") == 0) return "XGIMI Projector";
+    if (strcmp(type, "btkeyboard-xgimi") == 0) return "XGIMI Projector";
     return "Standard keyboard (Android TV / SHIELD)";
 }
 
 static void bt_type_options(FILE *f, const char *selected) {
-    const char *types[] = {"btkeyboard", "xgimi-projector", "btkeyboard-nexus", "fire", "ps3", "wii"};
+    const char *types[] = {"btkeyboard", "btkeyboard-xgimi", "btkeyboard-nexus", "fire", "ps3", "wii"};
     size_t i;
     for (i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
         fprintf(f, "<option value='");
@@ -15250,14 +15250,14 @@ static void stop_bt_pair_agent(void) {
 static int bt_type_allowed(const char *type) {
     return strcmp(type, "fire") == 0 ||
         strcmp(type, "btkeyboard") == 0 ||
-        strcmp(type, "xgimi-projector") == 0 ||
+        strcmp(type, "btkeyboard-xgimi") == 0 ||
         strcmp(type, "btkeyboard-nexus") == 0 ||
         strcmp(type, "ps3") == 0 ||
         strcmp(type, "wii") == 0;
 }
 
 static const char *bt_hal_profile(const char *type) {
-    if (type && strcmp(type, "xgimi-projector") == 0) return "btkeyboard";
+    if (type && strcmp(type, "btkeyboard-xgimi") == 0) return "btkeyboard";
     return (type && type[0]) ? type : "btkeyboard";
 }
 
@@ -17337,10 +17337,10 @@ static int bt_harmony_cleanup_retained(struct bt_inventory *inv, const char *rep
 }
 
 static int bt_harmony_can_publish_type(const char *type) {
-    return type && (strcmp(type, "btkeyboard") == 0 || strcmp(type, "xgimi-projector") == 0);
+    return type && (strcmp(type, "btkeyboard") == 0 || strcmp(type, "btkeyboard-xgimi") == 0);
 }
 
-/* {"devices":[...]} for every saved btkeyboard / xgimi-projector device marked harmony. */
+/* {"devices":[...]} for every saved btkeyboard / btkeyboard-xgimi device marked harmony. */
 static char *bt_harmony_set_json(const struct bt_inventory *inv) {
     char *out;
     char (*used_names)[52];
@@ -17370,7 +17370,7 @@ static char *bt_harmony_set_json(const struct bt_inventory *inv) {
         char *name, *id;
         size_t name_count = 0;
         if (!dev->harmony || !bt_harmony_can_publish_type(dev->type)) continue;
-        is_xgimi = strcmp(dev->type, "xgimi-projector") == 0;
+        is_xgimi = strcmp(dev->type, "btkeyboard-xgimi") == 0;
         fixed_count = is_xgimi ? xgimi_count : bt_count;
         dtype = dev->harmony_type[0] ? dev->harmony_type : (is_xgimi ? "Projector" : "");
         name = json_escape_alloc(dev->name);

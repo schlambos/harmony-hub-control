@@ -443,7 +443,7 @@ static int safe_bt_addr(const char *s) {
 static int safe_bt_type(const char *s) {
     return s && (
         strcmp(s, "btkeyboard") == 0 ||
-        strcmp(s, "xgimi-titan-noir") == 0 ||
+        strcmp(s, "btkeyboard-xgimi") == 0 ||
         strcmp(s, "btkeyboard-nexus") == 0 ||
         strcmp(s, "fire") == 0 ||
         strcmp(s, "ps3") == 0 ||
@@ -451,7 +451,7 @@ static int safe_bt_type(const char *s) {
 }
 
 static const char *hal_bt_type(const char *s) {
-    if (s && strcmp(s, "xgimi-titan-noir") == 0) return "btkeyboard";
+    if (s && strcmp(s, "btkeyboard-xgimi") == 0) return "btkeyboard";
     return (s && s[0]) ? s : "btkeyboard";
 }
 

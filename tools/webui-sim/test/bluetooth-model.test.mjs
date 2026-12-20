@@ -78,7 +78,7 @@ describe("isValidBtName", () => {
 
 describe("isAllowedBtType / BT_TYPES", () => {
   it("accepts exactly the six hub profiles", () => {
-    for (const t of ["fire", "btkeyboard", "xgimi-projector", "btkeyboard-nexus", "ps3", "wii"]) {
+    for (const t of ["fire", "btkeyboard", "btkeyboard-xgimi", "btkeyboard-nexus", "ps3", "wii"]) {
       assert.equal(isAllowedBtType(t), true);
     }
     assert.equal(isAllowedBtType("mouse"), false);
@@ -186,10 +186,10 @@ describe("parseBtInventory", () => {
   });
 });
 
-describe("xgimi-projector profile", () => {
+describe("btkeyboard-xgimi profile", () => {
   it("defaults harmonyType to Projector and mirrors BT_XGIMI_HARMONY_COMMANDS", () => {
     const inv = parseBtInventory(JSON.stringify({
-      devices: [{ id: "bt_1_9", name: "XGIMI", type: "xgimi-projector", bdaddr: "AA:BB:CC:DD:EE:FF" }],
+      devices: [{ id: "bt_1_9", name: "XGIMI", type: "btkeyboard-xgimi", bdaddr: "AA:BB:CC:DD:EE:FF" }],
     }));
     assert.equal(inv[0].harmonyType, "Projector");
 
@@ -203,7 +203,7 @@ describe("xgimi-projector profile", () => {
     const plan = planBtHarmonyCommands({
       id: "bt_1730000000_99",
       name: "XGIMI Projector",
-      type: "xgimi-projector",
+      type: "btkeyboard-xgimi",
       harmony: true,
       commands: [{ name: "Autofocus", delayMs: 35, script: "KEY f11" }],
     }, { Commands: [] });
@@ -336,7 +336,7 @@ describe("TV_KEYS", () => {
 describe("canBeHarmonyDevice", () => {
   it("allows Standard keyboard and XGIMI Projector profiles", () => {
     assert.equal(canBeHarmonyDevice({ type: "btkeyboard" }), true);
-    assert.equal(canBeHarmonyDevice({ type: "xgimi-projector" }), true);
+    assert.equal(canBeHarmonyDevice({ type: "btkeyboard-xgimi" }), true);
     for (const type of ["btkeyboard-nexus", "fire", "ps3", "wii", "", undefined]) {
       assert.equal(canBeHarmonyDevice({ type }), false, String(type));
     }

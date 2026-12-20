@@ -7,7 +7,7 @@
      safe_bt_addr        -> isValidBtAddr      (17 chars, XX:XX:XX:XX:XX:XX, hex)
      safe_bt_pin         -> isValidBtPin       (<=16 digits, may be empty)
      safe_bt_name        -> isValidBtName      (1..48 of [A-Za-z0-9 ._ -])
-     bt_type_allowed     -> isAllowedBtType    (fire|btkeyboard|btkeyboard-nexus|ps3|wii)
+     bt_type_allowed     -> isAllowedBtType    (fire|btkeyboard|btkeyboard-nexus|btkeyboard-xgimi|ps3|wii)
      safe_bt_store_id    -> isValidStoreId     (1..36 of [A-Za-z0-9_-])
      safe_label          -> isValidLabel       (non-empty, no ctl chars, no " or \)
      safe_bt_script_text -> isValidScript      (1..2047, printable + \n \r \t)
@@ -22,7 +22,7 @@
 
 export const BT_TYPES = [
   { value: "btkeyboard", label: "Standard keyboard (Android TV / SHIELD)" },
-  { value: "xgimi-projector", label: "XGIMI Projector" },
+  { value: "btkeyboard-xgimi", label: "XGIMI Projector" },
   { value: "btkeyboard-nexus", label: "Nexus Player keyboard" },
   { value: "fire", label: "Fire TV / media keys" },
   { value: "ps3", label: "PlayStation 3" },
@@ -157,7 +157,7 @@ export function parseBtInventory(jsonText) {
       harmony: d?.harmony === true,
       harmonyType: isAllowedBtHarmonyType(d?.harmonyType)
         ? String(d.harmonyType)
-        : (String(d?.type ?? "") === "xgimi-projector" ? "Projector" : "Home Appliance"),
+        : (String(d?.type ?? "") === "btkeyboard-xgimi" ? "Projector" : "Home Appliance"),
       commands: (Array.isArray(d?.commands) ? d.commands : [])
         .filter((c) => c?.retained !== true)
         .map((c) => ({
@@ -331,7 +331,7 @@ export function hubBtIdOf(entryOrDevice) {
     device: their commands are the profile's fixed keys plus saved scripts. */
 export function canBeHarmonyDevice(device) {
   const t = String(device?.type ?? "");
-  return t === "btkeyboard" || t === "xgimi-projector";
+  return t === "btkeyboard" || t === "btkeyboard-xgimi";
 }
 
 /** Fixed Harmony commands for a published Standard-keyboard Bluetooth target
@@ -443,7 +443,7 @@ function withHarmonySuffix(base, suffix) {
     Bluetooth target maps onto its Harmony device commands.
     Mirrors bt_harmony_resolve_name() / bt_harmony_set_json() in codex_webui.c. */
 export function planBtHarmonyCommands(device, harmonyEntry = null) {
-  const fixedNames = String(device?.type ?? "") === "xgimi-projector"
+  const fixedNames = String(device?.type ?? "") === "btkeyboard-xgimi"
     ? BT_XGIMI_HARMONY_FIXED_NAMES
     : BT_HARMONY_FIXED_NAMES;
   const fixedByLower = new Map(fixedNames.map((n) => [n.toLowerCase(), n]));

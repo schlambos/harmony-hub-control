@@ -140,7 +140,7 @@ static void close_inherited_fds(void) {
 static int safe_profile(const char *value) {
     return value && (
         strcmp(value, "btkeyboard") == 0 ||
-        strcmp(value, "xgimi-titan-noir") == 0 ||
+        strcmp(value, "btkeyboard-xgimi") == 0 ||
         strcmp(value, "btkeyboard-nexus") == 0 ||
         strcmp(value, "fire") == 0 ||
         strcmp(value, "ps3") == 0 ||
@@ -1564,7 +1564,7 @@ static int target_is_btkeyboard(void) {
     while (fgets(line, sizeof(line), input)) {
         line[strcspn(line, "\r\n")] = 0;
         if (strcmp(line, "type=btkeyboard") == 0 ||
-            strcmp(line, "type=xgimi-titan-noir") == 0) found = 1;
+            strcmp(line, "type=btkeyboard-xgimi") == 0) found = 1;
     }
     fclose(input);
     return found;
@@ -1574,7 +1574,7 @@ static int btkeyboard_target_saved(void) {
     /* codex_webui writes "type":"btkeyboard" compactly; inside a saved
        script the quotes would be escaped, so that cannot match. */
     return file_contains(BT_DEVICE_STORE_PATH, "\"type\":\"btkeyboard\"") ||
-        file_contains(BT_DEVICE_STORE_PATH, "\"type\":\"xgimi-titan-noir\"") ||
+        file_contains(BT_DEVICE_STORE_PATH, "\"type\":\"btkeyboard-xgimi\"") ||
         target_is_btkeyboard();
 }
 
