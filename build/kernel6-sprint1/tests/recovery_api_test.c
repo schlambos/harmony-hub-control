@@ -201,11 +201,14 @@ static char *mtdflash_log_text(void)
 	}
 }
 
+#define MAKE_LZMA_CMD_CAP 640
+#define RESET_DEV_PATH_CAP 288
+
 /* Compress plain[0..len) as a raw LZMA1 stream with the uncompressed size
  * patched into the header, exactly as build.sh produces stock kernels. */
 static size_t make_lzma(const uint8_t *plain, size_t len, uint8_t *out, size_t out_cap)
 {
-	char in_path[256], lz_path[256], cmd[512];
+	char in_path[256], lz_path[256], cmd[MAKE_LZMA_CMD_CAP];
 	FILE *f;
 	size_t n;
 	int rc;
@@ -302,7 +305,7 @@ static void device_path(char *out, size_t sz, int idx, const char *suffix)
 
 static void reset_devices(const uint8_t *m0, const uint8_t *m6, const uint8_t *rec_img, size_t rec_len)
 {
-	char p[256];
+	char p[RESET_DEV_PATH_CAP];
 	int i;
 
 	for (i = 0; i < 7; i++) {
@@ -782,6 +785,22 @@ int main(void)
 		free(tar);
 	}
 
+
+	/* 16. Regression check: make_lzma cmd and reset_devices path capacities
+	 * must fit worst-case 255-byte inputs, fixed text, and terminating NUL. */
+	{
+		char max_path[256];
+
+		memset(max_path, 'a', sizeof(max_path) - 1);
+		max_path[sizeof(max_path) - 1] = '\0';
+		CHECK((size_t)snprintf(NULL, 0,
+				       "xz --format=lzma --lzma1=preset=6,dict=8MiB -c %s > %s",
+				       max_path, max_path) < MAKE_LZMA_CMD_CAP,
+		      "make_lzma cmd buffer must fit two 255-byte paths and xz command");
+		CHECK((size_t)snprintf(NULL, 0, "%s/active", max_path) < RESET_DEV_PATH_CAP &&
+		      (size_t)snprintf(NULL, 0, "%s/previous", max_path) < RESET_DEV_PATH_CAP,
+		      "reset_devices path buffer must fit 255-byte boot path plus /active or /previous");
+	}
 
 	free(buf);
 	rm_rf_dir(g_tmpdir);
