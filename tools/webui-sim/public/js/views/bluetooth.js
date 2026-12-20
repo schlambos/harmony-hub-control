@@ -611,7 +611,7 @@ export function createBluetoothView(section) {
     if (!canBeHarmonyDevice(dev)) {
       row.appendChild(el("p", {
         className: "mini muted",
-        text: "Only the Standard keyboard and XGIMI Titan Noir Max profiles can be a Harmony device.",
+        text: "Only the Standard keyboard and XGIMI Projector profiles can be a Harmony device.",
       }));
       return row;
     }

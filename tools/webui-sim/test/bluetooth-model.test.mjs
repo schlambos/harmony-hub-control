@@ -78,7 +78,7 @@ describe("isValidBtName", () => {
 
 describe("isAllowedBtType / BT_TYPES", () => {
   it("accepts exactly the six hub profiles", () => {
-    for (const t of ["fire", "btkeyboard", "xgimi-titan-noir", "btkeyboard-nexus", "ps3", "wii"]) {
+    for (const t of ["fire", "btkeyboard", "xgimi-projector", "btkeyboard-nexus", "ps3", "wii"]) {
       assert.equal(isAllowedBtType(t), true);
     }
     assert.equal(isAllowedBtType("mouse"), false);
@@ -186,10 +186,10 @@ describe("parseBtInventory", () => {
   });
 });
 
-describe("xgimi-titan-noir profile", () => {
+describe("xgimi-projector profile", () => {
   it("defaults harmonyType to Projector and mirrors BT_XGIMI_HARMONY_COMMANDS", () => {
     const inv = parseBtInventory(JSON.stringify({
-      devices: [{ id: "bt_1_9", name: "XGIMI", type: "xgimi-titan-noir", bdaddr: "AA:BB:CC:DD:EE:FF" }],
+      devices: [{ id: "bt_1_9", name: "XGIMI", type: "xgimi-projector", bdaddr: "AA:BB:CC:DD:EE:FF" }],
     }));
     assert.equal(inv[0].harmonyType, "Projector");
 
@@ -202,8 +202,8 @@ describe("xgimi-titan-noir profile", () => {
 
     const plan = planBtHarmonyCommands({
       id: "bt_1730000000_99",
-      name: "XGIMI Titan Noir Max",
-      type: "xgimi-titan-noir",
+      name: "XGIMI Projector",
+      type: "xgimi-projector",
       harmony: true,
       commands: [{ name: "Autofocus", delayMs: 35, script: "KEY f11" }],
     }, { Commands: [] });
@@ -334,9 +334,9 @@ describe("TV_KEYS", () => {
 });
 
 describe("canBeHarmonyDevice", () => {
-  it("allows Standard keyboard and XGIMI Titan Noir Max profiles", () => {
+  it("allows Standard keyboard and XGIMI Projector profiles", () => {
     assert.equal(canBeHarmonyDevice({ type: "btkeyboard" }), true);
-    assert.equal(canBeHarmonyDevice({ type: "xgimi-titan-noir" }), true);
+    assert.equal(canBeHarmonyDevice({ type: "xgimi-projector" }), true);
     for (const type of ["btkeyboard-nexus", "fire", "ps3", "wii", "", undefined]) {
       assert.equal(canBeHarmonyDevice({ type }), false, String(type));
     }

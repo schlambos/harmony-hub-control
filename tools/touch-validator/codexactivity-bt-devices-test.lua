@@ -644,8 +644,9 @@ local projCommit = commitBt({
   devices = {
     {
       entity = "bt_1730000000_99",
-      name = "XGIMI Titan Noir Max",
-      model = "Android TV keyboard",
+      name = "XGIMI Projector",
+      manufacturer = "XGIMI",
+      model = "Titan Noir Max",
       deviceType = "Projector",
       power = { on = "PowerOn", off = "PowerOff" },
       commands = {
@@ -666,7 +667,7 @@ local badTypeCommit = commitBt({
   devices = {
     {
       entity = "bt_1730000000_99",
-      name = "XGIMI Titan Noir Max",
+      name = "XGIMI Projector",
       deviceType = "Toaster",
       power = { on = "PowerOn", off = "PowerOff" },
       commands = { { name = "PowerOn", value = "tvwake" } },
