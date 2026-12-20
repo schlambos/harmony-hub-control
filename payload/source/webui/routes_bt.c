@@ -7,6 +7,7 @@
 #include "json.h"
 #include "proc.h"
 #include "routes_ir.h"
+#include "ble.h"
 
 static int run_bt_saved_script(const char *type, const char *bdaddr, const char *script, int gap_ms, char *out, size_t outlen);
 static int bt_harmony_commit(const struct bt_inventory *inv, int dry_run, char *reply, size_t reply_len, char *msg, size_t msg_len);
@@ -2105,6 +2106,13 @@ static void wait_for_bt_text_fifo_ready(const char *bdaddr) {
     }
 }
 
+static int bt_script_starts_with_wake(const char *script) {
+    const char *p = script;
+    if (!p) return 0;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    return strncasecmp(p, "XGIMI_WAKE", 10) == 0 || strncasecmp(p, "XGIMIWAKE", 9) == 0;
+}
+
 static int run_bt_saved_script(const char *type, const char *bdaddr, const char *script, int gap_ms, char *out, size_t outlen) {
     char *copy, *line, *save;
     char *seq = NULL;
@@ -2122,7 +2130,8 @@ static int run_bt_saved_script(const char *type, const char *bdaddr, const char 
     }
     if (gap_ms < 15) gap_ms = 35;
     if (gap_ms > 5000) gap_ms = 5000;
-    if (!bt_connection_authenticated(bdaddr, NULL, 0)) {
+    // If a Bluetooth command is a BLE wake command, it doesn't require a connection
+    if (!bt_script_starts_with_wake(script) && !bt_connection_authenticated(bdaddr, NULL, 0)) {
         snprintf(out, outlen, "saved Bluetooth target has no authenticated encrypted connection");
         return -1;
     }
@@ -2159,6 +2168,24 @@ static int run_bt_saved_script(const char *type, const char *bdaddr, const char 
             if (ms > 60000) ms = 60000;
             bt_sleep_ms(ms);
             waits++;
+        } else if (strcasecmp(clean, "XGIMI_WAKE") == 0 || strcasecmp(clean, "XGIMIWAKE") == 0) {
+            unsigned char mac[6];
+            int dwell_ms = arg[0] ? atoi(arg) : XGIMI_WAKE_BURST_MS;
+            if (flush_bt_saved_sequence(type, bdaddr, &seq, &seq_len, &seq_cap, &chunk_keys, gap_ms, &total_keys, out, outlen) != 0) {
+                free(copy);
+                return -1;
+            }
+            if (switch2_parse_mac(bdaddr, mac) != 0) {
+                snprintf(out, outlen, "XGIMI_WAKE requires a valid Bluetooth MAC address");
+                free(copy);
+                return -1;
+            }
+            if (xgimi_execute_wake_burst(mac, -1, dwell_ms, err, sizeof(err)) != 0) {
+                snprintf(out, outlen, "XGIMI BLE wake failed: %s", err[0] ? err : "unknown error");
+                free(copy);
+                return -1;
+            }
+            append_run_status(out, outlen, "sent XGIMI BLE wake");
         } else if (strcasecmp(clean, "TEXT") == 0 || strcasecmp(clean, "TYPE") == 0) {
             size_t chars = strlen(arg);
             int settle_ms;
@@ -2323,6 +2350,54 @@ void render_bluetooth_call_json(int fd, const struct request *req) {
         fputs(",\"responseRaw\":", f);
         json_write_string(f, reply[0] ? reply : "no response");
         fputs("}\n", f);
+        fclose(f);
+        return;
+    } else if (strcmp(action, "xgimi_wake") == 0) {
+        char counter_text[16], dwell_text[16], wake_err[256];
+        unsigned char mac[6];
+        int counter_override = -1;
+        int dwell_ms = XGIMI_WAKE_BURST_MS;
+        form_value(req->body, "counter", counter_text, sizeof(counter_text));
+        form_value(req->body, "dwellMs", dwell_text, sizeof(dwell_text));
+        chomp(counter_text);
+        chomp(dwell_text);
+        if (counter_text[0]) {
+            char *end = NULL;
+            long v = strtol(counter_text, &end, 10);
+            if (!end || *end || v < 0 || v > 255) {
+                f = send_json_start(fd, "400 Bad Request");
+                if (!f) return;
+                fputs("{\"ok\":false,\"error\":\"counter must be 0..255\"}\n", f);
+                fclose(f);
+                return;
+            }
+            counter_override = (int)v;
+        }
+        if (dwell_text[0]) dwell_ms = atoi(dwell_text);
+        if (dwell_ms < 200) dwell_ms = XGIMI_WAKE_BURST_MS;
+        if (dwell_ms > 5000) dwell_ms = 5000;
+        if (switch2_parse_mac(bdaddr, mac) != 0) {
+            f = send_json_start(fd, "400 Bad Request");
+            if (!f) return;
+            fputs("{\"ok\":false,\"error\":\"invalid Bluetooth address for xgimi_wake\"}\n", f);
+            fclose(f);
+            return;
+        }
+        wake_err[0] = 0;
+        if (xgimi_execute_wake_burst(mac, counter_override, dwell_ms, wake_err, sizeof(wake_err)) != 0) {
+            f = send_json_start(fd, "502 Bad Gateway");
+            if (!f) return;
+            fputs("{\"ok\":false,\"action\":\"xgimi_wake\",\"error\":", f);
+            json_write_string(f, wake_err[0] ? wake_err : "XGIMI BLE wake burst failed");
+            fputs("}\n", f);
+            fclose(f);
+            return;
+        }
+        f = send_json_start(fd, "200 OK");
+        if (!f) return;
+        fputs("{\"ok\":true,\"action\":\"xgimi_wake\",\"bdaddr\":", f);
+        json_write_string(f, bdaddr);
+        fprintf(f, ",\"dwellMs\":%d}\n", dwell_ms);
         fclose(f);
         return;
     } else if (strcmp(action, "pairing_on") == 0) {
@@ -3452,46 +3527,57 @@ static void bt_webhook_execute(const struct bt_saved_device *dev, const struct b
     long long reconnect_deadline = 0;
     detail[0] = 0;
     reply[0] = 0;
-    /* Classify the link before taking the script lock and recheck at send
-     * time. A reconnecting ticket does not block ready followers and
-     * rejoins at the back once connected. */
-    for (;;) {
-        if (bt_connection_authenticated(dev->bdaddr, NULL, 0)) {
-            rc = 0;
-        } else {
-            if (reconnect_deadline == 0) {
-                reconnect_deadline = now_unix_ms() + (long long)BT_RECONNECT_WAIT_MS;
-            }
-            if (now_unix_ms() >= reconnect_deadline) {
-                snprintf(detail, sizeof(detail), "Bluetooth reconnect timed out after ~%d s",
-                    BT_RECONNECT_WAIT_MS / 1000);
-                rc = -1;
-            } else if (bt_script_mark_state(script_lock, 'R', detail, sizeof(detail)) < 0) {
-                rc = -1;
-            } else {
-                rc = bt_webhook_reconnect(dev, reconnect_deadline, detail, sizeof(detail));
-            }
-        }
-        if (rc >= 0 && bt_script_mark_state(script_lock, 'S', detail, sizeof(detail)) < 0) rc = -1;
-        if (rc < 0) {
-            fprintf(stderr, "bt-webhook device=%s command=%s result=failed %s\n",
-                dev->id, saved_cmd ? saved_cmd->name : key, detail);
-            bt_script_lock_release(script_lock);
-            return;
-        }
-        if (bt_script_wait_turn(script_lock, detail, sizeof(detail)) < 0) {
-            fprintf(stderr, "bt-webhook device=%s command=%s result=failed %s\n",
-                dev->id, saved_cmd ? saved_cmd->name : key, detail);
-            return;
-        }
-        if (bt_connection_authenticated(dev->bdaddr, NULL, 0)) break;
-        close(script_lock->exec_fd);
-        script_lock->exec_fd = -1;
+
+    // A wake command (similar to switch2) does not require the device to be awake and available to connect to
+    if (strcasecmp(key, "xgimiwake") == 0 || (saved_cmd && bt_script_starts_with_wake(saved_cmd->script))) {
+        rc = run_bt_saved_script(dev->type, dev->bdaddr,
+            saved_cmd ? saved_cmd->script : "XGIMI_WAKE",
+            saved_cmd ? saved_cmd->delay_ms : 35, reply, sizeof(reply));
     }
-    if (saved_cmd) {
-        rc = run_bt_saved_script(dev->type, dev->bdaddr, saved_cmd->script, saved_cmd->delay_ms, reply, sizeof(reply));
-    } else {
-        rc = run_bt_saved_script(dev->type, dev->bdaddr, key, 35, reply, sizeof(reply));
+
+    else {
+        /* Classify the link before taking the script lock and recheck at send
+        * time. A reconnecting ticket does not block ready followers and
+        * rejoins at the back once connected. */
+        for (;;) {
+            if (bt_connection_authenticated(dev->bdaddr, NULL, 0)) {
+                rc = 0;
+            } else {
+                if (reconnect_deadline == 0) {
+                    reconnect_deadline = now_unix_ms() + (long long)BT_RECONNECT_WAIT_MS;
+                }
+                if (now_unix_ms() >= reconnect_deadline) {
+                    snprintf(detail, sizeof(detail), "Bluetooth reconnect timed out after ~%d s",
+                        BT_RECONNECT_WAIT_MS / 1000);
+                    rc = -1;
+                } else if (bt_script_mark_state(script_lock, 'R', detail, sizeof(detail)) < 0) {
+                    rc = -1;
+                } else {
+                    rc = bt_webhook_reconnect(dev, reconnect_deadline, detail, sizeof(detail));
+                }
+            }
+            if (rc >= 0 && bt_script_mark_state(script_lock, 'S', detail, sizeof(detail)) < 0) rc = -1;
+            if (rc < 0) {
+                fprintf(stderr, "bt-webhook device=%s command=%s result=failed %s\n",
+                    dev->id, saved_cmd ? saved_cmd->name : key, detail);
+                bt_script_lock_release(script_lock);
+                return;
+            }
+            if (bt_script_wait_turn(script_lock, detail, sizeof(detail)) < 0) {
+                fprintf(stderr, "bt-webhook device=%s command=%s result=failed %s\n",
+                    dev->id, saved_cmd ? saved_cmd->name : key, detail);
+                return;
+            }
+            if (bt_connection_authenticated(dev->bdaddr, NULL, 0)) break;
+            close(script_lock->exec_fd);
+            script_lock->exec_fd = -1;
+        }
+        
+        if (saved_cmd) {
+            rc = run_bt_saved_script(dev->type, dev->bdaddr, saved_cmd->script, saved_cmd->delay_ms, reply, sizeof(reply));
+        } else {
+            rc = run_bt_saved_script(dev->type, dev->bdaddr, key, 35, reply, sizeof(reply));
+        }
     }
     fprintf(stderr, "bt-webhook device=%s command=%s result=%s %s%s\n",
         dev->id, saved_cmd ? saved_cmd->name : key, rc >= 0 ? "sent" : "failed", detail,
@@ -3563,6 +3649,8 @@ void render_bt_webhook_json(int fd, const struct request *req) {
             } else {
                 dev = &inv->devices[idx];
             }
+        } else if (strcasecmp(key, "xgimiwake") == 0) {
+            dev = &inv->devices[idx];
         } else if (bt_keyboard_report_hex(key, press, sizeof(press), release,
                        sizeof(release), err, sizeof(err)) != 0) {
             status = "400 Bad Request";

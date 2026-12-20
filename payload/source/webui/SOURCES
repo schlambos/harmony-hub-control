@@ -1,6 +1,7 @@
 payload/source/webui/main.c
 payload/source/webui/assets.c
 payload/source/webui/auth.c
+payload/source/webui/ble.c
 payload/source/webui/engine.c
 payload/source/webui/html_legacy.c
 payload/source/webui/http.c

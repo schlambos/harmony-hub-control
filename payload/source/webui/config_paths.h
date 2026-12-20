@@ -76,6 +76,10 @@
 #ifndef SWITCH2_BURST_MS
 #define SWITCH2_BURST_MS 2000
 #endif
+#ifndef XGIMI_WAKE_COUNTER_FILE
+#define XGIMI_WAKE_COUNTER_FILE "/var/run/codex-xgimi-wake.counter"
+#endif
+#define XGIMI_WAKE_BURST_MS 1500
 #ifndef WEBUI_AUTH_CONFIG /* tools/bt_harmony_webui_harness.c points it elsewhere */
 #define WEBUI_AUTH_CONFIG "/data/codex/webui_auth.conf"
 #endif
