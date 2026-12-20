@@ -117,6 +117,7 @@ export const BUTTON_SOURCE = {
   default: "default",
   user: "user",
   existing: "existing",
+  pad: "pad",
 };
 
 /* The keys the wizard maps, grouped the way people think about a remote
@@ -288,10 +289,10 @@ export function reconcileWizardButtons(buttons, roles, devices, options) {
     const missingDevice = !isSequence && deviceIds.size > 0 && !deviceIds.has(String(mapping.deviceId));
     // Drop mappings whose device is gone unless the activity already had them.
     // A sequence press names no device; its sequence is checked at save time.
-    if (missingDevice && source !== BUTTON_SOURCE.existing) continue;
+    if (missingDevice && source !== BUTTON_SOURCE.existing && source !== BUTTON_SOURCE.pad) continue;
     // Drop default entries so they refresh from defaults; keep user/existing
     // even when the device is not a role member (extra controls, P13).
-    if (source === BUTTON_SOURCE.user || source === BUTTON_SOURCE.existing) {
+    if (source === BUTTON_SOURCE.user || source === BUTTON_SOURCE.existing || source === BUTTON_SOURCE.pad) {
       const extra = isSequence ? false : !mappingPointsAtRoleDevice(mapping, roleDeviceIds);
       next[key] = { ...mapping, source, extra, missingDevice };
     }
@@ -798,6 +799,7 @@ function composeButtonMap(draft, activityId, config, alloc, existing) {
 
   const buttons = [];
   for (const [buttonKey, mapping] of Object.entries(draft.buttons ?? {})) {
+    if (mapping?.source === BUTTON_SOURCE.pad) continue;
     const original = existingByKey.get(buttonKey);
     // An untouched mapping on a missing device round-trips exactly as stored.
     if (mapping?.source === BUTTON_SOURCE.existing && mapping?.missingDevice && original) {
@@ -1147,6 +1149,34 @@ const TOUCH_PAD_SLOTS = [
   ["Number7", "7", 6], ["Number8", "8", 7], ["Number9", "9", 8],
   ["Number0", "0", 10],
 ];
+
+/* Display-only draft buttons from a screen remote map's number pad
+   (SoftRemoteButton, FunctionGroupType 2): the key is the label, or the
+   pad slot when the label does not name a key. Marked pad so
+   composeButtonMap never writes them back as hard keys. */
+export function padButtonsFromMap(map) {
+  const buttons = {};
+  for (const b of map?.Buttons ?? []) {
+    if (b?.__type !== "SoftRemoteButton" || Number(b.FunctionGroupType) !== 2 || !b.ButtonAction?.CommandName) continue;
+    const label = String(b.TextOnRemote ?? "").trim();
+    const key = /^\d$/.test(label) ? `Number${label}`
+      : label === "NumberPlus" ? "NumberPlus"
+      : label === "NumberEnter" || label === "Number Enter" ? "NumberEnter"
+      : TOUCH_PAD_SLOTS.find(([, , slot]) => slot === Number(b.MenuItem?.IndexInMenu))?.[0]
+        ?? (Number(b.MenuItem?.IndexInMenu) === 9 ? "NumberPlus" : "");
+    if (!key || buttons[key]) continue;
+    buttons[key] = {
+      deviceId: String(b.ButtonAction["DeviceId-"]),
+      command: { name: b.ButtonAction.CommandName, functionId: b.ButtonAction["FunctionId-"] },
+      sequence: null,
+      hold: null,
+      holdSequence: null,
+      doublePress: null,
+      source: BUTTON_SOURCE.pad,
+    };
+  }
+  return buttons;
+}
 
 /* One on-screen button in Logitech's key order, mirroring the Touch editor's
    newButton (touch-model.js). */
