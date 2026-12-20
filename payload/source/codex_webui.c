@@ -4202,6 +4202,184 @@ static void render_switch2_cmd_json(int fd, const struct request *req) {
     }
 }
 
+#ifndef XGIMI_WAKE_COUNTER_FILE
+#define XGIMI_WAKE_COUNTER_FILE "/var/run/codex-xgimi-wake.counter"
+#endif
+#define XGIMI_WAKE_BURST_MS 1500
+
+/* Build the 23-byte XGIMI Titan Noir BLE wake Advertising Data (padded to 31):
+   02 01 06 (Flags)
+   13 FF 46 00 (Manufacturer Specific Data, company_id 70 = 0x0046 LE)
+   <counter 1B> <target MAC reversed 6B> FF FF FF 30 43 52 4B 54 4D */
+static void xgimi_build_wake_ad_data(
+    const unsigned char target_mac[6],
+    unsigned char counter,
+    unsigned char out[31]
+) {
+    static const unsigned char tail[9] = {
+        0xFF, 0xFF, 0xFF, 0x30, 0x43, 0x52, 0x4B, 0x54, 0x4D
+    };
+    memset(out, 0, 31);
+    out[0] = 0x02;
+    out[1] = 0x01;
+    out[2] = 0x06;
+    out[3] = 0x13;
+    out[4] = 0xFF;
+    out[5] = 0x46;
+    out[6] = 0x00;
+    out[7] = counter;
+    out[8]  = target_mac[5];
+    out[9]  = target_mac[4];
+    out[10] = target_mac[3];
+    out[11] = target_mac[2];
+    out[12] = target_mac[1];
+    out[13] = target_mac[0];
+    memcpy(out + 14, tail, sizeof(tail));
+}
+
+/* Build the 10-byte XGIMI Titan Noir Scan Response Data (padded to 31):
+   09 09 "XGIMI RC" */
+static void xgimi_build_wake_scan_rsp(unsigned char out[31]) {
+    static const unsigned char sr[10] = {
+        0x09, 0x09, 'X', 'G', 'I', 'M', 'I', ' ', 'R', 'C'
+    };
+    memset(out, 0, 31);
+    memcpy(out, sr, sizeof(sr));
+}
+
+/* Read, increment (mod 256), and persist the 1-byte XGIMI wake counter.
+   Caller must hold the wake lock. */
+static unsigned char xgimi_next_wake_counter(void) {
+    unsigned int val = 0;
+    FILE *f = fopen(XGIMI_WAKE_COUNTER_FILE, "r");
+    if (f) {
+        if (fscanf(f, "%u", &val) != 1) val = 0;
+        fclose(f);
+    }
+    val = (val + 1) & 0xFFu;
+    f = fopen(XGIMI_WAKE_COUNTER_FILE, "w");
+    if (f) {
+        fprintf(f, "%u\n", val);
+        fclose(f);
+    }
+    return (unsigned char)val;
+}
+
+/* Execute one serialized XGIMI Titan Noir BLE wake burst. Always runs
+   advertise-off (LE_Set_Advertise_Enable 0x00) in cleanup. */
+static int xgimi_execute_wake_burst(
+    const unsigned char target_mac[6],
+    int counter_override,
+    int dwell_ms,
+    char *err,
+    size_t errlen
+) {
+    unsigned char ad_data[31];
+    unsigned char scan_rsp[31];
+    char ad_hex[31][5];
+    char sr_hex[31][5];
+    char out[512];
+    int lock_fd = -1, rc = -1, hci_st = -1, i;
+    unsigned char counter;
+    char *argv_params[22] = {
+        "hcitool", "-i", "hci0", "cmd", "0x08", "0x0006",
+        "0x20", "0x00", "0x40", "0x00", "0x00", "0x00",
+        "0x00", "0x00", "0x00", "0x00", "0x00", "0x00",
+        "0x00", "0x07", "0x00", NULL
+    };
+    char *argv_data[39];
+    char *argv_sr[39];
+    char *argv_on[8]  = {"hcitool", "-i", "hci0", "cmd", "0x08", "0x000A", "0x01", NULL};
+    char *argv_off[8] = {"hcitool", "-i", "hci0", "cmd", "0x08", "0x000A", "0x00", NULL};
+
+    if (err && errlen) err[0] = 0;
+    if (dwell_ms < 200) dwell_ms = XGIMI_WAKE_BURST_MS;
+    if (dwell_ms > 5000) dwell_ms = 5000;
+
+    lock_fd = open(SWITCH2_LOCK_FILE, O_CREAT | O_RDWR, 0600);
+    if (lock_fd < 0) {
+        if (err && errlen) snprintf(err, errlen, "could not open wake lock %s: %s", SWITCH2_LOCK_FILE, strerror(errno));
+        return -1;
+    }
+    while (flock(lock_fd, LOCK_EX) < 0) {
+        if (errno != EINTR) {
+            if (err && errlen) snprintf(err, errlen, "could not acquire wake lock: %s", strerror(errno));
+            close(lock_fd);
+            return -1;
+        }
+    }
+
+    counter = (counter_override >= 0 && counter_override <= 255)
+        ? (unsigned char)counter_override
+        : xgimi_next_wake_counter();
+    xgimi_build_wake_ad_data(target_mac, counter, ad_data);
+    xgimi_build_wake_scan_rsp(scan_rsp);
+    for (i = 0; i < 31; i++) {
+        snprintf(ad_hex[i], sizeof(ad_hex[i]), "0x%02X", (unsigned)ad_data[i]);
+        snprintf(sr_hex[i], sizeof(sr_hex[i]), "0x%02X", (unsigned)scan_rsp[i]);
+    }
+
+    argv_data[0] = "hcitool"; argv_data[1] = "-i"; argv_data[2] = "hci0";
+    argv_data[3] = "cmd"; argv_data[4] = "0x08"; argv_data[5] = "0x0008";
+    argv_data[6] = "0x17";
+    for (i = 0; i < 31; i++) argv_data[7 + i] = ad_hex[i];
+    argv_data[38] = NULL;
+
+    argv_sr[0] = "hcitool"; argv_sr[1] = "-i"; argv_sr[2] = "hci0";
+    argv_sr[3] = "cmd"; argv_sr[4] = "0x08"; argv_sr[5] = "0x0009";
+    argv_sr[6] = "0x0A";
+    for (i = 0; i < 31; i++) argv_sr[7 + i] = sr_hex[i];
+    argv_sr[38] = NULL;
+
+    if (switch2_run_hcitool(argv_params, out, sizeof(out), &hci_st) != 0) {
+        if (err && errlen) {
+            if (hci_st > 0) snprintf(err, errlen, "LE_Set_Advertising_Parameters rejected (HCI status 0x%02X)", hci_st);
+            else snprintf(err, errlen, "LE_Set_Advertising_Parameters failed%s%s", out[0] ? ": " : "", out);
+        }
+        goto cleanup;
+    }
+    if (switch2_run_hcitool(argv_data, out, sizeof(out), &hci_st) != 0) {
+        if (err && errlen) {
+            if (hci_st > 0) snprintf(err, errlen, "LE_Set_Advertising_Data rejected (HCI status 0x%02X)", hci_st);
+            else snprintf(err, errlen, "LE_Set_Advertising_Data failed%s%s", out[0] ? ": " : "", out);
+        }
+        goto cleanup;
+    }
+    if (switch2_run_hcitool(argv_sr, out, sizeof(out), &hci_st) != 0) {
+        if (err && errlen) {
+            if (hci_st > 0) snprintf(err, errlen, "LE_Set_Scan_Response_Data rejected (HCI status 0x%02X)", hci_st);
+            else snprintf(err, errlen, "LE_Set_Scan_Response_Data failed%s%s", out[0] ? ": " : "", out);
+        }
+        goto cleanup;
+    }
+    if (switch2_run_hcitool(argv_on, out, sizeof(out), &hci_st) != 0) {
+        if (err && errlen) {
+            if (hci_st > 0) snprintf(err, errlen, "LE_Set_Advertise_Enable(on) rejected (HCI status 0x%02X)", hci_st);
+            else snprintf(err, errlen, "LE_Set_Advertise_Enable(on) failed%s%s", out[0] ? ": " : "", out);
+        }
+        goto cleanup;
+    }
+    switch2_sleep_ms(dwell_ms);
+    rc = 0;
+
+cleanup:
+    {
+        char off_out[512];
+        int off_st = -1;
+        int off_rc = switch2_run_hcitool(argv_off, off_out, sizeof(off_out), &off_st);
+        if (rc == 0 && off_rc != 0 && off_st != 0x0C) {
+            rc = -1;
+            if (err && errlen) {
+                if (off_st > 0) snprintf(err, errlen, "LE_Set_Advertise_Enable(off) rejected (HCI status 0x%02X)", off_st);
+                else snprintf(err, errlen, "LE_Set_Advertise_Enable(off) failed%s%s", off_out[0] ? ": " : "", off_out);
+            }
+        }
+    }
+    flock(lock_fd, LOCK_UN);
+    close(lock_fd);
+    return rc;
+}
+
 /* codex_androidtv: the network TV daemon, on 127.0.0.1 only. The web app's
    /api/androidtv/... routes are relayed to it as they are; it answers JSON with
    HTTP 200, errors as {"ok":false,"error":...}. */
@@ -15600,6 +15778,13 @@ static void wait_for_bt_text_fifo_ready(const char *bdaddr) {
     }
 }
 
+static int bt_script_starts_with_wake(const char *script) {
+    const char *p = script;
+    if (!p) return 0;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    return strncasecmp(p, "XGIMI_WAKE", 10) == 0 || strncasecmp(p, "XGIMIWAKE", 9) == 0;
+}
+
 static int run_bt_saved_script(const char *type, const char *bdaddr, const char *script, int gap_ms, char *out, size_t outlen) {
     char *copy, *line, *save;
     char *seq = NULL;
@@ -15617,7 +15802,7 @@ static int run_bt_saved_script(const char *type, const char *bdaddr, const char 
     }
     if (gap_ms < 15) gap_ms = 35;
     if (gap_ms > 5000) gap_ms = 5000;
-    if (!bt_connection_authenticated(bdaddr, NULL, 0)) {
+    if (!bt_script_starts_with_wake(script) && !bt_connection_authenticated(bdaddr, NULL, 0)) {
         snprintf(out, outlen, "saved Bluetooth target has no authenticated encrypted connection");
         return -1;
     }
@@ -15644,7 +15829,25 @@ static int run_bt_saved_script(const char *type, const char *bdaddr, const char 
             *arg++ = 0;
             while (*arg == ' ' || *arg == '\t') arg++;
         }
-        if (strcasecmp(clean, "WAIT") == 0 || strcasecmp(clean, "SLEEP") == 0) {
+        if (strcasecmp(clean, "XGIMI_WAKE") == 0 || strcasecmp(clean, "XGIMIWAKE") == 0) {
+            unsigned char mac[6];
+            int dwell_ms = arg[0] ? atoi(arg) : XGIMI_WAKE_BURST_MS;
+            if (flush_bt_saved_sequence(type, bdaddr, &seq, &seq_len, &seq_cap, &chunk_keys, gap_ms, &total_keys, out, outlen) != 0) {
+                free(copy);
+                return -1;
+            }
+            if (switch2_parse_mac(bdaddr, mac) != 0) {
+                snprintf(out, outlen, "XGIMI_WAKE requires a valid Bluetooth MAC address");
+                free(copy);
+                return -1;
+            }
+            if (xgimi_execute_wake_burst(mac, -1, dwell_ms, err, sizeof(err)) != 0) {
+                snprintf(out, outlen, "XGIMI BLE wake failed: %s", err[0] ? err : "unknown error");
+                free(copy);
+                return -1;
+            }
+            append_run_status(out, outlen, "sent XGIMI BLE wake");
+        } else if (strcasecmp(clean, "WAIT") == 0 || strcasecmp(clean, "SLEEP") == 0) {
             int ms = atoi(arg);
             if (flush_bt_saved_sequence(type, bdaddr, &seq, &seq_len, &seq_cap, &chunk_keys, gap_ms, &total_keys, out, outlen) != 0) {
                 free(copy);
@@ -15922,6 +16125,54 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
         fputs(",\"responseRaw\":", f);
         json_write_string(f, reply[0] ? reply : "no response");
         fputs("}\n", f);
+        fclose(f);
+        return;
+    } else if (strcmp(action, "xgimi_wake") == 0) {
+        char counter_text[16], dwell_text[16], wake_err[256];
+        unsigned char mac[6];
+        int counter_override = -1;
+        int dwell_ms = XGIMI_WAKE_BURST_MS;
+        form_value(req->body, "counter", counter_text, sizeof(counter_text));
+        form_value(req->body, "dwellMs", dwell_text, sizeof(dwell_text));
+        chomp(counter_text);
+        chomp(dwell_text);
+        if (counter_text[0]) {
+            char *end = NULL;
+            long v = strtol(counter_text, &end, 10);
+            if (!end || *end || v < 0 || v > 255) {
+                f = send_json_start(fd, "400 Bad Request");
+                if (!f) return;
+                fputs("{\"ok\":false,\"error\":\"counter must be 0..255\"}\n", f);
+                fclose(f);
+                return;
+            }
+            counter_override = (int)v;
+        }
+        if (dwell_text[0]) dwell_ms = atoi(dwell_text);
+        if (dwell_ms < 200) dwell_ms = XGIMI_WAKE_BURST_MS;
+        if (dwell_ms > 5000) dwell_ms = 5000;
+        if (switch2_parse_mac(bdaddr, mac) != 0) {
+            f = send_json_start(fd, "400 Bad Request");
+            if (!f) return;
+            fputs("{\"ok\":false,\"error\":\"invalid Bluetooth address for xgimi_wake\"}\n", f);
+            fclose(f);
+            return;
+        }
+        wake_err[0] = 0;
+        if (xgimi_execute_wake_burst(mac, counter_override, dwell_ms, wake_err, sizeof(wake_err)) != 0) {
+            f = send_json_start(fd, "502 Bad Gateway");
+            if (!f) return;
+            fputs("{\"ok\":false,\"action\":\"xgimi_wake\",\"error\":", f);
+            json_write_string(f, wake_err[0] ? wake_err : "XGIMI BLE wake burst failed");
+            fputs("}\n", f);
+            fclose(f);
+            return;
+        }
+        f = send_json_start(fd, "200 OK");
+        if (!f) return;
+        fputs("{\"ok\":true,\"action\":\"xgimi_wake\",\"bdaddr\":", f);
+        json_write_string(f, bdaddr);
+        fprintf(f, ",\"dwellMs\":%d}\n", dwell_ms);
         fclose(f);
         return;
     } else if (strcmp(action, "pairing_on") == 0) {
@@ -17332,12 +17583,18 @@ static void bt_webhook_execute(const struct bt_saved_device *dev, const struct b
             dev->id, saved_cmd ? saved_cmd->name : key, detail);
         return;
     }
-    rc = ensure_bt_address_connection(dev->name, dev->bdaddr, dev->type, detail, sizeof(detail));
-    if (rc >= 0) {
-        if (saved_cmd) {
-            rc = run_bt_saved_script(dev->type, dev->bdaddr, saved_cmd->script, saved_cmd->delay_ms, reply, sizeof(reply));
-        } else {
-            rc = run_bt_saved_script(dev->type, dev->bdaddr, key, 35, reply, sizeof(reply));
+    if (strcasecmp(key, "xgimiwake") == 0 || (saved_cmd && bt_script_starts_with_wake(saved_cmd->script))) {
+        rc = run_bt_saved_script(dev->type, dev->bdaddr,
+            saved_cmd ? saved_cmd->script : "XGIMI_WAKE",
+            saved_cmd ? saved_cmd->delay_ms : 35, reply, sizeof(reply));
+    } else {
+        rc = ensure_bt_address_connection(dev->name, dev->bdaddr, dev->type, detail, sizeof(detail));
+        if (rc >= 0) {
+            if (saved_cmd) {
+                rc = run_bt_saved_script(dev->type, dev->bdaddr, saved_cmd->script, saved_cmd->delay_ms, reply, sizeof(reply));
+            } else {
+                rc = run_bt_saved_script(dev->type, dev->bdaddr, key, 35, reply, sizeof(reply));
+            }
         }
     }
     fprintf(stderr, "bt-webhook device=%s command=%s result=%s %s%s\n",
@@ -17404,6 +17661,8 @@ static void render_bt_webhook_json(int fd, const struct request *req) {
             } else {
                 dev = &inv->devices[idx];
             }
+        } else if (strcasecmp(key, "xgimiwake") == 0) {
+            dev = &inv->devices[idx];
         } else if (bt_keyboard_report_hex(key, press, sizeof(press), release,
                        sizeof(release), err, sizeof(err)) != 0) {
             status = "400 Bad Request";
