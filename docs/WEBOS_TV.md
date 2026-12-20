@@ -65,6 +65,7 @@ HA-bridged LG devices feel identical in activities:
 - **Volume:** `VolumeUp`, `VolumeDown`, `Mute` (toggle via `getVolume` + `setMute`)
 - **Inputs:** `Input HDMI 1`–`Input HDMI 4` (stable `HDMI_1`–`HDMI_4` port IDs via `tv/switchInput`, never fragile CEC labels)
 - **Apps:** `App <Name>` commands for the TV's home-screen apps, discovered via `com.webos.applicationManager/listLaunchPoints` and launched via `com.webos.applicationManager/launch` (`listApps` is not used: on webOS 24 it also lists every hidden system app and runs ~170 KB)
+- **Sound output:** `SoundOutput <Name>` commands, such as `SoundOutput TV Speaker` or `SoundOutput HDMI ARC`, for each output your TV has used (see [Sound output](#sound-output)), sent via `com.webos.service.apiadapter/audio/changeSoundOutput`
 - **Transport:** `Play`, `Pause`, `PlayPause`, `Stop` (`ssap://media.controls/*`)
 - **Navigation & remote keys (via pointer-input socket):** `DirectionUp`, `DirectionDown`, `DirectionLeft`, `DirectionRight`, `Select`, `Back`, `Home`, `Exit`, `Menu`, `Guide`, `Info`, `ChannelUp`, `ChannelDown`, `Red`, `Green`, `Yellow`, `Blue`, `0`–`9`, `Dash`, `Record`
 
@@ -76,6 +77,42 @@ power state (`com.webos.service.tvpower/power/getPowerState`) and treats
 (standby)" and `PowerOn` still sends Wake-on-LAN. Once the TV wakes or comes back on
 the LAN, the plugin reconnects automatically using the stored `client-key`.
 
+## Sound output
+Melodious can switch the TV between its sound outputs: for example the TV
+speakers for everyday viewing and a soundbar on HDMI ARC for movies. The TV
+has no way to list the outputs it has, so Melodious only offers an output
+after it has seen the TV use it. That way you never get a command for a
+soundbar or headphones you don't have.
+
+To add your sound outputs:
+1. Turn the TV on. Melodious notes the output it is using now.
+2. With the LG remote, switch to each other output you want once. On most
+   LG TVs this is **Settings → Sound → Sound Out**. Melodious notes each one
+   as the TV changes to it.
+3. In Melodious Web or Desktop, open the TV under **Devices** and tap
+   **Refresh inputs & apps**. Each output becomes a command, such as
+   `SoundOutput TV Speaker`, `SoundOutput HDMI ARC`, `SoundOutput Optical`
+   or `SoundOutput Bluetooth`. The TV's status line shows the output in use
+   (for example `Sound: HDMI ARC`).
+4. Use the commands like any other: as activity steps (for example, a Movie
+   activity that ends its start sequence with `SoundOutput HDMI ARC`), on
+   remote buttons, or on the TV's Touch screen.
+
+Notes:
+- **Do steps 2 and 3 in one go.** The webOS plugin keeps the outputs it has
+  seen in memory, so a hub or plugin restart forgets the ones not yet added.
+  Outputs already added as commands stay: a later Refresh only ever adds
+  outputs, it never removes them.
+- **Adding a new output later**, such as a new soundbar: switch to it once
+  with the LG remote, then tap **Refresh inputs & apps** again.
+- **Refresh needs Web or Desktop**, like adding the TV. Android uses the
+  commands once they exist.
+- If a sound output command goes quiet, the TV has switched to an output
+  with nothing playing on it, such as HDMI ARC with the soundbar unplugged
+  or off; the status line shows the new output. An output the TV doesn't
+  have at all is refused and nothing changes. The engine doesn't wait for
+  the TV's answer, so no error appears in the app.
+
 ## Native vs Home Assistant webOS bridge
 
 Both paths coexist independently — you can run a native LG webOS TV and an
@@ -86,6 +123,7 @@ HA-bridged LG webOS TV on the same hub (with distinct names) without conflict.
 | Requires Home Assistant | **No** (hub talks directly to TV on LAN) | Yes |
 | Power On (WoL) & Power Off (`turnOff`) | Yes | Yes |
 | Volume, Mute, HDMI 1–4, App launch, Transport | Yes | Yes |
+| Sound output (TV speaker, HDMI ARC, optical, Bluetooth, …) | Yes, for outputs the TV has used | Yes (`webostv.select_sound_output`, typed by hand) |
 | D-pad / Select / Back / Home / Exit | Yes (pointer-input socket) | Yes (`webostv.button`) |
 | Live theater / ARC / CEC signal strip | Not in scope | Yes (via HA `WebOSObservations`) |
 | Media artwork / now-playing | Not in scope | Via HA |
@@ -126,6 +164,8 @@ web/desktop app ──/api/webos/*──► codex_webui ──control socket RPC
   engine. It never takes the port from a legacy daemon that still holds it.
 - **Storage:** the vault record `tvs.tsv` (mode `0600`) holds each TV's id,
   host, MAC, transport preference, name and `client-key`. Nothing else holds a key.
+  The sound outputs a TV has used are kept in the worker's memory only; the
+  `SoundOutput` commands made from them live in `DeviceList.json`.
 - **Devices:** `codexactivity`'s `CommitWebOsDevices` is unchanged. It creates
   `Television` (`Transport = 64`) devices with
   `AutoDetectedDevice.Id = melodious-webos-<id>` and `{d}`, `{host}`, `{mac}`,

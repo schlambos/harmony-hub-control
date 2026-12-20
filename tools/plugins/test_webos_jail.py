@@ -195,6 +195,9 @@ def check(args, root, ctl_path, vault):
         eventually(lambda: tv.seen("pointer_button", since=mark, name="UP"))
         engine_post(WEBOS_PORT, {"device": tv_id, "command": "App Netflix"})
         eventually(lambda: tv.seen("launch_app", since=mark, appId="netflix"))
+        # A SoundOutput command's stored value, as the engine posts it.
+        engine_post(WEBOS_PORT, {"device": tv_id, "command": "sound:external_arc"})
+        eventually(lambda: tv.seen("change_sound_output", since=mark, output="external_arc"))
         print("engine record -> compat ingress -> jailed worker -> TV (SSAP + pointer socket): ok")
 
         # Wake-on-LAN is a request to the hub, and the worker survived it inside its limits.

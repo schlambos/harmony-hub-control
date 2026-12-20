@@ -23,6 +23,8 @@
 #define MAX_INPUTS 16
 #define MAX_APPS 64
 #define MAX_PENDING 8
+#define MAX_SOUND_OUTPUTS 12
+#define SOUND_OUTPUT_MAX 33 /* webOS sound output id, e.g. "external_arc", plus NUL */
 #define TV_ID_PREFIX "webos"
 #define TV_ID_MAX 24
 #define CLIENT_KEY_MAX 128
@@ -52,6 +54,12 @@ static void logmsg(const char *fmt, ...) {
 	fputc('\n', stderr);
 }
 #define DBG(...) logmsg(__VA_ARGS__)
+
+/* A webOS sound output id ("tv_speaker", "external_arc", ...): 1-32 of [a-z0-9_]. */
+static int valid_sound_output(const char *s) {
+	size_t n = strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789_");
+	return n && n < SOUND_OUTPUT_MAX && !s[n];
+}
 
 static int valid_client_key(const char *k) {
 	if (!k || !*k) return 0;
@@ -180,13 +188,19 @@ struct tv {
 	int ninputs;
 	struct webos_app apps[MAX_APPS];
 	int napps;
+	/* webOS can't list the sound outputs a TV has, so remember each one the
+	 * TV reports using. In memory only: once Refresh turns them into
+	 * commands, DeviceList.json keeps them. */
+	char sound_output[SOUND_OUTPUT_MAX];
+	char sound_outputs[MAX_SOUND_OUTPUTS][SOUND_OUTPUT_MAX];
+	int nsound_outputs;
 
 	int standby;
 	char pending[MAX_PENDING][64];
 	int npending;
 
 	unsigned seq;
-	char req_vol[24], req_inputs[24], req_apps[24], req_ptr[24], req_pwr[24], req_off[24];
+	char req_vol[24], req_inputs[24], req_apps[24], req_ptr[24], req_pwr[24], req_off[24], req_snd[24];
 
 	int64_t next_attempt, last_wol, waking_until;
 	int backoff;
@@ -466,6 +480,24 @@ static void tv_parse_apps(struct tv *t, const char *payload, const char *pend) {
 	DBG("TV %s: discovered %d app(s)", t->id, t->napps);
 }
 
+/* getSoundOutput subscription: {"soundOutput":"external_arc",...}. Records the
+ * current output and adds it to the outputs this TV is known to have. */
+static void tv_parse_sound_output(struct tv *t, const char *payload, const char *pend) {
+	char out[SOUND_OUTPUT_MAX] = "";
+	if (wjson_str(payload, pend, "soundOutput", out, sizeof out) < 0 || !valid_sound_output(out)) return;
+	if (strcmp(t->sound_output, out) != 0) {
+		logmsg("TV %s: sound output %s", t->id, out);
+		snprintf(t->sound_output, sizeof t->sound_output, "%s", out);
+		if (g_ctx) worker_state_dirty(g_ctx, t->id);
+	}
+	for (int i = 0; i < t->nsound_outputs; i++)
+		if (!strcmp(t->sound_outputs[i], out)) return;
+	if (t->nsound_outputs < MAX_SOUND_OUTPUTS) {
+		snprintf(t->sound_outputs[t->nsound_outputs++], SOUND_OUTPUT_MAX, "%s", out);
+		logmsg("TV %s: learned sound output %s", t->id, out);
+	}
+}
+
 static int tv_execute_cmd(struct tv *t, const char *cmd, char *err, size_t errlen);
 
 static void tv_flush_pending(struct tv *t) {
@@ -532,6 +564,8 @@ static void tv_ws_text(void *owner, const char *text, size_t len) {
 		if (t->proto == PROTO_AUTO) t->prefer_ws = t->c->use_tls ? 0 : 1;
 		tv_next_req(t, "pwr", t->req_pwr);
 		ssap_send(t->c, "subscribe", t->req_pwr, "ssap://com.webos.service.tvpower/power/getPowerState", NULL);
+		tv_next_req(t, "snd", t->req_snd);
+		ssap_send(t->c, "subscribe", t->req_snd, "ssap://com.webos.service.apiadapter/audio/getSoundOutput", NULL);
 		tv_request_metadata(t);
 		return;
 	}
@@ -560,6 +594,8 @@ static void tv_ws_text(void *owner, const char *text, size_t len) {
 	if (!strcmp(type, "response") && payload) {
 		if (!strcmp(id, t->req_pwr)) {
 			tv_parse_power(t, payload, pend);
+		} else if (t->req_snd[0] && !strcmp(id, t->req_snd)) {
+			tv_parse_sound_output(t, payload, pend);
 		} else if (!strcmp(id, t->req_vol)) {
 			const char *vse = NULL;
 			const char *vs = wjson_find(payload, pend, "volumeStatus", &vse);
@@ -1057,6 +1093,22 @@ static int tv_execute_cmd(struct tv *t, const char *cmd, char *err, size_t errle
 		return 0;
 	}
 
+	/* Sound output: "sound:<output>", e.g. sound:external_arc */
+	if (!strncasecmp(cmd, "sound:", 6)) {
+		const char *out = cmd + 6;
+		if (!valid_sound_output(out)) {
+			snprintf(err, errlen, "Invalid sound output.");
+			return -1;
+		}
+		char body[64];
+		snprintf(body, sizeof body, "{\"output\":\"%s\"}", out);
+		if (ssap_send_request(t->c, req_id, "ssap://com.webos.service.apiadapter/audio/changeSoundOutput", body) < 0) {
+			snprintf(err, errlen, "Failed to queue sound output change.");
+			return -1;
+		}
+		t->cmds++;
+		return 0;
+	}
 	if (!strncasecmp(cmd, "app:", 4) && cmd[4]) {
 		const char *aid = cmd + 4;
 		for (const char *p = aid; *p; p++) {
@@ -1121,6 +1173,13 @@ static void wb_tv(struct wbuf *s, const struct tv *t, int apps_limit) {
 		wbuf_printf(s, ",\"label\":");
 		wbuf_str(s, t->inputs[i].label);
 		wbuf_printf(s, "}");
+	}
+	wbuf_printf(s, "],\"soundOutput\":");
+	wbuf_str(s, t->sound_output);
+	wbuf_printf(s, ",\"soundOutputs\":[");
+	for (int i = 0; i < t->nsound_outputs; i++) {
+		wbuf_printf(s, "%s", i ? "," : "");
+		wbuf_str(s, t->sound_outputs[i]);
 	}
 	wbuf_printf(s, "],\"apps\":[");
 	for (int i = 0; i < t->napps && i < apps_limit; i++) {
@@ -1506,6 +1565,11 @@ static void on_settings_apply(struct worker_ctx *ctx, const char *id_raw, const 
 		t->registered = t->ptr_ready = 0;
 		t->backoff = 1000;
 		t->next_attempt = 0;
+	}
+	if (host_changed) {
+		/* Possibly a different TV: forget the outputs the old one used. */
+		t->sound_output[0] = 0;
+		t->nsound_outputs = 0;
 	}
 	unsigned gen = tvs_request_save();
 	if (!waiter_add(id_raw, W_SETTINGS, gen, t->id, 1))

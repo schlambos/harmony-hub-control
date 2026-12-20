@@ -242,6 +242,56 @@ check("TV without MAC wires honest toggle PowerFeature",
 check("TV without MAC stores unset keySlot and empty mac",
   tokenOf(tv2Entry, "{keySlot}") == "unset" and tokenOf(tv2Entry, "{mac}") == "")
 
+-- 2b. Sound outputs: each output the TV has used becomes a SoundOutput
+-- command, and they are only ever added (the plugin forgets what it learned
+-- when it restarts, so a refresh listing only the newest output keeps the rest).
+local function soundCommit(id, tv1Outputs)
+  return call({ id = id, op = "CommitWebOsDevices", set = { devices = {
+    { entity = "webos1a2b3c4d", name = "Living Room LG", host = "192.168.1.40",
+      mac = "AA:BB:CC:11:22:33", paired = true, soundOutputs = tv1Outputs },
+    { entity = "webosdeadbeef", name = "Bedroom LG", host = "192.168.1.41", paired = false }
+  } } })
+end
+local function tv1Now()
+  for _, e in ipairs(getResource("DeviceList").DevicesWithFeatures) do
+    if tokenOf(e, "{d}") == "webos1a2b3c4d" then return e end
+  end
+end
+local first = soundCommit("webos-sound-1", {{ name = "SoundOutput TV Speaker", output = "tv_speaker" }})
+check("adding the first sound output succeeds", first.ok == true, first.error)
+local speakerCmd = hasCmd(tv1Now(), "SoundOutput TV Speaker")
+check("SoundOutput TV Speaker carries sound:tv_speaker", speakerCmd and speakerCmd.Parameters[1].Value == "sound:tv_speaker")
+check("no sound output commands the TV hasn't reported", hasCmd(tv1Now(), "SoundOutput HDMI ARC") == nil)
+check("App commands survive a commit that only lists sound outputs", hasCmd(tv1Now(), "App Netflix") ~= nil)
+local speakerCmdId = speakerCmd and speakerCmd["Id-"]
+local second = soundCommit("webos-sound-2", {
+  { name = "SoundOutput HDMI ARC", output = "external_arc" },
+  { name = "SoundOutput Speaker", output = "tv_speaker" }
+})
+check("adding a later sound output succeeds", second.ok == true, second.error)
+local arcCmd = hasCmd(tv1Now(), "SoundOutput HDMI ARC")
+check("the new sound output becomes a command", arcCmd and arcCmd.Parameters[1].Value == "sound:external_arc")
+local keptSpeaker = hasCmd(tv1Now(), "SoundOutput TV Speaker")
+check("an earlier sound output keeps its name and command id",
+  keptSpeaker and keptSpeaker["Id-"] == speakerCmdId and keptSpeaker.Parameters[1].Value == "sound:tv_speaker")
+check("a renamed duplicate of an existing output is not added", hasCmd(tv1Now(), "SoundOutput Speaker") == nil)
+local omitted = soundCommit("webos-sound-3", nil)
+check("omitting soundOutputs keeps every SoundOutput command", omitted.ok == true and
+  hasCmd(tv1Now(), "SoundOutput TV Speaker") ~= nil and hasCmd(tv1Now(), "SoundOutput HDMI ARC") ~= nil, omitted.error)
+for _, bad in ipairs({
+  { "a name without the SoundOutput prefix", {{ name = "HDMI ARC", output = "external_arc" }}, "SoundOutput" },
+  { "an output id outside [a-z0-9_]", {{ name = "SoundOutput ARC", output = "External ARC" }}, "output id" },
+  { "an output id with JSON characters", {{ name = "SoundOutput ARC", output = 'arc","x":"y' }}, "output id" },
+  { "an output id over 32 characters", {{ name = "SoundOutput Long", output = string.rep("a", 33) }}, "output id" },
+  { "the same output listed twice", {{ name = "SoundOutput ARC", output = "external_arc" },
+      { name = "SoundOutput ARC 2", output = "external_arc" }}, "twice" },
+}) do
+  local r = soundCommit("bad-sound", bad[2])
+  check("refuses " .. bad[1], r.ok == false and tostring(r.error):find(bad[3], 1, true) ~= nil, r.error)
+end
+check("a refused commit leaves the TV's sound outputs alone",
+  hasCmd(tv1Now(), "SoundOutput TV Speaker") ~= nil and hasCmd(tv1Now(), "SoundOutput HDMI ARC") ~= nil)
+
 -- 3. CommitDeviceSettings works on webOS TV on par with Android TV
 local setRes = call({
   id = "webos-settings",

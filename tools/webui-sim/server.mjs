@@ -3454,8 +3454,10 @@ const WEBOS_DEFAULT_APPS = [
   { id: "cdp-30", title: "Plex", command: "App Plex" },
   { id: "amazon", title: "Prime Video", command: "App Prime Video" },
 ];
+// Sound outputs the simulated TV has: its speaker and a soundbar on HDMI ARC.
+const WEBOS_SIM_SOUND_OUTPUTS = new Set(["tv_speaker", "external_arc"]);
 const simWebOs = {
-  tvs: new Map(), // id -> { id, name, host, mac, proto, paired, connected, pointerReady, volume, muted, activeInput, inputs, apps, _key }
+  tvs: new Map(), // id -> { id, name, host, mac, proto, paired, connected, pointerReady, volume, muted, activeInput, inputs, apps, soundOutput, soundOutputs, _key }
   pair: { state: "idle", tvId: "", host: "", name: "", error: "" },
   nextPairMode: "accept", // accept | deny
 };
@@ -3476,6 +3478,8 @@ function simWebOsPublicTv(tv) {
     activeInput: tv.activeInput || "",
     inputs: tv.inputs || [],
     apps: tv.apps || [],
+    soundOutput: tv.soundOutput || "",
+    soundOutputs: tv.soundOutputs || [],
     error: tv.connected ? "" : (tv.error || "TV is off or unreachable"),
   };
 }
@@ -3559,6 +3563,9 @@ function handleWebOsPairStart(res, params) {
     tv.pointerReady = true;
     tv.inputs = WEBOS_DEFAULT_INPUTS.map((i) => ({ ...i }));
     tv.apps = WEBOS_DEFAULT_APPS.map((a) => ({ ...a }));
+    // The plugin learns the output the TV reports right after it connects.
+    tv.soundOutput = tv.soundOutput || "tv_speaker";
+    tv.soundOutputs = tv.soundOutputs?.length ? tv.soundOutputs : [tv.soundOutput];
     tv._key = `sim-ephemeral-${tvId}`;
     simWebOs.tvs.set(tvId, tv);
     simWebOs.pair = { state: "paired", tvId, host, name, paired: true, error: "" };
@@ -3603,6 +3610,19 @@ function handleWebOsCmd(res, params) {
   if (/^volumeup$/i.test(command)) tv.volume = Math.min(100, tv.volume + 1);
   if (/^volumedown$/i.test(command)) tv.volume = Math.max(0, tv.volume - 1);
   if (/^mute$/i.test(command)) tv.muted = !tv.muted;
+  const sound = /^sound:(.*)$/i.exec(command);
+  if (sound) {
+    if (!/^[a-z0-9_]{1,32}$/.test(sound[1])) {
+      sendJson(res, 200, { ok: false, error: "Invalid sound output." });
+      return;
+    }
+    // Like the real TV, an output it doesn't have is refused (quietly: the
+    // engine doesn't wait for the answer) and never learned.
+    if (WEBOS_SIM_SOUND_OUTPUTS.has(sound[1])) {
+      tv.soundOutput = sound[1];
+      tv.soundOutputs = [...new Set([...(tv.soundOutputs || []), sound[1]])];
+    }
+  }
   logEvent({ type: "webos-cmd", device: id, command });
   sendJson(res, 200, { ok: true });
 }
@@ -3744,6 +3764,7 @@ function handleWebOsDevices(res, params) {
       paired: Boolean(d?.paired),
       inputs: Array.isArray(d?.inputs) ? d.inputs : null,
       apps: Array.isArray(d?.apps) ? d.apps : null,
+      soundOutputs: Array.isArray(d?.soundOutputs) ? d.soundOutputs : [],
     });
   }
   const result = { ok: true, localOnly: true, added: [], updated: [], removed: [], unchanged: [], devices: [] };
@@ -3772,6 +3793,20 @@ function handleWebOsDevices(res, params) {
     const apps = d.apps
       ? d.apps.map((a) => ({ name: a.name, value: a.id ? `app:${a.id}` : a.name }))
       : prevApps;
+    // Mirrors codexactivity.lua: sound outputs are only added (the plugin
+    // forgets what it learned on a restart): the device's existing ones
+    // first, then the request's new ones.
+    const sounds = (entry?.Commands ?? [])
+      .filter((c) => String(c.Name ?? "").startsWith("SoundOutput "))
+      .map((c) => ({ name: c.Name, value: c.Parameters?.find((p) => p.Key === "{c}")?.Value || "" }))
+      .filter((x) => /^sound:[a-z0-9_]+$/.test(x.value));
+    for (const so of d.soundOutputs) {
+      const value = `sound:${so?.output}`;
+      if (/^sound:[a-z0-9_]{1,32}$/.test(value) && /^SoundOutput [\w][\w _.+-]*$/.test(String(so?.name ?? "")) &&
+          !sounds.some((x) => x.value === value)) {
+        sounds.push({ name: so.name, value });
+      }
+    }
     const cmds = cmdNames.map((n, i) => ({
       Name: n, "Id-": id * 100 + i + 1, TransportType: 64, KeyCode: "", Raw: null,
       Parameters: [{ Key: "{c}", Value: n }], IsLearned: false,
@@ -3784,6 +3819,15 @@ function handleWebOsDevices(res, params) {
           Parameters: [{ Key: "{c}", Value: a.value }], IsLearned: false,
         });
         have.add(a.name.toLowerCase());
+      }
+    }
+    for (const so of sounds) {
+      if (!have.has(so.name.toLowerCase())) {
+        cmds.push({
+          Name: so.name, "Id-": id * 100 + cmds.length + 1, TransportType: 64, KeyCode: "", Raw: null,
+          Parameters: [{ Key: "{c}", Value: so.value }], IsLearned: false,
+        });
+        have.add(so.name.toLowerCase());
       }
     }
     const powerFeature = d.mac
