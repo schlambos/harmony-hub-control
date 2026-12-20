@@ -3457,15 +3457,6 @@ local function commitDeviceScreen(request)
     if not entry then
       return {ok = false, localOnly = true, error = "DeviceList has no device " .. deviceId}
     end
-    if keyChanges or resetKeys then
-      local auto = entry.Device.AutoDetectedDevice
-      local family = type(auto) == "table" and type(auto.Id) == "string" and auto.Id:match("^melodious%-(%w+)%-")
-      local manufacturer = string.lower(tostring(entry.Device.Manufacturer or ""))
-      if family == "ha" or family == "androidtv" or family == "switch2" or family == "webos" or family == "bt" or
-          string.find(manufacturer, "home assistant", 1, true) then
-        return {ok = false, localOnly = true, error = "this device's remote screen is managed by its integration"}
-      end
-    end
     -- Offline hubs have no Logitech 16417 map to copy (#297), so build a paired
     -- screen remote's map from nothing with null surface IDs, matching wizard
     -- and boot-repair maps; the remote and engine look it up by name.

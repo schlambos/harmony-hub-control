@@ -751,8 +751,7 @@ Editing, resetting and removing the screen are separate operations.
 called, which icon the remote draws for it, where it sits, and whether it is
 on the screen at all. The hub rebuilds the screen from the device's commands
 and applies the edits, so they survive the next rebuild and every Home
-Assistant push. A managed device's rows can be edited; only its hard keys
-cannot.
+Assistant push. A managed device's rows and hard keys can be edited.
 
 ```json
 {"deviceId": "40000001", "rows": [

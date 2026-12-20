@@ -108,6 +108,20 @@ describe("device-screen rows", () => {
     assert.match(items, /id: "screen-rows", label: "Remote screen rows"/);
   });
 
+  it("a managed HA device offers its hard keys to the menu", () => {
+    const c = config();
+    c.deviceList.DevicesWithFeatures[0].Device.AutoDetectedDevice = { Id: "melodious-ha-100" };
+    assert.equal(touchScreenState(c, "100"), "managed");
+    const view = readFileSync(new URL("../public/js/views/devices.js", import.meta.url), "utf8");
+    const items = view.slice(view.indexOf("function touchScreenItems"), view.indexOf("async function openDeviceMenu"));
+    const managedBlock = items.slice(items.indexOf('if (screen === "managed"'), items.indexOf('if (screen === "made")'));
+    assert.match(managedBlock, /id: "screen-keys", label: "Remote screen keys"/);
+    assert.match(managedBlock, /id: "screen-reset-keys", label: "Reset keys to default"/);
+    const madeBlock = items.slice(items.indexOf('if (screen === "made")'));
+    assert.match(madeBlock, /id: "screen-keys", label: "Remote screen keys"/);
+    assert.doesNotMatch(madeBlock, /!isHaDevice\(d\)/);
+  });
+
   it("posts the rows and detects an older hub", async (t) => {
     const posts = [];
     let reply = { ok: true, rowsEdited: true, changed: true };
