@@ -46,6 +46,7 @@ typedef uint64_t u64;
 
 #define STORE_MOUNT		"/mnt/k6-store"
 #define BOOT_DIR		STORE_MOUNT "/kernel6/boot"
+#define RECOVERY_REQUEST_MARKER	"k6.recovery_request=1"
 #define SHA256_HEX		64
 #define MAX_UIMAGE_SIZE		(5 * 1024 * 1024)
 #define MAX_STAGE2_UNCOMP	(24 * 1024 * 1024)
@@ -302,13 +303,18 @@ static int open_led_button(int *led_fd, int *btn_fd)
 	return *btn_fd >= 0 ? 0 : -1;
 }
 
+/* Returns 1 when Pair is pressed, 0 when released, -1 when the sample
+ * could not be read. Callers deciding on an erase must not treat a failed
+ * sample as either state. */
 static int button_pressed(int btn_fd)
 {
 	struct gpio_v2_line_values vals;
 
 	vals.mask = 1ULL;
 	vals.bits = 0ULL;
-	return ioctl(btn_fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &vals) == 0 && (vals.bits & 1ULL);
+	if (ioctl(btn_fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &vals) != 0)
+		return -1;
+	return (vals.bits & 1ULL) ? 1 : 0;
 }
 
 static void set_window_led(int led_fd, uint64_t bits)
@@ -324,7 +330,7 @@ static void set_window_led(int led_fd, uint64_t bits)
 
 static int check_recovery_button_window(char *cmdline)
 {
-	int led_fd = -1, btn_fd = -1, t, consec = 0, triggered = 0;
+	int led_fd = -1, btn_fd = -1, t, consec = 0, triggered = 0, sample_failed = 0;
 
 	if (cmdline_has_word(cmdline, "factoryreset")) {
 #ifdef K6_MALTA_TEST
@@ -337,13 +343,23 @@ static int check_recovery_button_window(char *cmdline)
 		return BTN_FACTORY_CONFIRMED;
 #endif
 		if (open_led_button(&led_fd, &btn_fd) < 0) {
-			loader_log("factoryreset active, no button GPIO: factory reset proceeds");
-			return BTN_FACTORY_CONFIRMED;
+			if (led_fd >= 0)
+				close(led_fd);
+			strip_cmdline_word(cmdline, "factoryreset");
+			loader_log("factoryreset not confirmed: Pair button unavailable; entering mtd2 recovery");
+			return BTN_ENTER_RECOVERY;
 		}
 		loader_log("factoryreset confirmation open (2 s solid amber: release Pair for recovery, keep holding only to erase all settings)");
 		for (t = 0; t < BUTTON_WINDOW_TICKS; t++) {
+			int sample;
+
 			set_window_led(led_fd, 3ULL);	/* solid amber */
-			if (!button_pressed(btn_fd)) {
+			sample = button_pressed(btn_fd);
+			if (sample < 0) {
+				sample_failed = 1;
+				triggered = 1;
+				break;
+			} else if (!sample) {
 				consec++;
 				if (consec >= BUTTON_DEBOUNCE_TICKS) {
 					triggered = 1;
@@ -354,13 +370,19 @@ static int check_recovery_button_window(char *cmdline)
 			}
 			loader_msleep(BUTTON_TICK_MS);
 		}
+		/* A release first seen on the final sample leaves consec == 1:
+		 * the debounce never completed, so the hold is not confirmed. */
+		if (consec > 0)
+			triggered = 1;
 		set_window_led(led_fd, triggered ? 3ULL : 0ULL);
 		if (led_fd >= 0)
 			close(led_fd);
 		close(btn_fd);
 		if (triggered) {
 			strip_cmdline_word(cmdline, "factoryreset");
-			loader_log("Pair released during factoryreset confirmation; entering mtd2 recovery");
+			loader_log(sample_failed ?
+				   "Pair could not be read during factoryreset confirmation; entering mtd2 recovery" :
+				   "Pair released during factoryreset confirmation; entering mtd2 recovery");
 			return BTN_ENTER_RECOVERY;
 		}
 		loader_log("Pair held through factoryreset confirmation; factory reset proceeds");
@@ -382,7 +404,7 @@ static int check_recovery_button_window(char *cmdline)
 	for (t = 0; t < BUTTON_WINDOW_TICKS; t++) {
 		/* Blink amber (red+green) at 2.5 Hz during the 2 s window. */
 		set_window_led(led_fd, ((t / 2) & 1) ? 0ULL : 3ULL);
-		if (button_pressed(btn_fd)) {
+		if (button_pressed(btn_fd) == 1) {
 			consec++;
 			if (consec >= BUTTON_DEBOUNCE_TICKS) {
 				triggered = 1;
@@ -863,6 +885,7 @@ static int loader_run(void)
 	int have_recovery, have_store, have_active, have_prev;
 
 	read_cmdline(cmdline, sizeof(cmdline));
+	strip_cmdline_word(cmdline, RECOVERY_REQUEST_MARKER);
 	have_recovery = find_mtd_by_label("recovery", rec_dev, sizeof(rec_dev), &rec_size) == 0;
 	have_store = find_store_mtd(store_dev, sizeof(store_dev), &store_size) == 0;
 
@@ -901,7 +924,12 @@ static int loader_run(void)
 	}
 
 	if (have_recovery && store_has_recovery_request()) {
+		size_t len = strlen(cmdline);
+
 		umount2(STORE_MOUNT, 0);
+		/* Mark this genuine one-shot handoff so recovery may clear the
+		 * request; no other recovery entry carries the marker. */
+		snprintf(cmdline + len, sizeof(cmdline) - len, " %s", RECOVERY_REQUEST_MARKER);
 		loader_log("recovery-request on store; entering mtd2 recovery ahead of stage-2 pointers");
 		try_load_recovery(rec_dev, rec_size, cmdline);
 		fault_halt("ERROR: recovery-request seen but mtd2 recovery failed");

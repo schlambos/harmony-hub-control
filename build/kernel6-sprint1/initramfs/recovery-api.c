@@ -1660,43 +1660,94 @@ static int verify_current_recovery(const struct mtd_part *parts, int nparts,
 /* Quiesce Layout R stage-2 before any outer-span write: rename the boot
  * pointers to names the loader ignores, sync, and verify both original names
  * are absent, so no later cut can boot stage-2 into partially restored
- * root/data. An unmountable store is already a loader-fallback state. Any
- * uncertainty aborts before a single partition byte is written. */
+ * root/data. Only proven absence permits a write: errors while inspecting
+ * the store, disabling a pointer, verifying its absence, or unmounting the
+ * store all abort before a single partition byte is written. A failed
+ * writable mount proves nothing by itself, because the loader mounts the
+ * store read-only; inspect it read-only instead, and refuse when neither
+ * mount can establish the pointer state. */
 static int quiesce_stage2(const struct mtd_part *store, char *err, size_t err_sz)
 {
 	char blk[32], mnt[64], boot_dir[192];
 	static const char *const names[2] = { "active", "previous" };
-	int i, mounted = 0, rc = -1;
+	int i, mounted = 0, readonly_mount = 0, renamed = 0, rc = -1;
 	DIR *d;
 
 	snprintf(blk, sizeof(blk), "/dev/mtdblock%u", store->index);
 	snprintf(mnt, sizeof(mnt), "%s/rec-store", TMP_DIR);
-	mkdir_p_mode(mnt);
-	if (mount(blk, mnt, "jffs2", MS_NODEV | MS_NOSUID | MS_NOEXEC, NULL) < 0)
-		return 0; /* unmountable: the loader already falls back to recovery */
+	if (mkdir_p_mode(mnt) < 0) {
+		snprintf(err, err_sz, "cannot create the store mountpoint; aborting before any write");
+		return -1;
+	}
+	if (mount(blk, mnt, "jffs2", MS_NODEV | MS_NOSUID | MS_NOEXEC, NULL) < 0) {
+		if (mount(blk, mnt, "jffs2", MS_RDONLY | MS_NODEV | MS_NOSUID | MS_NOEXEC, NULL) < 0) {
+			snprintf(err, err_sz,
+				 "cannot mount the store read-write or read-only to verify stage-2 is disabled; aborting before any write");
+			rmdir(mnt);
+			return -1;
+		}
+		readonly_mount = 1;
+	}
 	mounted = 1;
 	snprintf(boot_dir, sizeof(boot_dir), "%s/kernel6/boot", mnt);
 	d = opendir(boot_dir);
 	if (!d) {
-		rc = 0; /* no boot directory: both pointers already absent */
+		if (errno == ENOENT)
+			rc = 0; /* no boot directory: both pointers proven absent */
+		else
+			snprintf(err, err_sz,
+				 "cannot inspect the stage-2 boot directory on the store; aborting before any write");
 		goto out;
 	}
 	closedir(d);
+	if (readonly_mount) {
+		for (i = 0; i < 2; i++) {
+			char src[256];
+			struct stat st;
+
+			snprintf(src, sizeof(src), "%s/%s", boot_dir, names[i]);
+			if (stat(src, &st) == 0) {
+				snprintf(err, err_sz,
+					 "store mounts read-only with stage-2 pointer %s present and cannot be disabled; aborting before any write",
+					 names[i]);
+				goto out;
+			}
+			if (errno != ENOENT) {
+				snprintf(err, err_sz,
+					 "cannot inspect stage-2 pointer %s on the read-only store; aborting before any write",
+					 names[i]);
+				goto out;
+			}
+		}
+		rc = 0;
+		goto out;
+	}
 	for (i = 0; i < 2; i++) {
 		char src[256], dst[256];
 		struct stat st;
 
 		snprintf(src, sizeof(src), "%s/%s", boot_dir, names[i]);
 		snprintf(dst, sizeof(dst), "%s/%s.quiesced-restore", boot_dir, names[i]);
-		if (stat(src, &st) == 0) {
-			unlink(dst);
-			if (rename(src, dst) < 0) {
-				snprintf(err, err_sz,
-					 "cannot quiesce stage-2 pointer %s; hub is directed to recovery, resume the restore from the PC backup",
-					 names[i]);
-				goto out;
-			}
+		if (stat(src, &st) < 0) {
+			if (errno == ENOENT)
+				continue; /* this pointer is already absent */
+			snprintf(err, err_sz,
+				 "cannot inspect stage-2 pointer %s; aborting before any write", names[i]);
+			goto out;
 		}
+		unlink(dst);
+		if (rename(src, dst) < 0) {
+			if (renamed > 0)
+				snprintf(err, err_sz,
+					 "disabled %d stage-2 pointer(s) but cannot quiesce %s; the remaining pointer may still boot stage-2, and no raw write was made; resume the restore from the PC backup",
+					 renamed, names[i]);
+			else
+				snprintf(err, err_sz,
+					 "cannot quiesce stage-2 pointer %s; no pointer was disabled and no raw write was made",
+					 names[i]);
+			goto out;
+		}
+		renamed++;
 	}
 	sync();
 	for (i = 0; i < 2; i++) {
@@ -1710,12 +1761,22 @@ static int quiesce_stage2(const struct mtd_part *store, char *err, size_t err_sz
 				 names[i]);
 			goto out;
 		}
+		if (errno != ENOENT) {
+			snprintf(err, err_sz,
+				 "cannot verify stage-2 pointer %s is absent after quiesce; aborting before any write",
+				 names[i]);
+			goto out;
+		}
 	}
 	rc = 0;
 out:
 	if (mounted) {
 		sync();
-		umount2(mnt, 0);
+		if (umount2(mnt, 0) < 0 && rc == 0) {
+			rc = -1;
+			snprintf(err, err_sz,
+				 "could not unmount the store after quiesce; aborting before any write");
+		}
 	}
 	rmdir(mnt);
 	return rc;

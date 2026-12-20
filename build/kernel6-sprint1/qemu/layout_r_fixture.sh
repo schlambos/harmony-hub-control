@@ -156,6 +156,20 @@ case "$mode" in
         echo "RESULT lr_plant_recovery_request=OK"
         ;;
 
+    plant-leftover-new)
+        store_idx=$(find_mtd store cache)
+        # Fresh JFFS2 in the Layout R store window over stock-derived
+        # bytes: erase the window (74 eraseblocks), then leave only the
+        # torn-write half of a recovery request behind.
+        dd if=/dev/zero bs=65536 count=74 2>/dev/null | tr '\000' '\377' > "/dev/mtdblock${store_idx}"
+        mount -t jffs2 -o rw "/dev/mtdblock${store_idx}" /mnt/cache
+        mkdir -p /mnt/cache/kernel6/boot
+        printf 'data-unmountable\n' > /mnt/cache/kernel6/boot/recovery-request.new
+        sync
+        umount /mnt/cache
+        echo "RESULT lr_plant_leftover_new=OK"
+        ;;
+
     recovery-key)
         data_idx=$(find_mtd data)
         store_idx=$(find_mtd store cache)

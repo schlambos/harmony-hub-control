@@ -1484,6 +1484,7 @@ test_layout_r() {
                "$OUT_DIR/qemu-core.sqfs" "$OUT_DIR/qemu-core-pack-id" \
                "$slim_root" "$stock_tar" "$OUT_DIR/k6-stage" "$OUT_DIR/mtdflash" \
                "$hub_loader" "$hub_rec" "$hub_stage2_tar" "$hub_core" "$hub_dongle" \
+               "$OUT_DIR/harmony-hub-k6s2.uImage" \
                "$OUT_DIR/k6s2-core-pack-id" "$OUT_DIR/k6s2-dongle-pack-id" \
                "$OUT_DIR/rcS.local" "$OUT_DIR/init.sh" "$OUT_DIR/dropbearmulti" \
                "$OUT_DIR/busybox" "$OUT_DIR/codex_webui" "$OUT_DIR/plugin-service" \
@@ -1771,7 +1772,7 @@ PYEOF
         -device loader,file="$T/lr-corrupt-rootstore.bin",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR"
     grep -aF "recovery-request: store not mountable; keeping current recovery path" "$R/lr-proof2e-rootstore.log"
     echo "RESULT lr_proof2e_request_failure_halts=OK"
-    local p2e_chk='mount -t jffs2 -o ro /dev/mtdblock5 /mnt/ro && test ! -e /mnt/ro/kernel6/boot/recovery-request && echo RESULT lr_rec_request_cleared=O""K; umount /mnt/ro 2>/dev/null; echo RESULT lr_proof2e_done=O""K'
+    local p2e_chk='! grep -q "mtdblock" /proc/mounts && echo RESULT lr_rec_handoff_zero_mtd=O""K; mount -t jffs2 -o ro /dev/mtdblock5 /mnt/ro && test ! -e /mnt/ro/kernel6/boot/recovery-request && echo RESULT lr_rec_request_cleared=O""K; umount /mnt/ro 2>/dev/null; echo RESULT lr_proof2e_done=O""K'
     python3 "$HERE/qemu_run.py" --log "$R/lr-proof2e-planted.log" --seconds 60 \
         --expect "recovery ready" --finish-on "RESULT lr_proof2e_done=OK" \
         --send '+2:\r' --send "+4:$p2e_chk\r" -- \
@@ -1780,8 +1781,75 @@ PYEOF
         -device loader,file="$lr_reqplanted",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR"
     grep -aF "recovery-request on store; entering mtd2 recovery ahead of stage-2 pointers" "$R/lr-proof2e-planted.log"
     grep -aF "k6-recovery: cleared recovery-request on store" "$R/lr-proof2e-planted.log"
+    guest_result lr_rec_handoff_zero_mtd "$R/lr-proof2e-planted.log"
     guest_result lr_rec_request_cleared "$R/lr-proof2e-planted.log"
     echo "RESULT lr_proof2e_planted_to_recovery=OK"
+
+    # ---- Proof 2f: a direct RAM boot of the recovery image (no loader
+    # handoff) must not attempt a writable flash mount or change one flash
+    # byte, over stock and two-slot 16 MiB fixtures with no request and with
+    # a leftover recovery-request.new, and over a readable Layout R store
+    # holding a final request nobody honored. No flash or restore HTTP
+    # calls are made in any of these boots. ----
+    lr_direct_rec_check() { # $1 name, $2 flash, $3 guest check (or ""), $4 done result (or "")
+        rm -f "$T/$1.after"
+        if [ -n "$3" ]; then
+            python3 "$HERE/qemu_run.py" --log "$R/$1.log" --seconds 60 \
+                --expect "recovery ready" --finish-on "RESULT $4=OK" \
+                --send '+2:\r' --send "+4:$3\r" \
+                --pmemsave "$FLASH_ADDR:0x1000000:$T/$1.after" -- \
+                "${LR_REC_QEMU[@]}" -netdev user,id=n0,net=192.168.76.0/24,host=192.168.76.2 -device pcnet,netdev=n0,romfile= \
+                -serial null -serial stdio \
+                -device loader,file="$2",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR"
+        else
+            python3 "$HERE/qemu_run.py" --log "$R/$1.log" --seconds 60 \
+                --finish-on "recovery ready" \
+                --pmemsave "$FLASH_ADDR:0x1000000:$T/$1.after" -- \
+                "${LR_REC_QEMU[@]}" -netdev user,id=n0,net=192.168.76.0/24,host=192.168.76.2 -device pcnet,netdev=n0,romfile= \
+                -serial null -serial stdio \
+                -device loader,file="$2",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR"
+        fi
+        grep -aF "k6-recovery: Layout R mtd2 USB CDC-NCM recovery starting" "$R/$1.log"
+        grep -aF "no loader recovery-request handoff; flash left read-only" "$R/$1.log"
+        ! grep -aq "cleared recovery-request on store" "$R/$1.log"
+        python3 - "$2" "$T/$1.after" "$1" <<'PYEOF' | tee -a "$R/$1.log"
+import hashlib, sys
+a = open(sys.argv[1], 'rb').read()
+b = open(sys.argv[2], 'rb').read()
+print('fixture %s before sha256=%s' % (sys.argv[3], hashlib.sha256(a).hexdigest()))
+print('fixture %s after  sha256=%s' % (sys.argv[3], hashlib.sha256(b).hexdigest()))
+assert len(a) == len(b) == 0x1000000 and a == b, 'direct recovery boot changed flash bytes'
+print('RESULT lr_direct_flash_unchanged=OK')
+PYEOF
+        guest_result lr_direct_flash_unchanged "$R/$1.log"
+    }
+    local p2f_new_chk='mount -t jffs2 -o ro /dev/mtdblock5 /mnt/ro && test -e /mnt/ro/kernel6/boot/recovery-request.new && echo RESULT lr_leftover_new_kept=O""K; umount /mnt/ro 2>/dev/null; echo RESULT lr_2f_new_done=O""K'
+    local p2f_req_chk='mount -t jffs2 -o ro /dev/mtdblock5 /mnt/ro && test -s /mnt/ro/kernel6/boot/recovery-request && echo RESULT lr_request_kept=O""K; umount /mnt/ro 2>/dev/null; echo RESULT lr_2f_req_done=O""K'
+    flash_image "$T/lr-stock-direct.bin"
+    lr_direct_rec_check lr-2f-stock-noreq "$T/lr-stock-direct.bin" "" ""
+    echo "RESULT lr_proof2f_stock_no_request=OK"
+    lr_fixture_run plant-leftover-new "$T/lr-stock-direct.bin" "$T/lr-stock-new.bin" lr-plant-leftover-new-stock "$KARGS_LR_PREP"
+    lr_direct_rec_check lr-2f-stock-new "$T/lr-stock-new.bin" "$p2f_new_chk" lr_2f_new_done
+    guest_result lr_leftover_new_kept "$R/lr-2f-stock-new.log"
+    echo "RESULT lr_proof2f_stock_leftover_new=OK"
+    python3 - "$T/lr-stock-direct.bin" "$OUT_DIR/harmony-hub-k6s2.uImage" "$T/lr-twoslot-direct.bin" <<'PYEOF'
+import sys
+img = bytearray(open(sys.argv[1], 'rb').read())
+kern = open(sys.argv[2], 'rb').read()
+assert len(kern) <= 0x1e0000, 'two-slot hub uImage does not fit the two stock kernel slots'
+img[0x10000:0x10000 + len(kern)] = kern
+open(sys.argv[3], 'wb').write(img)
+print('RESULT lr_twoslot_image=OK')
+PYEOF
+    lr_direct_rec_check lr-2f-twoslot-noreq "$T/lr-twoslot-direct.bin" "" ""
+    echo "RESULT lr_proof2f_twoslot_no_request=OK"
+    lr_fixture_run plant-leftover-new "$T/lr-twoslot-direct.bin" "$T/lr-twoslot-new.bin" lr-plant-leftover-new-twoslot "$KARGS_LR_PREP"
+    lr_direct_rec_check lr-2f-twoslot-new "$T/lr-twoslot-new.bin" "$p2f_new_chk" lr_2f_new_done
+    guest_result lr_leftover_new_kept "$R/lr-2f-twoslot-new.log"
+    echo "RESULT lr_proof2f_twoslot_leftover_new=OK"
+    lr_direct_rec_check lr-2f-req-nohandoff "$lr_reqplanted" "$p2f_req_chk" lr_2f_req_done
+    guest_result lr_request_kept "$R/lr-2f-req-nohandoff.log"
+    echo "RESULT lr_proof2f_request_without_handoff=OK"
 
     # ---- Proof 3: Recovery HTTP API flashes stage-2 -> normal boot; blank mtd4 HTTP works + /reboot ----
     rm -f "$lr_reflashed"
@@ -1834,10 +1902,10 @@ for src, out in ((sys.argv[1], sys.argv[2]), (sys.argv[3], sys.argv[4])):
             tf.add(os.path.join(src, 'mtd%d.bin' % i), arcname='mtd%d.bin' % i)
 print('RESULT lr_stock_tars=OK')
 PYEOF
-    lr_restore_run() { # $1 tar, $2 backup dir, $3 name, $4 port
+    lr_restore_run() { # $1 tar, $2 backup dir, $3 name, $4 port, $5 start image (default: blank Layout R)
         # The verify-only mtd0/mtd6 members must match the starting flash, so
-        # start from the blank Layout R image with this backup's own mtd0/mtd6.
-        python3 - "$lr_blank" "$2" "$T/$3.start" <<'PYEOF2'
+        # start from the chosen Layout R image with this backup's own mtd0/mtd6.
+        python3 - "${5:-$lr_blank}" "$2" "$T/$3.start" <<'PYEOF2'
 import os, sys
 img = bytearray(open(sys.argv[1], 'rb').read())
 for i, off in ((0, 0x0), (6, 0xff0000)):
@@ -1871,6 +1939,10 @@ PYEOF
     }
     lr_restore_run "$T/lr-hub1-stock.tar" "$HUB1_BACKUP" lr-proof3d-hub1 18083
     lr_restore_run "$T/lr-hub2-stock.tar" "$BACKUP" lr-proof3d-hub2 18084
+    # Same restore starting from a live Layout R store (staged stage-2 with
+    # a live active pointer), not only the blank store above: quiesce must
+    # rename the real pointers in the guest before the first raw write.
+    lr_restore_run "$T/lr-hub2-stock.tar" "$BACKUP" lr-proof3d-live 18086 "$lr_boot1"
 
     # ---- Proof 3e: recovery key provisioned on mtd5 survives an mtd4 erase ----
     lr_fixture_run recovery-key "$lr_boot1" "$lr_reckey" lr-recovery-key "$KARGS_LR_PREP"

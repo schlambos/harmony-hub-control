@@ -16,6 +16,7 @@
  *   cc -Wall -Wextra -Werror -I build/kernel6-sprint1/initramfs \
  *      -o /tmp/recovery_api_test build/kernel6-sprint1/tests/recovery_api_test.c && /tmp/recovery_api_test
  */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -33,14 +34,53 @@ static char g_mtdflash_stub[192];
 static char g_mtdflash_log[192];
 
 #define K6_RECOVERY_API_HOST_TEST
+#define MS_RDONLY 1
 #define MS_NOSUID 2
 #define MS_NODEV  4
 #define MS_NOEXEC 8
+/* Quiesce fault injection, armed per restore case and inherited by the
+ * forked CGI child. All zero (no fault) for the other endpoints. */
+static int g_mount_fail_rw, g_mount_fail_ro, g_umount_fail;
+static int g_opendir_fail_boot;
+static int g_stat_fail_boot; /* 1 = EIO on boot pointers, 2 = EIO on the verify stat only */
+static int g_stat_seen_active, g_stat_seen_previous;
+static int g_rename_fail_previous;
 static int mock_mount(const char *s, const char *t, const char *fs, unsigned long fl, const void *d)
-{ (void)s; (void)t; (void)fs; (void)fl; (void)d; return 0; }
-static int mock_umount2(const char *t, int fl) { (void)t; (void)fl; return 0; }
+{
+	(void)s; (void)t; (void)fs; (void)d;
+	if ((fl & MS_RDONLY) ? g_mount_fail_ro : g_mount_fail_rw) { errno = EIO; return -1; }
+	return 0;
+}
+static int mock_umount2(const char *t, int fl)
+{
+	(void)t; (void)fl;
+	if (g_umount_fail) { errno = EBUSY; return -1; }
+	return 0;
+}
+static DIR *mock_opendir(const char *path)
+{
+	if (g_opendir_fail_boot && strstr(path, "rec-store/kernel6/boot")) { errno = EIO; return NULL; }
+	return opendir(path);
+}
+static int mock_stat(const char *path, struct stat *st)
+{
+	if (g_stat_fail_boot && strstr(path, "rec-store/kernel6/boot/")) {
+		int *seen = strstr(path, "/previous") ? &g_stat_seen_previous : &g_stat_seen_active;
+		(*seen)++;
+		if (g_stat_fail_boot == 1 || *seen >= 2) { errno = EIO; return -1; }
+	}
+	return stat(path, st);
+}
+static int mock_rename(const char *oldp, const char *newp)
+{
+	if (g_rename_fail_previous && strstr(oldp, "rec-store/kernel6/boot/previous")) { errno = EIO; return -1; }
+	return rename(oldp, newp);
+}
 #define mount mock_mount
 #define umount2 mock_umount2
+#define opendir(path) mock_opendir(path)
+#define stat(path, st) mock_stat(path, st)
+#define rename(oldp, newp) mock_rename(oldp, newp)
 #define MTDFLASH_BIN	g_mtdflash_stub
 #define PROC_MTD_PATH	g_proc_mtd
 #define SYS_MTD_FMT	"/nonexistent/mtd%u/flags"
@@ -201,6 +241,30 @@ static char *mtdflash_log_text(void)
 	}
 }
 
+static int mtdflash_log_empty(void)
+{
+	char *log = mtdflash_log_text();
+	int empty = (log[0] == '\0');
+	free(log);
+	return empty;
+}
+
+static void reset_quiesce_faults(void)
+{
+	g_mount_fail_rw = g_mount_fail_ro = g_umount_fail = 0;
+	g_opendir_fail_boot = 0;
+	g_stat_fail_boot = 0;
+	g_stat_seen_active = g_stat_seen_previous = 0;
+	g_rename_fail_previous = 0;
+}
+
+static int boot_pointer_present(const char *name)
+{
+	char p[256];
+	snprintf(p, sizeof(p), "%s/rec-store/kernel6/boot/%s", g_tmpdir, name);
+	return access(p, F_OK) == 0;
+}
+
 #define MAKE_LZMA_CMD_CAP 640
 #define RESET_DEV_PATH_CAP 288
 
@@ -336,6 +400,10 @@ static void reset_devices(const uint8_t *m0, const uint8_t *m6, const uint8_t *r
 		char boot[256];
 		snprintf(boot, sizeof(boot), "%s/rec-store/kernel6/boot", g_tmpdir);
 		mkdir_p_mode(boot);
+		snprintf(p, sizeof(p), "%s/active.quiesced-restore", boot);
+		unlink(p);
+		snprintf(p, sizeof(p), "%s/previous.quiesced-restore", boot);
+		unlink(p);
 		snprintf(p, sizeof(p), "%s/active", boot);
 		write_file_bytes(p, (const uint8_t *)"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", 65);
 		snprintf(p, sizeof(p), "%s/previous", boot);
@@ -633,6 +701,8 @@ int main(void)
 		CHECK(access(p, F_OK) != 0, "stage-2 active pointer must be quiesced before writes");
 		snprintf(p, sizeof(p), "%s/rec-store/kernel6/boot/active.quiesced-restore", g_tmpdir);
 		CHECK(access(p, F_OK) == 0, "quiesced active pointer kept under a loader-ignored name");
+		CHECK(!boot_pointer_present("previous") && boot_pointer_present("previous.quiesced-restore"),
+		      "stage-2 previous pointer must be quiesced before writes");
 		{
 			char *log = mtdflash_log_text();
 			const char *s_store = strstr(log, "write-range-from store");
@@ -782,6 +852,129 @@ int main(void)
 			CHECK(lines == 2, "restore must stop at the first failing mtdflash call");
 			free(log);
 		}
+		/* Quiesce fault cases: an uncertain store state must refuse the
+		 * restore with zero raw writer (mtdflash) calls. Metadata renames
+		 * that already completed are checked separately from raw writes. */
+		/* Q1: writable mount fails but the store is readable read-only
+		 * with live pointers the loader could still boot. */
+		reset_devices(mem0, mem6, recimg, rec_len);
+		reset_mtdflash_log();
+		reset_quiesce_faults();
+		g_mount_fail_rw = 1;
+		tar_len = build_tar(tar, ms, 7);
+		sha256_bytes(tar, tar_len, sha);
+		invoke_cgi("POST", "/restore-stock", NULL, sha, tar, tar_len, resp, sizeof(resp));
+		reset_quiesce_faults();
+		CHECK(strstr(resp, "Status: 500"), "readable store with live pointers and a failed writable mount must refuse restore");
+		CHECK(mtdflash_log_empty(), "failed-writable-mount case must make zero raw writer calls");
+		CHECK(boot_pointer_present("active") && boot_pointer_present("previous") &&
+		      !boot_pointer_present("active.quiesced-restore"),
+		      "failed-writable-mount case must leave both pointers untouched");
+
+		/* Q2: boot directory inspection fails with an I/O error. */
+		reset_devices(mem0, mem6, recimg, rec_len);
+		reset_mtdflash_log();
+		reset_quiesce_faults();
+		g_opendir_fail_boot = 1;
+		tar_len = build_tar(tar, ms, 7);
+		sha256_bytes(tar, tar_len, sha);
+		invoke_cgi("POST", "/restore-stock", NULL, sha, tar, tar_len, resp, sizeof(resp));
+		reset_quiesce_faults();
+		CHECK(strstr(resp, "Status: 500"), "boot directory I/O error must refuse restore");
+		CHECK(mtdflash_log_empty(), "boot-directory-error case must make zero raw writer calls");
+		CHECK(boot_pointer_present("active") && boot_pointer_present("previous"),
+		      "boot-directory-error case must leave both pointers untouched");
+
+		/* Q3: pointer stat fails with an I/O error (not absence). */
+		reset_devices(mem0, mem6, recimg, rec_len);
+		reset_mtdflash_log();
+		reset_quiesce_faults();
+		g_stat_fail_boot = 1;
+		tar_len = build_tar(tar, ms, 7);
+		sha256_bytes(tar, tar_len, sha);
+		invoke_cgi("POST", "/restore-stock", NULL, sha, tar, tar_len, resp, sizeof(resp));
+		reset_quiesce_faults();
+		CHECK(strstr(resp, "Status: 500"), "pointer I/O error must refuse restore");
+		CHECK(mtdflash_log_empty(), "pointer-error case must make zero raw writer calls");
+		CHECK(boot_pointer_present("active") && boot_pointer_present("previous"),
+		      "pointer-error case must leave both pointers untouched");
+
+		/* Q4: the second rename fails after the first completed. The
+		 * remaining pointer can still boot; no raw write may follow. */
+		reset_devices(mem0, mem6, recimg, rec_len);
+		reset_mtdflash_log();
+		reset_quiesce_faults();
+		g_rename_fail_previous = 1;
+		tar_len = build_tar(tar, ms, 7);
+		sha256_bytes(tar, tar_len, sha);
+		invoke_cgi("POST", "/restore-stock", NULL, sha, tar, tar_len, resp, sizeof(resp));
+		reset_quiesce_faults();
+		CHECK(strstr(resp, "Status: 500"), "failed second pointer rename must refuse restore");
+		CHECK(mtdflash_log_empty(), "partial-quiesce case must make zero raw writer calls");
+		CHECK(!boot_pointer_present("active") && boot_pointer_present("active.quiesced-restore") &&
+		      boot_pointer_present("previous"),
+		      "partial quiesce: active renamed, previous still present and bootable");
+
+		/* Q5: absence verification itself fails with an I/O error. */
+		reset_devices(mem0, mem6, recimg, rec_len);
+		reset_mtdflash_log();
+		reset_quiesce_faults();
+		g_stat_fail_boot = 2;
+		tar_len = build_tar(tar, ms, 7);
+		sha256_bytes(tar, tar_len, sha);
+		invoke_cgi("POST", "/restore-stock", NULL, sha, tar, tar_len, resp, sizeof(resp));
+		reset_quiesce_faults();
+		CHECK(strstr(resp, "Status: 500"), "failed absence verification must refuse restore");
+		CHECK(mtdflash_log_empty(), "failed-verification case must make zero raw writer calls");
+		CHECK(!boot_pointer_present("active") && !boot_pointer_present("previous") &&
+		      boot_pointer_present("active.quiesced-restore") && boot_pointer_present("previous.quiesced-restore"),
+		      "failed verification happens after both renames completed");
+
+		/* Q6: the store cannot be unmounted after quiesce. */
+		reset_devices(mem0, mem6, recimg, rec_len);
+		reset_mtdflash_log();
+		reset_quiesce_faults();
+		g_umount_fail = 1;
+		tar_len = build_tar(tar, ms, 7);
+		sha256_bytes(tar, tar_len, sha);
+		invoke_cgi("POST", "/restore-stock", NULL, sha, tar, tar_len, resp, sizeof(resp));
+		reset_quiesce_faults();
+		CHECK(strstr(resp, "Status: 500"), "failed store unmount must refuse restore");
+		CHECK(mtdflash_log_empty(), "failed-unmount case must make zero raw writer calls");
+		CHECK(!boot_pointer_present("active") && !boot_pointer_present("previous"),
+		      "failed unmount happens after both renames completed");
+
+		/* Q7: neither a writable nor a read-only mount can inspect the
+		 * store, so its state is ambiguous and no write is permitted. */
+		reset_devices(mem0, mem6, recimg, rec_len);
+		reset_mtdflash_log();
+		reset_quiesce_faults();
+		g_mount_fail_rw = 1;
+		g_mount_fail_ro = 1;
+		tar_len = build_tar(tar, ms, 7);
+		sha256_bytes(tar, tar_len, sha);
+		invoke_cgi("POST", "/restore-stock", NULL, sha, tar, tar_len, resp, sizeof(resp));
+		reset_quiesce_faults();
+		CHECK(strstr(resp, "Status: 500"), "uninspectable store must refuse restore");
+		CHECK(mtdflash_log_empty(), "uninspectable-store case must make zero raw writer calls");
+		CHECK(boot_pointer_present("active") && boot_pointer_present("previous"),
+		      "uninspectable-store case must leave both pointers untouched");
+
+		/* Q8: writable mount fails, read-only inspection proves both
+		 * pointers are already absent: the restore may proceed. */
+		reset_devices(mem0, mem6, recimg, rec_len);
+		snprintf(p, sizeof(p), "%s/rec-store/kernel6/boot", g_tmpdir);
+		rm_rf_dir(p);
+		reset_mtdflash_log();
+		reset_quiesce_faults();
+		g_mount_fail_rw = 1;
+		tar_len = build_tar(tar, ms, 7);
+		sha256_bytes(tar, tar_len, sha);
+		invoke_cgi("POST", "/restore-stock", NULL, sha, tar, tar_len, resp, sizeof(resp));
+		reset_quiesce_faults();
+		CHECK(strstr(resp, "Status: 200 OK") && strstr(resp, "stock_restored"),
+		      "proven-absent pointers on a read-only store must still restore");
+
 		free(tar);
 	}
 
