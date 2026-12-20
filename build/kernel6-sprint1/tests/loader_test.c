@@ -627,6 +627,18 @@ int main(void)
 	ASSERT(run_case() == 1 && m_kexec_entry == 0x80060200U, "release on the final sample must enter mtd2 recovery, NOT stage-2");
 	ASSERT(strstr(m_kexec_cmdline, "factoryreset") == NULL, "factoryreset must be stripped when release is first seen on the final sample");
 
+	/* Case 16b: cold factoryreset with a single released sample in the
+	 * middle of the window, then Pair pressed again. The sampled hold was
+	 * interrupted, so confirmation is cancelled even though the window
+	 * ends pressed. */
+	setup_valid_images();
+	m_procmtd = MTD_LAYOUT_R;
+	m_cmdline = HUB_DT_BOOTARGS_PREFIX "mem=64M factoryreset";
+	for (int i = 0; i < 32; i++) m_btn_pattern[i] = 1;
+	m_btn_pattern[10] = 0;
+	ASSERT(run_case() == 1 && m_kexec_entry == 0x80060200U, "interrupted Pair hold must enter mtd2 recovery, NOT stage-2");
+	ASSERT(strstr(m_kexec_cmdline, "factoryreset") == NULL, "factoryreset must be stripped when the sampled hold is interrupted");
+
 	/* Case 17: a genuine recovery-request handoff is marked on the outgoing
 	 * command line so recovery may clear the request; ordinary recovery
 	 * entry (Case 18) and stage-2 boots must not carry the marker. */

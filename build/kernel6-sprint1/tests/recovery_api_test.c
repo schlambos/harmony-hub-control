@@ -29,6 +29,7 @@
 
 static char g_tmpdir[40];
 static char g_proc_mtd[192];
+static char g_proc_mounts[192];
 static char g_ssh_state[192];
 static char g_mtdflash_stub[192];
 static char g_mtdflash_log[192];
@@ -83,6 +84,7 @@ static int mock_rename(const char *oldp, const char *newp)
 #define rename(oldp, newp) mock_rename(oldp, newp)
 #define MTDFLASH_BIN	g_mtdflash_stub
 #define PROC_MTD_PATH	g_proc_mtd
+#define PROC_MOUNTS_PATH	g_proc_mounts
 #define SYS_MTD_FMT	"/nonexistent/mtd%u/flags"
 #define SSH_STATE_PATH	g_ssh_state
 #define TMP_DIR		g_tmpdir
@@ -256,6 +258,17 @@ static void reset_quiesce_faults(void)
 	g_stat_fail_boot = 0;
 	g_stat_seen_active = g_stat_seen_previous = 0;
 	g_rename_fail_previous = 0;
+}
+
+/* Controlled mount-table evidence for the restore gate, rewritten per
+ * case; the forked CGI child re-reads the file on every request. */
+static const char MOUNTS_NO_STORE[] =
+	"proc /proc proc rw,nosuid,nodev,noexec 0 0\n"
+	"tmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n";
+
+static void set_mounts_evidence(const char *text)
+{
+	write_file_bytes(g_proc_mounts, (const uint8_t *)text, strlen(text));
 }
 
 static int boot_pointer_present(const char *name)
@@ -450,6 +463,7 @@ int main(void)
 	snprintf(g_tmpdir, sizeof(g_tmpdir), "/tmp/rec-api-test-XXXXXX");
 	if (!mkdtemp(g_tmpdir)) return 1;
 	snprintf(g_proc_mtd, sizeof(g_proc_mtd), "%s/proc_mtd", g_tmpdir);
+	snprintf(g_proc_mounts, sizeof(g_proc_mounts), "%s/proc_mounts", g_tmpdir);
 	snprintf(g_ssh_state, sizeof(g_ssh_state), "%s/ssh_state", g_tmpdir);
 	snprintf(g_mtdflash_stub, sizeof(g_mtdflash_stub), "%s/mtdflash", g_tmpdir);
 	snprintf(g_mtdflash_log, sizeof(g_mtdflash_log), "%s/mtdflash.log", g_tmpdir);
@@ -468,6 +482,7 @@ int main(void)
 	f = fopen(g_ssh_state, "w");
 	fprintf(f, "disabled_no_keys:none\n");
 	fclose(f);
+	set_mounts_evidence(MOUNTS_NO_STORE);
 	setenv("K6_TEST_TMP", g_tmpdir, 1);
 	setenv("K6_MTDFLASH_LOG", g_mtdflash_log, 1);
 	f = fopen(g_mtdflash_stub, "w");
@@ -974,6 +989,74 @@ int main(void)
 		reset_quiesce_faults();
 		CHECK(strstr(resp, "Status: 200 OK") && strstr(resp, "stock_restored"),
 		      "proven-absent pointers on a read-only store must still restore");
+
+		/* Q9: a read-only startup mount of the store survives at
+		 * /mnt/ro while both pointers are absent. Quiesce succeeds on
+		 * its own mount, but the earlier mount still holds the store,
+		 * so no raw write may follow. */
+		reset_devices(mem0, mem6, recimg, rec_len);
+		snprintf(p, sizeof(p), "%s/rec-store/kernel6/boot", g_tmpdir);
+		rm_rf_dir(p);
+		reset_mtdflash_log();
+		reset_quiesce_faults();
+		set_mounts_evidence("proc /proc proc rw 0 0\n"
+				    "/dev/mtdblock5 /mnt/ro jffs2 ro,nodev,nosuid,noexec 0 0\n");
+		tar_len = build_tar(tar, ms, 7);
+		sha256_bytes(tar, tar_len, sha);
+		invoke_cgi("POST", "/restore-stock", NULL, sha, tar, tar_len, resp, sizeof(resp));
+		set_mounts_evidence(MOUNTS_NO_STORE);
+		CHECK(strstr(resp, "Status: 500"), "surviving read-only store mount must refuse restore");
+		CHECK(strstr(resp, "still mounted"), "surviving-mount refusal must say the store is still mounted");
+		CHECK(mtdflash_log_empty(), "surviving-read-only-mount case must make zero raw writer calls");
+
+		/* Q10: a writable startup mount of the store survives at
+		 * /mnt/ro. Quiescence itself is valid (both pointers are
+		 * renamed and our own mount detaches), but the earlier mount
+		 * still holds the store. */
+		reset_devices(mem0, mem6, recimg, rec_len);
+		reset_mtdflash_log();
+		reset_quiesce_faults();
+		set_mounts_evidence("proc /proc proc rw 0 0\n"
+				    "/dev/mtdblock5 /mnt/ro jffs2 rw,nodev,nosuid,noexec 0 0\n");
+		tar_len = build_tar(tar, ms, 7);
+		sha256_bytes(tar, tar_len, sha);
+		invoke_cgi("POST", "/restore-stock", NULL, sha, tar, tar_len, resp, sizeof(resp));
+		set_mounts_evidence(MOUNTS_NO_STORE);
+		CHECK(strstr(resp, "Status: 500"), "surviving writable store mount must refuse restore");
+		CHECK(strstr(resp, "still mounted"), "surviving-mount refusal must say the store is still mounted");
+		CHECK(mtdflash_log_empty(), "surviving-writable-mount case must make zero raw writer calls");
+		CHECK(!boot_pointer_present("active") && !boot_pointer_present("previous") &&
+		      boot_pointer_present("active.quiesced-restore") && boot_pointer_present("previous.quiesced-restore"),
+		      "surviving-mount refusal happens after valid quiescence completed");
+
+		/* Q11: mount-table evidence is unavailable, so the store
+		 * cannot be proven unmounted. */
+		reset_devices(mem0, mem6, recimg, rec_len);
+		reset_mtdflash_log();
+		reset_quiesce_faults();
+		unlink(g_proc_mounts);
+		tar_len = build_tar(tar, ms, 7);
+		sha256_bytes(tar, tar_len, sha);
+		invoke_cgi("POST", "/restore-stock", NULL, sha, tar, tar_len, resp, sizeof(resp));
+		set_mounts_evidence(MOUNTS_NO_STORE);
+		CHECK(strstr(resp, "Status: 500"), "unavailable mount evidence must refuse restore");
+		CHECK(strstr(resp, "cannot verify"), "unavailable-evidence refusal must say the store cannot be verified unmounted");
+		CHECK(mtdflash_log_empty(), "unavailable-evidence case must make zero raw writer calls");
+
+		/* Q12: control with no surviving store mount (another MTD
+		 * device is mounted instead): the restore proceeds. */
+		reset_devices(mem0, mem6, recimg, rec_len);
+		reset_mtdflash_log();
+		reset_quiesce_faults();
+		set_mounts_evidence("proc /proc proc rw 0 0\n"
+				    "/dev/mtdblock4 /mnt/data jffs2 rw 0 0\n"
+				    "tmpfs /tmp tmpfs rw 0 0\n");
+		tar_len = build_tar(tar, ms, 7);
+		sha256_bytes(tar, tar_len, sha);
+		invoke_cgi("POST", "/restore-stock", NULL, sha, tar, tar_len, resp, sizeof(resp));
+		set_mounts_evidence(MOUNTS_NO_STORE);
+		CHECK(strstr(resp, "Status: 200 OK") && strstr(resp, "stock_restored"),
+		      "restore with no surviving store mount must proceed");
 
 		free(tar);
 	}

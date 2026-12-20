@@ -360,20 +360,13 @@ static int check_recovery_button_window(char *cmdline)
 				triggered = 1;
 				break;
 			} else if (!sample) {
-				consec++;
-				if (consec >= BUTTON_DEBOUNCE_TICKS) {
-					triggered = 1;
-					break;
-				}
-			} else {
-				consec = 0;
+				/* No release debounce here: any released sample
+				 * cancels the erase, even if Pair is pressed again. */
+				triggered = 1;
+				break;
 			}
 			loader_msleep(BUTTON_TICK_MS);
 		}
-		/* A release first seen on the final sample leaves consec == 1:
-		 * the debounce never completed, so the hold is not confirmed. */
-		if (consec > 0)
-			triggered = 1;
 		set_window_led(led_fd, triggered ? 3ULL : 0ULL);
 		if (led_fd >= 0)
 			close(led_fd);

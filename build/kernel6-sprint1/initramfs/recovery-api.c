@@ -58,6 +58,9 @@
 #ifndef PROC_MTD_PATH
 #define PROC_MTD_PATH		"/proc/mtd"
 #endif
+#ifndef PROC_MOUNTS_PATH
+#define PROC_MOUNTS_PATH	"/proc/self/mounts"
+#endif
 #ifndef SYS_MTD_FMT
 #define SYS_MTD_FMT		"/sys/class/mtd/mtd%u/flags"
 #endif
@@ -1657,6 +1660,36 @@ static int verify_current_recovery(const struct mtd_part *parts, int nparts,
 	return 0;
 }
 
+/* 1 when blk still has a mount anywhere in this mount namespace, 0 when
+ * it does not, -1 when the mount table cannot be read. */
+static int device_still_mounted(const char *blk)
+{
+	char line[512];
+	FILE *f = fopen(PROC_MOUNTS_PATH, "r");
+	int found = 0;
+
+	if (!f)
+		return -1;
+	while (fgets(line, sizeof(line), f)) {
+		char *sp = strchr(line, ' ');
+
+		if (sp)
+			*sp = '\0';
+		else
+			line[strcspn(line, "\n")] = '\0';
+		if (!strcmp(line, blk)) {
+			found = 1;
+			break;
+		}
+	}
+	if (!found && ferror(f)) {
+		fclose(f);
+		return -1;
+	}
+	fclose(f);
+	return found;
+}
+
 /* Quiesce Layout R stage-2 before any outer-span write: rename the boot
  * pointers to names the loader ignores, sync, and verify both original names
  * are absent, so no later cut can boot stage-2 into partially restored
@@ -1665,7 +1698,9 @@ static int verify_current_recovery(const struct mtd_part *parts, int nparts,
  * store all abort before a single partition byte is written. A failed
  * writable mount proves nothing by itself, because the loader mounts the
  * store read-only; inspect it read-only instead, and refuse when neither
- * mount can establish the pointer state. */
+ * mount can establish the pointer state. Detaching our own mountpoint also
+ * proves nothing about a store mount left at another path by an earlier
+ * step, so the mount table must show the store device itself is gone. */
 static int quiesce_stage2(const struct mtd_part *store, char *err, size_t err_sz)
 {
 	char blk[32], mnt[64], boot_dir[192];
@@ -1779,6 +1814,19 @@ out:
 		}
 	}
 	rmdir(mnt);
+	if (rc == 0) {
+		int still = device_still_mounted(blk);
+
+		if (still > 0) {
+			rc = -1;
+			snprintf(err, err_sz,
+				 "store is still mounted elsewhere after quiesce; aborting before any write");
+		} else if (still < 0) {
+			rc = -1;
+			snprintf(err, err_sz,
+				 "cannot verify that the store is unmounted; aborting before any write");
+		}
+	}
 	return rc;
 }
 
