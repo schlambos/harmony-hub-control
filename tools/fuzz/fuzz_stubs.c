@@ -65,8 +65,8 @@ FUZZ_WEAK int spawn_detached(const char *cmd) { (void)cmd; return -1; }
 FUZZ_WEAK int run_hal_json(const char *cmd_name, const char *params_json, int timeout, char *out, size_t outlen) {
     (void)cmd_name; (void)params_json; (void)timeout; if (out && outlen) out[0] = 0; return -1;
 }
-FUZZ_WEAK int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, const char *sequence, int timeout, int gap_ms, char *out, size_t outlen) {
-    (void)cmd_name; (void)params_json; (void)sequence; (void)timeout; (void)gap_ms;
+FUZZ_WEAK int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, const char *sequence, int timeout, int gap_ms, int press_ms, char *out, size_t outlen) {
+    (void)cmd_name; (void)params_json; (void)sequence; (void)timeout; (void)gap_ms; (void)press_ms;
     if (out && outlen) out[0] = 0; return -1;
 }
 FUZZ_WEAK int hub_ltcp_once(const char *cmd, const char *data, int timeout,

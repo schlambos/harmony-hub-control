@@ -447,7 +447,7 @@ int main(void) {
     hal_scenario("fire", FIRE_TV);
     sent = 0;
     rc = hub_ltcp_sequence("bthid.report", DATA_BTKEYBOARD(FIRE_TV), 8,
-        SEQ_TEXT, 15, last, sizeof(last), &sent, 1,
+        SEQ_TEXT, 15, 5, last, sizeof(last), &sent, 1,
         hub_ltcp_now_ms() + 30000);
     hal_evidence("a key chip with a live fire link (one connection)", rc, sent);
     check("key chip: the press and the release are sent",
@@ -462,7 +462,7 @@ int main(void) {
     hal_scenario("fire", FIRE_TV);
     sent = 0;
     rc = hub_ltcp_sequence("bthid.report", DATA_BTKEYBOARD(FIRE_TV), 8,
-        SEQ_TEXT, 15, last, sizeof(last), &sent, 0,
+        SEQ_TEXT, 15, 5, last, sizeof(last), &sent, 0,
         hub_ltcp_now_ms() + 30000);
     hal_evidence("a key chip with a live fire link (fresh connections)", rc, sent);
     check("helper-binary chip: the press and the release are sent",
@@ -477,7 +477,7 @@ int main(void) {
     hal_scenario("btkeyboard", KEYBOARD);
     sent = 0;
     rc = hub_ltcp_sequence("bthid.report", DATA_BTKEYBOARD(KEYBOARD), 8,
-        SEQ_TEXT, 15, last, sizeof(last), &sent, 1,
+        SEQ_TEXT, 15, 5, last, sizeof(last), &sent, 1,
         hub_ltcp_now_ms() + 30000);
     hal_evidence("a key chip with a live keyboard pairing", rc, sent);
     check("keyboard pairing chip: the press and the release are sent",
@@ -490,7 +490,7 @@ int main(void) {
     hal_scenario_no_link();
     sent = 0;
     rc = hub_ltcp_sequence("bthid.report", DATA_BTKEYBOARD(FIRE_TV), 8,
-        SEQ_TEXT, 15, last, sizeof(last), &sent, 1,
+        SEQ_TEXT, 15, 5, last, sizeof(last), &sent, 1,
         hub_ltcp_now_ms() + 30000);
     hal_evidence("a key chip with no live link", rc, sent);
     check("no link chip: refused", rc == HUB_LTCP_REFUSED);

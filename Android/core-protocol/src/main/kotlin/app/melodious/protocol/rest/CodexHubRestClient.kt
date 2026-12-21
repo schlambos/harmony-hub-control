@@ -567,11 +567,26 @@ class CodexHubRestClient(
         name: String,
         type: String,
         address: String,
+        pressMs: Int = 5,
     ): String = withContext(Dispatchers.IO) {
         val raw = postFormRaw(
             endpoint,
             "/bt/device",
-            BluetoothSetup.saveDeviceFields(name, type, address),
+            BluetoothSetup.saveDeviceFields(name, type, address, pressMs),
+        )
+        extractMsgDiv(raw).ifBlank { "Saved Bluetooth device." }
+    }
+
+    /** `POST /bt/device` with the device id: update a saved target's press duration. */
+    suspend fun updateBtDevicePress(
+        endpoint: HubEndpoint,
+        device: SavedBtDevice,
+        pressMs: Int,
+    ): String = withContext(Dispatchers.IO) {
+        val raw = postFormRaw(
+            endpoint,
+            "/bt/device",
+            BluetoothSetup.saveDeviceFields(device.name, device.type, device.bdaddr, pressMs, device.id),
         )
         extractMsgDiv(raw).ifBlank { "Saved Bluetooth device." }
     }
@@ -704,6 +719,7 @@ class CodexHubRestClient(
                     bdaddr = d["bdaddr"]?.jsonPrimitive?.content.orEmpty(),
                     scripts = scripts,
                     harmony = d["harmony"]?.jsonPrimitive?.booleanOrNull == true,
+                    pressMs = BluetoothSetup.clampPressMs(d["pressMs"]?.jsonPrimitive?.intOrNull ?: 5),
                 )
             }
         }

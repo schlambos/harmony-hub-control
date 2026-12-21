@@ -2655,7 +2655,7 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun saveBtDevice(name: String, profileType: String, address: String) {
+    fun saveBtDevice(name: String, profileType: String, address: String, pressMs: Int = 5) {
         val endpoint = _uiState.value.activeEndpoint ?: return
         if (!BluetoothSetup.isValidLabel(name)) {
             showMessage("Device name is required (no quotes, backslashes or control characters)", isError = true)
@@ -2670,7 +2670,16 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
         launchBt("Couldn't save the device") {
-            val msg = restClient.saveBtDevice(endpoint, name.trim(), profileType, address)
+            val msg = restClient.saveBtDevice(endpoint, name.trim(), profileType, address, pressMs)
+            _uiState.update { it.copy(btStatusMessage = msg) }
+            refreshHubDetails()
+        }
+    }
+
+    fun saveBtDevicePress(device: app.melodious.protocol.model.SavedBtDevice, pressMs: Int) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        launchBt("Couldn't save the press duration") {
+            val msg = restClient.updateBtDevicePress(endpoint, device, pressMs)
             _uiState.update { it.copy(btStatusMessage = msg) }
             refreshHubDetails()
         }

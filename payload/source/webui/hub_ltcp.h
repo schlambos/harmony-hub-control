@@ -72,7 +72,7 @@ int hub_ltcp_ensure_bthid_report_ready(struct hub_ltcp_conn *conn, const char *d
    one_connection is set, or one fresh connection per report otherwise (what
    codex_hal_ltcp has always done).  last/sent describe the final state. */
 int hub_ltcp_sequence(const char *cmd, const char *data, int timeout,
-                      const char *text, int gap_ms, char *last, size_t last_len,
+                      const char *text, int gap_ms, int press_ms, char *last, size_t last_len,
                       int *sent, int one_connection, long long deadline_ms);
 
 /* One command on a connection of its own, guarded: the helper's per-call

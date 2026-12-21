@@ -165,6 +165,7 @@ describe("Bluetooth page view (#114 published and unpublished commands)", () => 
           type: "btkeyboard",
           bdaddr: "AA:BB:CC:DD:EE:FF",
           harmony: true,
+          pressMs: 120,
           commands: [
             { name: "Wake and Sign In", delayMs: 35, script: "KEY escape\nWAIT 500\nTEXT secret\nKEY enter" },
             { name: "Déverrouiller", delayMs: 35, script: "KEY escape" },
@@ -227,5 +228,8 @@ describe("Bluetooth page view (#114 published and unpublished commands)", () => 
     assert.match(text, /!!!/, "unpublished command name is listed");
     assert.match(text, /ASCII letters or digits/i, "unpublished reason is shown");
     assert.match(text, /Old Sign In/, "retained deleted command still used by Harmony is noted");
+    assert.match(text, /Key press duration \(ms\)/, "the saved device exposes its key press duration");
+    const pressInputs = root.querySelectorAll("input").filter((n) => n.getAttribute("value") === "120");
+    assert.equal(pressInputs.length, 1, "the press duration field starts at the saved 120 ms");
   });
 });

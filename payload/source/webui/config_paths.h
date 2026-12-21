@@ -464,6 +464,7 @@ struct bt_saved_device {
     char type[40];
     char bdaddr[32];
     int harmony;    /* published as a Harmony device (CommitBtDevices) */
+    int press_ms;   /* HID key press duration, 5-500 ms (default 5) */
     int command_count;
     struct bt_saved_command commands[MAX_BT_COMMANDS];
 };
