@@ -16,6 +16,8 @@ An app-only hotfix may go out as `desktop-v<version>` with the Mac and Windows
 files. Untick "Set as latest" on those releases, so GitHub's "latest" stays on
 the full release.
 
+Publish stable releases as full releases (not pre-releases), and publish release candidates with the pre-release flag set.
+
 Releases are not signed. `SHA256SUMS.txt` proves a download is intact, not who
 published it, so the GitHub account is what protects a release. The APK is
 still signed with the Android release key (`melodious-release.jks`, certificate
