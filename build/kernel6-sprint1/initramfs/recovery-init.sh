@@ -1,7 +1,9 @@
 #!/bin/sh
 # Layout R mtd2 USB CDC-NCM + HTTP + key-only Dropbear recovery /init.
 # Runs 100% from RAM (initramfs): mounts flash partitions read-only only long
-# enough to copy SSH keys, then leaves zero MTD filesystems mounted.
+# enough to copy SSH keys, plus, only when the loader marked this boot as a
+# genuine recovery-request handoff, one brief read-write store mount to
+# clear the consumed request, then leaves zero MTD filesystems mounted.
 export PATH=/sbin:/bin:/usr/sbin:/usr/bin
 export HOME=/root
 
@@ -189,6 +191,41 @@ if [ "$KEY_SRC" = "none" ]; then
         fi
         umount /mnt/ro 2>/dev/null || true
     fi
+fi
+
+# Clear the one-shot recovery-request only when the Layout R loader marked
+# this boot as a genuine request handoff (k6.recovery_request=1, added by
+# the loader only when it honored a readable request on the store). Every
+# other entry -- a direct RAM boot over stock or two-slot flash, the Pair
+# window, loader fallbacks -- must leave flash read-only: the recovery map
+# supplies Layout R labels whatever bytes are on flash, so a label or a
+# request file alone never authorizes a writable mount. If clearing fails,
+# leave the request in place and log it; repeating recovery is safer than
+# an unexpected normal boot.
+REQ_HANDOFF=0
+for _w in $(cat /proc/cmdline 2>/dev/null); do
+    if [ "$_w" = "k6.recovery_request=1" ]; then
+        REQ_HANDOFF=1
+    fi
+done
+if [ "$REQ_HANDOFF" = "1" ]; then
+    req_idx=$(find_mtd store cache 2>/dev/null || true)
+    if [ -n "$req_idx" ] && mount -t jffs2 -o rw,nodev,nosuid,noexec "/dev/mtdblock${req_idx}" /mnt/ro 2>/dev/null; then
+        if [ -e /mnt/ro/kernel6/boot/recovery-request ]; then
+            if rm -f /mnt/ro/kernel6/boot/recovery-request 2>/dev/null; then
+                sync
+                log "cleared recovery-request on store (one-shot request consumed)"
+            else
+                log "could not clear recovery-request on store; leaving it in place"
+            fi
+        fi
+        rm -f /mnt/ro/kernel6/boot/recovery-request.new 2>/dev/null || log "could not remove stale recovery-request.new on store"
+        umount /mnt/ro 2>/dev/null || log "could not unmount store after clearing recovery-request"
+    else
+        log "loader honored a recovery-request but the store could not be mounted read-write to clear it; leaving it in place"
+    fi
+else
+    log "no loader recovery-request handoff; flash left read-only"
 fi
 
 chmod 700 /root /root/.ssh

@@ -2,6 +2,19 @@
 # Recovery console check; no dependency on the running hub or its Wi-Fi.
 set -eu
 raw=/mnt/mtd4
+if [ "$1" = "upperwh_raw" ]; then
+    test ! -e "$raw/upper/etc/.wh.motd"
+    test -c "$raw/upper/etc/motd"
+    test ! -e "$raw/upper/etc/default/.wh.__dir_opaque"
+    test "$(cat "$raw/upper/etc/default/custom")" = 'opaque-only'
+    test ! -e "$raw/upper/opt/.wh.gone"
+    test -c "$raw/upper/opt/gone"
+    /fixture/xattr-check assert-val "$raw/upper/etc/default" trusted.overlay.opaque y
+    /fixture/busybox sync
+    echo "RESULT migration_upperwh_raw=OK"
+    exit 0
+fi
+
 marker=/var/k6-data-migration
 test -s "$marker"
 test -s /var/k6-data-unavailable

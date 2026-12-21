@@ -14,7 +14,7 @@
  *
  * Resized from the review's 4,352 KiB mtd5 (+6 EBs -> 4,736 KiB) so stage-2 (norescue, ~1,243 KiB),
  * core.sqfs (1,600 KiB) and dongle.sqfs (932 KiB, all 6 dongle families) fit together under
- * stage-pack.sh's 512 KiB reserve (CACHE_FLOOR_KIB=512).
+ * stage-pack.sh's 448 KiB reserve (CACHE_FLOOR_KIB=448).
  *
  * D21 (2026-12-12): mtd3 grew by 5 EBs (2,944 -> 3,264 KiB) for the complete BusyBox 1.37,
  * which replaces the stock 1.13.4 and busybox-extra; mtd4 shrank to 5,568 KiB. On Hub 1 the

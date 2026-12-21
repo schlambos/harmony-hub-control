@@ -476,6 +476,189 @@ static int move_data_layout(const char *raw, const char *destination, const char
 	return MIGRATION_OK;
 }
 
+
+/* Translate Unionfs markers that already live inside upper/ (Hub 2 has 44
+ * .wh.__dir_opaque there). The flat migrator above skips upper/ at the data
+ * root, so those markers never passed through the translators. Every marker
+ * is preserved until its overlayfs replacement exists and verifies: set the
+ * opaque xattr or create the 0:0 char whiteout first, verify it, and only
+ * then unlink the marker. A marker is never dropped because of what the
+ * lowerdir holds; the marker itself records the intended masking. A live
+ * upper entry where a whiteout belongs is a conflict: stop, keep the marker. */
+static void translate_upper_dir(struct migration *m, size_t dir_len);
+
+static void translate_upper_opaque(struct migration *m, size_t dir_len)
+{
+	struct statx source;
+	char value[4];
+	long got;
+
+	if (lookup_entry(m->from, &source) != 1 || !S_ISREG(source.stx_mode)) {
+		migration_error(m, "cannot read unionfs opaque marker in upper: ");
+		return;
+	}
+	m->need += 256;
+	if (!m->apply)
+		return;
+	m->from[dir_len] = '\0';
+	/* Set and verify the xattr before unlinking the marker. */
+	if (my_syscall5(__NR_lsetxattr, m->from, OVERLAY_XATTR_OPAQUE, "y", 1, 0) < 0) {
+		migration_error(m, "cannot mark overlayfs opaque directory in upper: ");
+		return;
+	}
+	got = my_syscall4(__NR_lgetxattr, m->from, OVERLAY_XATTR_OPAQUE, value, sizeof(value));
+	if (got != 1 || value[0] != 'y') {
+		migration_error(m, "cannot verify overlayfs opaque directory in upper: ");
+		return;
+	}
+	m->from[dir_len] = '/';
+	if (unlink(m->from) < 0) {
+		migration_error(m, "cannot remove unionfs opaque marker in upper: ");
+		return;
+	}
+	migration_did_move(m);
+}
+
+static void translate_upper_whiteout(struct migration *m, size_t dir_len, const char *target_name)
+{
+	struct statx source, target;
+	char saved[PATH_MAX];
+	size_t name_len = strlen(target_name);
+	int found;
+
+	if (lookup_entry(m->from, &source) != 1 || !S_ISREG(source.stx_mode)) {
+		migration_error(m, "cannot read unionfs whiteout in upper: ");
+		return;
+	}
+	if (!strcmp(target_name, ".") || !strcmp(target_name, "..") ||
+	    dir_len + name_len + 2 > sizeof(saved)) {
+		migration_error(m, "bad unionfs whiteout target in upper: ");
+		return;
+	}
+	memcpy(saved, m->from, dir_len);
+	saved[dir_len] = '/';
+	memcpy(saved + dir_len + 1, target_name, name_len + 1);
+	found = lookup_entry(saved, &target);
+	if (found < 0) {
+		migration_error(m, "cannot check unionfs whiteout target in upper: ");
+		return;
+	}
+	if (found == 1 && !is_overlay_whiteout(&target)) {
+		m->conflicts++;
+		migration_note(m, "conflict: ", m->from + m->root_len);
+		return;
+	}
+	m->need += 256 + 2 * name_len;
+	if (!m->apply)
+		return;
+	/* Create and verify the 0:0 char whiteout before unlinking the marker. */
+	if (!found && my_syscall3(__NR_mknod, saved, S_IFCHR | 0, 0) < 0) {
+		migration_error(m, "cannot create overlayfs whiteout in upper: ");
+		return;
+	}
+	if (lookup_entry(saved, &target) != 1 || !is_overlay_whiteout(&target)) {
+		migration_error(m, "cannot verify overlayfs whiteout in upper: ");
+		return;
+	}
+	if (unlink(m->from) < 0) {
+		migration_error(m, "cannot remove unionfs whiteout in upper: ");
+		return;
+	}
+	migration_did_move(m);
+}
+
+static void translate_upper_dir(struct migration *m, size_t dir_len)
+{
+	DIR *dir = opendir(m->from);
+	struct dirent entry, *result;
+	int rc;
+
+	if (!dir) {
+		migration_error(m, "cannot read upper directory: ");
+		return;
+	}
+	while (!(rc = readdir_r(dir, &entry, &result)) && result) {
+		const char *name = entry.d_name;
+		size_t len = strlen(name);
+		struct statx source;
+
+		if (!strcmp(name, ".") || !strcmp(name, ".."))
+			continue;
+		if (dir_len + len + 2 > sizeof(m->from)) {
+			migration_note(m, "path below this directory exceeds PATH_MAX: ", m->from + m->root_len);
+			m->failed = 1;
+			continue;
+		}
+		m->from[dir_len] = '/';
+		memcpy(m->from + dir_len + 1, name, len + 1);
+		if (!strcmp(name, UNIONFS_WH_OPAQUE)) {
+			translate_upper_opaque(m, dir_len);
+		} else if (!strncmp(name, UNIONFS_WH_PREFIX, 4) && name[4] != '\0' &&
+			   strncmp(name + 4, UNIONFS_WH_PREFIX, 4)) {
+			translate_upper_whiteout(m, dir_len, name + 4);
+		} else if (lookup_entry(m->from, &source) == 1 && S_ISDIR(source.stx_mode)) {
+			translate_upper_dir(m, dir_len + len + 1);
+		}
+		m->from[dir_len] = '\0';
+		if (m->apply && m->failed)
+			break;
+	}
+	if (rc)
+		migration_error(m, "upper directory read failed: ");
+	closedir(dir);
+}
+
+static int translate_existing_upper_whiteouts(const char *raw, int report)
+{
+	static struct migration m;
+	char upper[64];
+	struct statx st;
+	int found;
+	size_t length;
+
+	snprintf(upper, sizeof(upper), "%s/upper", raw);
+	found = lookup_entry(upper, &st);
+	if (found == 0)
+		return MIGRATION_OK;
+	if (found < 0 || !S_ISDIR(st.stx_mode)) {
+		dprintf(report, "existing upper is not a readable directory: %s\n", upper);
+		return MIGRATION_ERROR;
+	}
+	memset(&m, 0, sizeof(m));
+	m.report = report;
+	m.root_len = strlen(raw);
+	length = strlen(upper);
+	memcpy(m.from, upper, length + 1);
+
+	/* Count and check first, then apply, then prove nothing remains. */
+	translate_upper_dir(&m, length);
+	if (m.failed)
+		return MIGRATION_ERROR;
+	if (m.conflicts) {
+		migration_note(&m, "upper whiteout conflicts remain; markers preserved: ", upper);
+		return MIGRATION_ERROR;
+	}
+	if (!m.need)
+		return MIGRATION_OK;
+	if (migration_space(&m) < 0)
+		return MIGRATION_ERROR;
+	m.apply = 1;
+	translate_upper_dir(&m, length);
+	if (m.failed)
+		return MIGRATION_ERROR;
+	m.apply = 0;
+	m.need = 0;
+	m.conflicts = 0;
+	translate_upper_dir(&m, length);
+	if (m.failed || m.conflicts || m.need) {
+		migration_note(&m, "upper whiteout translation did not finish; markers preserved: ", upper);
+		return MIGRATION_ERROR;
+	}
+	if (m.moved)
+		log_message("upper whiteout translation complete");
+	return MIGRATION_OK;
+}
+
 static int migrate_data(const char *raw, int resolve)
 {
 	char upper[64], pending[64], archive[80];
@@ -487,6 +670,9 @@ static int migrate_data(const char *raw, int resolve)
 	report = open(MIGRATION_REPORT, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
 	if (report < 0)
 		return MIGRATION_ERROR;
+
+	if (translate_existing_upper_whiteouts(raw, report) != MIGRATION_OK)
+		goto done;
 
 	number = pending_archive(pending);
 	if (number < 0) {

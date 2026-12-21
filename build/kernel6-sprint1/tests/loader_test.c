@@ -170,6 +170,7 @@ static int sha256_done(struct sha256_state *s, unsigned char out[32])
 #define FD_MANIFEST	206
 #define FD_STAGE2	207
 #define FD_RECOVERY	208
+#define FD_REQUEST	209
 
 static const char *m_cmdline;
 static const char *m_procmtd;
@@ -178,12 +179,16 @@ static size_t m_stage2_len;
 static char m_stage2_id[65];
 static char m_stage2_manifest[128];
 static int m_have_stage2;
+static int m_have_request;
+static const char m_request_text[] = "recovery\n";
 static uint8_t m_rec_uimg[8192];
 static size_t m_rec_len;
 static size_t m_pos[220];
 
-static int m_btn_pattern[32];
+static int m_btn_pattern[32]; /* 1 = pressed, 0 = released, -1 = read error */
 static int m_btn_poll_idx;
+static int m_chip_open_fail;
+static int m_btn_line_fail;
 static int m_led_toggles;
 static uint64_t m_last_led;
 static int m_fault_led_lit;
@@ -242,10 +247,17 @@ static int mock_open(const char *path, int flags, ...)
 	(void)flags;
 	if (!strcmp(path, "/proc/cmdline")) { m_pos[FD_CMDLINE] = 0; return FD_CMDLINE; }
 	if (!strcmp(path, "/proc/mtd"))     { m_pos[FD_PROCMTD] = 0; return FD_PROCMTD; }
-	if (!strcmp(path, "/dev/gpiochip0")) return FD_GPIOCHIP;
+	if (!strcmp(path, "/dev/gpiochip0")) {
+		if (m_chip_open_fail) { errno = ENODEV; return -1; }
+		return FD_GPIOCHIP;
+	}
 	if (!strcmp(path, "/dev/mtd2ro") || !strcmp(path, "/dev/mtd2")) {
 		m_pos[FD_RECOVERY] = 0;
 		return FD_RECOVERY;
+	}
+	if (m_have_request >= 1 && !strcmp(path, "/mnt/k6-store/kernel6/boot/recovery-request")) {
+		m_pos[FD_REQUEST] = 0;
+		return FD_REQUEST;
 	}
 	if (m_have_stage2 && !strcmp(path, "/mnt/k6-store/kernel6/boot/active")) {
 		m_pos[FD_ACTIVE] = 0;
@@ -293,6 +305,11 @@ static ssize_t mock_read(int fd, void *dst, size_t count)
 	if (fd == FD_MANIFEST) return copy_slice(m_stage2_manifest, strlen(m_stage2_manifest), &m_pos[fd], dst, count);
 	if (fd == FD_STAGE2)  return copy_slice(m_stage2_uimg, m_stage2_len, &m_pos[fd], dst, count);
 	if (fd == FD_RECOVERY) return copy_slice(m_rec_uimg, m_rec_len, &m_pos[fd], dst, count);
+	if (fd == FD_REQUEST) {
+		if (m_have_request == 2)
+			return 0;
+		return copy_slice(m_request_text, strlen(m_request_text), &m_pos[fd], dst, count);
+	}
 	return -1;
 }
 
@@ -313,6 +330,7 @@ static int mock_ioctl(int fd, unsigned long req, ...)
 			return 0;
 		}
 		if (r->num_lines == 1 && r->offsets[0] == 11) {
+			if (m_btn_line_fail) { errno = EBUSY; return -1; }
 			r->fd = FD_GPIO_BTN;
 			return 0;
 		}
@@ -328,6 +346,7 @@ static int mock_ioctl(int fd, unsigned long req, ...)
 	if (fd == FD_GPIO_BTN && req == GPIO_V2_LINE_GET_VALUES_IOCTL) {
 		struct gpio_v2_line_values *v = (struct gpio_v2_line_values *)arg;
 		int idx = m_btn_poll_idx < 32 ? m_btn_poll_idx++ : 31;
+		if (m_btn_pattern[idx] < 0) { errno = EIO; return -1; }
 		v->bits = m_btn_pattern[idx] ? 1ULL : 0ULL;
 		return 0;
 	}
@@ -402,6 +421,9 @@ static void setup_valid_images(void)
 	hex_sha256(m_stage2_manifest, strlen(m_stage2_manifest), m_stage2_id);
 	m_rec_len = make_uimage(m_rec_uimg, 0x80060000U, 0x80060200U, "Linux-6.18.65-recovery", 0x22, 4096);
 	m_have_stage2 = 1;
+	m_have_request = 0;
+	m_chip_open_fail = 0;
+	m_btn_line_fail = 0;
 }
 
 static int run_case(void)
@@ -453,8 +475,8 @@ int main(void)
 	ASSERT(run_case() == 2 && m_fault_led_lit == 1, "stock map missing stage-2 must fault_halt");
 	ASSERT(m_sleep_ms_total == 0, "stock map must not run 2 s Layout R button window");
 
-	/* Case 2: Layout R, cold-boot factoryreset with GPIO11 STILL HELD -> must skip
-	 * recovery button window and kexec stage-2 with factoryreset intact! */
+	/* Case 2: Layout R, cold-boot factoryreset with GPIO11 HELD THROUGH the
+	 * solid-amber confirmation window -> kexec stage-2 with factoryreset intact. */
 	setup_valid_images();
 	m_procmtd = MTD_LAYOUT_R;
 	m_cmdline = HUB_DT_BOOTARGS_PREFIX "mem=64M factoryreset";
@@ -462,7 +484,21 @@ int main(void)
 	ASSERT(run_case() == 1, "factoryreset hold must kexec stage-2");
 	ASSERT(m_kexec_entry == 0x80060100U, "factoryreset hold must enter stage-2, NOT recovery");
 	ASSERT(strstr(m_kexec_cmdline, "factoryreset") != NULL, "factoryreset must reach stage-2");
-	ASSERT(m_btn_poll_idx == 0, "recovery button window must be skipped when factoryreset is set");
+	ASSERT(m_btn_poll_idx == 20, "confirmation window must sample Pair for the full 2 s");
+	ASSERT(m_sleep_ms_total == 2000, "confirmation window lasts 2 s");
+
+	/* Case 2b: cold-boot factoryreset, then Pair RELEASED during the
+	 * confirmation window -> strip factoryreset and kexec mtd2 recovery, so a
+	 * user reaching for recovery cannot wipe mtd4 by accident. */
+	setup_valid_images();
+	m_procmtd = MTD_LAYOUT_R;
+	m_cmdline = HUB_DT_BOOTARGS_PREFIX "mem=64M factoryreset";
+	memset(m_btn_pattern, 0, sizeof(m_btn_pattern));
+	for (int i = 0; i < 5; i++) m_btn_pattern[i] = 1; /* held at power-on, then released */
+	ASSERT(run_case() == 1 && m_kexec_entry == 0x80060200U, "released Pair must enter mtd2 recovery, NOT stage-2");
+	ASSERT(strstr(m_kexec_cmdline, "factoryreset") == NULL, "factoryreset must be stripped before recovery kexec");
+	ASSERT(strstr(m_log_buf, "Pair released during factoryreset confirmation") != NULL, "log release-for-recovery");
+	ASSERT(m_led_toggles <= 2, "confirmation LED is solid amber, not the blinking recovery window");
 
 	/* Case 3: Layout R, normal boot (no press) -> blinks LED for 2 s, boots stage-2. */
 	setup_valid_images();
@@ -516,6 +552,123 @@ int main(void)
 	ASSERT(run_case() == 2 && m_fault_led_lit == 1, "corrupt mtd2 recovery must fault_halt with red LED");
 	ASSERT(strstr(m_log_buf, "mtd2 recovery uImage header or CRC invalid") != NULL, "log recovery CRC failure");
 
-	printf("ok: loader 2s button window, factoryreset isolation, mtd2 recovery fallback, and full-CRC fault_halt (8/8)\n");
+	/* Case 9: one-shot recovery-request on the store beats a valid stage-2. */
+	setup_valid_images();
+	m_procmtd = MTD_LAYOUT_R;
+	m_cmdline = "mem=64M";
+	m_have_request = 1;
+	memset(m_btn_pattern, 0, sizeof(m_btn_pattern));
+	ASSERT(run_case() == 1 && m_kexec_entry == 0x80060200U, "recovery-request must kexec mtd2 recovery ahead of stage-2");
+	ASSERT(strstr(m_log_buf, "recovery-request on store") != NULL, "log recovery-request priority");
+
+	/* Case 10: recovery-request is honored even when stage-2 is corrupt. */
+	setup_valid_images();
+	m_procmtd = MTD_LAYOUT_R;
+	m_cmdline = "mem=64M";
+	m_have_request = 1;
+	m_stage2_uimg[100] ^= 0xff;
+	memset(m_btn_pattern, 0, sizeof(m_btn_pattern));
+	ASSERT(run_case() == 1 && m_kexec_entry == 0x80060200U, "recovery-request with corrupt stage-2 must reach recovery");
+
+	/* Case 11: an empty recovery-request file (torn write) is not honored. */
+	setup_valid_images();
+	m_procmtd = MTD_LAYOUT_R;
+	m_cmdline = "mem=64M";
+	m_have_request = 2;
+	memset(m_btn_pattern, 0, sizeof(m_btn_pattern));
+	ASSERT(run_case() == 1 && m_kexec_entry == 0x80060100U, "empty recovery-request must boot stage-2 normally");
+
+	/* Case 12: cold factoryreset but the GPIO chip cannot be opened. Failure
+	 * to sample Pair is not confirmation: strip the flag, enter recovery. */
+	setup_valid_images();
+	m_procmtd = MTD_LAYOUT_R;
+	m_cmdline = HUB_DT_BOOTARGS_PREFIX "mem=64M factoryreset";
+	m_chip_open_fail = 1;
+	for (int i = 0; i < 32; i++) m_btn_pattern[i] = 1;
+	ASSERT(run_case() == 1 && m_kexec_entry == 0x80060200U, "GPIO chip open failure must enter mtd2 recovery, NOT stage-2");
+	ASSERT(strstr(m_kexec_cmdline, "factoryreset") == NULL, "factoryreset must be stripped when the GPIO chip cannot be opened");
+
+	/* Case 13: cold factoryreset but the Pair line cannot be acquired. */
+	setup_valid_images();
+	m_procmtd = MTD_LAYOUT_R;
+	m_cmdline = HUB_DT_BOOTARGS_PREFIX "mem=64M factoryreset";
+	m_btn_line_fail = 1;
+	for (int i = 0; i < 32; i++) m_btn_pattern[i] = 1;
+	ASSERT(run_case() == 1 && m_kexec_entry == 0x80060200U, "Pair line acquisition failure must enter mtd2 recovery, NOT stage-2");
+	ASSERT(strstr(m_kexec_cmdline, "factoryreset") == NULL, "factoryreset must be stripped when Pair cannot be acquired");
+
+	/* Case 14: cold factoryreset with one isolated Pair read error. A failed
+	 * sample is not a confirmed continuous hold. */
+	setup_valid_images();
+	m_procmtd = MTD_LAYOUT_R;
+	m_cmdline = HUB_DT_BOOTARGS_PREFIX "mem=64M factoryreset";
+	for (int i = 0; i < 32; i++) m_btn_pattern[i] = 1;
+	m_btn_pattern[5] = -1;
+	ASSERT(run_case() == 1 && m_kexec_entry == 0x80060200U, "isolated Pair read error must enter mtd2 recovery, NOT stage-2");
+	ASSERT(strstr(m_kexec_cmdline, "factoryreset") == NULL, "factoryreset must be stripped after a Pair read error");
+
+	/* Case 15: cold factoryreset with a Pair read error on the final sample. */
+	setup_valid_images();
+	m_procmtd = MTD_LAYOUT_R;
+	m_cmdline = HUB_DT_BOOTARGS_PREFIX "mem=64M factoryreset";
+	for (int i = 0; i < 32; i++) m_btn_pattern[i] = 1;
+	m_btn_pattern[19] = -1;
+	ASSERT(run_case() == 1 && m_kexec_entry == 0x80060200U, "final-sample Pair read error must enter mtd2 recovery, NOT stage-2");
+	ASSERT(strstr(m_kexec_cmdline, "factoryreset") == NULL, "factoryreset must be stripped after a final-sample read error");
+
+	/* Case 16: cold factoryreset, release first seen on the final sample.
+	 * One released sample at t=19 cannot complete the debounce, and must
+	 * not count as a hold through the window. */
+	setup_valid_images();
+	m_procmtd = MTD_LAYOUT_R;
+	m_cmdline = HUB_DT_BOOTARGS_PREFIX "mem=64M factoryreset";
+	for (int i = 0; i < 32; i++) m_btn_pattern[i] = 1;
+	m_btn_pattern[19] = 0;
+	ASSERT(run_case() == 1 && m_kexec_entry == 0x80060200U, "release on the final sample must enter mtd2 recovery, NOT stage-2");
+	ASSERT(strstr(m_kexec_cmdline, "factoryreset") == NULL, "factoryreset must be stripped when release is first seen on the final sample");
+
+	/* Case 16b: cold factoryreset with a single released sample in the
+	 * middle of the window, then Pair pressed again. The sampled hold was
+	 * interrupted, so confirmation is cancelled even though the window
+	 * ends pressed. */
+	setup_valid_images();
+	m_procmtd = MTD_LAYOUT_R;
+	m_cmdline = HUB_DT_BOOTARGS_PREFIX "mem=64M factoryreset";
+	for (int i = 0; i < 32; i++) m_btn_pattern[i] = 1;
+	m_btn_pattern[10] = 0;
+	ASSERT(run_case() == 1 && m_kexec_entry == 0x80060200U, "interrupted Pair hold must enter mtd2 recovery, NOT stage-2");
+	ASSERT(strstr(m_kexec_cmdline, "factoryreset") == NULL, "factoryreset must be stripped when the sampled hold is interrupted");
+
+	/* Case 17: a genuine recovery-request handoff is marked on the outgoing
+	 * command line so recovery may clear the request; ordinary recovery
+	 * entry (Case 18) and stage-2 boots must not carry the marker. */
+	setup_valid_images();
+	m_procmtd = MTD_LAYOUT_R;
+	m_cmdline = "mem=64M";
+	m_have_request = 1;
+	memset(m_btn_pattern, 0, sizeof(m_btn_pattern));
+	ASSERT(run_case() == 1 && m_kexec_entry == 0x80060200U, "recovery-request must reach mtd2 recovery (marker case)");
+	ASSERT(strstr(m_kexec_cmdline, "k6.recovery_request=1") != NULL, "genuine recovery-request handoff must be marked for recovery");
+
+	/* Case 18: Pair-window recovery entry is not a request handoff. */
+	setup_valid_images();
+	m_procmtd = MTD_LAYOUT_R;
+	m_cmdline = "mem=64M";
+	memset(m_btn_pattern, 0, sizeof(m_btn_pattern));
+	m_btn_pattern[4] = 1;
+	m_btn_pattern[5] = 1;
+	ASSERT(run_case() == 1 && m_kexec_entry == 0x80060200U, "button window must reach mtd2 recovery (no-marker case)");
+	ASSERT(strstr(m_kexec_cmdline, "k6.recovery_request=1") == NULL, "ordinary recovery entry must not be marked as a request handoff");
+
+	/* Case 19: a marker already present on the incoming command line is not
+	 * a loader handoff and must not survive into the next kernel. */
+	setup_valid_images();
+	m_procmtd = MTD_LAYOUT_R;
+	m_cmdline = "mem=64M k6.recovery_request=1";
+	memset(m_btn_pattern, 0, sizeof(m_btn_pattern));
+	ASSERT(run_case() == 1 && m_kexec_entry == 0x80060100U, "incoming marker alone must boot stage-2 normally");
+	ASSERT(strstr(m_kexec_cmdline, "k6.recovery_request=1") == NULL, "incoming recovery-request marker must be stripped by the loader");
+
+	printf("ok: loader 2s button window, factoryreset confirmation/release guard, recovery-request priority, mtd2 recovery fallback, and full-CRC fault_halt\n");
 	return 0;
 }
