@@ -1690,6 +1690,28 @@ static int device_still_mounted(const char *blk)
 	return found;
 }
 
+static int require_part_unmounted(const struct mtd_part *part, char *err, size_t err_sz)
+{
+	char blk[32];
+	int still;
+
+	snprintf(blk, sizeof(blk), "/dev/mtdblock%u", part->index);
+	still = device_still_mounted(blk);
+	if (still > 0) {
+		snprintf(err, err_sz,
+			 "%s partition (mtd%u) is still mounted; aborting before any write",
+			 part->label, part->index);
+		return -1;
+	}
+	if (still < 0) {
+		snprintf(err, err_sz,
+			 "cannot verify that the %s partition (mtd%u) is unmounted; aborting before any write",
+			 part->label, part->index);
+		return -1;
+	}
+	return 0;
+}
+
 /* Quiesce Layout R stage-2 before any outer-span write: rename the boot
  * pointers to names the loader ignores, sync, and verify both original names
  * are absent, so no later cut can boot stage-2 into partially restored
@@ -2189,6 +2211,7 @@ static void handle_restore_stock(const struct mtd_part *parts, int nparts)
 	char exp_sha[65] = "", got_sha[65] = "", err[256] = "";
 	char up_path[128];
 	const struct mtd_part *p_loader = find_part(parts, nparts, "loader", "kernel");
+	const struct mtd_part *p_data = find_part(parts, nparts, "data", NULL);
 	const struct mtd_part *p_store = find_part(parts, nparts, "store", "cache");
 	size_t up_len = 0;
 	struct restore_member members[7];
@@ -2200,8 +2223,8 @@ static void handle_restore_stock(const struct mtd_part *parts, int nparts)
 		send_err(400, "Bad Request", "X-Sha256 or ?sha256= is required for /restore-stock");
 		return;
 	}
-	if (!p_loader || !p_loader->writable || !p_store) {
-		send_err(500, "Internal Server Error", "loader/store MTD partitions unavailable");
+	if (!p_loader || !p_loader->writable || !p_data || !p_store) {
+		send_err(500, "Internal Server Error", "loader/data/store MTD partitions unavailable");
 		return;
 	}
 
@@ -2249,7 +2272,8 @@ static void handle_restore_stock(const struct mtd_part *parts, int nparts)
 	 * verified mtd2 recovery is intact, invalidate mtd1 block 0, write the
 	 * overlap span with the stock mtd2 header last, and stock mtd1 last.
 	 * A cut in the overlap span itself remains the unavoidable window. */
-	if (quiesce_stage2(p_store, err, sizeof(err)) < 0 ||
+	if (require_part_unmounted(p_data, err, sizeof(err)) < 0 ||
+	    quiesce_stage2(p_store, err, sizeof(err)) < 0 ||
 	    write_stock_span(parts, nparts, up_path, members, 0xB50000U, 0x4A0000U, -1, err, sizeof(err)) < 0 ||
 	    write_stock_span(parts, nparts, up_path, members, 0x5C0000U, 0x590000U, -1, err, sizeof(err)) < 0 ||
 	    write_stock_span(parts, nparts, up_path, members, 0x2B0000U, 0x310000U, -1, err, sizeof(err)) < 0) {

@@ -1043,8 +1043,9 @@ int main(void)
 		CHECK(strstr(resp, "cannot verify"), "unavailable-evidence refusal must say the store cannot be verified unmounted");
 		CHECK(mtdflash_log_empty(), "unavailable-evidence case must make zero raw writer calls");
 
-		/* Q12: control with no surviving store mount (another MTD
-		 * device is mounted instead): the restore proceeds. */
+		/* Q12: writable data (mtd4) mount at /mnt/data with no
+		 * surviving store mount must refuse restore before quiescence
+		 * or any raw writer call. */
 		reset_devices(mem0, mem6, recimg, rec_len);
 		reset_mtdflash_log();
 		reset_quiesce_faults();
@@ -1055,8 +1056,64 @@ int main(void)
 		sha256_bytes(tar, tar_len, sha);
 		invoke_cgi("POST", "/restore-stock", NULL, sha, tar, tar_len, resp, sizeof(resp));
 		set_mounts_evidence(MOUNTS_NO_STORE);
+		CHECK(strstr(resp, "Status: 500"), "surviving writable data mount must refuse restore");
+		CHECK(strstr(resp, "data") && strstr(resp, "still mounted"),
+		      "surviving-writable-data-mount refusal must identify the mounted data partition");
+		CHECK(mtdflash_log_empty(), "surviving-writable-data-mount case must make zero raw writer calls");
+		CHECK(boot_pointer_present("active") && boot_pointer_present("previous") &&
+		      !boot_pointer_present("active.quiesced-restore") && !boot_pointer_present("previous.quiesced-restore"),
+		      "surviving-writable-data-mount refusal must leave boot pointers untouched");
+
+		/* Q13: actual recovery startup case where data (mtd4) remains
+		 * mounted read-only at /mnt/ro with no surviving store mount.
+		 * Refusal must precede quiescence and any raw writer call. */
+		reset_devices(mem0, mem6, recimg, rec_len);
+		reset_mtdflash_log();
+		reset_quiesce_faults();
+		set_mounts_evidence("proc /proc proc rw 0 0\n"
+				    "/dev/mtdblock4 /mnt/ro jffs2 ro,nodev,nosuid,noexec 0 0\n"
+				    "tmpfs /tmp tmpfs rw 0 0\n");
+		tar_len = build_tar(tar, ms, 7);
+		sha256_bytes(tar, tar_len, sha);
+		invoke_cgi("POST", "/restore-stock", NULL, sha, tar, tar_len, resp, sizeof(resp));
+		set_mounts_evidence(MOUNTS_NO_STORE);
+		CHECK(strstr(resp, "Status: 500"), "surviving read-only startup data mount must refuse restore");
+		CHECK(strstr(resp, "data") && strstr(resp, "still mounted"),
+		      "surviving-read-only-data-mount refusal must identify the mounted data partition");
+		CHECK(mtdflash_log_empty(), "surviving-read-only-data-mount case must make zero raw writer calls");
+		CHECK(boot_pointer_present("active") && boot_pointer_present("previous") &&
+		      !boot_pointer_present("active.quiesced-restore") && !boot_pointer_present("previous.quiesced-restore"),
+		      "surviving-read-only-data-mount refusal must leave boot pointers untouched");
+
+		/* Q14: clean positive control with neither data nor store
+		 * mounted: a valid restore still returns 200 stock_restored
+		 * and completes the full write order. */
+		reset_devices(mem0, mem6, recimg, rec_len);
+		reset_mtdflash_log();
+		reset_quiesce_faults();
+		set_mounts_evidence(MOUNTS_NO_STORE);
+		tar_len = build_tar(tar, ms, 7);
+		sha256_bytes(tar, tar_len, sha);
+		invoke_cgi("POST", "/restore-stock", NULL, sha, tar, tar_len, resp, sizeof(resp));
 		CHECK(strstr(resp, "Status: 200 OK") && strstr(resp, "stock_restored"),
-		      "restore with no surviving store mount must proceed");
+		      "clean positive control with neither data nor store mounted must restore");
+		CHECK(device_matches_member(0, mem0, sizeof(mem0), 0x10000U) &&
+		      device_matches_member(1, mem1p, len1p, 0x0F0000U),
+		      "clean positive control must preserve mtd0 and restore stock mtd1");
+		{
+			char *log = mtdflash_log_text();
+			const char *s_store = strstr(log, "write-range-from store");
+			const char *s_data = strstr(log, "write-range-from data");
+			const char *s_root = strstr(log, "write-range-from root");
+			const char *s_inv = strstr(log, "invalidate loader");
+			const char *s_rec = strstr(log, "write-range-from recovery");
+			const char *s_loader = strstr(log, "write-range-from loader");
+			CHECK(s_store && s_data && s_root && s_inv && s_rec && s_loader &&
+			      s_store < s_data && s_data < s_root && s_root < s_inv &&
+			      s_inv < s_rec && s_rec < s_loader,
+			      "clean positive control must preserve full restore write order");
+			free(log);
+		}
 
 		free(tar);
 	}
