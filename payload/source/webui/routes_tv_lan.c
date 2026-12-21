@@ -4,6 +4,7 @@
 #include "http.h"
 #include "io.h"
 #include "json.h"
+#include "wol.h"
 
 /* A device set the hub already holds must cost nothing: Home Assistant re-sends
    its set whenever it thinks it changed, and each full pass copies every
@@ -184,6 +185,10 @@ void render_ha_devices_json(int fd, const struct request *req) {
 
 void render_switch2_devices_json(int fd, const struct request *req) {
     render_device_set_json(fd, req, "CommitSwitch2Devices", "Nintendo Switch 2");
+}
+
+void render_wol_devices_json(int fd, const struct request *req) {
+    render_device_set_json(fd, req, "CommitWolDevices", "Wake on LAN");
 }
 
 
@@ -746,6 +751,42 @@ void render_switch2_cmd_json(int fd, const struct request *req) {
             fputs("}\n", f);
             fclose(f);
         }
+        return;
+    }
+    f = send_json_start(fd, "200 OK");
+    if (f) {
+        fputs("{\"ok\":true}\n", f);
+        fclose(f);
+    }
+}
+
+/* POST /api/wol/cmd:
+   {"device":"wol...","command":"Wake","mac":"AA:BB:CC:11:22:33"} */
+void render_wol_cmd_json(int fd, const struct request *req) {
+    char cmd_name[48], mac_str[32];
+    unsigned char mac[6];
+    FILE *f;
+    cmd_name[0] = mac_str[0] = 0;
+    if (!req->body || !req->body[0]) {
+        f = send_json_start(fd, "400 Bad Request");
+        if (f) { fputs("{\"ok\":false,\"error\":\"request body is required\"}\n", f); fclose(f); }
+        return;
+    }
+    json_string(req->body, "command", cmd_name, sizeof(cmd_name));
+    json_string(req->body, "mac", mac_str, sizeof(mac_str));
+    if (strcasecmp(cmd_name, "Wake") != 0 && strcasecmp(cmd_name, "PowerOn") != 0) {
+        f = send_json_start(fd, "400 Bad Request");
+        if (f) { fputs("{\"ok\":false,\"error\":\"unsupported Wake on LAN command; only Wake is supported\"}\n", f); fclose(f); }
+        return;
+    }
+    if (wol_parse_mac(mac_str, mac) != 0) {
+        f = send_json_start(fd, "400 Bad Request");
+        if (f) { fputs("{\"ok\":false,\"error\":\"invalid MAC address\"}\n", f); fclose(f); }
+        return;
+    }
+    if (!wol_send(mac)) {
+        f = send_json_start(fd, "500 Internal Server Error");
+        if (f) { fputs("{\"ok\":false,\"error\":\"Wake-on-LAN send failed\"}\n", f); fclose(f); }
         return;
     }
     f = send_json_start(fd, "200 OK");

@@ -124,6 +124,8 @@ lua-outcome-e2e|luajit $LUA/codexoutcome-e2e-test.lua
 lua-device-state|luajit $LUA/codexactivity-device-state-test.lua
 lua-ir-output|luajit $LUA/codexactivity-ir-output-test.lua
 lua-switch2-devices|luajit $LUA/codexactivity-switch2-devices-test.lua
+lua-wol-devices|luajit $LUA/codexactivity-wol-devices-test.lua
+wol-packet|sh tools/wol/wol_test.sh
 lua-webos-devices|luajit $LUA/codexactivity-webos-devices-test.lua
 lua-home-buttons|luajit $LUA/codexactivity-home-buttons-test.lua
 lua-remote-background|luajit $LUA/codexactivity-remote-background-test.lua

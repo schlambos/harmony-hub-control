@@ -261,6 +261,7 @@ private fun DeviceRow(device: HubDevice, subtitle: String, onClick: () -> Unit) 
 
 internal fun transportBadgeLabel(device: HubDevice): String = when {
     device.isSwitch2Wake -> "BLE Wake"
+    device.isWol -> "Wake on LAN"
     device.isBluetoothHid || device.isHubBluetooth -> "Bluetooth"
     device.isWebOsTv -> "LG webOS"
     device.isHomeAssistant -> "Home Assistant"
@@ -512,7 +513,15 @@ private fun CommandsList(
     val commands = device.commands.filter { query.isBlank() || it.name.contains(query.trim(), true) }
     LazyColumn(modifier.fillMaxWidth(), contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
-            if (device.isSwitch2Wake) {
+            if (device.isWol) {
+                Text(
+                    "Wake on LAN target — tap Wake to wake this device over your network. There is no Off (the device sleeps on its own). Add or edit Wake on LAN targets from the Web or Desktop app.",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                )
+            } else if (device.isSwitch2Wake) {
                 Text(
                     "Nintendo Switch 2 wake device — tap Wake to send the 2-second Bluetooth wake burst. Power Off is a no-op (sleep is handled by TV HDMI-CEC standby or the console itself).",
                     fontSize = 13.sp,

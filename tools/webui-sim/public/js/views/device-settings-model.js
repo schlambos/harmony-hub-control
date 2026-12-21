@@ -64,6 +64,7 @@ export function deviceBadge(d) {
   if (d.isAndroidTv) return { cls: "badge-network", label: "Network" };
   if (d.isWebOs) return { cls: "badge-network", label: "LG webOS" };
   if (d.isSwitch2) return { cls: "badge-bluetooth", label: "BLE Wake" };
+  if (d.isWol) return { cls: "badge-network", label: "Wake on LAN" };
   if (d.isHa) return { cls: "badge-ha", label: "Home Assistant" };
   if (d.isBluetooth) return { cls: "badge-bluetooth", label: "Bluetooth" };
   if (d.isNetwork) return { cls: "badge-network", label: "Network" };
