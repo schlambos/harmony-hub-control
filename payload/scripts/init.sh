@@ -280,10 +280,3 @@ if [ -x /data/codex/usb_port_service.sh ]; then
     setsid /data/codex/usb_port_service.sh ble >> "$LOG" 2>&1 < /dev/null &
   fi
 fi
-
-# Matter step 1 plumbing: zram unconditionally, then a bounded background
-# attempt at the verified USB pack. It never blocks boot and starts nothing
-# from the pack yet (step 2 installs /data/codex/matter_hook.sh).
-if [ -x /data/codex/matter_usb.sh ]; then
-  setsid /data/codex/matter_usb.sh boot >> "$LOG" 2>&1 < /dev/null &
-fi

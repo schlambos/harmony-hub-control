@@ -9,7 +9,7 @@ and `mtd6` (64 KiB) are unchanged. mtd3 grew by 3 EBs for the complete
 BusyBox 1.37 build (135 applets), which replaces the stock BusyBox 1.13.4
 (332,108 B) and the retired `busybox-extra`. 135 unused `FEATURE_*` options
 were trimmed (unicode, xz/lzma/bzip2 archive autodetect, the TLS/wget-https
-stack, volumeid probes except the swap signature `matter_usb.sh` reads,
+stack, volumeid probes except the swap signature,
 vi/less/top/editing extras): 924,520 -> 779,224 B with the same applet list.
 The slim root image measures **3,117,056 B (3,044 KiB)** with the new binary
 (vs 2,953,216 B with the stock binary in the same tree): +163,840 B, so 48
@@ -277,19 +277,19 @@ records each pack's ID: **the SHA-256 of the pack file itself**
 | --- | --- |
 | `k6s2-core.sqfs` | `1,662,976 B` (`1,624.0 KiB`) |
 | `k6s2-dongle.sqfs` | `954,368 B` (`932.0 KiB`) |
-| `harmony-hub-k6s2-layout-r.uImage` (stage-2 norescue, as staged on `mtd5`) | `1,373,438 B` (`1,342 KiB`) |
+| `harmony-hub-k6s2-layout-r.uImage` (stage-2 norescue, as staged on `mtd5`) | `1,275,422 B` (`1,246 KiB`) |
 | `harmony-hub-loader.uImage` | `662,395 B` (the loader needs none of this) |
 | `mtd5` clean | `4,480 KiB` free |
-| `mtd5` after stage-2 | `3,088 KiB` free |
-| `mtd5` after `core.sqfs` | `1,428 KiB` free |
-| `mtd5` with `dongle.sqfs` as well | `472 KiB` free — fits under the **448 KiB floor (D18)**, so every dongle family fits on the store |
+| `mtd5` after stage-2 | `3,200 KiB` free |
+| `mtd5` after `core.sqfs` | `1,544 KiB` free |
+| `mtd5` with `dongle.sqfs` as well | `588 KiB` free — fits under the **448 KiB floor (D18)**, so every dongle family fits on the store |
 | Hub 1 `mtd4` as flashed (2026-12-07) | `3,848 KiB` used, `1,272 KiB` free on the stock 5,120 KiB data partition |
-| Hub 1 Layout R `mtd4` (5,696 KiB), this payload, no plugins | **~1,320 KiB free (measured 1,316–1,328 KiB across runs, `layout-r` gate, Matter 1b)** — **below the 1,536 KiB floor** (pre-existing since PR #519, which fails the gate closed on it) |
+| Hub 1 Layout R `mtd4` (5,696 KiB), this payload, no plugins | **~1,320 KiB free (measured 1,316–1,328 KiB across runs, `layout-r` gate)** — **below the 1,536 KiB floor** (pre-existing since PR #519, which fails the gate closed on it) |
 | Hub 1 Layout R `mtd4` + 2 TV plugins (Samsung + Fire TV) | **1,116 KiB free (measured, PR #519)** — **420 KiB below the floor** |
 | Hub 1 Layout R `mtd4` + 3 TV plugins (+ Roku) | **1,052 KiB free (measured, PR #519)** — **484 KiB below the floor** |
 | Hub 1 `mtd4` with the dongle pack (`--target data`, 932 KiB) | `~1,320 - 932 = ~388 KiB` free — the `1,536 KiB` floor still refuses it (the pack belongs on `mtd5`, where D18 makes it fit) |
 
-Measured again at Matter step 1b (2026-12-12, `layout-r` gate Proof 6):
+Measured again for the 448 KiB reserve (2026-12-12, `layout-r` gate Proof 6):
 clean `mtd5` leaves `4,480 KiB`; stage-2 (norescue) + `core.sqfs` leave
 `1,424 KiB`; adding `dongle.sqfs` leaves **`468 KiB` free**, above the
 **448 KiB** reserve (D18: 7 erase blocks; JFFS2 garbage collection needs
@@ -297,15 +297,6 @@ about 5). Under the old 512 KiB reserve the same pack was refused about
 20 KiB short. The `mtd4` 1,536 KiB floor is unchanged, and Hub 1 `mtd4`
 remains below it (payload-only wave measured ~1,320 KiB free this run) —
 that shortfall predates this change and the gate fails closed on it.
-
-Measured again at PR #533's Thread-RIO fix (2026-12-12, same Proof 6):
-`CONFIG_IPV6_ROUTER_PREF` + `CONFIG_IPV6_ROUTE_INFO` grow the two-slot
-`harmony-hub-k6s2.uImage` to `1,930,351 B` (+1,458 B; `35,729 B` under the
-`1,966,080 B` cap) and the Layout R stage-2 to `1,389,275 B` (+1,077 B).
-Clean `mtd5` leaves `4,480 KiB`; stage-2 + `core.sqfs` leave `1,420 KiB`;
-adding `dongle.sqfs` leaves **`468 KiB` free**, still above the 448 KiB
-reserve. Hub 1 `mtd4` measured ~1,320 KiB free again — the gate still
-fails closed on that pre-existing floor only.
 
 Measured again for the `regulatory.db` fix (2026-12-18, same Proof 6): the
 stage-2 initramfs carries the pinned `regulatory.db` (`6,348 B`, the pinned
@@ -353,6 +344,14 @@ the two-slot `harmony-hub-k6s2.uImage` from `1,932,092 B` to `1,905,251 B`
 (`-9,181 B`) and `harmony-hub-recovery.uImage` from `1,618,186 B` to
 `1,598,080 B` (`-20,106 B`), with the AR9330 ath9k patches and the Hub
 driver fixes included. `k6s2-core.sqfs` is unchanged at `1,662,976 B`.
+
+Measured again with IPv6 off (2026-12-21, same Proof 6, against the commit
+before it): the two-slot `harmony-hub-k6s2.uImage` drops from `1,905,609 B` to
+`1,806,773 B` (`-98,836 B`) and the Layout R stage-2 from `1,374,492 B` to
+`1,275,422 B` (`-99,070 B`); the loader and recovery images are unchanged. With
+`dongle.sqfs` staged, `mtd5` keeps **588 KiB free** (488 KiB before). Hub 1
+`mtd4` measured 1,220 KiB free payload-only (1,212 KiB before); the gate still
+fails closed on that pre-existing floor only.
 
 ## Updating the store when the new pack does not fit beside the old one
 

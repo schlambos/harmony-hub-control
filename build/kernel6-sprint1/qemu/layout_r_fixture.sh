@@ -229,7 +229,7 @@ case "$mode" in
             chmod 755 "/mnt/data/data/codex/bin/$b"
         done
         for s in init.sh ble_service.sh bundled_plugins.sh codex_breadcrumb.sh \
-                 hubd_service.sh matter_usb.sh offline_egress_guard.sh recovery_ap.sh \
+                 hubd_service.sh offline_egress_guard.sh recovery_ap.sh \
                  usb_eth_service.sh usb_port_service.sh; do
             cp "/fixture/payload/$s" "/mnt/data/data/codex/$s"
             chmod 755 "/mnt/data/data/codex/$s"

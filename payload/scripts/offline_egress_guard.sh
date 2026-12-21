@@ -12,13 +12,6 @@ SYS=${GUARD_SYS:-/sys}
 USBETH_WIFI_OFF=${GUARD_USBETH_WIFI_OFF:-/var/run/codex-usb-eth-wifi-off}
 USBETH_PID=${GUARD_USBETH_PID:-/var/run/codex-usb-eth-worker.pid}
 USBETH_SERVICE=${GUARD_USBETH_SERVICE:-/data/codex/usb_eth_service.sh}
-# IPv6 is local-only: link-local plus unique-local (fc00::/7) for Matter
-# on-network commissioning and Thread border routers (D13), never a global
-# SLAAC/DHCPv6 address, a global route or an IPv6 default route. The cloud
-# blocker is IPv4-only, so an IPv6 default route would route straight around
-# it. All knobs are here so the guard can be exercised off-hub.
-IPV6_SYS=${GUARD_IPV6_SYS:-/proc/sys/net/ipv6}
-IP6=${GUARD_IP6:-ip}
 # Tells usb_eth_service.sh this running guard has wifi_watchdog. A guard from
 # before it keeps running its old code after an upgrade until the hub
 # restarts, and usb_eth_service.sh won't turn Wi-Fi off without the watchdog.
@@ -319,110 +312,6 @@ save_dns_state() {
 # ignores codex-lan-dev without a worker. If recover can't run or finish,
 # at least reconnect Wi-Fi here; the next tick tries again. This guard is
 # always running (init.sh respawns it).
-
-# IPv6 stays local: link-local (fe80::/10) plus unique-local (fc00::/7),
-# and nothing else. The hub's cloud blocker is IPv4-only, so a global
-# SLAAC/DHCPv6 address, a global route or an IPv6 default route would be a
-# way around it. Matter on-network commissioning needs link-local IPv6 and
-# its multicast (ff02::fb mDNS, ff02::1); reaching Thread devices through a
-# border router needs ULA (D13): the border router advertises the Thread
-# mesh's ULA prefix as an OFF-LINK route, in a Route Information Option
-# (RFC 4191) in its router advertisements on the Wi-Fi LAN, and that RIO
-# route is the only way to reach Thread devices - the IPv4 default route
-# is deliberately absent and no IPv6 default may exist. So RAs are accepted
-# (accept_ra=1: autoconfiguration stays ON, the kernel forms link-local and
-# SLAAC addresses only under it; forwarding stays off, so the hub is a
-# host, never a router) and the sysctls below shape what an RA may install:
-#   accept_ra_defrtr=0: the kernel never installs an RA default route, so
-#     no IPv6 default exists at any moment, not even between an RA and the
-#     next tick;
-#   accept_ra_rt_info_max_plen=64 (min_plen=0): a RIO installs its route
-#     only with prefix length 1..64 (the Thread mesh /64; plen 0 is refused
-#     with defrtr=0, anything longer is ignored). The sysctls exist only
-#     with CONFIG_IPV6_ROUTE_INFO (stage-2 has it, PR #533).
-# What is left for the per-tick pruning (every 2 s in the monitor loop): a
-# global SLAAC address can still briefly form between an RA and the next
-# tick (the SLAAC prefix itself stays accepted, only its global address is
-# pruned) and is then deleted, as is any global route and any IPv6 default
-# from another source (manual, DHCPv6, an RA received before this guard
-# first ran). Kept: link-local, ULA addresses, on-link ULA prefix routes
-# and ULA RIO routes (fc00::/7 destination via the border router's
-# link-local next hop). There is no ip6tables in the 6.18 hub kernel, and
-# none is needed: defrtr=0 leaves no default route ever and pruning leaves
-# no route a global destination could be sent over and no global source
-# address to answer one. The defaults also apply to interfaces created
-# later. On stock 2.6.31 there is no IPv6 and this is a no-op.
-ipv6_ula_only() {
-  [ -d "$IPV6_SYS" ] || return 0
-  _f=""
-  for _f in forwarding accept_redirects accept_source_route; do
-    for _d in all default; do
-      _p="$IPV6_SYS/conf/$_d/$_f"
-      [ -w "$_p" ] && echo 0 > "$_p" 2>/dev/null || true
-    done
-  done
-  for _d in all default; do
-    _p="$IPV6_SYS/conf/$_d/accept_ra"
-    [ -w "$_p" ] && echo 1 > "$_p" 2>/dev/null || true
-    _p="$IPV6_SYS/conf/$_d/accept_ra_defrtr"
-    [ -w "$_p" ] && echo 0 > "$_p" 2>/dev/null || true
-    _p="$IPV6_SYS/conf/$_d/accept_ra_rt_info_max_plen"
-    [ -w "$_p" ] && echo 64 > "$_p" 2>/dev/null || true
-    _p="$IPV6_SYS/conf/$_d/accept_ra_rt_info_min_plen"
-    [ -w "$_p" ] && echo 0 > "$_p" 2>/dev/null || true
-  done
-  for _if in "$SYS"/class/net/*; do
-    [ -d "$_if" ] || continue
-    _n=${_if##*/}
-    _p="$IPV6_SYS/conf/$_n/accept_ra"
-    [ -w "$_p" ] && echo 1 > "$_p" 2>/dev/null || true
-    _p="$IPV6_SYS/conf/$_n/accept_ra_defrtr"
-    [ -w "$_p" ] && echo 0 > "$_p" 2>/dev/null || true
-    _p="$IPV6_SYS/conf/$_n/accept_ra_rt_info_max_plen"
-    [ -w "$_p" ] && echo 64 > "$_p" 2>/dev/null || true
-    _p="$IPV6_SYS/conf/$_n/accept_ra_rt_info_min_plen"
-    [ -w "$_p" ] && echo 0 > "$_p" 2>/dev/null || true
-    _p="$IPV6_SYS/conf/$_n/forwarding"
-    [ -w "$_p" ] && echo 0 > "$_p" 2>/dev/null || true
-  done
-  # No global unicast address, whatever put it there (SLAAC, DHCPv6, manual).
-  # Filtered by prefix here, not by "scope global": busybox ip may ignore the
-  # scope argument, and deleting the link-local address would break Matter
-  # commissioning. Link-local is fe80::/10 (fe8*/fe9*/fea*/feb*), unique-
-  # local fc00::/7 (fc*/fd*), multicast ff00::/8, loopback ::1: those stay.
-  $IP6 -6 -o addr show 2>/dev/null | while read -r _idx _name _fam _addr _rest; do
-    [ -n "$_addr" ] || continue
-    case "$_addr" in
-      fe8*|fe9*|fea*|feb*|fc*|fd*|ff*|::1*) ;;
-      *) $IP6 -6 addr del "$_addr" dev "$_name" >/dev/null 2>&1 || true ;;
-    esac
-  done
-  # No IPv6 default route and no global route: accept_ra_defrtr=0 above
-  # means an RA never installs a default (or a plen-0 RIO route) at all,
-  # so this is defence in depth for defaults/routes from other sources. ULA
-  # stays reachable over its on-link prefix route and over a RIO route
-  # (fc00::/7 destination via the border router's link-local next hop).
-  # Link-local fe80::/10, unique-local fc00::/7, multicast ff00::/8 and ::1
-  # stay.
-  $IP6 -6 route show 2>/dev/null | while read -r _dst _rest; do
-    case "$_dst" in
-      default|*:*) ;; # examined below
-      *) continue ;;
-    esac
-    case "$_dst" in
-      default)
-        _n=0
-        while [ "$_n" -lt 8 ] && $IP6 -6 route del default >/dev/null 2>&1; do
-          _n=$((_n + 1))
-        done
-        ;;
-      fe8*|fe9*|fea*|feb*|fc*|fd*|ff*|::1|::) ;;
-      *) $IP6 -6 route del "$_dst" >/dev/null 2>&1 || true ;;
-    esac
-  done
-  return 0
-}
-
 wifi_watchdog() {
   [ -f "$USBETH_WIFI_OFF" ] || [ -f "$LAN_DEV_FILE" ] || return 0
   usbeth_worker_alive && return 0
@@ -492,7 +381,6 @@ enforce_once() {
   wifi_watchdog
   LAN=$(lan_dev)
   ensure_multicast_route
-  ipv6_ula_only
   CURRENT_GATEWAY=$(default_gateway "$LAN")
   if blocker_enabled; then
     [ -n "$CURRENT_GATEWAY" ] && echo "$CURRENT_GATEWAY" > "$GATEWAY_STATE"

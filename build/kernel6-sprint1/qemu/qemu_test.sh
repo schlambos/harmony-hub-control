@@ -45,22 +45,6 @@
 #                         SHA-256 and mounted by loop; corrupt, missing and wrong-ID packs are
 #                         never mounted and never stop boot (the wrong-ID case is also what an
 #                         interrupted store update leaves behind)
-#   qemu_test.sh matter   Matter step 1 plumbing on the Malta test kernel (64 MiB):
-#                         IPv6 link-local + ULA only with the IPv4 guard unchanged, zram
-#                         swap under the memory-spike replay, USB swap behind it,
-#                         and the verified USB pack (good, corrupt, missing, late,
-#                         safe eject). Needs the qemu-test-modules fixture and a
-#                         run via docker.sh (mksquashfs/mkfs.ext4/mkswap/sfdisk
-#                         and the MIPS cross compiler for memhog)
-#   qemu_test.sh ula      Matter step 1b ULA proof (D13, PR #533): two Malta
-#                         guests on one socket LAN; the peer advertises a ULA
-#                         and a global prefix by RA plus a Route Information
-#                         Option for an off-link ULA prefix, and the hub (real
-#                         egress guard on a tick) accepts ULA and reaches both
-#                         hosts (on-link and via RIO) but never uses the global
-#                         prefix and never installs an IPv6 default route
-#                         (sampled continuously), with link-local and IPv4
-#                         unchanged
 #   qemu_test.sh budget   measured mtd5 (stage-2 + core.sqfs + dongle.sqfs) and Hub 1 mtd4
 #                         usage; needs HUB1_BACKUP
 #   qemu_test.sh all      fs and rw; the recovery mode also needs the test-only binaries below
@@ -1742,7 +1726,7 @@ PY
                 cp "$OUT_DIR/$b" "$dir/fixture/payload-bin/$b"
             done
             for s in init.sh ble_service.sh bundled_plugins.sh codex_breadcrumb.sh \
-                     hubd_service.sh matter_usb.sh offline_egress_guard.sh recovery_ap.sh \
+                     hubd_service.sh offline_egress_guard.sh recovery_ap.sh \
                      usb_eth_service.sh usb_port_service.sh dropbear dropbearkey rcS.local \
                      netservicestarter.lua codexactivity.lua codexmqtt.lua haautomation.lua; do
                 cp "$OUT_DIR/$s" "$dir/fixture/payload/$s"
@@ -2601,187 +2585,8 @@ PY
     echo "RESULT mtd4_migrated_all=OK"
 }
 
-test_ula() {
-    # Matter step 1b (BUILD_MATTER_1B_ULA_AND_CHECKS_PROMPT, D13/D18; PR #533
-    # adds the Thread RIO case): two Malta guests cabled together on a socket
-    # LAN. The peer (ula_peer_init.sh + ra_sender.c) advertises a ULA prefix
-    # and a global prefix side by side by router advertisement, plus a Route
-    # Information Option for an off-link ULA prefix (fd11:22::/64) through
-    # itself; the hub (ula_hub_check.sh) runs the real
-    # offline_egress_guard.sh on a 2 s tick and proves the ULA prefix is
-    # accepted and its host reachable, the RIO route is installed and its
-    # off-link host reachable over guard ticks, no IPv6 default route ever
-    # appears (accept_ra_defrtr=0, sampled continuously), the global prefix
-    # is never used and its host unreachable, link-local still works, and
-    # the IPv4 guard is unchanged.
-    local repo_root guard_src cross_gcc stage
-    repo_root="$(cd "$HERE/../../.." && pwd)"
-    [ -s "$KERNEL" ] || { echo "ula: $KERNEL missing (run build.sh malta first)" >&2; return 1; }
-    [ -s "$SLIM_BUSYBOX" ] || { echo "ula: $SLIM_BUSYBOX missing (build the complete BusyBox 1.37)" >&2; return 1; }
-    [ -s "$OUT_DIR/qemu-test-modules/load.list" ] || { echo "ula: $OUT_DIR/qemu-test-modules missing (run build.sh malta first)" >&2; return 1; }
-    guard_src="$OUT_DIR/offline_egress_guard.sh"
-    [ -f "$guard_src" ] || guard_src="$repo_root/payload/scripts/offline_egress_guard.sh"
-    [ -f "$guard_src" ] || { echo "ula: product script $guard_src missing (run via docker.sh, which stages it into out/)" >&2; return 1; }
-    cross_gcc="$(command -v mips-linux-gnu-gcc || command -v mips-linux-gnu-gcc-13 || true)"
-    [ -n "$cross_gcc" ] || { echo "ula: MIPS cross compiler missing (run via docker.sh)" >&2; return 1; }
-    "$cross_gcc" -O2 -static -o "$T/ra_sender" "$HERE/ra_sender.c" || return 1
-
-    # One multicast socket segment for both guests. Multicast (ND, RA)
-    # crosses it as on a real LAN; broadcast ARP observably does not (see
-    # ula_hub_check.sh), so IPv4 there is asserted at routing level.
-    # Distinct MACs: the QEMU default would give both guests the same
-    # one, breaking DAD and neighbour resolution.
-    local qemu_peer=("${QEMU[@]}" -m 64 -device pcnet,netdev=n0,romfile=,mac=52:54:00:12:34:57 \
-        -netdev socket,id=n0,mcast=230.0.0.1:18777)
-    local qemu_hub=("${QEMU[@]}" -m 64 -device pcnet,netdev=n0,romfile=,mac=52:54:00:12:34:56 \
-        -netdev socket,id=n0,mcast=230.0.0.1:18777)
-
-    # Peer guest: static addresses + the RA sender.
-    stage="$T/ula-peer-stage"
-    initramfs "$stage" "$HERE/ula_peer_init.sh" "$T/ula-peer.cpio" \
-        sh mount mkdir cat sleep ip ifconfig grep ls insmod sync poweroff
-    mkdir -p "$stage/fixture/modules"
-    cp "$OUT_DIR/qemu-test-modules/load.list" "$stage/fixture/modules/"
-    while read -r _m; do cp "$OUT_DIR/qemu-test-modules/$_m" "$stage/fixture/modules/"; done < "$OUT_DIR/qemu-test-modules/load.list"
-    cp "$T/ra_sender" "$stage/fixture/ra_sender" && chmod 755 "$stage/fixture/ra_sender"
-    (cd "$stage" && find . | cpio -o -H newc --quiet) > "$T/ula-peer.cpio"
-
-    # Hub guest: the real guard, ticked in the background.
-    stage="$T/ula-hub-stage"
-    initramfs "$stage" "$HERE/ula_hub_check.sh" "$T/ula-hub.cpio" \
-        sh mount mkdir cat sleep usleep ip ping6 ping ifconfig route grep ls sed awk \
-        wc tr date cp chmod rm insmod sync poweroff
-    mkdir -p "$stage/fixture/modules"
-    cp "$OUT_DIR/qemu-test-modules/load.list" "$stage/fixture/modules/"
-    while read -r _m; do cp "$OUT_DIR/qemu-test-modules/$_m" "$stage/fixture/modules/"; done < "$OUT_DIR/qemu-test-modules/load.list"
-    cp "$guard_src" "$stage/fixture/offline_egress_guard.sh" && chmod 755 "$stage/fixture/offline_egress_guard.sh"
-    (cd "$stage" && find . | cpio -o -H newc --quiet) > "$T/ula-hub.cpio"
-
-    # Peer first (it advertises from boot); the hub is the guest under test.
-    # --finish-on the full "=OK" (as ble/wifi3 do): a bare "RESULT ula_done="
-    # prefix matches mid-line over the serial stream, qemu_run.py then kills
-    # QEMU and inserts its own newline, splitting the verdict line and failing
-    # a passing gate. On FAIL the guest still powers off, ending the run.
-    python3 "$HERE/qemu_run.py" --log "$R/ula-peer.log" --seconds 300 -- \
-        "${qemu_peer[@]}" -serial null -serial stdio -initrd "$T/ula-peer.cpio" \
-        -append "console=ttyS1 rdinit=/init" &
-    local peer_pid=$!
-    local log="$R/ula-hub.log"
-    python3 "$HERE/qemu_run.py" --log "$log" --seconds 300 --finish-on "RESULT ula_done=OK" -- \
-        "${qemu_hub[@]}" -serial null -serial stdio -initrd "$T/ula-hub.cpio" \
-        -append "console=ttyS1 rdinit=/init" || true
-    kill "$peer_pid" 2>/dev/null || true
-    wait "$peer_pid" 2>/dev/null || true
-    grep -a '^RESULT' "$log" || true
-    guest_result ula_done "$log" || return 1
-    grep -aq "=FAIL" "$log" && { echo "ula: FAIL results in $log" >&2; return 1; }
-    grep -aq "Kernel panic" "$log" && { echo "ula: kernel panic in $log" >&2; return 1; }
-    grep -aq "Kernel panic" "$R/ula-peer.log" && { echo "ula: kernel panic in peer log" >&2; return 1; }
-    echo 'RESULT ula_all=OK'
-}
-
-test_matter() {
-    # Matter step 1 (BUILD_MATTER_1_KERNEL_USB_PLUMBING_PROMPT): kernel IPv6 and
-    # swap, the IPv6 egress guard, and the USB pack/swap plumbing. The guest
-    # init (matter_check.sh) runs the whole sequence on a 64 MiB Malta with a
-    # pcnet32 NIC and a USB flash image (ext4 data partition + swap partition).
-    local repo_root matter_src guard_src usbport_src disk log mode stage initrd
-    local cross_gcc
-    repo_root="$(cd "$HERE/../../.." && pwd)"
-    [ -s "$KERNEL" ] || { echo "matter: $KERNEL missing (run build.sh malta first)" >&2; return 1; }
-    [ -s "$SLIM_BUSYBOX" ] || { echo "matter: $SLIM_BUSYBOX missing (build the complete BusyBox 1.37)" >&2; return 1; }
-    [ -d "$OUT_DIR/qemu-test-modules" ] || { echo "matter: $OUT_DIR/qemu-test-modules missing (run build.sh malta first)" >&2; return 1; }
-    [ -s "$OUT_DIR/qemu-test-modules/load.list" ] || { echo "matter: qemu-test-modules has no load.list" >&2; return 1; }
-    matter_src="$OUT_DIR/matter_usb.sh"
-    [ -f "$matter_src" ] || matter_src="$repo_root/payload/scripts/matter_usb.sh"
-    guard_src="$OUT_DIR/offline_egress_guard.sh"
-    [ -f "$guard_src" ] || guard_src="$repo_root/payload/scripts/offline_egress_guard.sh"
-    usbport_src="$OUT_DIR/usb_port_service.sh"
-    [ -f "$usbport_src" ] || usbport_src="$repo_root/payload/scripts/usb_port_service.sh"
-    for f in "$matter_src" "$guard_src" "$usbport_src"; do
-        [ -f "$f" ] || { echo "matter: product script $f missing (run via docker.sh, which stages it into out/)" >&2; return 1; }
-    done
-    command -v mksquashfs > /dev/null || { echo "matter: mksquashfs missing (run via docker.sh)" >&2; return 1; }
-    command -v mkfs.ext4 > /dev/null || { echo "matter: mkfs.ext4 missing (run via docker.sh)" >&2; return 1; }
-    command -v mkswap > /dev/null || { echo "matter: mkswap missing (run via docker.sh)" >&2; return 1; }
-    command -v sfdisk > /dev/null || { echo "matter: sfdisk missing (run via docker.sh)" >&2; return 1; }
-    cross_gcc="$(command -v mips-linux-gnu-gcc || command -v mips-linux-gnu-gcc-13 || true)"
-    [ -n "$cross_gcc" ] || { echo "matter: MIPS cross compiler missing (run via docker.sh)" >&2; return 1; }
-
-    # The verified pack: a placeholder payload at the pack root.
-    rm -rf "$T/matter-pack-root" "$T/matter-usb-root" && mkdir -p "$T/matter-pack-root" "$T/matter-usb-root/matter"
-    { echo "matter step 1 placeholder bridge (step 2 installs the real one)"; \
-      for i in $(seq 1 2000); do echo "pack padding line $i"; done; } > "$T/matter-pack-root/matter-bridge"
-    mksquashfs "$T/matter-pack-root" "$T/matter-bridge.sqfs" -b 128K -comp xz -noappend \
-        -all-root -no-xattrs -no-exports -processors 1 > "$T/matter-mksquashfs.log" 2>&1 ||
-        { tail -n 10 "$T/matter-mksquashfs.log" >&2; return 1; }
-    cp "$T/matter-bridge.sqfs" "$T/matter-usb-root/matter/matter-bridge.sqfs"
-    printf '#!/bin/sh\necho probe-ran\n' > "$T/matter-usb-root/matter/probe.sh" && chmod 755 "$T/matter-usb-root/matter/probe.sh"
-    local pack_sha
-    pack_sha="$(sha256sum "$T/matter-bridge.sqfs" | cut -d ' ' -f1)"
-
-    # USB flash image: partition 1 ext4 (data + pack), partition 2 swap.
-    disk="$T/matter-usb.img"
-    rm -f "$disk" "$T/matter-data.img" "$T/matter-swap.img"
-    truncate -s 64M "$T/matter-data.img" "$T/matter-swap.img" && truncate -s 129M "$disk"
-    mkfs.ext4 -q -F -d "$T/matter-usb-root" "$T/matter-data.img" || return 1
-    mkswap "$T/matter-swap.img" > /dev/null || return 1
-    printf 'label: dos\nstart=2048, size=131072, type=83\nstart=133120, size=131072, type=82\n' | sfdisk "$disk" || return 1
-    dd if="$T/matter-data.img" of="$disk" bs=512 seek=2048 conv=notrunc 2>/dev/null || return 1
-    dd if="$T/matter-swap.img" of="$disk" bs=512 seek=133120 conv=notrunc 2>/dev/null || return 1
-
-    "$cross_gcc" -O2 -static -o "$T/memhog" "$HERE/memhog.c" || return 1
-
-    for mode in full missing-drive; do
-        stage="$T/matter-stage-$mode"
-        initramfs "$stage" "$HERE/matter_check.sh" "$T/matter-$mode.cpio" \
-            sh mount umount mkdir cat chmod sleep insmod ifconfig grep killall rm cp mv ln sync \
-            poweroff ip route sed awk wc dd mknod date ls stat df tr cut head tail dmesg \
-            mkswap swapon swapoff blkid sha256sum setsid ping \
-            uname ps pidof readlink expr basename dirname hostname free
-        mkdir -p "$stage/fixture/modules"
-        cp "$OUT_DIR/qemu-test-modules/load.list" "$stage/fixture/modules/"
-        while read -r _m; do cp "$OUT_DIR/qemu-test-modules/$_m" "$stage/fixture/modules/"; done < "$OUT_DIR/qemu-test-modules/load.list"
-        cp "$matter_src" "$stage/fixture/matter_usb.sh"
-        cp "$guard_src" "$stage/fixture/offline_egress_guard.sh"
-        cp "$usbport_src" "$stage/fixture/usb_port_service.sh"
-        cp "$T/memhog" "$stage/fixture/memhog"
-        cp "$T/matter-bridge.sqfs" "$stage/fixture/good.sqfs"
-        printf '%s %s\n' "$pack_sha" "matter-bridge.sqfs" > "$stage/fixture/expected.sha256"
-        printf '%s\n' "$mode" > "$stage/fixture/mode"
-        chmod 755 "$stage/fixture/memhog" \
-            "$stage/fixture/matter_usb.sh" "$stage/fixture/offline_egress_guard.sh" "$stage/fixture/usb_port_service.sh"
-        (cd "$stage" && find . | cpio -o -H newc --quiet) > "$T/matter-$mode.cpio"
-    done
-
-    # romfile= empty: the container's QEMU has no efi-pcnet.rom option ROM, and
-    # the guest never boots from the NIC.
-    local qemu_matter=("${QEMU[@]}" -m 64 -device pcnet,netdev=n0,romfile= -netdev user,id=n0)
-    log="$R/matter-full.log"
-    python3 "$HERE/qemu_run.py" --log "$log" --seconds 900 --finish-on "RESULT matter_done=OK" -- \
-        "${qemu_matter[@]}" -serial null -serial stdio -initrd "$T/matter-full.cpio" \
-        -append "console=ttyS1 rdinit=/init" \
-        -drive file="$disk",format=raw,if=none,id=usbdisk \
-        -device usb-storage,drive=usbdisk,id=usbdisk0
-    grep -a '^RESULT' "$log" || true
-    guest_result matter_done "$log" || return 1
-    grep -aq "=FAIL" "$log" && { echo "matter: FAIL results in $log" >&2; return 1; }
-    grep -aq "Kernel panic" "$log" && { echo "matter: kernel panic in $log" >&2; return 1; }
-
-    log="$R/matter-missing-drive.log"
-    python3 "$HERE/qemu_run.py" --log "$log" --seconds 600 --finish-on "RESULT matter_done=OK" -- \
-        "${qemu_matter[@]}" -serial null -serial stdio -initrd "$T/matter-missing-drive.cpio" \
-        -append "console=ttyS1 rdinit=/init"
-    grep -a '^RESULT' "$log" || true
-    guest_result matter_done "$log" || return 1
-    grep -aq "=FAIL" "$log" && { echo "matter: FAIL results in $log" >&2; return 1; }
-    echo 'RESULT matter_all=OK'
-}
-
 case "${1:-all}" in
     ble) test_ble ;;
-    matter) test_matter ;;
-    ula) test_ula ;;
     hal) test_hal ;;
     night) test_night ;;
     mtd-rw) test_mtd_rw ;;
@@ -2802,5 +2607,5 @@ case "${1:-all}" in
     layout-r) test_layout_r ;;
     mtd4-migrated) test_mtd4_migrated ;;
     all) test_fs; test_rw ;;
-    *) echo "usage: $0 fs|boot|rw|mtd-rw|hal|night|ble|matter|ula|recovery|migration|recovery-ap|store|capacity|wifi3|wifi5g|oneslot|stage-recovery|factoryreset|pack|budget|layout-r|mtd4-migrated|all" >&2; exit 1 ;;
+    *) echo "usage: $0 fs|boot|rw|mtd-rw|hal|night|ble|recovery|migration|recovery-ap|store|capacity|wifi3|wifi5g|oneslot|stage-recovery|factoryreset|pack|budget|layout-r|mtd4-migrated|all" >&2; exit 1 ;;
 esac
