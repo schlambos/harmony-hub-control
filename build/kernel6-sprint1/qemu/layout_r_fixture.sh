@@ -240,9 +240,10 @@ case "$mode" in
         chmod 755 /mnt/data/etc/init.d/rcS.local
         mkdir -p /mnt/data/opt/luaworks/tasks/connectserver
         cp /fixture/payload/netservicestarter.lua /mnt/data/opt/luaworks/tasks/connectserver/
-        mkdir -p /mnt/data/pkg/codexactivity /mnt/data/pkg/codexmqtt
+        mkdir -p /mnt/data/pkg/codexactivity /mnt/data/pkg/codexmqtt /mnt/data/pkg/haautomation
         cp /fixture/payload/codexactivity.lua /mnt/data/pkg/codexactivity/
         cp /fixture/payload/codexmqtt.lua /mnt/data/pkg/codexmqtt/
+        cp /fixture/payload/haautomation.lua /mnt/data/pkg/haautomation/
         sync
         report_data p0
         # The update carries no plugin packages. This empty wave proves it adds

@@ -175,6 +175,7 @@ KERNEL6_SOURCE_FILES = {
     "ar9330_logitech_harmony-hub.layout-r.dts",
     "ar9330_logitech_harmony-hub.recovery.dts", "recovery.config",
     "tools/stage-pack.sh", "tools/build-slim-root.sh", "tools/build_slim_root.py",
+    "tools/build_migrated_mtd4.py",
 }
 KERNEL6_SOURCE_PREFIXES = ("patches/", "initramfs/", "drivers/", "slim-root-files/")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")

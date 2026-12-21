@@ -905,6 +905,7 @@ class StageGplSourcesTest(unittest.TestCase):
         k6 = release.hub_zip_archive_paths(kernel6=True)
         self.assertTrue(any(p.startswith("third_party/wolfssl-") for p in k6))
         self.assertIn("build/kernel6-sprint1", k6)
+        self.assertIn("tools/build_migrated_mtd4.py", release.KERNEL6_SOURCE_FILES)
         self.assertIn("payload/scripts", k6)
 
 

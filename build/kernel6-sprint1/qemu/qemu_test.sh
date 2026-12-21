@@ -1612,7 +1612,7 @@ PY
             for s in init.sh ble_service.sh bundled_plugins.sh codex_breadcrumb.sh \
                      hubd_service.sh matter_usb.sh offline_egress_guard.sh recovery_ap.sh \
                      usb_eth_service.sh usb_port_service.sh dropbear dropbearkey rcS.local \
-                     netservicestarter.lua codexactivity.lua codexmqtt.lua; do
+                     netservicestarter.lua codexactivity.lua codexmqtt.lua haautomation.lua; do
                 cp "$OUT_DIR/$s" "$dir/fixture/payload/$s"
             done
             mkdir -p "$dir/fixture/plugins1" "$dir/fixture/plugins2" "$dir/fixture/plugins3"
@@ -2116,6 +2116,359 @@ PY
     echo "RESULT layout_r_all=OK"
 }
 
+test_mtd4_migrated() {
+    # §5.2 item 10: prove build_migrated_mtd4.py images mount cleanly on Linux
+    # 6.18.65 Layout R mtd4 (5,696 KiB), pass POST /flash/data via recovery-api
+    # + mtdflash write data, preserve modes/uid/gid/links/specials/xattrs,
+    # survive write/modify/delete/sync/remount, measure real df -k >= 1,536 KiB,
+    # and boot Layout R /init with overlayfs and zero migrate_data moves.
+    local loader="$OUT_DIR/vmlinux-malta-loader"
+    local rec_uimg="$OUT_DIR/vmlinux-malta-recovery.uImage"
+    local rec_elf="$OUT_DIR/vmlinux-malta-recovery"
+    local slim_root="$OUT_DIR/slim-root-extra.sqfs"
+    local hub_loader="$OUT_DIR/harmony-hub-loader-layout-r.uImage"
+    local stage2_tar="$OUT_DIR/qemu-stage2.tar"
+    local core_sqfs="$OUT_DIR/qemu-core.sqfs"
+    local core_id_file="$OUT_DIR/qemu-core-pack-id"
+    local xattr_chk="$OUT_DIR/qemu-xattr-check"
+    local req
+    for req in "$loader" "$rec_uimg" "$rec_elf" "$slim_root" "$hub_loader" \
+               "$stage2_tar" "$core_sqfs" "$core_id_file" "$xattr_chk" "$SLIM_BUSYBOX" \
+               "$OUT_DIR/k6-stage"; do
+        [ -s "$req" ] || { echo "mtd4-migrated: missing prerequisite $req" >&2; return 1; }
+    done
+
+    local MTD_LR="phram.phram=nor,$FLASH_ADDR,16Mi,64ki mtdparts=nor:64k(u-boot)ro,960k(loader),1728k(recovery),3136k(root),5696k(data),4736k(store),64k(mfg)ro"
+    local KARGS_LR="mem=64M console=ttyS1 $MTD_LR rdinit=/init"
+    local KARGS_LR_PREP="$MEMORY $MTD_LR"
+    local LR_LOADER_QEMU=(qemu-system-mips -M malta -cpu 24Kc -m 256 -display none -monitor none
+                          -no-reboot -vga none -kernel "$loader")
+    local workdir="$T/mtd4-mig"
+    local repo_root="${REPO_ROOT:-$(cd "$HERE/../../.." && pwd)}"
+    rm -rf "$workdir" && mkdir -p "$workdir"
+
+    # Build a clean Layout R base flash image (mtd4 erased to 0xFF).
+    local base_img="$workdir/lr-base.bin"
+    python3 - "$BACKUP" "$hub_loader" "$rec_uimg" "$slim_root" "$base_img" <<'PY'
+import os, sys
+backup, h_loader, m_rec, slim_root, out_path = sys.argv[1:6]
+img = bytearray(b'\xff' * 0x1000000)
+slots = [
+    (0x000000, 0x010000, os.path.join(backup, 'mtd0.bin')),
+    (0x010000, 0x0f0000, h_loader),
+    (0x100000, 0x1b0000, m_rec),
+    (0x2b0000, 0x310000, slim_root),
+    (0xff0000, 0x010000, os.path.join(backup, 'mtd6.bin')),
+]
+for off, limit, path in slots:
+    if not os.path.isfile(path):
+        continue
+    data = open(path, 'rb').read()
+    assert len(data) <= limit
+    img[off:off + len(data)] = data
+open(out_path, 'wb').write(img)
+PY
+
+    # Build fixtures + verify-files.txt manifests via build_migrated_mtd4.py.
+    local db_bin="$repo_root/payload/bin/dropbearmulti"
+    [ -f "$db_bin" ] || db_bin="$OUT_DIR/dropbearmulti"
+    local db_pin="$repo_root/build/pins/dropbearmulti"
+    python3 - "$repo_root" "$workdir" "$db_bin" "$db_pin" \
+        "${HUB1_BACKUP:-}" "${BACKUP:-}" "${HUB2_K6S1E_BACKUP:-}" <<'PY'
+import hashlib, io, json, os, stat, sys, tarfile, tempfile
+from pathlib import Path
+
+repo = Path(sys.argv[1])
+workdir = Path(sys.argv[2])
+db_bin = Path(sys.argv[3])
+db_pin = Path(sys.argv[4]) if sys.argv[4] and Path(sys.argv[4]).is_file() else None
+b_hub1 = Path(sys.argv[5]) if sys.argv[5] else None
+b_hub2s = Path(sys.argv[6]) if sys.argv[6] else None
+b_hub2k = Path(sys.argv[7]) if sys.argv[7] else None
+
+sys.path.insert(0, str(repo / "build/kernel6-sprint1/tools"))
+sys.path.insert(0, str(repo / "build/kernel6-sprint1/tests"))
+import build_migrated_mtd4 as bmm
+import test_build_migrated_mtd4 as tb
+
+def emit_manifest(built_path: Path, out_txt: Path, synthetic: bool):
+    tree = bmm.parse_jffs2(built_path.read_bytes())
+    lines = []
+    seen_ino = {}
+    for rel, ino, inode in tree.walk():
+        if not rel.startswith("upper/"):
+            continue
+        mode = stat.S_IMODE(inode.mode)
+        if stat.S_ISREG(inode.mode):
+            sha = hashlib.sha256(inode.data).hexdigest()
+            lines.append(f"reg|{rel}|{sha}|{mode:o}:{inode.uid}:{inode.gid}|")
+            if ino in seen_ino:
+                lines.append(f"hlink|{rel}|{seen_ino[ino]}|||")
+            else:
+                seen_ino[ino] = rel
+        elif stat.S_ISDIR(inode.mode):
+            lines.append(f"dir|{rel}|{mode:o}:{inode.uid}:{inode.gid}||")
+            if inode.xattrs.get((5, b"overlay.opaque")) == b"y":
+                lines.append(f"opaque|{rel}|||")
+        elif stat.S_ISLNK(inode.mode):
+            tgt = inode.data.decode("utf-8", "surrogateescape")
+            lines.append(f"lnk|{rel}|{tgt}|||")
+        elif stat.S_ISFIFO(inode.mode):
+            lines.append(f"fifo|{rel}|{mode:o}|||")
+        elif stat.S_ISSOCK(inode.mode):
+            lines.append(f"sock|{rel}|{mode:o}|||")
+        elif stat.S_ISCHR(inode.mode):
+            maj, mn = inode.rdev
+            lines.append(f"chr|{rel}|{mode:o}:{maj:x}:{mn:x}|||")
+    if synthetic:
+        for absent in ("upper/cache", "upper/data/rootssh", "upper/etc/.wh.hidden",
+                       "upper/etc/sub/.wh.__dir_opaque", "upper/data/codex/bin/busybox-extra"):
+            lines.append(f"absent|{absent}|||")
+    out_txt.write_text("\n".join(lines) + "\n")
+
+fixtures = []
+
+def build_fixture(name: str, bkp_dir: Path, synthetic: bool, allow_unk: bool):
+    fdir = workdir / name
+    fdir.mkdir(parents=True, exist_ok=True)
+    out = fdir / "mtd4.jffs2"
+    rep = bmm.build_migrated_mtd4(
+        bkp_dir, repo, db_bin, out,
+        dropbear_pin_path=db_pin,
+        allow_unknown_stock_hashes=allow_unk,
+    )
+    emit_manifest(out, fdir / "verify-files.txt", synthetic)
+    fixtures.append({
+        "name": name,
+        "synthetic": synthetic,
+        "size": rep["size"],
+        "estFreeKiB": rep["estimatedFreeKiB"],
+        "legacyTvKept": rep["legacyTvKept"],
+    })
+
+def inject_converted(mtd4_bytes: bytes, ids: list[str]) -> bytes:
+    t = bmm.parse_jffs2(mtd4_bytes)
+    has_upper = b"upper" in t.children.get(1, {})
+    prefix = "upper/" if has_upper else ""
+    for idx, pid in enumerate(ids):
+        tb._add_file(t, f"{prefix}data/codex/plugins/registry/{idx}", f"{pid} 1 0\n".encode(), 0o600)
+        tb._add_file(t, f"{prefix}data/codex/plugins/slots/{pid}/1/manifest.json", b"{}", 0o644)
+    return tb._pack_to_5m(t)
+
+# 1. Synthetic full-feature overlay fixture (always runs)
+with tempfile.TemporaryDirectory() as td:
+    td = Path(td)
+    t = bmm.Jffs2Tree()
+    op_ino = t.ensure_dir("upper/etc/opt-opaque")
+    t.inodes[op_ino].xattrs[(5, b"overlay.opaque")] = b"y"
+    t.inodes[op_ino].xattrs[(5, b"overlay.origin")] = b"stale"
+    sub_ino = t.ensure_dir("upper/etc/sub")
+    t.inodes[sub_ino].xattrs[(5, b"overlay.origin")] = b"stale"
+    tb._add_file(t, "upper/etc/sub/.wh.__dir_opaque", b"", 0o644)
+    tb._add_file(t, "upper/etc/.wh.hidden", b"", 0o644)
+    tb._add_file(t, "upper/etc/keep.conf", b"ok\n", 0o644)
+    tb._add_file(t, "upper/etc/dropbear/dropbear_ed25519_host_key", b"fake-key", 0o600)
+    tb._add_file(t, "upper/home/root/.ssh/authorized_keys", b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest qemu@test\n", 0o600)
+    t.inodes[t.get("upper/home/root/.ssh")[0]].mode = stat.S_IFDIR | 0o700
+    tb._add_special(t, "upper/dev/log", stat.S_IFSOCK | 0o666)
+    tb._add_special(t, "upper/etc/bluetooth/pin_exchange_fifo", stat.S_IFIFO | 0o644)
+    s_ino = tb._add_file(t, "upper/data/shared/one", b"same", 0o640, uid=10, gid=20)
+    t.link(t.ensure_dir("upper/data/shared"), b"two", s_ino)
+    tb._add_file(t, "upper/data/codex/bin/busybox-extra", b"old", 0o755)
+    tb._add_file(t, "upper/data/rootssh/bin/dropbearmulti", b"old", 0o755)
+    tb._add_file(t, "upper/cache/junk", b"leak", 0o644)
+    tb._add_file(t, "upper/data/codex/webos/tvs.tsv", b"192.0.2.10\tk\n", 0o600)
+    tb._add_file(t, "upper/data/codex/bin/codex_webos", b"legacy-w", 0o755)
+    tb._add_file(t, "upper/data/codex/webos_service.sh", b"#!/bin/sh\n", 0o755)
+    bkp = tb._write_step0_backup(td / "syn", tb._pack_to_5m(t),
+                                 starting_state="two-slot-6.18", osrelease="6.18.65")
+    build_fixture("synthetic-features", bkp, True, True)
+
+# 2. Real backups when present
+if b_hub1 and (b_hub1 / "mtd4.bin").is_file():
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        bkp = tb._backup_wrapper(td, b_hub1, "h1-off", "stock-2.6.31", "2.6.31-g89d565c")
+        build_fixture("hub1-offline", bkp, False, False)
+        conv = inject_converted((b_hub1 / "mtd4.bin").read_bytes(),
+                                ["com.melodious.webos", "com.melodious.androidtv"])
+        bkp_c = tb._write_step0_backup(td / "h1-conv", conv,
+                                       starting_state="stock-2.6.31", osrelease="2.6.31-g89d565c",
+                                       real_dir=b_hub1)
+        build_fixture("hub1-converted", bkp_c, False, False)
+
+if b_hub2s and (b_hub2s / "mtd4.bin").is_file():
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        bkp = tb._backup_wrapper(td, b_hub2s, "h2-stock", "stock-2.6.31", "2.6.31-g89d565c")
+        build_fixture("hub2-stock", bkp, False, False)
+
+if b_hub2k and (b_hub2k / "mtd4.bin").is_file():
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        bkp = tb._backup_wrapper(td, b_hub2k, "h2k-off", "two-slot-6.18", "6.18.65")
+        build_fixture("hub2-k6s1e-offline", bkp, False, True)
+        conv = inject_converted((b_hub2k / "mtd4.bin").read_bytes(), ["com.melodious.androidtv"])
+        bkp_c = tb._write_step0_backup(td / "h2k-conv", conv,
+                                       starting_state="two-slot-6.18", osrelease="6.18.65",
+                                       real_dir=b_hub2k)
+        build_fixture("hub2-k6s1e-converted", bkp_c, False, True)
+
+(workdir / "fixtures.json").write_text(json.dumps(fixtures, indent=2) + "\n")
+print(f"RESULT mtd4_mig_built_count={len(fixtures)}")
+PY
+
+    run_mig_fixture() { # $1 name, $2 in_flash, $3 write_raw (0|1), $4 synthetic (0|1)
+        local name="$1" in_flash="$2" write_raw="$3" is_syn="$4"
+        local fdir="$workdir/$name" stage="$workdir/stage-$name" cpio="$workdir/stage-$name.cpio"
+        local log="$R/mtd4-mig-$name.log"
+        initramfs "$stage" "$HERE/mtd4_migrated_fixture.sh" "$cpio" \
+            sh mount umount mkdir rm cp cat grep awk df sync sleep ls stat sha256sum readlink dd tr ln
+        mkdir -p "$stage/fixture"
+        printf '%s\n' "$name" > "$stage/fixture/label"
+        printf '%s\n' 1536 > "$stage/fixture/floor-kib"
+        printf '%s\n' "$write_raw" > "$stage/fixture/write-raw"
+        printf '%s\n' "$is_syn" > "$stage/fixture/check-synthetic"
+        cp "$xattr_chk" "$stage/fixture/xattr-check"
+        cp "$fdir/verify-files.txt" "$stage/fixture/verify-files.txt"
+        [ "$write_raw" = "1" ] && cp "$fdir/mtd4.jffs2" "$stage/fixture/mtd4.jffs2"
+        (cd "$stage" && find . | cpio -o -H newc --quiet) > "$cpio"
+        python3 "$HERE/qemu_run.py" --log "$log" --seconds 120 \
+            --finish-on "RESULT mtd4_migrated_fixture=OK" -- \
+            "${QEMU[@]}" -serial null -serial stdio -initrd "$cpio" \
+            -device loader,file="$in_flash",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR_PREP"
+        guest_result mtd4_migrated_fixture "$log"
+        guest_result "mtd4_mig_${name}_layout" "$log"
+        guest_result "mtd4_mig_${name}_verify" "$log"
+        guest_result "mtd4_mig_${name}_rw_remount" "$log"
+        guest_result "mtd4_mig_${name}_floor" "$log"
+    }
+
+    # Prove POST /flash/data in real Malta recovery on synthetic-features (truncated 64 KiB-aligned).
+    local syn_jffs2="$workdir/synthetic-features/mtd4.jffs2"
+    local syn_flashed="$workdir/syn-after-http.bin"
+    rm -f "$syn_flashed"
+    python3 "$HERE/qemu_run.py" --log "$R/mtd4-mig-http-flash.log" --seconds 90 \
+        --expect "recovery ready" \
+        --exec-on-expect "python3 - '$syn_jffs2' <<'PYEOF' | tee '$R/mtd4-mig-http-client.log'
+import hashlib, http.client, json, sys, time
+data = open(sys.argv[1], 'rb').read()
+sha = hashlib.sha256(data).hexdigest()
+for i in range(15):
+    try:
+        c = http.client.HTTPConnection('127.0.0.1', 18090, timeout=60)
+        c.request('POST', '/flash/data', body=data, headers={'Content-Length': str(len(data)), 'X-Sha256': sha})
+        r = c.getresponse()
+        body = r.read().decode('utf-8', 'replace')
+        c.close()
+        assert r.status == 200, (r.status, body)
+        d = json.loads(body)
+        assert d.get('ok') is True and d.get('partition') == 'data' and d.get('sha256') == sha, d
+        print('RESULT mtd4_mig_http_flash_data=OK')
+        sys.exit(0)
+    except AssertionError:
+        raise
+    except Exception:
+        if i == 14: raise
+        time.sleep(1)
+PYEOF" \
+        --pmemsave "$FLASH_ADDR:0x1000000:$syn_flashed" -- \
+        "${LR_LOADER_QEMU[@]}" -netdev user,id=n0,net=192.168.76.0/24,host=192.168.76.2,hostfwd=tcp:127.0.0.1:18090-192.168.76.1:80 \
+        -device pcnet,netdev=n0,romfile= -serial null -serial stdio \
+        -device loader,file="$base_img",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR"
+    guest_result mtd4_mig_http_flash_data "$R/mtd4-mig-http-client.log"
+    python3 - "$syn_jffs2" "$syn_flashed" <<'PYEOF'
+import sys
+want = open(sys.argv[1], 'rb').read()
+want_padded = want + b'\xff' * (0x590000 - len(want))
+got = open(sys.argv[2], 'rb').read()[0x5c0000:0x5c0000 + 0x590000]
+assert got == want_padded, 'POST /flash/data flash bytes do not match 0xFF-padded image'
+print('RESULT mtd4_mig_http_flash_exact=OK')
+PYEOF
+
+    # Run mtd4_migrated_fixture.sh on every built fixture.
+    local names
+    names=$(python3 -c "import json; print(' '.join(f['name'] for f in json.load(open('$workdir/fixtures.json'))))")
+    local name
+    for name in $names; do
+        if [ "$name" = "synthetic-features" ]; then
+            run_mig_fixture "$name" "$syn_flashed" 0 1
+        else
+            run_mig_fixture "$name" "$base_img" 1 0
+        fi
+    done
+
+    # Boot real Layout R /init on flashed synthetic-features (with stage-2 + core on mtd5)
+    # to prove overlayfs mounts cleanly with zero migrate_data moves and legacy TV predicate works.
+    local boot_prep_in="$syn_flashed" boot_staged="$workdir/syn-staged.bin"
+    local stage="$workdir/stage-mtd5" cpio="$workdir/stage-mtd5.cpio"
+    initramfs "$stage" "$HERE/mtd4_migrated_fixture.sh" "$cpio" \
+        sh mount umount mkdir rm cp cat grep awk df sync sleep ls ln realpath mktemp flock rmdir mv wc sed printf dd sha256sum tar chmod
+    cat > "$stage/init.real" <<'EOF'
+#!/bin/sh
+set -eu
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs dev /dev
+mkdir -p /fixture/stage2 /fixture/packs
+packid=$(cat /fixture/expected-pack-id)
+for b in /fixture/stage2-in/*; do
+    /fixture/k6-stage /fixture/stage-stage2.sh "$b"
+done
+PACK_NAME=core PACK_EXPECT="$packid" /fixture/k6-stage /fixture/stage-pack.sh /fixture/packs-in/core.sqfs
+sync
+echo "RESULT mtd4_mig_stage_mtd5=OK"
+while :; do sleep 60; done
+EOF
+    chmod 755 "$stage/init.real"
+    mkdir -p "$stage/fixture/stage2-in" "$stage/fixture/packs-in"
+    cp "$OUT_DIR/k6-stage" "$HERE/../tools/stage-stage2.sh" "$HERE/../tools/stage-pack.sh" "$stage/fixture/"
+    cp "$core_sqfs" "$stage/fixture/packs-in/core.sqfs"
+    cp "$core_id_file" "$stage/fixture/expected-pack-id"
+    tar -C "$stage/fixture/stage2-in" -xf "$stage2_tar"
+    (cd "$stage" && find . | cpio -o -H newc --quiet) > "$cpio"
+    rm -f "$boot_staged"
+    python3 "$HERE/qemu_run.py" --log "$R/mtd4-mig-stage-mtd5.log" --seconds 120 \
+        --finish-on "RESULT mtd4_mig_stage_mtd5=OK" --pmemsave "$FLASH_ADDR:0x1000000:$boot_staged" -- \
+        "${QEMU[@]}" -serial null -serial stdio -initrd "$cpio" \
+        -device loader,file="$boot_prep_in",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR_PREP"
+    guest_result mtd4_mig_stage_mtd5 "$R/mtd4-mig-stage-mtd5.log"
+
+    python3 "$HERE/qemu_run.py" --log "$R/mtd4-mig-normal-boot.log" --seconds 120 \
+        --expect "handing over to stock /sbin/init" --finish-on "RESULT mtd4_mig_overlay_boot=OK" \
+        --send '+20:\r' \
+        --send '+22:grep -q "upperdir=/data/upper" /proc/mounts && echo RESULT m_ov=O""K\r' \
+        --send '+25:sh /data/codex/bundled_plugins.sh legacy com.melodious.webos && echo RESULT m_lw=O""K\r' \
+        --send '+28:sh /data/codex/bundled_plugins.sh legacy com.melodious.androidtv || echo RESULT m_la=O""K\r' \
+        --send '+31:echo RESULT mtd4_mig_overlay_boot=O""K\r' -- \
+        "${LR_LOADER_QEMU[@]}" -nic none -serial null -serial stdio \
+        -device loader,file="$boot_staged",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR"
+    guest_result m_ov "$R/mtd4-mig-normal-boot.log"
+    guest_result m_lw "$R/mtd4-mig-normal-boot.log"
+    guest_result m_la "$R/mtd4-mig-normal-boot.log"
+    guest_result mtd4_mig_overlay_boot "$R/mtd4-mig-normal-boot.log"
+    ! grep -aE 'moved [0-9]+ top-level|data migration complete|upper whiteout translation complete' "$R/mtd4-mig-normal-boot.log"
+    ! grep -aiE 'jffs2:.*(err|warn|crc|argh|oops|magic|corrupt|fail|bad|invalid)' "$R/mtd4-mig-normal-boot.log"
+
+    # Print summary separating measured df -k free space from derived estimates.
+    python3 - "$workdir/fixtures.json" "$R" <<'PY'
+import json, re, sys
+from pathlib import Path
+fixtures = json.load(open(sys.argv[1]))
+rdir = Path(sys.argv[2])
+print("=== mtd4-migrated summary (measured df -k vs derived estimate) ===")
+for f in fixtures:
+    name = f["name"]
+    log = (rdir / f"mtd4-mig-{name}.log").read_text(errors="replace")
+    m = re.search(rf"^RESULT mtd4_mig_{re.escape(name)}_avail_kib=(\d+)", log, re.M)
+    pm = re.search(rf"^RESULT mtd4_mig_{re.escape(name)}_post_avail_kib=(\d+)", log, re.M)
+    avail = int(m.group(1)) if m else -1
+    pavail = int(pm.group(1)) if pm else -1
+    print(f"{name:22s} img={f['size']:7d} B  derived_est_free={f['estFreeKiB']:4d} KiB  measured_df_free={avail:4d} KiB  post_rw_free={pavail:4d} KiB  legacyTv={f['legacyTvKept']}")
+PY
+    echo "RESULT mtd4_migrated_all=OK"
+}
+
 test_ula() {
     # Matter step 1b (BUILD_MATTER_1B_ULA_AND_CHECKS_PROMPT, D13/D18; PR #533
     # adds the Thread RIO case): two Malta guests cabled together on a socket
@@ -2314,6 +2667,7 @@ case "${1:-all}" in
     pack) test_pack ;;
     budget) test_budget ;;
     layout-r) test_layout_r ;;
+    mtd4-migrated) test_mtd4_migrated ;;
     all) test_fs; test_rw ;;
-    *) echo "usage: $0 fs|boot|rw|mtd-rw|hal|night|ble|matter|ula|recovery|migration|recovery-ap|store|capacity|wifi3|wifi5g|oneslot|factoryreset|pack|budget|layout-r|all" >&2; exit 1 ;;
+    *) echo "usage: $0 fs|boot|rw|mtd-rw|hal|night|ble|matter|ula|recovery|migration|recovery-ap|store|capacity|wifi3|wifi5g|oneslot|factoryreset|pack|budget|layout-r|mtd4-migrated|all" >&2; exit 1 ;;
 esac
