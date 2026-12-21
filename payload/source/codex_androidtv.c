@@ -2157,6 +2157,13 @@ static void http_handle(int fd) {
 		http_reply(fd, s.b);
 		if (!ok) { logmsg("engine sent an unknown device or command: %s %s", dev, name); return; }
 		if (ok == 2) return;
+		if (c.code == 4 && c.dir == 3) {
+			/* Back (and Return, the same code) as the Bluetooth path sends
+			 * it: a press, then a release, not one SHORT. */
+			c.dir = 1;
+			tv_enqueue(t, &c);
+			c.dir = 2;
+		}
 		tv_enqueue(t, &c);
 		if (c.code == PSEUDO_POWER_ON && !t->ready) tv_wake(t, now_ms(), 3000);
 		if (!t->ready && (!t->c || t->c->fd < 0)) { t->backoff = 1000; t->next_attempt = 0; }
