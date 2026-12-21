@@ -1217,19 +1217,21 @@ export function createDevicesView(section) {
     const screen = touchScreenState(hub.state.config, d.id, { screenRemotePaired });
     if (screen === "none") return [{ id: "screen-make", label: "Make remote screen", icon: "settings_remote_outlined" }];
     /* A managed device (Home Assistant and friends) keeps its screen from
-       the integration push, but the hub accepts row edits for it (#310):
+       the integration push, but the hub accepts row and key edits for it (#310):
        offer them whenever the device has a screen with rows. */
     if (screen === "managed" && deviceScreenRows(hub.state.config, d.id).length) {
-      return [{ id: "screen-rows", label: "Remote screen rows", icon: "menu" }];
+      return [
+        { id: "screen-rows", label: "Remote screen rows", icon: "menu" },
+        { id: "screen-keys", label: "Remote screen keys", icon: "settings_remote_outlined" },
+        { id: "screen-reset-keys", label: "Reset keys to default", icon: "refresh" },
+      ];
     }
     if (screen === "made") {
       return [
         { id: "screen-make", label: "Rebuild remote screen", icon: "refresh" },
         { id: "screen-rows", label: "Remote screen rows", icon: "menu" },
-        ...(!isHaDevice(d) ? [
-          { id: "screen-keys", label: "Remote screen keys", icon: "settings_remote_outlined" },
-          { id: "screen-reset-keys", label: "Reset keys to default", icon: "refresh" },
-        ] : []),
+        { id: "screen-keys", label: "Remote screen keys", icon: "settings_remote_outlined" },
+        { id: "screen-reset-keys", label: "Reset keys to default", icon: "refresh" },
         { id: "screen-remove", label: "Remove remote screen", icon: "remove" },
       ];
     }
