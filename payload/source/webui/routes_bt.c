@@ -2880,6 +2880,10 @@ static const struct {
     {"4", "number4"}, {"5", "number5"}, {"6", "number6"}, {"7", "number7"},
     {"8", "number8"}, {"9", "number9"},
 };
+
+/* The XGIMI remote uses a combination of HID and CONSUMER commands.
+   The settings and focus buttons need specific keypress timing so these won't work for now.
+   It has a special BLE wake sequence implemented like a custom script with dedicated code in ble.c */
 static const struct {
     const char *name;
     const char *key;
@@ -2887,8 +2891,9 @@ static const struct {
     {"PowerOn", "xgimiwake"}, {"PowerOff", "tvsleep"}, {"PowerToggle", "tvpower"},
     {"DirectionUp", "directionup"}, {"DirectionDown", "directiondown"},
     {"DirectionLeft", "directionleft"}, {"DirectionRight", "directionright"},
-    {"Select", "enter"}, {"Back", "esc"}, {"Home", "home"}, {"Menu", "application"},
+    {"Select", "enter"}, {"Back", "esc"}, {"Home", "achome"}, {"Menu", "home"},
     {"Settings Menu", "f8"}, {"Game Menu", "application"},
+    // F6 through F9 seem to be some sort of microphone effect settings (Original, KTV, Minions, Monster)
     {"Autofocus", "f11"}, {"Manual Focus", "f4"},
     {"Input", "consumer1bc"}, {"Picture", "consumer223"},
     {"Shortcut 1", "consumer21d"}, {"Shortcut 2", "consumer21f"},
