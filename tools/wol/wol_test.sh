@@ -4,8 +4,9 @@
 # on the network.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT INT TERM
-${CC:-cc} -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-format-truncation \
+${CC:-cc} -std=gnu99 -O1 -g -w -I"$root/payload/source" -I"$root/payload/source/webui" \
   -o "$out/wol_test" "$here/wol_test.c"
 "$out/wol_test"

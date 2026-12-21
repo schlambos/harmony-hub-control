@@ -763,32 +763,52 @@ void render_switch2_cmd_json(int fd, const struct request *req) {
 /* POST /api/wol/cmd:
    {"device":"wol...","command":"Wake","mac":"AA:BB:CC:11:22:33"} */
 void render_wol_cmd_json(int fd, const struct request *req) {
-    char cmd_name[48], mac_str[32];
+    char device[64], cmd_name[48], mac_str[32], via[200], err_detail[192];
     unsigned char mac[6];
+    int global = 0, err = 0;
+    size_t i;
     FILE *f;
-    cmd_name[0] = mac_str[0] = 0;
+    device[0] = cmd_name[0] = mac_str[0] = 0;
     if (!req->body || !req->body[0]) {
+        fprintf(stderr, "codex_webui: Wake-on-LAN request refused (device -): request body is required\n");
         f = send_json_start(fd, "400 Bad Request");
         if (f) { fputs("{\"ok\":false,\"error\":\"request body is required\"}\n", f); fclose(f); }
         return;
     }
+    json_string(req->body, "device", device, sizeof(device));
     json_string(req->body, "command", cmd_name, sizeof(cmd_name));
     json_string(req->body, "mac", mac_str, sizeof(mac_str));
+    for (i = 0; device[i]; i++)
+        if ((unsigned char)device[i] < 0x20 || (unsigned char)device[i] == 0x7f) device[i] = '?';
+    for (i = 0; cmd_name[i]; i++)
+        if ((unsigned char)cmd_name[i] < 0x20 || (unsigned char)cmd_name[i] == 0x7f) cmd_name[i] = '?';
     if (strcasecmp(cmd_name, "Wake") != 0 && strcasecmp(cmd_name, "PowerOn") != 0) {
+        fprintf(stderr, "codex_webui: Wake-on-LAN request refused (device %s, command %s): unsupported command\n",
+                device[0] ? device : "-", cmd_name[0] ? cmd_name : "-");
         f = send_json_start(fd, "400 Bad Request");
         if (f) { fputs("{\"ok\":false,\"error\":\"unsupported Wake on LAN command; only Wake is supported\"}\n", f); fclose(f); }
         return;
     }
     if (wol_parse_mac(mac_str, mac) != 0) {
+        fprintf(stderr, "codex_webui: Wake-on-LAN request refused (device %s, command %s): invalid MAC address\n",
+                device[0] ? device : "-", cmd_name);
         f = send_json_start(fd, "400 Bad Request");
         if (f) { fputs("{\"ok\":false,\"error\":\"invalid MAC address\"}\n", f); fclose(f); }
         return;
     }
-    if (!wol_send(mac)) {
+    if (!wol_send(mac, via, sizeof(via), &global, &err, err_detail, sizeof(err_detail))) {
+        fprintf(stderr, "codex_webui: Wake-on-LAN for device %s command %s to %02X:%02X:%02X:%02X:%02X:%02X failed: %s\n",
+                device[0] ? device : "-", cmd_name,
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+                err_detail[0] ? err_detail : strerror(err));
         f = send_json_start(fd, "500 Internal Server Error");
         if (f) { fputs("{\"ok\":false,\"error\":\"Wake-on-LAN send failed\"}\n", f); fclose(f); }
         return;
     }
+    fprintf(stderr, "codex_webui: sent Wake-on-LAN for device %s command %s to %02X:%02X:%02X:%02X:%02X:%02X via %s%s%s\n",
+            device[0] ? device : "-", cmd_name,
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+            via, via[0] && global ? ", " : "", global ? "255.255.255.255" : "");
     f = send_json_start(fd, "200 OK");
     if (f) {
         fputs("{\"ok\":true}\n", f);

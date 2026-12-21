@@ -51,6 +51,7 @@
 #include <unistd.h>
 
 #include "bearssl.h"
+#include "wol.h"
 
 #define VERSION "1.0.0"
 #define MAX_TVS 8
@@ -244,39 +245,17 @@ static int hex_nibble(int c) {
 /* Parse AA:BB:CC:DD:EE:FF, AA-BB-CC-DD-EE-FF, or AABBCCDDEEFF into canonical
  * uppercase AA:BB:CC:DD:EE:FF. Rejects all-00 and all-FF. */
 static int normalize_mac(const char *in, char out[18]) {
+	unsigned char b[6];
 	if (!in) return -1;
 	while (*in == ' ' || *in == '\t') in++;
 	size_t len = strlen(in);
 	while (len && (in[len - 1] == ' ' || in[len - 1] == '\t')) len--;
 	if (len == 0) { out[0] = 0; return 0; }
-	unsigned char b[6];
-	char sep = 0;
-	if (len == 17) {
-		sep = in[2];
-		if (sep != ':' && sep != '-') return -1;
-		for (int i = 0; i < 6; i++) {
-			int hi = hex_nibble((unsigned char)in[i * 3]);
-			int lo = hex_nibble((unsigned char)in[i * 3 + 1]);
-			if (hi < 0 || lo < 0) return -1;
-			if (i < 5 && in[i * 3 + 2] != sep) return -1;
-			b[i] = (unsigned char)((hi << 4) | lo);
-		}
-	} else if (len == 12) {
-		for (int i = 0; i < 6; i++) {
-			int hi = hex_nibble((unsigned char)in[i * 2]);
-			int lo = hex_nibble((unsigned char)in[i * 2 + 1]);
-			if (hi < 0 || lo < 0) return -1;
-			b[i] = (unsigned char)((hi << 4) | lo);
-		}
-	} else {
-		return -1;
-	}
-	int all0 = 1, allff = 1;
-	for (int i = 0; i < 6; i++) {
-		if (b[i] != 0x00) all0 = 0;
-		if (b[i] != 0xff) allff = 0;
-	}
-	if (all0 || allff) return -1;
+	if (len != 12 && len != 17) return -1;
+	char tmp[18];
+	memcpy(tmp, in, len);
+	tmp[len] = 0;
+	if (wol_parse_mac(tmp, b) != 0) return -1;
 	snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X", b[0], b[1], b[2], b[3], b[4], b[5]);
 	return 0;
 }
@@ -995,71 +974,14 @@ static void arp_lookup(const char *host, char *mac, size_t cap) {
 	fclose(f);
 }
 
-static int wol_sendto(int fd, const unsigned char *pkt, size_t len, struct in_addr dst) {
-	struct sockaddr_in sa;
-	memset(&sa, 0, sizeof sa);
-	sa.sin_family = AF_INET;
-	sa.sin_addr = dst;
-	int sent = 0;
-	for (int port = 7; port <= 9; port += 2) {
-		sa.sin_port = htons((uint16_t)port);
-		for (int k = 0; k < 2; k++)
-			if (sendto(fd, pkt, len, 0, (struct sockaddr *)&sa, sizeof sa) == (ssize_t)len) sent = 1;
-	}
-	return sent;
-}
-
-static int wol_send_on(const char *ifname, const unsigned char *pkt, size_t len, struct in_addr dst) {
-	int fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (fd < 0) return 0;
-	int one = 1;
-	setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
-#ifdef SO_BINDTODEVICE
-	setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, ifname, (socklen_t)strlen(ifname) + 1);
-#else
-	(void)ifname;
-#endif
-	int sent = wol_sendto(fd, pkt, len, dst);
-	close(fd);
-	return sent;
-}
-
 static int send_wol(const char *mac) {
 	char norm[18];
-	if (normalize_mac(mac, norm) < 0 || !norm[0]) return 0;
-	unsigned m[6];
-	if (sscanf(norm, "%x:%x:%x:%x:%x:%x", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) != 6) return 0;
-	unsigned char pkt[102];
-	memset(pkt, 0xff, 6);
-	for (int i = 0; i < 16; i++)
-		for (int j = 0; j < 6; j++)
-			pkt[6 + i * 6 + j] = (unsigned char)m[j];
-	int fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (fd < 0) return 0;
-	int one = 1;
-	setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
-	char via[200] = "";
-	size_t used = 0;
-	struct ifaddrs *ifs = NULL;
-	if (getifaddrs(&ifs) == 0) {
-		for (struct ifaddrs *a = ifs; a; a = a->ifa_next) {
-			if (!a->ifa_name || !a->ifa_addr || a->ifa_addr->sa_family != AF_INET || !a->ifa_broadaddr) continue;
-			if (!(a->ifa_flags & IFF_UP) || !(a->ifa_flags & IFF_RUNNING) || !(a->ifa_flags & IFF_BROADCAST) ||
-			    (a->ifa_flags & IFF_LOOPBACK)) continue;
-			struct in_addr b = ((struct sockaddr_in *)a->ifa_broadaddr)->sin_addr;
-			if (b.s_addr == htonl(INADDR_BROADCAST) || b.s_addr == 0) continue;
-			if (wol_send_on(a->ifa_name, pkt, sizeof pkt, b) && used + 40 < sizeof via)
-				used += (size_t)snprintf(via + used, sizeof via - used, "%s%s (%.15s)",
-				                         used ? ", " : "", inet_ntoa(b), a->ifa_name);
-		}
-		freeifaddrs(ifs);
-	}
-	struct in_addr all = { htonl(INADDR_BROADCAST) };
-	int global = wol_sendto(fd, pkt, sizeof pkt, all);
-	int err = errno;
-	close(fd);
-	if (used || global) {
-		logmsg("sent Wake-on-LAN to %s via %s%s%s", norm, via, used && global ? ", " : "",
+	unsigned char b[6];
+	if (normalize_mac(mac, norm) < 0 || !norm[0] || wol_parse_mac(norm, b) != 0) return 0;
+	char via[200];
+	int global = 0, err = 0;
+	if (wol_send(b, via, sizeof via, &global, &err, NULL, 0)) {
+		logmsg("sent Wake-on-LAN to %s via %s%s%s", norm, via, via[0] && global ? ", " : "",
 		       global ? "255.255.255.255" : "");
 		return 1;
 	}
