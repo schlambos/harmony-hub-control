@@ -204,12 +204,14 @@ on Apple, Segoe on Windows. That costs 0 bytes. Sizes follow the app:
 - The app's keyboard and voice drawer. The web keyboard surface uses the
   phone's own keyboard, whose mic button dictates.
 - SSH recovery (`core-ssh`); hub discovery and the connect screen.
-- Anything else on the stock :8088 bus: the sleep timer, "Resend
-  everything" (hub Help), instant state push. (Native press-and-hold now
-  goes through `/api/ir-send`, which relays it to the bus.) That bus wants a
-  Logitech `Origin` header, which a browser can't send. Reaching it would
-  need a hub-side proxy route, which is a backend change. The web keeps
-  polling `/api/state`.
+- Anything else on the stock :8088 bus: "Resend everything" (hub Help),
+  instant state push. (Native press-and-hold now goes through
+  `/api/ir-send`, which relays it to the bus.) That bus wants a Logitech
+  `Origin` header, which a browser can't send. The web keeps polling
+  `/api/state`.
+- The sleep timer's screen. The hub relays the stock timer to the browser
+  at `/api/sleep-timer` (set, cancel, read; see `API.md`), so a web control
+  needs no hub change, but the web app has no control for it yet.
 
 ## Web-only (the app lacks these; they stay, restyled)
 

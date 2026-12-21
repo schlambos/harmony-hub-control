@@ -59,6 +59,9 @@ It ships as an **unsigned `.ipa` for sideloading** with AltStore or SideStore, o
 5. **Settings**
    - Hub address/port, subnet scanner, saved hubs, hub version & feature flags, app version (`2.5.0`), and sideloading help.
 
+6. **Sleep timer (client)**
+   - The HBus client sets and cancels the hub's own sleep timer (`harmony.engine?setsleeptimer`, minutes as seconds, `-1` to cancel) and reads it from the state digest (`sleepTimerId`, `sleepTimerValue` and the hub's `time`, so the time left is on the hub's clock). It goes straight to `:8088` with the `Origin` header the client already sends; no hub proxy is used. A request with no reply returns `noAnswer`, and the engine's refusal (for example "Activity is not running") comes back as its own text. There is no timer screen yet.
+
 ### Not in the experimental baseline
 
 Use the hub's web app (`http://<hub-ip>:8080/`), the desktop app, or the Android app for features outside this baseline:
@@ -68,7 +71,7 @@ Use the hub's web app (`http://<hub-ip>:8080/`), the desktop app, or the Android
 - Logitech catalog sign-in and lookup, IR learning, and IRDB / Pronto / Flipper code import
 - Home Control button editing and Home Assistant device state strips
 - Bluetooth keyboard pairing and text entry
-- Sleep timer
+- Sleep timer screen (the HBus client can already set, cancel and read the timer)
 - iOS Widgets, Siri Shortcuts, Live Activities, and background refresh
 
 ---

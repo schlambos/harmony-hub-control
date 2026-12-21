@@ -172,6 +172,12 @@ static void handle_client(int client) {
         render_activity_state_json(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/activity-run") == 0) {
         render_activity_run_json(client, &req);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/sleep-timer") == 0) {
+        render_sleep_timer_json(client);
+    } else if ((strcmp(req.method, "POST") == 0 || strcmp(req.method, "DELETE") == 0) &&
+        strcmp(req.path, "/api/sleep-timer") == 0) {
+        if (request_same_origin_json(&req)) render_sleep_timer_set_json(client, &req);
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/activity-save") == 0) {
         render_activity_save_json(client, &req);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/device-settings") == 0) {
