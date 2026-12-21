@@ -8765,7 +8765,9 @@ function remoteImages.favoriteActions.tuner(params)
   end
   local activity = account.activities[tostring(account.currentActivityId)]
   local roles = type(activity) == "table" and activity.roles or nil
-  local deviceId = type(roles) == "table" and roles.ChannelChangingActivityRole or nil
+  local deviceId = type(roles) == "table" and (roles.ControlsRokuActivityRole or
+    roles.ControlsSonosActivityRole or roles.ControlsAppActivityRole or
+    roles.ControlsSpeakerActivityRole or roles.ChannelChangingActivityRole) or nil
   return deviceId ~= nil and tostring(deviceId) or nil
 end
 
@@ -8781,7 +8783,9 @@ function remoteImages.favoriteActions.loaded(action)
     return false
   end
   if type(device.commands) == "table" then
-    return device.commands[string.lower(action.command)] ~= nil
+    local name = string.lower(action.command)
+    return device.commands[name] ~= nil or
+      (device.isIpIRSupported and device.commands["64" .. name] ~= nil)
   end
   return true
 end
