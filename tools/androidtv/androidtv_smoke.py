@@ -191,6 +191,14 @@ def main() -> int:
         mark = len(fake.events)
         cmd("VolumeUp")
         fake.wait_for("key", since=mark, code=24)
+        # Back (and Return, its other name) go as a press then a release,
+        # like Bluetooth sends them: two key events, code 4, in that order.
+        for name in ("Back", "Return"):
+            mark = len(fake.events)
+            cmd(name)
+            fake.wait_for("key", since=mark, code=4, direction=2)
+            sent = [(e["code"], e["direction"]) for e in fake.events[mark:] if e.get("event") == "key"]
+            assert sent == [(4, 1), (4, 2)], (name, sent)
         # A TV without an input URI (this one says it is a FakeCo) gets the HDMI
         # keys, KEYCODE_TV_INPUT_HDMI_1..4, for all four inputs, never an app link.
         assert call(args.port, "/status")["tvs"][0]["vendor"] == "FakeCo"
