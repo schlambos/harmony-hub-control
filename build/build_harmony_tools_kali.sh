@@ -244,8 +244,8 @@ for _zig_bin in codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hb
 done
 
 # ---------------------------------------------------------------------------
-# The first-party device plugins (network Android/Google TVs and LG webOS TVs)
-# — Official Zig 0.16.0 with BearSSL, packed with their manifest as MPK1.
+# BearSSL for plugin-service's repository fetch. Device-plugin packages are
+# built and published by schlambos/melodious-plugins, not this Melodious build.
 # ---------------------------------------------------------------------------
 BEARSSL_TARBALL="$BUILD/bearssl-$BEARSSL_VERSION.tar.gz"
 BEARSSL_URL="https://www.bearssl.org/bearssl-$BEARSSL_VERSION.tar.gz"
@@ -277,48 +277,6 @@ tar -C "$BUILD" -xzf "$BEARSSL_TARBALL"
     $(find "build/tmp/bearssl-$BEARSSL_VERSION/src" -name '*.c' | LC_ALL=C sort)
 )
 check_pin plugin-service "$OUT/plugin-service"
-
-# The same scripts the repin uses, so the two cannot drift.
-OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
-  sh "$SCRIPT_DIR/../tools/plugins/build_androidtv_plugin.sh" "$BUILD/bearssl-$BEARSSL_VERSION" "$OUT/com.melodious.androidtv.mpk"
-check_pin androidtv-worker "$OUT/com.melodious.androidtv.mpk"
-OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
-  sh "$SCRIPT_DIR/../tools/plugins/build_plugin.sh" com.melodious.roku payload/source/roku_worker.c --http --ssdp "$OUT/com.melodious.roku.mpk"
-check_pin roku-worker "$OUT/com.melodious.roku.mpk"
-OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
-  BEARSSL_DIR="$BUILD/bearssl-$BEARSSL_VERSION" \
-  sh "$SCRIPT_DIR/../tools/plugins/build_plugin.sh" com.melodious.samsung payload/source/samsung_worker.c \
-  --bearssl --http --watch-slots 48 "$OUT/com.melodious.samsung.mpk"
-check_pin samsung-worker "$OUT/com.melodious.samsung.mpk"
-OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
-  sh "$SCRIPT_DIR/../tools/plugins/build_firetv_plugin.sh" "$BUILD/bearssl-$BEARSSL_VERSION" "$OUT/com.melodious.firetv.mpk"
-check_pin firetv-worker "$OUT/com.melodious.firetv.mpk"
-OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
-  sh "$SCRIPT_DIR/../tools/plugins/build_plugin.sh" com.melodious.sonos payload/source/sonos_worker.c --http --ssdp "$OUT/com.melodious.sonos.mpk"
-check_pin sonos-worker "$OUT/com.melodious.sonos.mpk"
-OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
-  sh "$SCRIPT_DIR/../tools/plugins/build_plugin.sh" com.melodious.sony payload/source/sony_worker.c --http --ssdp "$OUT/com.melodious.sony.mpk"
-check_pin sony-worker "$OUT/com.melodious.sony.mpk"
-OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
-  BEARSSL_DIR="$BUILD/bearssl-$BEARSSL_VERSION" \
-  sh "$SCRIPT_DIR/../tools/plugins/build_plugin.sh" com.melodious.enigma2 payload/source/enigma2_worker.c --bearssl --http "$OUT/com.melodious.enigma2.mpk"
-check_pin enigma2-worker "$OUT/com.melodious.enigma2.mpk"
-OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
-  sh "$SCRIPT_DIR/../tools/plugins/build_plugin.sh" com.melodious.denon payload/source/denon_worker.c --http --ssdp "$OUT/com.melodious.denon.mpk"
-check_pin denon-worker "$OUT/com.melodious.denon.mpk"
-OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
-  BEARSSL_DIR="$BUILD/bearssl-$BEARSSL_VERSION" \
-  sh "$SCRIPT_DIR/../tools/plugins/build_plugin.sh" com.melodious.webos payload/source/webos_worker.c --bearssl "$OUT/com.melodious.webos.mpk"
-check_pin webos-worker "$OUT/com.melodious.webos.mpk"
-OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
-  sh "$SCRIPT_DIR/../tools/plugins/build_plugin.sh" com.melodious.xbox payload/source/xbox_worker.c "$OUT/com.melodious.xbox.mpk"
-check_pin xbox-worker "$OUT/com.melodious.xbox.mpk"
-OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
-  sh "$SCRIPT_DIR/../tools/plugins/build_wii_plugin.sh" "$BUILD/bearssl-$BEARSSL_VERSION" "$OUT/com.melodious.wii.mpk"
-check_pin wii-worker "$OUT/com.melodious.wii.mpk"
-OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
-  sh "$SCRIPT_DIR/../tools/plugins/build_http_plugin.sh" "$BUILD/bearssl-$BEARSSL_VERSION" "$OUT/com.melodious.http.mpk"
-check_pin http-worker "$OUT/com.melodious.http.mpk"
 
 # codex_ble (USB Bluetooth LE) — the same pinned NimBLE build as repin.sh.
 sh "$SCRIPT_DIR/build_codex_ble.sh" "$OFFICIAL_ZIG" "$OUT/codex_ble"

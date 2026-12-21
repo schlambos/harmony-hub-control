@@ -5,9 +5,9 @@ estimates it (one zlib node per 4 KiB page, 4-byte aligned; install_webui.flash_
   python3 tools/plugins/measure_swap.py [--plugin webos|androidtv] [--old-daemon PATH]
 
 The old daemon is read from PATH, or from `git show origin/next:payload/bin/<daemon>`, or origin/main.
-The swap is: the daemon and its service script go; the installed plugin (worker + manifest), its
-vault records, the stamp and bundled_plugins.sh arrive. plugin-service is the framework itself, not the
-swap, and is listed apart.
+The plugin package is read from the plugin repository's pinned source commit. The swap is: the daemon
+and its service script go; the installed plugin (worker + manifest), its vault records and
+bundled_plugins.sh arrive. plugin-service is the framework itself, not the swap, and is listed apart.
 """
 from __future__ import annotations
 
@@ -39,7 +39,11 @@ def main() -> int:
     if daemon is None or service is None:
         print(f"measure_swap: the old {old_bin} / {old_svc} are not in git here (fetch origin)", file=sys.stderr)
         return 2
-    mpk = (ROOT / f"payload/plugins/com.melodious.{args.plugin}.mpk").read_bytes()
+    package_path = f"payload/plugins/com.melodious.{args.plugin}.mpk"
+    mpk = git_blob("fca4a3b0c716b7039fdba8556eb38d5a0e00304b", package_path)
+    if mpk is None:
+        print(f"measure_swap: {package_path} is not in the pinned plugin source commit", file=sys.stderr)
+        return 2
     mlen = struct.unpack(">I", mpk[4:8])[0]
     manifest, worker = mpk[8:8 + mlen], mpk[8 + mlen:]
     # The Android TV swap also carries the hub identity and, per TV, its certificate and
@@ -51,7 +55,6 @@ def main() -> int:
         ("added    plugin slot worker", len(worker), inst.flash_estimate(worker, "worker")),
         ("added    plugin slot manifest.json", len(manifest), inst.flash_estimate(manifest, "manifest.json")),
         ("added    vault records (one TV)", vault_bytes, inst.flash_estimate(b"x" * vault_bytes, "tvs.tsv")),
-        ("added    stamp", 33, inst.flash_estimate(b"x" * 33, f"com.melodious.{args.plugin}.stamp")),
     ]
     script = (ROOT / "payload/scripts/bundled_plugins.sh").read_bytes()
     rows.append(("added    bundled_plugins.sh", len(script), inst.flash_estimate(script, "bundled_plugins.sh")))

@@ -179,8 +179,8 @@ the real MIPS binary.
 
 ## LG webOS plugin QA
 
-`webos-qa.mjs` runs the shipped webOS plugin (the real MIPS worker from
-`payload/plugins/com.melodious.webos.mpk`) under the real `plugin-service`
+`webos-qa.mjs` builds the real webOS and Android TV packages from their retained
+sources into `tools/hub-emu/build/`, then runs the webOS worker under the real `plugin-service`
 supervisor, behind the real `codex_webui`, against `tools/webos/fake_webos_tv.py`
 (wss, ws and the pointer socket), with a UDP listener for Wake-on-LAN. It covers the
 `/api/webos/*` shapes, the cutover from the 2.x `codex_webos` daemon (port 8096 in

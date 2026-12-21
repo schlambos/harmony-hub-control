@@ -140,22 +140,22 @@ web/desktop app ──/api/webos/*──► codex_webui ──control socket RPC
 
 ### Upgrading from the `codex_webos` daemon (2.x)
 
-Releases install the plugin themselves, the installers and the app's hub update
-alike. On an upgrade the hub copies `/data/codex/webos/tvs.tsv` into the plugin's
-vault, starts the worker, and only after the new software has started and
-answered does it stop and delete `codex_webos` and `webos_service.sh`. A paired
-TV is **not** re-paired and is not asked to accept anything: the worker
-reconnects with the stored key.
+When the hub has a 2.x store, plugin state, or a `melodious-webos-` device tag,
+every update path fetches `com.melodious.webos` from the plugin repository and
+installs it before retiring the old daemon. The hub copies
+`/data/codex/webos/tvs.tsv` into the plugin's vault, starts the worker, and only
+after the new software has started and answered does it stop and delete
+`codex_webos` and `webos_service.sh`. A paired TV is **not** re-paired and is not
+asked to accept anything: the worker reconnects with the stored key. A hub with
+none of those signals gets no plugin, and an installed plugin is left alone.
 
-- **If the plugin cannot be installed** (no room, a worker that will not start)
-  the whole update is rolled back: the previous software, `codex_webos` and
-  `webos_service.sh` are exactly as they were, still running, and the TV still
-  answers.
-- **Flash:** the swap shrinks flash (the plugin's installed files, 201,036
-  bytes, replace the 218,600-byte daemon). A hub with as little as about 1,272
-  KiB free can take it: this package needs only its own size plus a 128 KiB
-  margin while both exist, not the 1,536 KiB floor that third-party plugins
-  need. Measured numbers are in [PLUGINS.md](PLUGINS.md#bundled-first-party-plugins).
+- **Offline or refused conversion:** the update continues without the plugin.
+  `codex_webos` and `webos_service.sh` stay in place and `init.sh` keeps the
+  daemon starting, so the TV still answers. A later update, app upload or
+  repository fetch finishes the conversion without re-pairing.
+- **Flash:** only this conversion uses the legacy swap margin, the package size
+  plus 128 KiB while both exist. Every user install keeps the 1,536 KiB floor.
+  See [PLUGINS.md](PLUGINS.md#first-party-plugins-and-legacy-tv-conversion).
 - **The 2.x store stays** at `/data/codex/webos/tvs.tsv`, untouched, as it was
   at the moment of the upgrade.
 - **A TV paired after the upgrade lives only in the plugin.** If the plugin is

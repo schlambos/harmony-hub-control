@@ -3,7 +3,7 @@
 The hub controls a Roku player (stick or box) or a Roku TV (TCL, Hisense,
 Sharp, RCA and others) directly over your network — no Home Assistant in
 between. It is a first-party device plugin (`com.melodious.roku`), installed
-with the hub update like the webOS and Android TV plugins.
+from the plugin repository or by an app upload.
 
 Roku's control protocol is ECP (External Control Protocol): plain HTTP on
 port 8060. Keys go to `/keypress/<key>` (with `/keydown` and `/keyup` for

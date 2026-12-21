@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The Sonos plugin under the real supervisor: install the shipped MPK through
+"""The Sonos plugin under the real supervisor: install a built MPK through
 plugin-service, pair + send through its control socket, fire the engine
 ingress, route a grouped command to its coordinator, and check the vault
 the worker wrote.
@@ -8,7 +8,7 @@ Run in Linux as root inside a disposable container (the supervisor drops
 privileges and the plugin root is /data/codex/plugins), for example:
 
     python3 tools/sonos/supervisor_test.py qemu-mips-static \
-        /tmp/plugin-service-test payload/plugins/com.melodious.sonos.mpk
+        /tmp/plugin-service-test /tmp/plugin.mpk
 
 with MELODIOUS_TEST_EXEC_WRAPPER=qemu-mips-static set for the test service
 (tools/plugins/build_test_service.sh), which runs the MIPS worker under the

@@ -43,9 +43,27 @@ if [ "$REBUILD" = "--rebuild" ] || [ ! -f "$HERE/build/plugin-service.mips" ]; t
     # shipped plugin-service has no such switch (tools/plugins/test_no_test_switch.py).
     OFFICIAL_ZIG=${OFFICIAL_ZIG:-zig} sh "$REPO/tools/plugins/build_test_service.sh" "$HERE/build/plugin-service.mips"
 fi
-# What the LG webOS plugin test needs beside the stack: the shipped package, the fake TV, and
-# the record the real 2.x writer made for a webOS TV.
-cp "$REPO/payload/plugins/com.melodious.webos.mpk" "$HERE/build/com.melodious.webos.mpk"
+# Build the real conversion packages beside the stack, not in payload/. The
+# fake TV and the record the real 2.x writer made for a webOS TV sit beside them.
+if [ "$REBUILD" = "--rebuild" ] || [ ! -f "$HERE/build/com.melodious.webos.mpk" ] || [ ! -f "$HERE/build/com.melodious.androidtv.mpk" ]; then
+    CONVERSION_ENV=$(sh "$REPO/tools/repin.sh" --ensure-conversion-toolchains)
+    CONV_ZIG=$(printf '%s\n' "$CONVERSION_ENV" | sed -n 's/^OFFICIAL_ZIG=//p')
+    CONV_BEARSSL=$(printf '%s\n' "$CONVERSION_ENV" | sed -n 's/^BEARSSL=//p')
+    [ -n "$CONV_ZIG" ] && [ -n "$CONV_BEARSSL" ] || {
+        echo "error: tools/repin.sh --ensure-conversion-toolchains did not return OFFICIAL_ZIG and BEARSSL" >&2
+        exit 1
+    }
+fi
+if [ "$REBUILD" = "--rebuild" ] || [ ! -f "$HERE/build/com.melodious.webos.mpk" ]; then
+    (cd "$REPO" && OFFICIAL_ZIG="$CONV_ZIG" BEARSSL_DIR="${BEARSSL:-$CONV_BEARSSL}" \
+        sh tools/plugins/build_plugin.sh com.melodious.webos payload/source/webos_worker.c \
+        --bearssl "$HERE/build/com.melodious.webos.mpk")
+fi
+if [ "$REBUILD" = "--rebuild" ] || [ ! -f "$HERE/build/com.melodious.androidtv.mpk" ]; then
+    (cd "$REPO" && OFFICIAL_ZIG="$CONV_ZIG" \
+        sh tools/plugins/build_androidtv_plugin.sh "${BEARSSL:-$CONV_BEARSSL}" \
+        "$HERE/build/com.melodious.androidtv.mpk")
+fi
 cp "$REPO/tools/webos/fake_webos_tv.py" "$HERE/build/fake_webos_tv.py"
 file "$HERE/build/codex_webui.mips" | grep -q "ELF 32-bit MSB.*MIPS" || {
     echo "codex_webui.mips is not a MIPS32 BE binary" >&2

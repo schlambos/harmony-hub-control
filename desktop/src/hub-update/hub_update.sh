@@ -417,7 +417,7 @@ apply() {
   # The staged files and rollback copies sit in RAM. Drop them once a result
   # is final and nothing needs them, so a refused update doesn't leave them
   # behind (plan and log stay for the app). rollback-failed keeps them.
-  release_staging() { rm -rf "$S/files" "$S/rb" "$S/plugins" "$S/handoff"; wiring_cleanup_temps; }
+  release_staging() { rm -rf "$S/files" "$S/rb" "$S/handoff"; wiring_cleanup_temps; }
 
   rollback() {
     local ok dest name est old newsz oldf delta i ord restored attempt
@@ -913,29 +913,15 @@ apply() {
     fi
   fi
 
-  # First-party device plugins ride in the staging folder (RAM). They are
-  # installed now, with the new plugin-service, while the old daemon they replace
-  # still serves; it is retired only once nothing else can fail. A refusal puts
-  # the previous software back with the old daemon untouched.
-  plugins_installed=""
-  if [ -d "$S/plugins" ]; then
-    say "STEP plugins"
-    if sh /data/codex/bundled_plugins.sh ensure "$S/plugins" >> "$LOG" 2>&1; then
-      plugins_installed=1
-    else
-      sh /data/codex/bundled_plugins.sh undo "$S/plugins" >> "$LOG" 2>&1
-      if rollback; then
-        release_staging
-        result rolled-back "The hub's LG webOS TV plugin couldn't be installed, so the hub went back to its previous software and kept controlling the TV the way it did."
-      else
-        result rollback-failed "The hub's LG webOS TV plugin couldn't be installed and the old software couldn't be restored. Staging kept at $S for the installer."
-      fi
-      return 1
-    fi
-  fi
+  # Fetch only needed, uninstalled legacy TV plugins. A repository or install
+  # failure does not roll back the update: the old daemon keeps serving, and
+  # retire below touches only plugins that are actually installed.
+  say "STEP plugins"
+  sh /data/codex/bundled_plugins.sh convert >> "$LOG" 2>&1 ||
+    say "STEP plugins conversion incomplete; the legacy daemon remains active"
 
   if [ -n "$(awk '$3 == 1' "$PLAN")" ]; then
-    [ -n "$plugins_installed" ] && sh /data/codex/bundled_plugins.sh retire >> "$LOG" 2>&1
+    sh /data/codex/bundled_plugins.sh retire >> "$LOG" 2>&1 || true
     # The files are installed: drop the staged copies and rollback copies
     # now, before the reboot. If the reboot silently fails, they would
     # otherwise sit in RAM until the next update (#338 follow-up).
@@ -948,12 +934,11 @@ apply() {
   say "STEP restarting"
   start_services
   if healthy; then
-    [ -n "$plugins_installed" ] && sh /data/codex/bundled_plugins.sh retire >> "$LOG" 2>&1
+    sh /data/codex/bundled_plugins.sh retire >> "$LOG" 2>&1 || true
     release_staging
     result ok restarted
     return 0
   fi
-  [ -n "$plugins_installed" ] && sh /data/codex/bundled_plugins.sh undo "$S/plugins" >> "$LOG" 2>&1
   if rollback; then
     start_services
     release_staging

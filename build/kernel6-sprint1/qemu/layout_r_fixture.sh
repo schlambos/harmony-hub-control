@@ -245,18 +245,15 @@ case "$mode" in
         cp /fixture/payload/codexmqtt.lua /mnt/data/pkg/codexmqtt/
         sync
         report_data p0
-        # The update installs the first-party plugins (bundled_plugins.sh
-        # ensure) and retires the daemons they replace (bundled_plugins.sh
-        # retire). The packages are copied into the plugin's first
-        # generation slot; on JFFS2 an installed generation costs about the
-        # package's own (compressed) size.
+        # The update carries no plugin packages. This empty wave proves it adds
+        # none and does not retire a legacy daemon; conversion is covered by the
+        # installer and hub-emu gates. On-demand fixtures below model explicit
+        # user installs, largest pair first, not a bundled update wave.
         install_plugins p1 /fixture/plugins1
-        rm -f /mnt/data/data/codex/bin/codex_webos /mnt/data/data/codex/webos_service.sh \
-              /mnt/data/data/codex/bin/codex_androidtv /mnt/data/data/codex/androidtv_service.sh
         sync
         report_data p1
-        # Extra (TV) plugin waves, largest pair first: the worst realistic
-        # cases for the mtd4 floor.
+        # Explicit on-demand plugin waves: the worst realistic cases for the
+        # mtd4 floor after the user chooses to install packages.
         install_plugins p2 /fixture/plugins2
         sync
         report_data p2

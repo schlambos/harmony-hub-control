@@ -52,18 +52,6 @@ const HUB_FILES = {
   "payload/scripts/usb_port_service.sh": ["/data/codex/usb_port_service.sh", "755", 1],
   "payload/scripts/matter_usb.sh": ["/data/codex/matter_usb.sh", "755", 1],
   "payload/scripts/bundled_plugins.sh": ["/data/codex/bundled_plugins.sh", "755", 1],
-  "payload/plugins/com.melodious.webos.stamp": ["/data/codex/plugins/bundled/com.melodious.webos.stamp", "644", 1],
-  "payload/plugins/com.melodious.androidtv.stamp": ["/data/codex/plugins/bundled/com.melodious.androidtv.stamp", "644", 1],
-  "payload/plugins/com.melodious.roku.stamp": ["/data/codex/plugins/bundled/com.melodious.roku.stamp", "644", 1],
-  "payload/plugins/com.melodious.samsung.stamp": ["/data/codex/plugins/bundled/com.melodious.samsung.stamp", "644", 1],
-  "payload/plugins/com.melodious.firetv.stamp": ["/data/codex/plugins/bundled/com.melodious.firetv.stamp", "644", 1],
-  "payload/plugins/com.melodious.sonos.stamp": ["/data/codex/plugins/bundled/com.melodious.sonos.stamp", "644", 1],
-  "payload/plugins/com.melodious.sony.stamp": ["/data/codex/plugins/bundled/com.melodious.sony.stamp", "644", 1],
-  "payload/plugins/com.melodious.enigma2.stamp": ["/data/codex/plugins/bundled/com.melodious.enigma2.stamp", "644", 1],
-  "payload/plugins/com.melodious.denon.stamp": ["/data/codex/plugins/bundled/com.melodious.denon.stamp", "644", 1],
-  "payload/plugins/com.melodious.xbox.stamp": ["/data/codex/plugins/bundled/com.melodious.xbox.stamp", "644", 1],
-  "payload/plugins/com.melodious.wii.stamp": ["/data/codex/plugins/bundled/com.melodious.wii.stamp", "644", 1],
-  "payload/plugins/com.melodious.http.stamp": ["/data/codex/plugins/bundled/com.melodious.http.stamp", "644", 1],
   "payload/androidtv/input-presets.json": ["/data/codex/androidtv-input-presets.json", "644", 1],
   "payload/scripts/usb_eth_service.sh": ["/data/codex/usb_eth_service.sh", "755", 1],
   "payload/modules/usb-net/r8152.ko": ["/data/codex/modules/usb-net/r8152.ko", "644", 1],
@@ -80,24 +68,10 @@ const HUB_INVENTORY_FILES = new Set(["payload/bin/MANIFEST.txt", "payload/bin/FI
 // Run by the installers from the hub's RAM staging folder; never installed
 // and not used here. Must match HUB_INSTALLER_HELPERS in tools/releases/release.py.
 const HUB_INSTALLER_HELPERS = new Set(["payload/helpers/codex_flash_free"]);
-// First-party device plugins (MPK1). Not installed as files: when a stamp in
-// HUB_FILES changes, the update sends these to the hub's RAM staging folder and
-// runs bundled_plugins.sh, which installs them with plugin-service --ensure and
-// retires the daemon they replace. Must match HUB_PLUGIN_PACKAGES in
-// tools/releases/release.py.
-const HUB_PLUGIN_PACKAGES = new Set(["payload/plugins/com.melodious.webos.mpk",
-  "payload/plugins/com.melodious.androidtv.mpk",
-  "payload/plugins/com.melodious.roku.mpk",
-  "payload/plugins/com.melodious.samsung.mpk",
-  "payload/plugins/com.melodious.firetv.mpk",
-  "payload/plugins/com.melodious.sonos.mpk",
-  "payload/plugins/com.melodious.sony.mpk",
-  "payload/plugins/com.melodious.enigma2.mpk",
-  "payload/plugins/com.melodious.denon.mpk",
-  "payload/plugins/com.melodious.xbox.mpk",
-  "payload/plugins/com.melodious.wii.mpk",
-  "payload/plugins/com.melodious.http.mpk"]);
-const PLUGIN_STAMP_SUFFIX = ".stamp";
+// Older hub zips carried plugin packages, stamps and source manifests. They are
+// accepted as inert files when reading an old zip, never installed. Current
+// releases carry no payload/plugins files; conversion fetches from the repository.
+const RETIRED_PLUGIN_ARTIFACT = /^payload\/plugins\//;
 // Build-time patch inputs that release.py ships inside the hub zip (used by
 // install_webui.py to patch hal; the desktop path installs the prebuilt hal
 // binaries from HUB_FILES and does not consume these). They must be accepted,
@@ -259,14 +233,14 @@ async function unpackHubZip(zipPath, version) {
     for (const rel of files) {
       if (rel === DROPBEAR_ZIP_REL) continue; // an older zip; used only if the hub needs it
       if (!HUB_FILES[rel] && !HUB_INVENTORY_FILES.has(rel) && !HUB_INSTALLER_HELPERS.has(rel) && !HUB_PATCH_INPUTS.has(rel) &&
-          !HUB_PLUGIN_PACKAGES.has(rel)) {
+          !RETIRED_PLUGIN_ARTIFACT.test(rel)) {
         throw new HubUpdateError(`The hub zip has ${rel}, which this app doesn't know how to install. Update this app first.`);
       }
     }
     const required = Object.keys(HUB_FILES).filter(
       (rel) => rel !== HUB_BREADCRUMB || compareVersions(version, "2.6.0-rc1") >= 0,
     );
-    const missing = [...required, ...HUB_PLUGIN_PACKAGES].filter((rel) => !contents[rel]);
+    const missing = required.filter((rel) => !contents[rel]);
     if (missing.length) {
       throw new HubUpdateError(
         `This hub zip is older than this app (or incomplete) and is missing files this version requires: ${missing.join(", ")}. Use a hub zip matching this app's version.`
@@ -292,7 +266,6 @@ async function unpackHubZip(zipPath, version) {
     return {
       version,
       files: hubFiles,
-      plugins: [...HUB_PLUGIN_PACKAGES].map((rel) => ({ rel, name: path.posix.basename(rel), body: contents[rel] })),
       dropbear: zipDropbear,
     };
   } finally {
@@ -550,16 +523,13 @@ async function updateHub({
   const script = fs.readFileSync(SCRIPT_PATH);
   try {
     let files;
-    let plugins = [];
     if (payload) {
       files = payload.files;
-      plugins = payload.plugins || [];
     } else {
       onStep("Downloading the hub software from GitHub…");
       const zip = await downloadVerified({ release, name: `melodious-hub-${target}.zip`, dir: work, fetchImpl, allowUrl, userAgent });
       const unpacked = await unpackHubZip(zip, target);
       files = unpacked.files;
-      plugins = unpacked.plugins;
     }
 
     // The 2.6.31 USB Ethernet modules are dead on a Linux 6.18 hub (the
@@ -631,6 +601,11 @@ async function updateHub({
     // and run apply with an empty plan, which finishes the wiring.
     const wiringBroken = /^wiring broken$/m.test(status);
     if (!changed.length && !wiringBroken) {
+      // A previous update may have finished while the repository was offline.
+      // Retry its conversion even when every payload file already matches.
+      onStep("Checking legacy TV plugins…");
+      await ssh("sh /data/codex/bundled_plugins.sh convert || true; sh /data/codex/bundled_plugins.sh retire || true",
+        { timeoutMs: 180000 }).catch(() => {});
       return { ok: true, alreadyCurrent: true, total: files.length, message: `The hub already has Melodious ${target}'s software.` };
     }
     if (confirmChange && !(await confirmChange({ differing, total: files.length }))) {
@@ -759,12 +734,6 @@ async function updateHub({
             "The link to the hub keeps dropping, so move the hub closer to the router or use a wired computer, then try again. Nothing changed on the hub."
           );
         }
-      }
-      // A changed stamp on the last batch means the hub's first-party plugin is not
-      // this release's: send the package(s) to staging for bundled_plugins.sh.
-      if (last && changed.some((f) => f.rel.endsWith(PLUGIN_STAMP_SUFFIX)) && plugins.length) {
-        await ssh(`mkdir ${stage}/plugins`);
-        for (const pkg of plugins) await ssh(`cat > ${stage}/plugins/${pkg.name}`, { input: pkg.body });
       }
       // Only the last batch reboots, so a batched install restarts the hub once.
       const plan = batch.map((f) => `${f.md5} ${f.mode} ${last && anyReboot ? 1 : 0} ${f.name} ${f.dest}`).join("\n") + (batch.length ? "\n" : "");
@@ -924,4 +893,4 @@ async function updateHub({
   }
 }
 
-module.exports = { DROPBEAR_BUILDS, DROPBEAR_DEST, DROPBEAR_SHA256, DROPBEAR_SIZE, FLASH_PROBE, FLASH_STAGE_RAM_MARGIN_BYTES, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HUB_PLUGIN_PACKAGES, HubUpdateError, changedFiles, defaultSshPath, fetchDropbear, flashEstimate, findHubKey, capacityPlacement, planBatches, readHubPayload, readLocalHubZip, readZipDropbear, unzipCommand, updateHub };
+module.exports = { DROPBEAR_BUILDS, DROPBEAR_DEST, DROPBEAR_SHA256, DROPBEAR_SIZE, FLASH_PROBE, FLASH_STAGE_RAM_MARGIN_BYTES, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HubUpdateError, changedFiles, defaultSshPath, fetchDropbear, flashEstimate, findHubKey, capacityPlacement, planBatches, readHubPayload, readLocalHubZip, readZipDropbear, unzipCommand, updateHub };

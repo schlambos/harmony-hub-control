@@ -2,8 +2,8 @@
 
 The hub controls an Enigma2 set-top box (Dreambox, VU+ and others) directly
 over your network — no Home Assistant in between. It is a first-party device
-plugin (`com.melodious.enigma2`), installed with the hub update like the
-webOS, Android TV and Fire TV plugins.
+plugin (`com.melodious.enigma2`), installed from the plugin repository or by
+an app upload.
 
 Nothing runs on the receiver. The box itself serves the OpenWebif web
 interface, and the hub speaks to that: key presses go to

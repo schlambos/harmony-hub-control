@@ -276,10 +276,13 @@ web app ──/api/androidtv/*──► codex_webui ──control socket──�
   500 ms and rescans SSDP after a non-200 answer, so the compatibility ingress always
   answers 200 at once and the worker acts afterwards. Keys wait for a connection up to 8 s
   (PowerOn 20 s, long enough for a TV to wake).
-- **Running it.** `plugin-service` starts the worker and keeps it running; the
-  installers and the app's hub update install it with `bundled_plugins.sh`. The old
-  `codex_androidtv` daemon and `androidtv_service.sh` are removed only once the
-  plugin has taken over.
+- **Running it.** After conversion, `plugin-service` starts the worker and keeps
+  it running. When the hub has a 2.x store, plugin state, or a
+  `melodious-androidtv-` device tag, every update path fetches the plugin from
+  the repository. The old `codex_androidtv` daemon and `androidtv_service.sh`
+  are removed only once the plugin has taken over. Offline or refused conversion
+  leaves that daemon running and starting at boot; a later update, app upload or
+  repository fetch finishes the conversion without re-pairing.
 
 ## Troubleshooting
 

@@ -3,9 +3,9 @@
 
 "What the setup doesn't use doesn't run" (docs/ARCHITECTURE.md, "What runs
 while the hub is idle") rests on a few lines of hub shell: init.sh's
-bt_keyboard_configured and the installers' restart step. (The network TV
-services' own needed() gates went with the services: on 3.0 the TV workers are
-plugin workers that plugin-service keeps.) This runs the real text of each against a scratch hub tree:
+bt_keyboard_configured and the installers' restart step. Converted network TV
+workers are plugin workers that plugin-service keeps; an unconverted legacy TV
+uses bundled_plugins.sh's needed/legacy gate. This runs the real text of each against a scratch hub tree:
 
     python3 -m unittest tools/ci/test_setup_gates.py
 
@@ -55,6 +55,7 @@ class HubTree(unittest.TestCase):
 
     def put(self, rel: str, text: str) -> Path:
         path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
         return path
 
@@ -127,6 +128,97 @@ class BluetoothKeyboardGate(HubTree):
         for name in ("BT_TARGET_FILE", "BT_PROFILE_FILE", "BT_DEVICE_STORE"):
             self.assertIn(name, function)
         self.assertIn('\\"bdaddr\\":', function)
+
+
+class LegacyTVConversionGate(HubTree):
+    def conversion(self):
+        script = self.script("bundled_plugins.sh")
+        service = self.put("data/codex/bin/plugin-service", """#!/bin/sh
+D=${0%/*}
+case "$1" in
+  --list) cat "$D/list.json" ;;
+  --fetch)
+    echo "$*" >> "$D/fetch.log"
+    cat "$D/reply.json"
+    exit "$(cat "$D/rc")"
+    ;;
+  --reload) exit 0 ;;
+esac
+""")
+        service.chmod(0o755)
+        self.installed(directory=service.parent, plugin=None)
+        self.put("data/codex/bin/reply.json", '{"ok":true}\n')
+        self.put("data/codex/bin/rc", "0\n")
+        return script, service.parent
+
+    def installed(self, directory: Path, plugin: str | None):
+        plugins = "" if plugin is None else f'{{"manifest":{{"id":"{plugin}"}}}}'
+        self.put("data/codex/bin/list.json", f'{{"ok":true,"plugins":[{plugins}]}}\n')
+
+    def fetch_log(self, directory: Path) -> str:
+        path = directory / "fetch.log"
+        return path.read_text(encoding="utf-8") if path.exists() else ""
+
+    def test_a_hub_with_neither_tv_fetches_nothing(self):
+        script, directory = self.conversion()
+        done = self.sh(str(script), "convert")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.fetch_log(directory), "")
+        self.assertEqual(done.stdout.count("not-needed="), 2, done.stdout)
+
+    def test_webos_store_and_device_tag_are_needed(self):
+        script, _directory = self.conversion()
+        store = self.put("data/codex/webos/tvs.tsv", "paired-tv\tcredentials\n")
+        self.assertEqual(self.sh(str(script), "needed", "com.melodious.webos").returncode, 0)
+        store.unlink()
+        self.put("data/resources/DeviceList.json", device_list("melodious-webos"))
+        self.assertEqual(self.sh(str(script), "needed", "com.melodious.webos").returncode, 0)
+
+    def test_androidtv_store_and_device_tag_are_needed(self):
+        script, _directory = self.conversion()
+        store = self.put("data/codex/androidtv/tvs.tsv", "paired-tv\tcredentials\n")
+        self.assertEqual(self.sh(str(script), "needed", "com.melodious.androidtv").returncode, 0)
+        store.unlink()
+        self.put("data/resources/DeviceList.json", device_list("melodious-androidtv"))
+        self.assertEqual(self.sh(str(script), "needed", "com.melodious.androidtv").returncode, 0)
+
+    def test_plugin_vault_and_migration_state_are_needed(self):
+        script, _directory = self.conversion()
+        self.put("data/codex/plugins/state/com.melodious.webos/vault/tvs.tsv", "paired-tv\n")
+        self.put("data/codex/plugins/state/com.melodious.androidtv/migrated.v1", "1\n")
+        self.assertEqual(self.sh(str(script), "needed", "com.melodious.webos").returncode, 0)
+        self.assertEqual(self.sh(str(script), "needed", "com.melodious.androidtv").returncode, 0)
+
+    def test_conversion_fetches_only_the_needed_plugin_with_ensure(self):
+        script, directory = self.conversion()
+        self.put("data/codex/webos/tvs.tsv", "paired-tv\tcredentials\n")
+        done = self.sh(str(script), "convert")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        log = self.fetch_log(directory)
+        self.assertIn("com.melodious.webos-1.0.0/com.melodious.webos.mpk", log)
+        self.assertIn("--ensure", log)
+        self.assertNotIn("com.melodious.androidtv-1.0.0", log)
+
+        self.installed(directory, "com.melodious.webos")
+        (directory / "fetch.log").unlink()
+        done = self.sh(str(script), "convert")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.fetch_log(directory), "", "an installed plugin is left alone")
+        self.assertIn("unchanged=com.melodious.webos", done.stdout)
+
+    def test_offline_conversion_keeps_the_legacy_gate_open(self):
+        script, directory = self.conversion()
+        self.put("data/codex/webos/tvs.tsv", "paired-tv\tcredentials\n")
+        self.put("data/codex/bin/rc", "1\n")
+        self.put("data/codex/bin/reply.json", '{"ok":false,"error":"offline"}\n')
+        done = self.sh(str(script), "convert")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("kept=com.melodious.webos", done.stdout)
+        self.assertEqual(self.sh(str(script), "legacy", "com.melodious.webos").returncode, 0)
+        self.assertEqual(self.sh(str(script), "legacy", "com.melodious.androidtv").returncode, 1)
+
+        self.installed(directory, "com.melodious.webos")
+        self.assertEqual(self.sh(str(script), "legacy", "com.melodious.webos").returncode, 1)
 
 
 if __name__ == "__main__":
