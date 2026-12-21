@@ -359,6 +359,8 @@ data class SavedBtDevice(
     val scripts: List<SavedBtScript> = emptyList(),
     /** Published on the hub as an IP device (POST /api/bt-harmony-device). */
     val harmony: Boolean = false,
+    /** How long each key stays down, ms (hub default 5, range 5..500). */
+    val pressMs: Int = 5,
 )
 
 @Serializable

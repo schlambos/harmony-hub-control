@@ -20,6 +20,7 @@ import {
   isValidScript,
   clampScanTimeout,
   clampGapMs,
+  clampPressMs,
   parseBtInventory,
   normalizeBtCall,
   parseTextStatus,
@@ -151,6 +152,19 @@ describe("clampGapMs", () => {
   });
 });
 
+describe("clampPressMs", () => {
+  it("defaults to 5 and clamps to 5..500", () => {
+    assert.equal(clampPressMs("120"), 120);
+    assert.equal(clampPressMs("5"), 5);
+    assert.equal(clampPressMs("1"), 5);
+    assert.equal(clampPressMs("-5"), 5);
+    assert.equal(clampPressMs("500"), 500);
+    assert.equal(clampPressMs("9999"), 500);
+    assert.equal(clampPressMs("nope"), 5);
+    assert.equal(clampPressMs(undefined), 5);
+  });
+});
+
 describe("parseBtInventory", () => {
   it("normalizes a populated store", () => {
     const text = JSON.stringify({
@@ -161,6 +175,7 @@ describe("parseBtInventory", () => {
           name: "Shield",
           type: "btkeyboard",
           bdaddr: "AA:BB:CC:DD:EE:FF",
+          pressMs: 120,
           commands: [
             { name: "Open YT", delayMs: 40, script: "TEXT youtube\nKEY enter" },
             { name: "Deleted but referenced", retained: true, script: "KEY enter" },
@@ -175,6 +190,16 @@ describe("parseBtInventory", () => {
     assert.equal(inv[0].commands.length, 1);
     assert.equal(inv[0].commands[0].name, "Open YT");
     assert.equal(inv[0].commands[0].delayMs, 40);
+    assert.equal(inv[0].pressMs, 120);
+  });
+
+  it("defaults pressMs to 5 and clamps it into 5..500", () => {
+    const inv = parseBtInventory(JSON.stringify({ devices: [
+      { id: "bt_1", name: "Old", type: "btkeyboard" },
+      { id: "bt_2", name: "Wild", type: "btkeyboard", pressMs: 9999 },
+      { id: "bt_3", name: "Low", type: "btkeyboard", pressMs: 1 },
+    ] }));
+    assert.deepEqual(inv.map((d) => d.pressMs), [5, 500, 5]);
   });
 
   it("reads the Harmony device flag strictly", () => {

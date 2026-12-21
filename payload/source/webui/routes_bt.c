@@ -8,7 +8,7 @@
 #include "proc.h"
 #include "routes_ir.h"
 
-static int run_bt_saved_script(const char *type, const char *bdaddr, const char *script, int gap_ms, char *out, size_t outlen);
+static int run_bt_saved_script(const char *type, const char *bdaddr, const char *script, int gap_ms, int press_ms, char *out, size_t outlen);
 static int bt_harmony_commit(const struct bt_inventory *inv, int dry_run, char *reply, size_t reply_len, char *msg, size_t msg_len);
 static int bt_harmony_cleanup_retained(struct bt_inventory *inv, const char *reply);
 static int bt_harmony_name_publishable(const char *raw);
@@ -64,6 +64,9 @@ int load_bt_inventory(struct bt_inventory *inv) {
         json_string_range(dpos, dev_end, "type", dev->type, sizeof(dev->type));
         json_string_range(dpos, dev_end, "bdaddr", dev->bdaddr, sizeof(dev->bdaddr));
         dev->harmony = json_bool_range(dpos, dev_end, "harmony", 0);
+        dev->press_ms = (int)json_long_range(dpos, dev_end, "pressMs", 5);
+        if (dev->press_ms < 5) dev->press_ms = 5;
+        if (dev->press_ms > 500) dev->press_ms = 500;
         if (!dev->id[0] || !dev->name[0]) {
             dpos = dev_end + 1;
             continue;
@@ -123,6 +126,7 @@ static int save_bt_inventory(const struct bt_inventory *inv) {
         fputs(",\"type\":", f); json_write_string(f, dev->type);
         fputs(",\"bdaddr\":", f); json_write_string(f, dev->bdaddr);
         if (dev->harmony) fputs(",\"harmony\":true", f);
+        fputs(",\"pressMs\":", f); fprintf(f, "%d", dev->press_ms);
         fputs(",\"commands\":[", f);
         for (j = 0; j < dev->command_count; j++) {
             const struct bt_saved_command *cmd = &dev->commands[j];
@@ -641,7 +645,7 @@ static void bt_harmony_sync_after_save(struct bt_inventory *inv, char *msg, size
     free(reply);
 }
 
-static int upsert_bt_device(const char *device_id, const char *name, const char *type, const char *bdaddr, char *msg, size_t msglen) {
+static int upsert_bt_device(const char *device_id, const char *name, const char *type, const char *bdaddr, int press_ms, char *msg, size_t msglen) {
     struct bt_inventory inv;
     int idx;
     if (!safe_label(name) || !bt_type_allowed(type) || !safe_bt_addr(bdaddr)) {
@@ -677,6 +681,13 @@ static int upsert_bt_device(const char *device_id, const char *name, const char 
     copy_text(inv.devices[idx].name, sizeof(inv.devices[idx].name), name);
     copy_text(inv.devices[idx].type, sizeof(inv.devices[idx].type), type);
     copy_text(inv.devices[idx].bdaddr, sizeof(inv.devices[idx].bdaddr), bdaddr);
+    if (press_ms < 0) {
+        if (!inv.devices[idx].press_ms) inv.devices[idx].press_ms = 5;
+    } else {
+        if (press_ms < 5) press_ms = 5;
+        if (press_ms > 500) press_ms = 500;
+        inv.devices[idx].press_ms = press_ms;
+    }
     backup_settings();
     if (save_bt_inventory(&inv) != 0) {
         snprintf(msg, msglen, "Failed to save Bluetooth devices.");
@@ -866,11 +877,24 @@ static int send_bt_saved_command(const char *device_id, const char *name, char *
             name, dev->name, reply);
         return -1;
     }
-    rc = run_bt_saved_script(dev->type, dev->bdaddr, cmd->script, cmd->delay_ms, reply, sizeof(reply));
+    rc = run_bt_saved_script(dev->type, dev->bdaddr, cmd->script, cmd->delay_ms, dev->press_ms, reply, sizeof(reply));
     bt_script_lock_release(&script_lock);
     snprintf(msg, msglen, "%s Bluetooth command %s on %s. %s",
         rc == 0 ? "Sent" : "Failed to send", name, dev->name, reply[0] ? reply : "");
     return rc;
+}
+
+/* The saved device's press duration for a Bluetooth-page send, which has
+   only a type and address in hand. 5 ms when no saved device matches. */
+static int bt_press_ms_for_addr(const char *bdaddr) {
+    struct bt_inventory inv;
+    int i;
+    if (!bdaddr || !bdaddr[0]) return 5;
+    load_bt_inventory(&inv);
+    for (i = 0; i < inv.device_count; i++) {
+        if (strcasecmp(inv.devices[i].bdaddr, bdaddr) == 0) return inv.devices[i].press_ms;
+    }
+    return 5;
 }
 
 int safe_bt_addr(const char *s) {
@@ -2010,7 +2034,7 @@ static void append_run_status(char *out, size_t outlen, const char *text) {
     snprintf(out + used, outlen - used, "%s%s", used ? "\n" : "", text);
 }
 
-static int flush_bt_saved_sequence(const char *type, const char *bdaddr, char **seq, size_t *seq_len, size_t *seq_cap, int *chunk_keys, int gap_ms, int *total_keys, char *out, size_t outlen) {
+static int flush_bt_saved_sequence(const char *type, const char *bdaddr, char **seq, size_t *seq_len, size_t *seq_cap, int *chunk_keys, int gap_ms, int press_ms, int *total_keys, char *out, size_t outlen) {
     char params[256], reply[2048], note[256];
     char *jt = NULL, *ja = NULL;
     int rc;
@@ -2026,7 +2050,7 @@ static int flush_bt_saved_sequence(const char *type, const char *bdaddr, char **
     free(jt);
     free(ja);
     reply[0] = 0;
-    rc = run_hal_json_binary_sequence("bthid.report", params, *seq, 8, gap_ms, reply, sizeof(reply));
+    rc = run_hal_json_binary_sequence("bthid.report", params, *seq, 8, gap_ms, press_ms, reply, sizeof(reply));
     if (rc != 0 || !bt_native_reply_ok(reply)) {
         snprintf(note, sizeof(note), "key sequence rejected after %d keys (native code %d): %s",
             total_keys ? *total_keys : 0, bt_native_code(reply), reply[0] ? reply : "no response");
@@ -2083,7 +2107,7 @@ static void wait_for_bt_text_fifo_ready(const char *bdaddr) {
     }
 }
 
-static int run_bt_saved_script(const char *type, const char *bdaddr, const char *script, int gap_ms, char *out, size_t outlen) {
+static int run_bt_saved_script(const char *type, const char *bdaddr, const char *script, int gap_ms, int press_ms, char *out, size_t outlen) {
     char *copy, *line, *save;
     char *seq = NULL;
     size_t seq_len = 0, seq_cap = 0, script_len;
@@ -2100,6 +2124,8 @@ static int run_bt_saved_script(const char *type, const char *bdaddr, const char 
     }
     if (gap_ms < 15) gap_ms = 35;
     if (gap_ms > 5000) gap_ms = 5000;
+    if (press_ms < 5) press_ms = 5;
+    if (press_ms > 500) press_ms = 500;
     if (!bt_connection_authenticated(bdaddr, NULL, 0)) {
         snprintf(out, outlen, "saved Bluetooth target has no authenticated encrypted connection");
         return -1;
@@ -2129,7 +2155,7 @@ static int run_bt_saved_script(const char *type, const char *bdaddr, const char 
         }
         if (strcasecmp(clean, "WAIT") == 0 || strcasecmp(clean, "SLEEP") == 0) {
             int ms = atoi(arg);
-            if (flush_bt_saved_sequence(type, bdaddr, &seq, &seq_len, &seq_cap, &chunk_keys, gap_ms, &total_keys, out, outlen) != 0) {
+            if (flush_bt_saved_sequence(type, bdaddr, &seq, &seq_len, &seq_cap, &chunk_keys, gap_ms, press_ms, &total_keys, out, outlen) != 0) {
                 free(copy);
                 return -1;
             }
@@ -2140,7 +2166,7 @@ static int run_bt_saved_script(const char *type, const char *bdaddr, const char 
         } else if (strcasecmp(clean, "TEXT") == 0 || strcasecmp(clean, "TYPE") == 0) {
             size_t chars = strlen(arg);
             int settle_ms;
-            if (flush_bt_saved_sequence(type, bdaddr, &seq, &seq_len, &seq_cap, &chunk_keys, gap_ms, &total_keys, out, outlen) != 0) {
+            if (flush_bt_saved_sequence(type, bdaddr, &seq, &seq_len, &seq_cap, &chunk_keys, gap_ms, press_ms, &total_keys, out, outlen) != 0) {
                 free(copy);
                 return -1;
             }
@@ -2175,7 +2201,7 @@ static int run_bt_saved_script(const char *type, const char *bdaddr, const char 
                 return -1;
             }
             if (chunk_keys >= 64 || seq_len > 12000) {
-                if (flush_bt_saved_sequence(type, bdaddr, &seq, &seq_len, &seq_cap, &chunk_keys, gap_ms, &total_keys, out, outlen) != 0) {
+                if (flush_bt_saved_sequence(type, bdaddr, &seq, &seq_len, &seq_cap, &chunk_keys, gap_ms, press_ms, &total_keys, out, outlen) != 0) {
                     free(copy);
                     return -1;
                 }
@@ -2183,7 +2209,7 @@ static int run_bt_saved_script(const char *type, const char *bdaddr, const char 
         }
         line = strtok_r(NULL, "\n", &save);
     }
-    if (flush_bt_saved_sequence(type, bdaddr, &seq, &seq_len, &seq_cap, &chunk_keys, gap_ms, &total_keys, out, outlen) != 0) {
+    if (flush_bt_saved_sequence(type, bdaddr, &seq, &seq_len, &seq_cap, &chunk_keys, gap_ms, press_ms, &total_keys, out, outlen) != 0) {
         free(copy);
         return -1;
     }
@@ -2591,11 +2617,14 @@ void render_bluetooth_call_json(int fd, const struct request *req) {
             fclose(f);
             return;
         }
-        command_rc = run_hal_json_binary_sequence(cmd_name, params, seq, call_timeout, gap_ms, reply, sizeof(reply));
-        free(seq);
         {
-            size_t used = strlen(reply);
-            snprintf(reply + used, sizeof(reply) - used, "\nkeys=%d gapMs=%d", sent_keys, gap_ms);
+            int press_ms = bt_press_ms_for_addr(bdaddr);
+            command_rc = run_hal_json_binary_sequence(cmd_name, params, seq, call_timeout, gap_ms, press_ms, reply, sizeof(reply));
+            free(seq);
+            {
+                size_t used = strlen(reply);
+                snprintf(reply + used, sizeof(reply) - used, "\nkeys=%d gapMs=%d pressMs=%d", sent_keys, gap_ms, press_ms);
+            }
         }
     } else {
         command_rc = run_hal_json(cmd_name, params, call_timeout, reply, sizeof(reply));
@@ -2683,13 +2712,17 @@ void render_bluetooth_call_json(int fd, const struct request *req) {
 }
 
 void handle_bt_device(int fd, const struct request *req) {
-    char device_id[64], name[128], type[40], bdaddr[32], msg[512];
+    char device_id[64], name[128], type[40], bdaddr[32], press_text[24], msg[512];
+    int press_ms;
     form_value(req->body, "deviceId", device_id, sizeof(device_id));
     form_value(req->body, "name", name, sizeof(name));
     form_value(req->body, "type", type, sizeof(type));
     form_value(req->body, "bdaddr", bdaddr, sizeof(bdaddr));
+    form_value(req->body, "pressMs", press_text, sizeof(press_text));
     if (!type[0]) strcpy(type, "btkeyboard");
-    upsert_bt_device(device_id, name, type, bdaddr, msg, sizeof(msg));
+    /* No pressMs field (older forms): -1 keeps the saved value. */
+    press_ms = press_text[0] ? atoi(press_text) : -1;
+    upsert_bt_device(device_id, name, type, bdaddr, press_ms, msg, sizeof(msg));
     render_page(fd, msg);
 }
 
@@ -3420,9 +3453,9 @@ static void bt_webhook_execute(const struct bt_saved_device *dev, const struct b
         script_lock->exec_fd = -1;
     }
     if (saved_cmd) {
-        rc = run_bt_saved_script(dev->type, dev->bdaddr, saved_cmd->script, saved_cmd->delay_ms, reply, sizeof(reply));
+        rc = run_bt_saved_script(dev->type, dev->bdaddr, saved_cmd->script, saved_cmd->delay_ms, dev->press_ms, reply, sizeof(reply));
     } else {
-        rc = run_bt_saved_script(dev->type, dev->bdaddr, key, 35, reply, sizeof(reply));
+        rc = run_bt_saved_script(dev->type, dev->bdaddr, key, 35, dev->press_ms, reply, sizeof(reply));
     }
     fprintf(stderr, "bt-webhook device=%s command=%s result=%s %s%s\n",
         dev->id, saved_cmd ? saved_cmd->name : key, rc >= 0 ? "sent" : "failed", detail,

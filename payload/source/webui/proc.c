@@ -448,21 +448,33 @@ static int run_hal_json_binary_hex(const char *cmd_name, const char *params_json
     return run_cmd_timed(cmd, out, outlen, timeout * 1000 + BT_HAL_SLACK_MS);
 }
 
-int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, const char *sequence, int timeout, int gap_ms, char *out, size_t outlen) {
+int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, const char *sequence, int timeout, int gap_ms, int press_ms, char *out, size_t outlen) {
     char esc_cmd[128], esc_params[2048], esc_path[256], cmd[3000], path[160];
     static char last[HUB_LTCP_MAX_RESPONSE_SIZE];
     long stamp = (long)time(NULL);
     int rc, sent = 0;
+    long long press_budget_ms;
+    const char *scan;
+    int seq_keys = 0;
     if (timeout < 1) timeout = 1;
     if (timeout > 30) timeout = 30;
     if (gap_ms < 15) gap_ms = 15;
     if (gap_ms > 5000) gap_ms = 5000;
+    if (press_ms < 5) press_ms = 5;
+    if (press_ms > 500) press_ms = 500;
     if (outlen) out[0] = 0;
+    /* The deadline scales with the press time each key is held down, so a
+       long sequence at a long press duration still fits its chunk. */
+    for (scan = sequence; scan && *scan; scan++) {
+        if (*scan == '\n') seq_keys++;
+    }
+    if (sequence && *sequence && (!scan || scan == sequence || scan[-1] != '\n')) seq_keys++;
+    press_budget_ms = (long long)seq_keys * press_ms;
     /* One connection for the whole sequence: the reports no longer reconnect
        per key, and the bthid guard still serialises every bthid.* call. */
-    rc = hub_ltcp_sequence(cmd_name, params_json, timeout, sequence, gap_ms,
+    rc = hub_ltcp_sequence(cmd_name, params_json, timeout, sequence, gap_ms, press_ms,
                            last, sizeof(last), &sent, 1,
-                           hub_ltcp_now_ms() + (long long)timeout * 1000 + BT_HAL_SLACK_MS);
+                           hub_ltcp_now_ms() + (long long)timeout * 1000 + BT_HAL_SLACK_MS + press_budget_ms);
     if (rc != HUB_LTCP_CONNECT_FAILED && rc != HUB_LTCP_TOO_LARGE) {
         if (rc == HUB_LTCP_OK) {
             snprintf(out, outlen, "seq_sent=%d last=%s\n", sent, last[0] ? last : "no response");
@@ -479,9 +491,9 @@ int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, 
     shell_escape_single(cmd_name, esc_cmd, sizeof(esc_cmd));
     shell_escape_single(params_json, esc_params, sizeof(esc_params));
     shell_escape_single(path, esc_path, sizeof(esc_path));
-    snprintf(cmd, sizeof(cmd), CODEX_HAL_LTCP_BIN " '%s' '%s' %d --gap-ms=%d --seq-file='%s' 2>&1; rc=$?; rm -f '%s'; exit $rc",
-        esc_cmd, esc_params, timeout, gap_ms, esc_path, esc_path);
-    return run_cmd_timed(cmd, out, outlen, timeout * 1000 + BT_HAL_SLACK_MS);
+    snprintf(cmd, sizeof(cmd), CODEX_HAL_LTCP_BIN " '%s' '%s' %d --gap-ms=%d --press-ms=%d --seq-file='%s' 2>&1; rc=$?; rm -f '%s'; exit $rc",
+        esc_cmd, esc_params, timeout, gap_ms, press_ms, esc_path, esc_path);
+    return run_cmd_timed(cmd, out, outlen, (int)((long long)timeout * 1000 + BT_HAL_SLACK_MS + press_budget_ms));
 }
 
 int file_md5(const char *path, char *out, size_t outlen) {

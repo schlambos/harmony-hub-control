@@ -44,7 +44,7 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(mode, "ltcp-seq") == 0 && argc >= 8) {
-        /* ltcp-seq <cmd> <data> <timeout> <gap_ms> <one_connection> <text> [deadline_ms] */
+        /* ltcp-seq <cmd> <data> <timeout> <gap_ms> <one_connection> <text> [deadline_ms] [press_ms] */
         const char *cmd = argv[2];
         const char *data = argv[3];
         int timeout = atoi(argv[4]);
@@ -53,8 +53,9 @@ int main(int argc, char **argv) {
         const char *text = argv[7];
         int sent = 0;
         int rc;
+        int press_ms = argc > 9 ? atoi(argv[9]) : 5;
         if (argc > 8) deadline_ms = hub_ltcp_now_ms() + atoll(argv[8]);
-        rc = hub_ltcp_sequence(cmd, data, timeout, text, gap_ms, response,
+        rc = hub_ltcp_sequence(cmd, data, timeout, text, gap_ms, press_ms, response,
                                sizeof(response), &sent, one_connection, deadline_ms);
         printf("rc=%d\nsent=%d\nresp=%s\n", rc, sent, response);
         return 0;

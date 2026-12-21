@@ -135,6 +135,10 @@ object BluetoothSetup {
         else -> value
     }
 
+    /** Key press duration: how long each key stays down. The hub defaults an
+        absent value to 5 ms and clamps to 5..500 at load and at save. */
+    fun clampPressMs(value: Int): Int = value.coerceIn(5, 500)
+
     /* -- Request bodies, exactly as the web sends them -------------------- */
 
     fun pairingOnFields(name: String, type: String): Map<String, String> = linkedMapOf(
@@ -186,11 +190,20 @@ object BluetoothSetup {
         return value.all { it.code >= 32 && it.code != 127 && it != '"' && it != '\\' }
     }
 
-    fun saveDeviceFields(name: String, type: String, address: String): Map<String, String> = linkedMapOf(
+    fun saveDeviceFields(
+        name: String,
+        type: String,
+        address: String,
+        pressMs: Int = 5,
+        deviceId: String = "",
+    ): Map<String, String> = linkedMapOf(
         "name" to name.trim(),
         "type" to type,
         "bdaddr" to normalizeAddress(address),
-    )
+        "pressMs" to clampPressMs(pressMs).toString(),
+    ).apply {
+        if (deviceId.isNotBlank()) put("deviceId", deviceId)
+    }
 
     fun deleteDeviceFields(deviceId: String): Map<String, String> =
         mapOf("deviceId" to deviceId)
