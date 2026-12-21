@@ -105,6 +105,8 @@ def hooks(sym: dict[str, int]) -> list[tuple[int, list[int], list[int], str]]:
         (0x27CDC, [0x3406880E, 0x1066FFDB, 0x24420018, 0x24024021, 0x14620004],
          [jal(sym["g_elim"]), 0x00603021, beqz_a2(0x427CE4, 0x427C48), 0x24C6FFFF, beqz_a2(0x427CEC, 0x427D00)],
          "rf_eliminate_multiple_device: which same-model duplicate stays, by gate"),
+        (0x529BC, [0x0043EC0C], [sym["g_wifi_status"]],
+         "wifi.status handler: answer for the cable while Wi-Fi is off for USB Ethernet"),
         (0x52BB4, [0x0042E724], [sym["g_stats"]],
          "hot.stats handler: all contexts, and the per-slot view"),
     ]  # fmt: skip
