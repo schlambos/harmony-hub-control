@@ -34,6 +34,10 @@
 #   qemu_test.sh oneslot  one-slot mtd1 kexec trampoline -> SHA-256 stage-2 -> stock init (rw +
 #                         night mode + mtd2 stock untouched), missing/corrupt stage-2 no-panic
 #                         fault halt, previous fallback, and mtdflash header-last write
+#   qemu_test.sh stage-recovery  k6-stage-recovery puts the recovery image on the stock mtd5
+#                         with no shell or BusyBox in reach, before and while /cache is mounted;
+#                         refused and failed bundles keep the active pointer, an interrupted
+#                         copy is redone, and only mtd5 changes
 #   qemu_test.sh factoryreset  Pair-held factory reset erases mtd4 only: the store on mtd5
 #                         (stage-2, module sets, boot pointers) survives and the next boot is
 #                         an ordinary 6.18 boot on a fresh data partition
@@ -1173,6 +1177,134 @@ INIT
     grep -aF "verified previous stage-2 $stage2_id" "$R/oneslot-fallback.log"
     guest_result oneslot_fallback_boot "$R/oneslot-fallback.log"
     echo 'RESULT oneslot_all=OK'
+}
+
+test_stage_recovery() {
+    local stager="$OUT_DIR/k6-stage-recovery" uimage="$OUT_DIR/harmony-hub-recovery.uImage"
+    local base="$T/stage-recovery-base.bin" after="$T/stage-recovery-after.bin"
+    local dir="$T/stage-recovery" cpio="$T/stage-recovery.cpio" log="$R/stage-recovery.log"
+    local result
+
+    [ -x "$stager" ] || { echo "Run build.sh stage-recovery first" >&2; return 1; }
+    [ -s "$uimage" ] || { echo "Run build.sh recovery first" >&2; return 1; }
+    flash_image "$base"
+    initramfs "$dir" "$HERE/cache_fixture.sh" "$cpio" \
+        sh mount umount mkdir cp cat dd df grep sha256sum chroot sleep
+    mkdir -p "$dir/jail" "$dir/fixture"
+    cp "$stager" "$dir/fixture/"
+    # good: the real recovery image. second: another valid one. badcrc: its manifest matches but
+    # its data CRC does not. toobig: valid, but larger than what is left on mtd5.
+    python3 - "$uimage" "$dir/fixture" <<'PY'
+import hashlib, os, random, struct, sys, zlib
+def uimage(size):
+    data = random.Random(size).randbytes(size)
+    def header(crc):
+        return struct.pack('>7I4B32s', 0x27051956, crc, 0, size, 0x80060000, 0x80060000,
+                           zlib.crc32(data), 5, 5, 2, 3, b'Linux-test-recovery')
+    return header(zlib.crc32(header(0))) + data
+second = uimage(300000)
+for name, image in (('good', open(sys.argv[1], 'rb').read()), ('second', second),
+                    ('badcrc', second[:-1] + bytes([second[-1] ^ 1])), ('toobig', uimage(4600000))):
+    manifest = f'{hashlib.sha256(image).hexdigest()}  kernel.uImage\n'.encode()
+    bundle = os.path.join(sys.argv[2], name, hashlib.sha256(manifest).hexdigest())
+    os.makedirs(bundle)
+    open(os.path.join(bundle, 'kernel.uImage'), 'wb').write(image)
+    open(os.path.join(bundle, 'SHA256SUMS'), 'wb').write(manifest)
+PY
+    cat > "$dir/init" <<'INIT'
+#!/bin/sh
+set -eu
+export PATH=/bin
+mount -t proc proc /proc
+mount -t devtmpfs dev /dev
+cache=/mnt/cache boot=/mnt/cache/kernel6/boot
+
+# The stager's root holds the stager and the bundles: no shell and no BusyBox.
+mount -t tmpfs tmpfs /jail
+cp -r /fixture/* /jail/
+mkdir /jail/proc /jail/sys /jail/dev /jail/tmp
+mount -t proc proc /jail/proc
+mount -t sysfs sysfs /jail/sys
+mount -t devtmpfs dev /jail/dev
+stage() { chroot /jail /k6-stage-recovery "$@"; }
+bundle() { set -- /jail/$1/*; echo "${1#/jail}"; }
+die() { echo "ERROR: $*"; exit 1; }
+refused() {  # $1 expected reason, then the stager's arguments
+    why=$1; shift
+    if out=$(stage "$@" 2>&1); then die "accepted $*"; fi
+    echo "$out"
+    case "$out" in *"$why"*) ;; *) die "expected: $why" ;; esac
+}
+no_leaks() {
+    if grep -q k6-recovery /proc/mounts; then die "the private mount leaked"; fi
+    set -- /jail/tmp/*
+    [ ! -e "$1" ] || die "left $1 behind"
+}
+verify() {  # $1 bundle: read everything back through a new mount
+    id=${1##*/}
+    mount -t jffs2 -o ro /dev/mtdblock5 $cache
+    [ "$(cat $boot/active)" = "$id" ] || die "active is not $id"
+    set -- $(sha256sum $boot/$id/SHA256SUMS)
+    [ "$1" = "$id" ] || die "SHA256SUMS does not hash to $id"
+    (cd $boot/$id && sha256sum -c SHA256SUMS) || die "kernel.uImage differs"
+    [ ! -e $boot/previous ] || die "a previous pointer appeared"
+    [ ! -e $boot/active.new ] || die "active.new was left behind"
+    umount $cache
+}
+good=$(bundle good) second=$(bundle second) badcrc=$(bundle badcrc) toobig=$(bundle toobig)
+
+# Two-slot 6.18: nothing else has mtd5 mounted.
+stage "$good"
+no_leaks
+if grep -q mtdblock5 /proc/mounts; then die "mtd5 is still mounted"; fi
+verify "$good"
+echo "RESULT stage_recovery_fresh=OK"
+
+# Stock: /cache is mounted read-write the whole time.
+mount -t jffs2 /dev/mtdblock5 $cache
+df -k $cache
+stage "$good"
+refused "bad data CRC" --replace-active "$badcrc"
+refused "pass --replace-active" "$second"
+refused "No space left on device" --replace-active "$toobig"
+[ ! -e $boot/${toobig##*/} ] || die "the failed copy still fills mtd5"
+df -k $cache
+no_leaks
+umount $cache
+verify "$good"
+echo "RESULT stage_recovery_failures_keep_active=OK"
+
+# A copy cut short by a power loss is redone; the replaced bundle stays.
+mount -t jffs2 /dev/mtdblock5 $cache
+mkdir $boot/${second##*/}
+dd if=/jail$second/kernel.uImage of=$boot/${second##*/}/kernel.uImage bs=4096 count=20
+stage --replace-active "$second"
+no_leaks
+umount $cache
+verify "$second"
+stage --replace-active "$good"
+verify "$good"
+echo "RESULT stage_recovery_restage_and_replace=OK"
+echo "RESULT stage_recovery_done=OK"
+while :; do sleep 60; done
+INIT
+    chmod 755 "$dir/init"
+    (cd "$dir" && find . | cpio -o -H newc --quiet) > "$cpio"
+    rm -f "$after"
+    python3 "$HERE/qemu_run.py" --log "$log" --seconds 180 \
+        --finish-on "RESULT stage_recovery_done=OK" --pmemsave "$FLASH_ADDR:0x1000000:$after" -- \
+        "${QEMU[@]}" -serial null -serial stdio -initrd "$cpio" \
+        -device loader,file="$base",addr=$FLASH_ADDR,force-raw=on -append "$MEMORY $MTD_BOTH_RW"
+    for result in fresh failures_keep_active restage_and_replace; do
+        guest_result "stage_recovery_$result" "$log"
+    done
+    python3 - "$base" "$after" <<'PY'
+import sys
+a, b = (open(p, 'rb').read() for p in sys.argv[1:3])
+assert a[:0xaf0000] == b[:0xaf0000] and a[0xff0000:] == b[0xff0000:], 'more than mtd5 changed'
+assert a != b, 'mtd5 did not change'
+print('RESULT stage_recovery_only_mtd5_changed=OK')
+PY
 }
 
 # Factory reset (Pair held at power-on): /init must erase mtd4 ONLY. Since #409 the stage-2
@@ -2663,11 +2795,12 @@ case "${1:-all}" in
     wifi3) test_wifi3 ;;
     wifi5g) test_wifi5g ;;
     oneslot) test_oneslot ;;
+    stage-recovery) test_stage_recovery ;;
     factoryreset) test_factoryreset ;;
     pack) test_pack ;;
     budget) test_budget ;;
     layout-r) test_layout_r ;;
     mtd4-migrated) test_mtd4_migrated ;;
     all) test_fs; test_rw ;;
-    *) echo "usage: $0 fs|boot|rw|mtd-rw|hal|night|ble|matter|ula|recovery|migration|recovery-ap|store|capacity|wifi3|wifi5g|oneslot|factoryreset|pack|budget|layout-r|mtd4-migrated|all" >&2; exit 1 ;;
+    *) echo "usage: $0 fs|boot|rw|mtd-rw|hal|night|ble|matter|ula|recovery|migration|recovery-ap|store|capacity|wifi3|wifi5g|oneslot|stage-recovery|factoryreset|pack|budget|layout-r|mtd4-migrated|all" >&2; exit 1 ;;
 esac
