@@ -184,6 +184,7 @@ export const BUILTIN_HUB_PROTOCOLS = Object.freeze([
   "Toshiba 32 Bit",
   "Sony 15 Bit",
   "Sony 20 Bit",
+  "Cambridge 32 Bit Dual",
   "Saitek 11 Bit",
   "MemorexO1 32 Bit",
   "Samsung 16 and 20 Bit",

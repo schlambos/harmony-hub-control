@@ -220,7 +220,7 @@ FUZZ_WEAK int bt_native_code(const char *r) { (void)r; return 0; }
 FUZZ_WEAK int bt_native_reply_ok(const char *r) { (void)r; return 0; }
 
 FUZZ_WEAK const struct builtin_protocol BUILTIN_PROTOCOLS[BUILTIN_PROTOCOL_COUNT] = {
-    {0, "", ""}, {0, "", ""}, {0, "", ""}, {0, "", ""}, {0, "", ""}, {0, "", ""}
+    {0, "", ""}, {0, "", ""}, {0, "", ""}, {0, "", ""}, {0, "", ""}, {0, "", ""}, {0, "", ""}
 };
 FUZZ_WEAK char *protocol_list_cache = NULL;
 FUZZ_WEAK void scan_command_array(const char *a, const char *ae, int *c, long *m) { (void)a; (void)ae; if (c) *c = 0; if (m) *m = 0; }

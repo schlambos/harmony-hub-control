@@ -50,7 +50,7 @@ const HOUSEHOLD_OPERATION = "AccountManager/GetMyHousehold";
 const HOUSEHOLD_URL = "https://svcs.myharmony.com/HarmonyPlatform/AccountManager.svc/json2/GetMyHousehold";
 // Protocols a Melodious hub adds by itself (BUILTIN_PROTOCOLS in codex_webui.c).
 const BUILTIN_HUB_PROTOCOLS = new Set([
-  "Toshiba 32 Bit", "Sony 15 Bit", "Sony 20 Bit", "Saitek 11 Bit", "MemorexO1 32 Bit", "Samsung 16 and 20 Bit",
+  "Toshiba 32 Bit", "Sony 15 Bit", "Sony 20 Bit", "Cambridge 32 Bit Dual", "Saitek 11 Bit", "MemorexO1 32 Bit", "Samsung 16 and 20 Bit",
 ]);
 const PROTOCOL_LIST_TRIES = 3;
 const PROTOCOL_LIST_RETRY_MS = 2000;
