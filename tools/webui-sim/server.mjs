@@ -3520,6 +3520,7 @@ const BUILTIN_SIM_PROTOCOLS = [
   { "Id-": 2, Id: 2, Name: "Toshiba 32 Bit" },
   { "Id-": 17, Id: 17, Name: "Sony 15 Bit" },
   { "Id-": 18, Id: 18, Name: "Sony 20 Bit" },
+  { "Id-": 55, Id: 55, Name: "Cambridge 32 Bit Dual" },
   { "Id-": 202, Id: 202, Name: "Saitek 11 Bit" },
   { "Id-": 679, Id: 679, Name: "MemorexO1 32 Bit" },
   { "Id-": 686, Id: 686, Name: "Samsung 16 and 20 Bit" },
