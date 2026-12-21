@@ -398,7 +398,7 @@ static void test_repair_after_pair_again(void) {
 static void test_pair_repair_waits_for_link_key(void) {
     char out[8192];
     long long took;
-    int i, found = 0;
+    int i, found_record = 0, found_log = 0;
     const char *paired = "{\"code\":200,\"bdaddr\":\"AA:BB:CC:DD:EE:01\"}";
 
     reset_fixtures("{\"other\":1}\n");
@@ -409,17 +409,18 @@ static void test_pair_repair_waits_for_link_key(void) {
         strstr(get(ENGINE_SETTINGS), "btAddresses") == NULL, get(ENGINE_SETTINGS));
 
     write_linkkeys("AA:BB:CC:DD:EE:01 00112233445566778899AABBCCDDEEFF 0 16\n");
-    for (i = 0; i < 80 && !found; i++) {
+    for (i = 0; i < 80 && !(found_record && found_log); i++) {
         usleep(100000);
-        found = strstr(get(ENGINE_SETTINGS), "\"201\":\"AA:BB:CC:DD:EE:01\"") != NULL;
+        if (!found_record)
+            found_record = strstr(get(ENGINE_SETTINGS), "\"201\":\"AA:BB:CC:DD:EE:01\"") != NULL;
+        if (!found_log)
+            found_log = strstr(get(TEST_DIR "/bt-route.log"), "pairing_record_rebuilt") != NULL;
     }
-    check("the record is rebuilt once bluetoothd writes linkkeys", found,
+    check("the record is rebuilt once bluetoothd writes linkkeys", found_record,
         get(ENGINE_SETTINGS));
     check("the late rebuild keeps the engine's other settings",
         strstr(get(ENGINE_SETTINGS), "\"other\":1") != NULL, get(ENGINE_SETTINGS));
-    check("the late rebuild is logged",
-        strstr(get(TEST_DIR "/bt-route.log"), "pairing_record_rebuilt") != NULL,
-        get(TEST_DIR "/bt-route.log"));
+    check("the late rebuild is logged", found_log, get(TEST_DIR "/bt-route.log"));
 }
 
 /* ---- #308 minor: malformed btAddresses --------------------------------- */
