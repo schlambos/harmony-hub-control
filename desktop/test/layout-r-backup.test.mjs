@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createRequire } from "node:module";
@@ -22,6 +23,7 @@ const {
 } = require("../src/layout-r-backup.js");
 
 const { tmp, writeKey, writeFakeSshScript } = createFakeHubEnv();
+const win = process.platform === "win32";
 
 const sha256 = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
 const md5 = (buf) => crypto.createHash("md5").update(buf).digest("hex");
@@ -639,6 +641,136 @@ test("local tampering is caught and retry never overwrites an earlier backup fol
   }
 });
 
+test("persisted mtd4 change after its second remote hash and before /data tar fails verification", async () => {
+  const dir = tmp();
+  try {
+    const when = new Date("2026-12-21T12:00:00Z");
+
+    // One stable v1 -> v2 transition after mtd4's 2nd remote hash and before the first /data tar.
+    {
+      const fixture = makeStockFixture();
+      const v1Mtd4Digest = sha256(fixture.parts[4]);
+      const v2Mtd4 = makeSyntheticJffs2(STOCK_PARTITIONS[4].size, 0x42);
+      const v2Mtd4Digest = sha256(v2Mtd4);
+      const v2Tar = makeSyntheticTar([
+        { name: "./", body: Buffer.alloc(0), typeflag: "5" },
+        { name: "./codex/test.conf", body: Buffer.from("setting=v2\n"), typeflag: "0" },
+      ]);
+      const t = makeFakeTransport(fixture, {}, {
+        onHash({ idx, count, dev, data }) {
+          if (idx === 4 && count === 2) {
+            const d = sha256(data);
+            fixture.parts[4] = v2Mtd4;
+            fixture.tar = v2Tar;
+            return { stdout: Buffer.from(`${d}  ${dev}\n`, "utf8"), stderr: "" };
+          }
+          return null;
+        },
+      });
+      const res = await captureBackup({ transport: t, baseDir: dir, now: when });
+      assertReadOnlyCommands(t.commands);
+      const mtd4 = res.manifest.partitions[4];
+      assert.equal(res.captureVerified, false);
+      assert.equal(res.manifest.atomicSnapshot, false);
+      assert.equal(mtd4.verified, false);
+      assert.equal(mtd4.changedDuringCapture, true);
+      assert.equal(mtd4.remoteBefore, v1Mtd4Digest);
+      assert.equal(mtd4.remoteAfter, v1Mtd4Digest);
+      assert.equal(mtd4.remoteAfterData, v2Mtd4Digest);
+      assert.match(res.manifest.limitations.join(" "), /mtd4 changed during capture/);
+      assert.equal(fs.existsSync(path.join(res.backupDir, "SHA256SUMS.txt")), false);
+      assert.equal(fs.existsSync(path.join(res.backupDir, "MD5_LOCAL.txt")), false);
+      assert.equal(verifyLocalBackup(res.backupDir).verified, false);
+      const tarHashIdx = t.commands.findIndex((c) => c.startsWith("{ tar -cf - -C /data ."));
+      const mtd4HashIndices = t.commands.map((c, i) => (c === "sha256sum /dev/mtd4ro" ? i : -1)).filter((i) => i >= 0);
+      assert.equal(mtd4HashIndices.length, 3);
+      assert.ok(tarHashIdx >= 0 && mtd4HashIndices[2] > tarHashIdx);
+    }
+
+    // Unchanged control verifies, records remoteAfterData, and rejects tampering/removal.
+    {
+      const fixture = makeStockFixture();
+      const t = makeFakeTransport(fixture);
+      const res = await captureBackup({ transport: t, baseDir: dir, now: when });
+      assertReadOnlyCommands(t.commands);
+      const mtd4 = res.manifest.partitions[4];
+      assert.equal(res.captureVerified, true);
+      assert.equal(mtd4.changedDuringCapture, false);
+      assert.equal(mtd4.remoteAfterData, mtd4.remoteBefore);
+      assert.equal(mtd4.remoteAfterData, mtd4.localSha256);
+      assert.equal(fs.existsSync(path.join(res.backupDir, "SHA256SUMS.txt")), true);
+      assert.equal(fs.existsSync(path.join(res.backupDir, "MD5_LOCAL.txt")), true);
+      assert.equal(verifyLocalBackup(res.backupDir).verified, true);
+
+      const mPath = path.join(res.backupDir, "manifest.json");
+      const orig = fs.readFileSync(mPath, "utf8");
+      const tampered = JSON.parse(orig);
+      tampered.partitions[4].remoteAfterData = "0".repeat(64);
+      fs.writeFileSync(mPath, JSON.stringify(tampered, null, 2));
+      assert.equal(verifyLocalBackup(res.backupDir).verified, false);
+
+      const removed = JSON.parse(orig);
+      delete removed.partitions[4].remoteAfterData;
+      fs.writeFileSync(mPath, JSON.stringify(removed, null, 2));
+      assert.equal(verifyLocalBackup(res.backupDir).verified, false);
+
+      fs.writeFileSync(mPath, orig);
+      assert.equal(verifyLocalBackup(res.backupDir).verified, true);
+    }
+
+    // Missing/unparseable final mtd4 hash marks mtd4 unverified without setting changedDuringCapture.
+    {
+      const fixture = makeStockFixture();
+      const t = makeFakeTransport(fixture, {}, {
+        onHash({ idx, count }) {
+          if (idx === 4 && count === 3) return { stdout: Buffer.from("garbage\n", "utf8"), stderr: "" };
+          return null;
+        },
+      });
+      const res = await captureBackup({ transport: t, baseDir: dir, now: when });
+      assertReadOnlyCommands(t.commands);
+      const mtd4 = res.manifest.partitions[4];
+      assert.equal(res.captureVerified, false);
+      assert.equal(mtd4.verified, false);
+      assert.equal(mtd4.changedDuringCapture, false);
+      assert.equal(mtd4.remoteAfterData, null);
+      assert.match(res.manifest.limitations.join(" "), /Final remote sha256 check for mtd4/);
+      assert.equal(fs.existsSync(path.join(res.backupDir, "SHA256SUMS.txt")), false);
+      assert.equal(fs.existsSync(path.join(res.backupDir, "MD5_LOCAL.txt")), false);
+      assert.equal(verifyLocalBackup(res.backupDir).verified, false);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+async function withWindowsFakeSsh(dir, bodyLines, fn) {
+  const preload = path.join(fs.realpathSync(os.tmpdir()), `layout-r-fake-ssh-${process.pid}-${Date.now()}.cjs`);
+  const prevNodeOptions = process.env.NODE_OPTIONS;
+  try {
+    fs.writeFileSync(preload, [
+      "'use strict';",
+      "const fs = require('node:fs');",
+      "const args = [...process.execArgv, ...process.argv.slice(1)];",
+      "if (!args.some((a) => /^root@/.test(a))) return;",
+      "const cmd = args[args.length - 1] || '';",
+      ...bodyLines,
+    ].join("\n") + "\n");
+    process.env.NODE_OPTIONS = `--require=${preload}`;
+    const sshPath = path.join(dir, "fake-ssh.exe");
+    try {
+      fs.linkSync(process.execPath, sshPath);
+    } catch {
+      fs.copyFileSync(process.execPath, sshPath);
+    }
+    return await fn(sshPath);
+  } finally {
+    if (prevNodeOptions === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = prevNodeOptions;
+    fs.rmSync(preload, { force: true });
+  }
+}
+
 test("real spawn via fake-ssh preserves raw binary bytes and SSH host identity options", async () => {
   const dir = tmp();
   try {
@@ -650,40 +782,59 @@ test("real spawn via fake-ssh preserves raw binary bytes and SSH host identity o
     const raw = Buffer.from([0x00, 0x01, 0x7f, 0x80, 0xc0, 0xaf, 0xfe, 0xff, 0x0a, 0x0d, 0x00, 0xff]);
     fs.writeFileSync(binSrc, raw);
 
-    const sshPath = path.join(dir, "fake-ssh");
-    fs.writeFileSync(sshPath, [
-      "#!/bin/sh",
-      `printf '%s\\n' "$@" > "${argsLog}"`,
-      "shift $(( $# - 1 ))",
-      `printf '%s\\n' "$1" >> "${cmdLog}"`,
-      'case "$1" in',
-      `  "cat /dev/mtd0ro") cat "${binSrc}" ;;`,
-      '  "host-changed") echo "REMOTE HOST IDENTIFICATION HAS CHANGED!" >&2; exit 255 ;;',
-      "  *) exit 2 ;;",
-      "esac",
-    ].join("\n"), { mode: 0o755 });
+    async function runChecks(sshPath) {
+      const ssh = createBinarySsh({ host: "127.0.0.1", keyPath, sshPath, knownHosts });
+      const outPath = path.join(dir, "out.bin");
+      const streamed = await ssh.streamToFile("cat /dev/mtd0ro", outPath);
+      assert.deepEqual(fs.readFileSync(outPath), raw);
+      assert.equal(streamed.bytes, raw.length);
+      assert.equal(streamed.sha256, sha256(raw));
+      assert.equal(streamed.md5, md5(raw));
 
-    const ssh = createBinarySsh({ host: "127.0.0.1", keyPath, sshPath, knownHosts });
-    const outPath = path.join(dir, "out.bin");
-    const streamed = await ssh.streamToFile("cat /dev/mtd0ro", outPath);
-    assert.deepEqual(fs.readFileSync(outPath), raw);
-    assert.equal(streamed.bytes, raw.length);
-    assert.equal(streamed.sha256, sha256(raw));
-    assert.equal(streamed.md5, md5(raw));
+      const args = fs.readFileSync(argsLog, "utf8").split(/\r?\n/).filter(Boolean);
+      assert.ok(args.includes("-p"));
+      assert.ok(args.includes("22"));
+      assert.ok(args.includes("-i"));
+      assert.ok(args.includes(keyPath));
+      assert.ok(args.includes("IdentitiesOnly=yes"));
+      assert.ok(args.includes("BatchMode=yes"));
+      assert.ok(args.includes("StrictHostKeyChecking=accept-new"));
+      assert.ok(args.includes(`UserKnownHostsFile=${knownHosts}`));
+      assert.ok(args.includes("root@127.0.0.1"));
+      assert.ok(args.includes("cat /dev/mtd0ro"));
+      assert.ok(!args.some((a) => /StrictHostKeyChecking=no|\/dev\/null/i.test(a)));
+      assertReadOnlyCommands(fs.readFileSync(cmdLog, "utf8").split(/\r?\n/).filter(Boolean));
 
-    const args = fs.readFileSync(argsLog, "utf8").split(/\r?\n/).filter(Boolean);
-    assert.ok(args.includes("IdentitiesOnly=yes"));
-    assert.ok(args.includes("BatchMode=yes"));
-    assert.ok(args.includes("StrictHostKeyChecking=accept-new"));
-    assert.ok(args.includes(`UserKnownHostsFile=${knownHosts}`));
-    assert.ok(!args.some((a) => /StrictHostKeyChecking=no|\/dev\/null/i.test(a)));
-    assertReadOnlyCommands(fs.readFileSync(cmdLog, "utf8").split(/\r?\n/).filter(Boolean));
+      await assert.rejects(
+        () => ssh.exec("host-changed"),
+        /SSH host identity changed/,
+      );
+      assert.throws(() => createBinarySsh({ host: "-oProxyCommand=x", keyPath, sshPath }), BackupError);
+    }
 
-    await assert.rejects(
-      () => ssh.exec("host-changed"),
-      /SSH host identity changed/,
-    );
-    assert.throws(() => createBinarySsh({ host: "-oProxyCommand=x", keyPath, sshPath }), BackupError);
+    if (win) {
+      await withWindowsFakeSsh(dir, [
+        `fs.writeFileSync(${JSON.stringify(argsLog)}, args.join("\\n") + "\\n");`,
+        `fs.appendFileSync(${JSON.stringify(cmdLog)}, cmd + "\\n");`,
+        `if (cmd === "cat /dev/mtd0ro") { fs.writeSync(1, fs.readFileSync(${JSON.stringify(binSrc)})); process.exit(0); }`,
+        'if (cmd === "host-changed") { fs.writeSync(2, "REMOTE HOST IDENTIFICATION HAS CHANGED!\\n"); process.exit(255); }',
+        "process.exit(2);",
+      ], runChecks);
+    } else {
+      const sshPath = path.join(dir, "fake-ssh");
+      fs.writeFileSync(sshPath, [
+        "#!/bin/sh",
+        `printf '%s\\n' "$@" > "${argsLog}"`,
+        "shift $(( $# - 1 ))",
+        `printf '%s\\n' "$1" >> "${cmdLog}"`,
+        'case "$1" in',
+        `  "cat /dev/mtd0ro") cat "${binSrc}" ;;`,
+        '  "host-changed") echo "REMOTE HOST IDENTIFICATION HAS CHANGED!" >&2; exit 255 ;;',
+        "  *) exit 2 ;;",
+        "esac",
+      ].join("\n"), { mode: 0o755 });
+      await runChecks(sshPath);
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -696,18 +847,31 @@ test("runPreflight works end-to-end through fake-ssh helper script", async () =>
     const cmdLog = path.join(dir, "cmds.log");
     const prePath = path.join(dir, "preflight.txt");
     fs.writeFileSync(prePath, buildPreflightText({ osrelease: "2.6.31-g89d565c", hasSha256: false, flags: {} }));
-    const sshPath = path.join(dir, "fake-ssh");
-    writeFakeSshScript(sshPath, [
-      `  echo*) cat "${prePath}" ;;`,
-      "  *) exit 1 ;;",
-    ], { log: cmdLog });
-    const pre = await runPreflight({ host: "127.0.0.1", keyPath, sshPath });
-    assert.equal(pre.status, "indeterminate");
-    assert.equal(pre.canCapture, true);
-    assert.equal(pre.writability.status, "unknown");
-    assert.equal(pre.capabilities.sha256sum, false);
-    assert.equal(pre.capabilities.md5sum, true);
-    assertReadOnlyCommands(fs.readFileSync(cmdLog, "utf8").split(/\r?\n/).filter(Boolean));
+
+    async function runChecks(sshPath) {
+      const pre = await runPreflight({ host: "127.0.0.1", keyPath, sshPath });
+      assert.equal(pre.status, "indeterminate");
+      assert.equal(pre.canCapture, true);
+      assert.equal(pre.writability.status, "unknown");
+      assert.equal(pre.capabilities.sha256sum, false);
+      assert.equal(pre.capabilities.md5sum, true);
+      assertReadOnlyCommands(fs.readFileSync(cmdLog, "utf8").split(/\r?\n/).filter(Boolean));
+    }
+
+    if (win) {
+      await withWindowsFakeSsh(dir, [
+        `fs.appendFileSync(${JSON.stringify(cmdLog)}, cmd + "\\n");`,
+        `if (cmd.startsWith("echo")) { fs.writeSync(1, fs.readFileSync(${JSON.stringify(prePath)})); process.exit(0); }`,
+        "process.exit(1);",
+      ], runChecks);
+    } else {
+      const sshPath = path.join(dir, "fake-ssh");
+      writeFakeSshScript(sshPath, [
+        `  echo*) cat "${prePath}" ;;`,
+        "  *) exit 1 ;;",
+      ], { log: cmdLog });
+      await runChecks(sshPath);
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -1032,6 +1032,7 @@ async function captureBackup(options) {
       remoteAlgorithm: remoteAlg,
       remoteBefore: null,
       remoteAfter: null,
+      ...(part.dev === "mtd4" ? { remoteAfterData: null } : {}),
       changedDuringCapture: false,
       verified: false,
       reason: null,
@@ -1150,6 +1151,21 @@ async function captureBackup(options) {
     } catch (err) {
       dataBackup.bytes = Number.isInteger(err.bytesWritten) ? err.bytesWritten : 0;
       dataBackup.reason = `Stream failed for /data archive: ${err.message}`;
+    }
+  }
+
+  const mtd4 = partitions[4];
+  if (mtd4?.verified && dataBackup.verified && hashTool && isSafeMtdPath(mtd4.deviceRead)) {
+    const afterData = await readRemoteHash(transport, `${hashTool} ${mtd4.deviceRead}`, remoteAlg, mtd4.deviceRead, timeoutMs);
+    mtd4.remoteAfterData = afterData.digest;
+    const localMtd4Val = remoteAlg === "sha256" ? mtd4.localSha256 : mtd4.localMd5;
+    if (!afterData.digest) {
+      mtd4.verified = false;
+      mtd4.reason = `Final remote ${remoteAlg} check for mtd4 after /data archive failed.`;
+    } else if (afterData.digest !== mtd4.remoteBefore || afterData.digest !== localMtd4Val) {
+      mtd4.verified = false;
+      mtd4.changedDuringCapture = true;
+      mtd4.reason = `mtd4 changed during capture (remote ${remoteAlg} after /data archive != before).`;
     }
   }
 
@@ -1321,7 +1337,8 @@ function verifyLocalBackup(backupDir) {
         ? parseRemoteDigest(remoteText, rec.remoteAlgorithm, rec.deviceRead)
         : null;
       if (!parsedRemote || parsedRemote.length !== wantLen || parsedRemote !== rec.remoteBefore ||
-          parsedRemote !== rec.remoteAfter || parsedRemote !== localVal) {
+          parsedRemote !== rec.remoteAfter || parsedRemote !== localVal ||
+          (part.dev === "mtd4" && parsedRemote !== rec.remoteAfterData)) {
         errors.push(`${part.file} remote verification record is missing or mismatched.`);
       }
     } else {
