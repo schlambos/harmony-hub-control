@@ -163,6 +163,11 @@ def main():
     expect(code == 400 and 'wrong partition' in body,
            'POST /flash/loader refuses stage-2 uImage (wrong partition)', f'{code} {body}')
 
+    for route in ('/flash/loader', '/flash/kernel', '/flash/mtd1'):
+        code, body = req(a.port, 'POST', route, small)
+        expect(code == 400 and 'wrong partition' in body,
+               f'POST {route} refuses stock-map loader uImage (wrong partition)', f'{code} {body}')
+
     code, body = req(a.port, 'POST', '/flash/root', sqfs)
     expect(code == 400 and 'SHA-256' in body,
            'POST /flash/root refuses SquashFS without SHA-256', f'{code} {body}')

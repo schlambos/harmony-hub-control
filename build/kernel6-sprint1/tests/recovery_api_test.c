@@ -567,7 +567,8 @@ int main(void)
 	invoke_cgi("POST", "/flash/mfg", NULL, NULL, buf, len, resp, sizeof(resp));
 	CHECK(strstr(resp, "Status: 403"), "POST /flash/mfg must return 403");
 
-	/* 3. Valid loader uImage -> 200 OK */
+	/* 3. Valid Layout R loader uImage -> 200 OK */
+	len = build_uimage(buf, "Linux-6.18.65-loader-r", 1024);
 	invoke_cgi("POST", "/flash/loader", NULL, NULL, buf, len, resp, sizeof(resp));
 	CHECK(strstr(resp, "Status: 200 OK") && strstr(resp, "\"ok\":true"), "valid loader uImage accepted");
 
@@ -575,6 +576,52 @@ int main(void)
 	buf[100] ^= 0x01;
 	invoke_cgi("POST", "/flash/loader", NULL, NULL, buf, len, resp, sizeof(resp));
 	CHECK(strstr(resp, "Status: 400") && strstr(resp, "CRC32"), "bad data CRC refused");
+
+	/* 4b. Stock-map loader refused on Layout R across all three routes before writing */
+	{
+		static const char *const routes[3] = { "/flash/loader", "/flash/kernel", "/flash/mtd1" };
+		int i;
+
+		len = build_uimage(buf, "Linux-6.18.65-loader", 1024);
+		for (i = 0; i < 3; i++) {
+			reset_mtdflash_log();
+			invoke_cgi("POST", routes[i], NULL, NULL, buf, len, resp, sizeof(resp));
+			CHECK(strstr(resp, "Status: 400") && strstr(resp, "wrong partition"),
+			      "stock-map loader refused on Layout R route");
+			CHECK(mtdflash_log_empty(),
+			      "stock-map loader refusal must make zero mtdflash calls");
+		}
+		len = build_uimage(buf, "Linux-7.0.1-loader-r", 1024);
+		invoke_cgi("POST", "/flash/loader", NULL, NULL, buf, len, resp, sizeof(resp));
+		CHECK(strstr(resp, "Status: 200 OK") && strstr(resp, "\"ok\":true"),
+		      "Layout R loader acceptance must not depend on kernel version");
+		f = fopen(g_proc_mtd, "w");
+		fprintf(f,
+			"dev:    size   erasesize  name\n"
+			"mtd0: 00010000 00010000 \"u-boot\"\n"
+			"mtd1: 000f0000 00010000 \"kernel\"\n"
+			"mtd2: 000f0000 00010000 \"kernel2\"\n"
+			"mtd3: 00400000 00010000 \"root\"\n"
+			"mtd4: 00500000 00010000 \"data\"\n"
+			"mtd5: 00500000 00010000 \"cache\"\n"
+			"mtd6: 00010000 00010000 \"mfg\"\n");
+		fclose(f);
+		len = build_uimage(buf, "Linux-6.18.65-loader", 1024);
+		invoke_cgi("POST", "/flash/loader", NULL, NULL, buf, len, resp, sizeof(resp));
+		CHECK(strstr(resp, "Status: 200 OK") && strstr(resp, "\"ok\":true"),
+		      "stock map must still accept stock-map loader");
+		f = fopen(g_proc_mtd, "w");
+		fprintf(f,
+			"dev:    size   erasesize  name\n"
+			"mtd0: 00010000 00010000 \"u-boot\"\n"
+			"mtd1: 000f0000 00010000 \"loader\"\n"
+			"mtd2: 001b0000 00010000 \"recovery\"\n"
+			"mtd3: 00310000 00010000 \"root\"\n"
+			"mtd4: 00590000 00010000 \"data\"\n"
+			"mtd5: 004a0000 00010000 \"store\"\n"
+			"mtd6: 00010000 00010000 \"mfg\"\n");
+		fclose(f);
+	}
 
 	/* 5. Wrong-partition: recovery uImage sent to /flash/loader -> 400 refused */
 	len = build_uimage(buf, "Linux-6.18.65-recovery", 1024);
