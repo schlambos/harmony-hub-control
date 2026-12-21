@@ -87,6 +87,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -2472,12 +2474,19 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
     // Bluetooth keyboard, hub LED, SSH recovery
     // ========================================================================
 
+    // One bt-text post at a time, in the order the edits were made: the hub
+    // types the FIFO in pipe order, so a correction post that overtook the
+    // text it corrects would land inside that text instead of after it.
+    private val btTextMutex = Mutex()
+
     fun sendBluetoothKeyboardText(text: String) {
         if (text.isEmpty()) return
         val endpoint = _uiState.value.activeEndpoint ?: return
         viewModelScope.launch {
-            runCatching { restClient.sendBtText(endpoint, text) }
-                .onFailure { showMessage("Couldn't type text — ${friendlyError(it)}", isError = true) }
+            btTextMutex.withLock {
+                runCatching { restClient.sendBtText(endpoint, text) }
+                    .onFailure { showMessage("Couldn't type text — ${friendlyError(it)}", isError = true) }
+            }
         }
     }
 
