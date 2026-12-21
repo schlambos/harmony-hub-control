@@ -39,7 +39,7 @@ fi
 
 # Suites whose tests wait on real time and fail now and then on a busy
 # machine. One failed run is tried once more and reported as flaky.
-FLAKY="usb-eth-service usb-eth-cable usb-eth-guard"
+FLAKY="usb-eth-guard"
 
 # name|command, run from the repository root
 SUITES="
