@@ -146,9 +146,25 @@ static int cached_rf_info(char *out, size_t outlen) {
 
 #define RF_SLOTS 6
 
+/* The gates rcS.local gave the hal_remotes copy, which also serves two-screen
+ * and USB Ethernet: two-screen, multi-remote, serial, then USB Ethernet. 0 when
+ * that copy isn't the one bound. */
+static int read_hal_gates(char *gates, size_t len) {
+    return read_text("/var/run/codex_hal_gates", gates, len) >= 3;
+}
+
+/* 1 when the hal_remotes copy runs without two-screen: it carries multi-remote
+ * itself, so no hal_multiremote is built from it (rcS.local keeps it). */
+static int shared_hal_without_two_screen(void) {
+    char gates[8];
+    return read_hal_gates(gates, sizeof(gates)) && gates[0] == '0';
+}
+
 /* 1 when the multi-remote hal runs: rcS.local bind-mounts it over
- * /usr/bin/hal, which shows in /proc/mounts as a mount on that path. */
+ * /usr/bin/hal, which shows in /proc/mounts as a mount on that path. The
+ * hal_remotes copy mounts there too, and says in its gates whether it does. */
 static int multi_remote_active(void) {
+    char gates[8];
     char line[512];
     int found = 0;
     FILE *f = fopen("/proc/mounts", "r");
@@ -158,6 +174,7 @@ static int multi_remote_active(void) {
         if (first && strncmp(first + 1, "/usr/bin/hal ", 13) == 0) found = 1;
     }
     fclose(f);
+    if (found && read_hal_gates(gates, sizeof(gates))) return gates[1] == '1';
     return found;
 }
 
@@ -384,6 +401,7 @@ static int multi_remote_supported(char *hal_md5, size_t md5len, char *reason, si
     }
     if (strcmp(hal_md5, HAL_STOCK_MD5) == 0) return 1;
     if (strcmp(hal_md5, HAL_MULTI_MD5) == 0) return 1; /* already the multi-remote hal (bind-mounted) */
+    if (shared_hal_without_two_screen()) return 1;
     snprintf(reason, reasonlen,
         "This hub's hal is not the build the multi-remote change was made for, so it can't be "
         "turned on safely. Its MD5 is %s; the change needs the Harmony Hub firmware 4.15.600 hal, "
@@ -398,6 +416,7 @@ static int build_multi_remote_hal(char *reason, size_t reasonlen) {
     size_t len = 0, i, k;
     FILE *f;
     long long avail;
+    if (shared_hal_without_two_screen()) return 0;
     if (file_md5(HAL_MULTI_PATH, md5, sizeof(md5)) == 0 && strcmp(md5, HAL_MULTI_MD5) == 0) return 0;
     md5[0] = 0;
     avail = data_flash_free();

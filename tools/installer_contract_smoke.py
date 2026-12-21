@@ -4984,6 +4984,59 @@ sleep() {{ :; }}
         self.assertIsNone(self.get("run/codex_hal_gates"))
         self.assertIn("not bound", self.get("var/volatile/codex-init.log"))
 
+    def test_usb_ethernet_binds_the_copy_with_a_fourth_gate(self):
+        """#705: the copy answers wifi.status for the cable."""
+        self.put("usb_eth.conf", "ENABLED=1\nWIFI_OFF=1\n")
+        for two, multi, gates in (("", "0", "0001"), ("", "1", "0101"), ("1", "0", "1001"), ("serial", "1", "1111")):
+            with self.subTest(two=two, multi=multi):
+                self.put("bin/hal_remotes", "copy")
+                self.put("bin/hal_multiremote", "copy")
+                self.put("two_screen.conf", two + "\n")
+                self.put("multi_remote.conf", multi + "\n")
+                self.assertEqual(self.boot(), "hal_remotes")
+                self.assertEqual(self.get("run/codex_hal_gates"), gates + "\n")
+                self.assertEqual(self.get("data/codex/hal_remotes.tries").strip(), "0")
+
+    def test_usb_ethernet_off_is_stock_and_the_copy_goes(self):
+        self.put("bin/hal_remotes", "copy")
+        self.put("usb_eth.conf", "ENABLED=0\n")
+        self.assertEqual(self.boot(), "")
+        self.assertIsNone(self.get("run/codex_hal_gates"))
+        self.assertIsNone(self.get("data/codex/bin/hal_remotes"))
+
+    def test_usb_ethernet_without_the_copy_is_stock(self):
+        self.put("usb_eth.conf", "ENABLED=1\n")
+        self.assertEqual(self.boot(), "")
+        self.assertIsNone(self.get("run/codex_hal_gates"))
+
+    def test_usb_ethernet_fails_closed_and_stops_after_three_boots(self):
+        self.put("bin/hal_remotes", "copy")
+        self.put("usb_eth.conf", "ENABLED=1\n")
+        for env in ({"HAL_MD5": "0" * 32}, {"REMOTES_MD5": "1" * 32}):
+            self.assertEqual(self.boot(**env), "")
+        for _ in range(3):
+            self.assertEqual(self.boot(HAL_DIED="1"), "hal_remotes")
+        self.assertEqual(self.boot(), "")
+        self.assertIsNone(self.get("run/codex_hal_gates"))
+
+    def test_the_copy_before_wifi_status_still_binds(self):
+        """Updating rcS.local alone must not stop two-screen."""
+        self.put("bin/hal_remotes", "copy")
+        self.put("two_screen.conf", "1\n")
+        self.assertEqual(self.boot(REMOTES_MD5="904560dfaa3dc84a175524c2a80ec240"), "hal_remotes")
+        self.assertEqual(self.get("run/codex_hal_gates"), "100\n")
+
+    def test_the_copy_stays_while_it_is_all_that_carries_multi_remote(self):
+        """USB Ethernet switched off after multi-remote went on inside the copy."""
+        self.put("bin/hal_remotes", "copy")
+        self.put("multi_remote.conf", "1\n")
+        self.put("usb_eth.conf", "ENABLED=0\n")
+        self.assertEqual(self.boot(), "hal_remotes")
+        self.assertEqual(self.get("run/codex_hal_gates"), "010\n")
+        self.put("bin/hal_multiremote", "copy")
+        self.assertEqual(self.boot(), "hal_multiremote")
+        self.assertIsNone(self.get("data/codex/bin/hal_remotes"))
+
 
 @unittest.skipUnless(os.path.exists("/bin/dash"), "no /bin/dash")
 class RcsLocalHalBootDash(RcsLocalHalBoot):
