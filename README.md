@@ -122,7 +122,7 @@ Download the desktop app from the
 Its Setup Wizard roots the hub and installs Melodious
 (**[Setup Guide](docs/SETUP_GUIDE.md)**).
 
-- **macOS:** `Melodious-<v>-arm64.dmg` (Apple silicon) or `Melodious-<v>-x64.dmg` (Intel).
+- **macOS:** `Melodious-<v>-arm64.dmg` (Apple silicon) or `Melodious-<v>-x64.dmg` (Intel), or `brew install --cask schlambos/tap/melodious`.
 - **Windows:** `Melodious-<v>-win-x64-setup.exe`.
 - **Linux:** run from source ([DESKTOP_APP.md](docs/DESKTOP_APP.md)).
 
