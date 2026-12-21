@@ -12,6 +12,8 @@ startup, and owned route/ARP setup + cleanup.
 Run via tools/usb-eth-test/run_tests.sh (or directly with python3).
 """
 import atexit
+import contextlib
+import fcntl
 import json
 import os
 import shutil
@@ -26,14 +28,49 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 SERVICE = REPO / "payload" / "scripts" / "usb_eth_service.sh"
 
+@contextlib.contextmanager
+def _fake_lock(d, shared=False):
+    with open(d / "fake.lock", "a+") as lf:
+        fcntl.flock(lf, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        yield
+
+
+def _write_atomic(path, text):
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+FAKE_STATE_HELPER = r'''import contextlib, fcntl, json, os
+from pathlib import Path
+@contextlib.contextmanager
+def _fake_lock(d, shared=False):
+    with open(d / "fake.lock", "a+") as lf:
+        fcntl.flock(lf, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        yield
+def _write_atomic(path, text):
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+def _load_fake(d):
+    return json.loads((d / "fake.json").read_text())
+def _save_fake(d, s):
+    _write_atomic(d / "fake.json", json.dumps(s))
+'''
+
+
+def _with_state_helper(body):
+    head, rest = body.split("\n", 1)
+    return head + "\n" + FAKE_STATE_HELPER + rest
+
+
 FAKE_HELPER = r'''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 D = Path(os.environ["FAKE_DIR"])
 def load():
-    return json.loads((D / "fake.json").read_text())
-def save(s):
-    (D / "fake.json").write_text(json.dumps(s))
+    with _fake_lock(D, shared=True):
+        return _load_fake(D)
 def log(msg):
     with open(D / "calls.log", "a") as f:
         f.write(msg + "\n")
@@ -59,8 +96,10 @@ if cmd == "status":
     print(f"carrier={s['carrier']}")
     print(f"ipv4={s['ipv4'] if s['carrier'] else ''}")
 elif cmd == "phy-host":
-    s["phy_calls"] = s.get("phy_calls", 0) + 1
-    save(s)
+    with _fake_lock(D):
+        s = _load_fake(D)
+        s["phy_calls"] = s.get("phy_calls", 0) + 1
+        _save_fake(D, s)
     ready_after = s.get("phy_ready_after", 0)
     if s["phy_calls"] <= ready_after:
         print("usbctrlr1 before=0xdeadbeef phy_host=failed reason=sentinel_read")
@@ -70,14 +109,16 @@ elif cmd == "register-ehci":
     if len(sys.argv) > 2 and sys.argv[2] == "--check":
         sys.exit(1 if s.get("check_fail") else 0)
     log("register-ehci")
-    if s["registered"]:
-        print("platform_registered=1 ehci_bound=0 register_ehci=skipped_registered_unbound")
-        sys.exit(3)
-    s["registrations"] = s.get("registrations", 0) + 1
-    s["registered"] = True
-    if "ehci_hcd" in s["modules"] and s.get("probe_ok", True):
-        s["bound"] = True
-    save(s)
+    with _fake_lock(D):
+        s = _load_fake(D)
+        if s["registered"]:
+            print("platform_registered=1 ehci_bound=0 register_ehci=skipped_registered_unbound")
+            sys.exit(3)
+        s["registrations"] = s.get("registrations", 0) + 1
+        s["registered"] = True
+        if "ehci_hcd" in s["modules"] and s.get("probe_ok", True):
+            s["bound"] = True
+        _save_fake(D, s)
     print(f"register_ehci call_rc=0 platform_registered=1 ehci_bound={1 if s['bound'] else 0}")
     sys.exit(0 if s["bound"] else 1)
 elif cmd == "eth-fix":
@@ -101,35 +142,32 @@ STUB_MOD = r'''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 D = Path(os.environ["FAKE_DIR"])
-s = json.loads((D / "fake.json").read_text())
 def save():
-    t = D / "fake.json.tmp"
-    t.write_text(json.dumps(s))
-    os.replace(t, D / "fake.json")
-    p = D / "proc_modules.tmp"
-    p.write_text("".join(f"{m} 1000 0 - Live 0x0\n" for m in s["modules"]))
-    os.replace(p, D / "proc_modules")
+    _save_fake(D, s)
+    _write_atomic(D / "proc_modules", "".join(f"{m} 1000 0 - Live 0x0\n" for m in s["modules"]))
     with open(D / "calls.log", "a") as f:
         f.write(" ".join(sys.argv) + "\n")
 prog = Path(sys.argv[0]).name
-if prog == "insmod":
-    name = Path(sys.argv[1]).stem.replace("-", "_")
-    if name not in s["modules"]:
-        s["modules"].append(name)
-    # Loading ehci_hcd binds a registered device whose probe can pass.
-    if name == "ehci_hcd" and s["registered"] and s.get("probe_ok", True):
-        s["bound"] = True
-    save()
-elif prog == "rmmod":
-    name = sys.argv[1]
-    if name in s["modules"]:
-        s["modules"].remove(name)
-    if name == "ehci_hcd":
-        s["bound"] = False
-        # A probe that can pass only after the reload (no race with the test).
-        if s.get("probe_ok_after_rmmod"):
-            s["probe_ok"] = True
-    save()
+with _fake_lock(D):
+    s = _load_fake(D)
+    if prog == "insmod":
+        name = Path(sys.argv[1]).stem.replace("-", "_")
+        if name not in s["modules"]:
+            s["modules"].append(name)
+        # Loading ehci_hcd binds a registered device whose probe can pass.
+        if name == "ehci_hcd" and s["registered"] and s.get("probe_ok", True):
+            s["bound"] = True
+        save()
+    elif prog == "rmmod":
+        name = sys.argv[1]
+        if name in s["modules"]:
+            s["modules"].remove(name)
+        if name == "ehci_hcd":
+            s["bound"] = False
+            # A probe that can pass only after the reload (no race with the test).
+            if s.get("probe_ok_after_rmmod"):
+                s["probe_ok"] = True
+        save()
 '''
 
 # ifconfig: logs changes; a query prints the fixture's address (the wired
@@ -139,9 +177,10 @@ STUB_IFCONFIG = r'''#!PYTHON
 import json, os, sys
 from pathlib import Path
 D = Path(os.environ["FAKE_DIR"])
-s = json.loads((D / "fake.json").read_text())
 a = sys.argv[1:]
 if len(a) == 1:
+    with _fake_lock(D, shared=True):
+        s = _load_fake(D)
     ip = mask = ""
     if a[0] == s.get("iface", "eth2") and s.get("carrier") and s.get("ipv4"):
         ip, mask = s["ipv4"], s.get("netmask", "255.255.255.0")
@@ -154,16 +193,16 @@ if len(a) == 1:
     sys.exit(0)
 with open(D / "calls.log", "a") as f:
     f.write("ifconfig " + " ".join(a) + "\n")
-if a and a[0] == s.get("iface", "eth2") and len(a) > 1:
-    if a[1] == "0.0.0.0":
-        s["ipv4"] = ""
-    elif a[1][0].isdigit():
-        s["ipv4"] = a[1]
-        if "netmask" in a:
-            s["netmask"] = a[a.index("netmask") + 1]
-    _t = D / "fake.json.tmp"
-    _t.write_text(json.dumps(s))
-    os.replace(_t, D / "fake.json")
+with _fake_lock(D):
+    s = _load_fake(D)
+    if a and a[0] == s.get("iface", "eth2") and len(a) > 1:
+        if a[1] == "0.0.0.0":
+            s["ipv4"] = ""
+        elif a[1][0].isdigit():
+            s["ipv4"] = a[1]
+            if "netmask" in a:
+                s["netmask"] = a[a.index("netmask") + 1]
+        _save_fake(D, s)
 '''
 
 # route: the fixture's connected routes, plus default and host routes that
@@ -172,10 +211,11 @@ STUB_ROUTE = r'''#!PYTHON
 import json, os, sys
 from pathlib import Path
 D = Path(os.environ["FAKE_DIR"])
-s = json.loads((D / "fake.json").read_text())
 a = sys.argv[1:]
-extra = s.setdefault("extra_routes", [])
 if a[:1] == ["-n"] or not a:
+    with _fake_lock(D, shared=True):
+        s = _load_fake(D)
+    extra = s.setdefault("extra_routes", [])
     print("Kernel IP routing table")
     print("Destination     Gateway         Genmask         Flags Metric Ref    Use Iface")
     print("192.168.0.0     0.0.0.0         255.255.255.0   U     0      0        0 ath0")
@@ -194,18 +234,19 @@ if "default" in a:
 else:
     r = {"net": opt("-host") or opt("-net"), "mask": opt("netmask", "255.255.255.255"), "gw": opt("gw", "0.0.0.0"), "dev": opt("dev", "?"), "metric": opt("metric", "0")}
 same = lambda x: x["net"] == r["net"] and x["mask"] == r["mask"] and x["dev"] == r["dev"] and ("metric" not in a or x["metric"] == r["metric"])
-if a[0] == "add":
-    if any(same(x) for x in extra):
-        sys.exit(1)
-    extra.append(r)
-elif a[0] == "del":
-    hit = [x for x in extra if same(x)]
-    if not hit:
-        sys.exit(1)
-    extra.remove(hit[0])
-_t = D / "fake.json.tmp"
-_t.write_text(json.dumps(s))
-os.replace(_t, D / "fake.json")
+with _fake_lock(D):
+    s = _load_fake(D)
+    extra = s.setdefault("extra_routes", [])
+    if a[0] == "add":
+        if any(same(x) for x in extra):
+            sys.exit(1)
+        extra.append(r)
+    elif a[0] == "del":
+        hit = [x for x in extra if same(x)]
+        if not hit:
+            sys.exit(1)
+        extra.remove(hit[0])
+    _save_fake(D, s)
 '''
 
 # ping: answers unless ping_fail is set, or ping_dead_dev names the
@@ -215,26 +256,25 @@ STUB_PING = r'''#!PYTHON
 import json, os, sys
 from pathlib import Path
 D = Path(os.environ["FAKE_DIR"])
-s = json.loads((D / "fake.json").read_text())
 target = sys.argv[-1]
 with open(D / "calls.log", "a") as f:
     f.write("ping " + target + "\n")
-if s.get("ping_fail"):
-    sys.exit(1)
-if s.get("ping_fail_first", 0) > 0:
-    # Fail exactly this many pings, then answer (no race with the test).
-    s["ping_fail_first"] -= 1
-    _t = D / "fake.json.tmp"
-    _t.write_text(json.dumps(s))
-    os.replace(_t, D / "fake.json")
-    sys.exit(1)
-dead = s.get("ping_dead_dev", "")
-if dead:
-    host = [r for r in s.get("extra_routes", []) if r["net"] == target and r["mask"] == "255.255.255.255"]
-    lan = Path(os.environ["FAKE_RUN_DIR"], "codex-lan-dev")
-    dev = host[0]["dev"] if host else (lan.read_text().strip() if lan.exists() else "ath0")
-    if dev == dead:
+with _fake_lock(D):
+    s = _load_fake(D)
+    if s.get("ping_fail"):
         sys.exit(1)
+    if s.get("ping_fail_first", 0) > 0:
+        # Fail exactly this many pings, then answer (no race with the test).
+        s["ping_fail_first"] -= 1
+        _save_fake(D, s)
+        sys.exit(1)
+    dead = s.get("ping_dead_dev", "")
+    if dead:
+        host = [r for r in s.get("extra_routes", []) if r["net"] == target and r["mask"] == "255.255.255.255"]
+        lan = Path(os.environ["FAKE_RUN_DIR"], "codex-lan-dev")
+        dev = host[0]["dev"] if host else (lan.read_text().strip() if lan.exists() else "ath0")
+        if dev == dead:
+            sys.exit(1)
 '''
 
 # wpa_cli: logs; FAIL while wpa_fail is set (exit 0, like the hub).
@@ -242,7 +282,8 @@ STUB_WPA = r'''#!PYTHON
 import json, os, sys
 from pathlib import Path
 D = Path(os.environ["FAKE_DIR"])
-s = json.loads((D / "fake.json").read_text())
+with _fake_lock(D, shared=True):
+    s = _load_fake(D)
 a = sys.argv[1:]
 if a[-1:] == ["status"]:
     print("wpa_state=COMPLETED")
@@ -259,7 +300,8 @@ STUB_HAL = r'''#!PYTHON
 import json, os, sys, time
 from pathlib import Path
 D = Path(os.environ["FAKE_DIR"])
-s = json.loads((D / "fake.json").read_text())
+with _fake_lock(D, shared=True):
+    s = _load_fake(D)
 with open(D / "calls.log", "a") as f:
     f.write("hal " + " ".join(sys.argv[1:3]) + "\n")
 hang = D / "hal_hang_fire"
@@ -272,17 +314,19 @@ if not s.get("hal_fail"):
     if led_file.exists():
         arg = " ".join(sys.argv[2:3])
         if "non_extender_mode" in arg:
-            s["hal_ext"] = False
-            tmp = D / "fake.json.tmp"
-            tmp.write_text(json.dumps(s))
-            os.replace(tmp, D / "fake.json")
+            with _fake_lock(D):
+                s = _load_fake(D)
+                s["hal_ext"] = False
+                _save_fake(D, s)
         elif "extender_mode" in arg:
-            s["hal_ext"] = True
-            tmp = D / "fake.json.tmp"
-            tmp.write_text(json.dumps(s))
-            os.replace(tmp, D / "fake.json")
+            with _fake_lock(D):
+                s = _load_fake(D)
+                s["hal_ext"] = True
+                _save_fake(D, s)
         elif "fire_command" in arg:
-            led_file.write_text("4\n" if s.get("hal_ext") else "1\n")
+            with _fake_lock(D, shared=True):
+                s = _load_fake(D)
+                led_file.write_text("4\n" if s.get("hal_ext") else "1\n")
 '''
 
 # The commands a 4.15.600 hub has (BusyBox 1.13.4 and the rest of its
@@ -325,11 +369,10 @@ D = Path(os.environ["FAKE_DIR"])
 with open(D / "calls.log", "a") as f:
     f.write("udhcpc " + " ".join(sys.argv[1:]) + "\n")
 pidfile = sys.argv[sys.argv.index("-p") + 1]
-s = json.loads((D / "fake.json").read_text())
-s["wired_route"] = True  # configuring the address recreates its route
-_tmp = D / "fake.json.tmp"
-_tmp.write_text(json.dumps(s))
-os.replace(_tmp, D / "fake.json")
+with _fake_lock(D):
+    s = _load_fake(D)
+    s["wired_route"] = True  # configuring the address recreates its route
+    _save_fake(D, s)
 if s.get("udhcpc_slow_release"):
     # Like udhcpc -R: on TERM, release the lease and run deconfig (clear the
     # address) a moment later, then exit.
@@ -343,15 +386,15 @@ if s.get("udhcpc_slow_release"):
     child = subprocess.Popen([sys.executable, "-c", code, str(Path(sys.argv[0]).parent / "ifconfig"), s.get("iface", "eth2")])
 else:
     child = subprocess.Popen(["/bin/sleep", "60"])
-_ptmp = Path(str(pidfile) + ".tmp")
-_ptmp.write_text(str(child.pid) + "\n")
-os.replace(_ptmp, pidfile)
+with _fake_lock(D):
+    _write_atomic(Path(pidfile), str(child.pid) + "\n")
 ''',
     "route": r'''#!/usr/bin/env python3
 import json, os
 from pathlib import Path
 D = Path(os.environ["FAKE_DIR"])
-s = json.loads((D / "fake.json").read_text())
+with _fake_lock(D, shared=True):
+    s = _load_fake(D)
 print("Kernel IP routing table")
 print("Destination Gateway Genmask Flags Metric Ref Use Iface")
 print("192.168.0.0 0.0.0.0 255.255.255.0 U 0 0 0 ath0")
@@ -424,20 +467,20 @@ class Sandbox:
         self.write_fake(base)
         (self.fake_dir / "calls.log").write_text("")
         helper = self.bin / "codex_usbeth"
-        helper.write_text(FAKE_HELPER)
+        helper.write_text(_with_state_helper(FAKE_HELPER))
         helper.chmod(0o755)
         for prog in ("insmod", "rmmod"):
             stub = self.bin / prog
-            stub.write_text(STUB_MOD)
+            stub.write_text(_with_state_helper(STUB_MOD))
             stub.chmod(0o755)
         for name, body in STUB_PLAIN.items():
             stub = self.bin / name
-            stub.write_text(body)
+            stub.write_text(_with_state_helper(body) if name in ("udhcpc", "route") else body)
             stub.chmod(0o755)
         for name, body in (("ifconfig", STUB_IFCONFIG), ("route", STUB_ROUTE), ("ping", STUB_PING),
                            ("wpa_cli", STUB_WPA), ("codex_hal_ltcp", STUB_HAL)):
             stub = self.bin / name
-            stub.write_text(body.replace("#!PYTHON", "#!" + sys.executable, 1))
+            stub.write_text(_with_state_helper(body.replace("#!PYTHON", "#!" + sys.executable, 1)))
             stub.chmod(0o755)
         # The stubs' own interpreter, for the hub-commands-only PATH.
         os.symlink(sys.executable, self.bin / "python3")
@@ -466,30 +509,25 @@ class Sandbox:
         self.log = self.dir / "service.log"
         self.log.write_text("")
 
-    def write_fake(self, state):
-        tmp = self.fake_dir / "fake.json.tmp"
-        tmp.write_text(json.dumps(state))
-        os.replace(tmp, self.fake_dir / "fake.json")
-        ptmp = self.fake_dir / "proc_modules.tmp"
-        ptmp.write_text(
+    def _write_fake_unlocked(self, state):
+        _write_atomic(self.fake_dir / "fake.json", json.dumps(state))
+        _write_atomic(
+            self.fake_dir / "proc_modules",
             "".join(f"{m} 1000 0 - Live 0x0\n" for m in state["modules"]))
-        os.replace(ptmp, self.fake_dir / "proc_modules")
+
+    def write_fake(self, state):
+        with _fake_lock(self.fake_dir):
+            self._write_fake_unlocked(state)
 
     def read_fake(self):
-        # The worker's stubs can rewrite fake.json concurrently (udhcpc sets
-        # wired_route, ifconfig sets ipv4, ...): an atomic rename means we
-        # never see a half-written file, but retry once on a torn read.
-        for _ in range(5):
-            try:
-                return json.loads((self.fake_dir / "fake.json").read_text())
-            except (json.JSONDecodeError, FileNotFoundError):
-                time.sleep(0.01)
-        return json.loads((self.fake_dir / "fake.json").read_text())
+        with _fake_lock(self.fake_dir, shared=True):
+            return json.loads((self.fake_dir / "fake.json").read_text())
 
     def patch_fake(self, **kw):
-        state = self.read_fake()
-        state.update(kw)
-        self.write_fake(state)
+        with _fake_lock(self.fake_dir):
+            state = json.loads((self.fake_dir / "fake.json").read_text())
+            state.update(kw)
+            self._write_fake_unlocked(state)
 
     def env(self, **over):
         env = dict(os.environ)
