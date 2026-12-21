@@ -337,6 +337,23 @@ static void check_no_drop(const char *name) {
     pthread_mutex_unlock(&hal_lock);
 }
 
+static void check_order(const char *name, const char *const *needles, int count) {
+    const char *p;
+    int i, ok = 1;
+    pthread_mutex_lock(&hal_lock);
+    p = hal_log;
+    for (i = 0; i < count; i++) {
+        p = strstr(p, needles[i]);
+        if (!p) {
+            ok = 0;
+            break;
+        }
+        p += strlen(needles[i]);
+    }
+    check(name, ok);
+    pthread_mutex_unlock(&hal_lock);
+}
+
 /* --------------------------------------------------------------------- */
 
 int main(void) {
@@ -369,6 +386,44 @@ int main(void) {
     check_has("fire link: the release reports as the live link's type",
         "report type=fire addr=" FIRE_TV " bytes=a1010000000000000000");
     check_no_drop("fire link: the live link is never dropped");
+
+    /* -- Backspace and Delete bytes type like any other character ------- */
+    hal_scenario("fire", FIRE_TV);
+    {
+        unsigned char mod = 0xff, usage = 0;
+        int map_bs = map_ascii(0x08, &mod, &usage);
+        check("backspace byte: map_ascii maps it to usage 0x2a",
+            map_bs == 1 && mod == 0 && usage == 0x2a);
+        mod = 0xff;
+        usage = 0;
+        check("delete byte: map_ascii maps it to usage 0x4c",
+            map_ascii(0x7f, &mod, &usage) == 1 && mod == 0 && usage == 0x4c);
+    }
+    {
+        static const char *const order[] = {
+            "report type=fire addr=" FIRE_TV " bytes=a1010000040000000000",
+            "report type=fire addr=" FIRE_TV " bytes=a1010000050000000000",
+            "report type=fire addr=" FIRE_TV " bytes=a1010000060000000000",
+            "report type=fire addr=" FIRE_TV " bytes=a10100002a0000000000",
+            "report type=fire addr=" FIRE_TV " bytes=a1010000070000000000",
+        };
+        int rc_a = send_ascii_char("btkeyboard", FIRE_TV, 'a', 2, 2);
+        int rc_b = send_ascii_char("btkeyboard", FIRE_TV, 'b', 2, 2);
+        int rc_c = send_ascii_char("btkeyboard", FIRE_TV, 'c', 2, 2);
+        int rc_bs = send_ascii_char("btkeyboard", FIRE_TV, 0x08, 2, 2);
+        int rc_d = send_ascii_char("btkeyboard", FIRE_TV, 'd', 2, 2);
+        int rc_del = send_ascii_char("btkeyboard", FIRE_TV, 0x7f, 2, 2);
+        hal_evidence("typing abc, backspace, d, delete with a live fire link",
+            rc_bs, rc_del);
+        check("typing sequence: every byte is sent, backspace included",
+            rc_a == 1 && rc_b == 1 && rc_c == 1 && rc_bs == 1 && rc_d == 1);
+        check_order("typing sequence: a, b, c, backspace, d land in that order",
+            order, 5);
+        check("delete byte: the character is sent", rc_del == 1);
+        check_has("delete byte: the press reports usage 0x4c",
+            "report type=fire addr=" FIRE_TV " bytes=a10100004c0000000000");
+        check_no_drop("typing sequence: the live link is never dropped");
+    }
 
     /* -- a Melodious keyboard pairing: a live btkeyboard link ------------ */
     hal_scenario("btkeyboard", KEYBOARD);
