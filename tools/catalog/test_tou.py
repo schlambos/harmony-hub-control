@@ -161,6 +161,73 @@ class TouFlowTests(unittest.TestCase):
             "Harmony rejected the bootstrap: HTTP 403 -- the saved sign-in may have expired; "
             "the browser sign-in will run next")
 
+    def test_terms_check_line_for_already_accepted_account(self):
+        client = FakeClient(userinfo=(200, {"harmony_tou_accepted": True}))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            session, _saved = self._session(client, lambda _url: True)
+        self.assertEqual(session.account_id, "acct-1")
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue(),
+                         "harmony_catalog: terms check: userinfo HTTP 200, harmony_tou_accepted=true\n")
+
+    def test_terms_check_line_for_failed_userinfo(self):
+        for userinfo, error, expected in (
+            ((200, {"harmony_tou_accepted": True}), hc.CatalogError("could not reach accounts.logi.com"),
+             "harmony_catalog: terms check: userinfo failed, harmony_tou_accepted=absent\n"),
+            ((500, {}), None,
+             "harmony_catalog: terms check: userinfo HTTP 500, harmony_tou_accepted=absent\n"),
+        ):
+            with self.subTest(userinfo=userinfo, error=error):
+                client = FakeClient(userinfo=userinfo, userinfo_error=error)
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    session, _saved = self._session(client, lambda _url: True)
+                self.assertEqual(session.account_id, "acct-1")
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(err.getvalue(), expected)
+
+    def test_terms_check_line_for_absent_field(self):
+        for userinfo in ((200, {"unrelated": True}), (200, None)):
+            with self.subTest(userinfo=userinfo):
+                client = FakeClient(userinfo=userinfo)
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    session, _saved = self._session(client, lambda _url: True)
+                self.assertEqual(session.account_id, "acct-1")
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(err.getvalue(),
+                                 "harmony_catalog: terms check: userinfo HTTP 200, harmony_tou_accepted=absent\n")
+
+    def test_terms_check_line_for_accepted_then_refused(self):
+        client = FakeClient(userinfo=(200, {"harmony_tou_accepted": False}), signin_status=403)
+        out, err = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                with self.assertRaises(hc.CatalogError) as caught:
+                    hc.ensure_session(client, Path(tmp) / "harmony_token.json", CID,
+                                      signin=lambda: FRESH, confirm_tou=lambda _url: True)
+        self.assertEqual(
+            str(caught.exception),
+            "Logitech refused the sign-in; this is on Logitech's side or your account. "
+            "Check you can sign in at https://www.logitech.com/my-account, then try again later (HTTP 403)")
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue(),
+                         "harmony_catalog: terms check: userinfo HTTP 200, harmony_tou_accepted=false\n")
+
+    def test_terms_check_line_for_declined_terms(self):
+        client = FakeClient(userinfo=(200, {"harmony_tou_accepted": False}))
+        out, err = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                with self.assertRaises(hc.CatalogError) as caught:
+                    hc.ensure_session(client, Path(tmp) / "harmony_token.json", CID,
+                                      signin=lambda: FRESH, confirm_tou=lambda _url: False)
+        self.assertEqual(str(caught.exception), hc.TOU_REFUSAL_MESSAGE)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue(),
+                         "harmony_catalog: terms check: userinfo HTTP 200, harmony_tou_accepted=false\n")
+
 
 class TerminalConfirmTests(unittest.TestCase):
     def test_terminal_prompt_prints_the_terms_link_and_reads_a_yes(self):

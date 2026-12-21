@@ -558,9 +558,13 @@ def ensure_tou_accepted(client: JsonClient, tokens: LipTokens, cid: str, *, conf
         status, payload = client.get(f"{USERINFO_URL}?client_id={urllib.parse.quote(cid, safe='')}",
                                      token=tokens.access_token)
     except Exception:
+        print("harmony_catalog: terms check: userinfo failed, harmony_tou_accepted=absent", file=sys.stderr)
         return tokens
     if status != 200 or not isinstance(payload, dict) or "harmony_tou_accepted" not in payload:
+        print(f"harmony_catalog: terms check: userinfo HTTP {status}, harmony_tou_accepted=absent", file=sys.stderr)
         return tokens
+    print(f"harmony_catalog: terms check: userinfo HTTP {status}, "
+          f"harmony_tou_accepted={'true' if payload['harmony_tou_accepted'] is True else 'false'}", file=sys.stderr)
     if payload["harmony_tou_accepted"] is True:
         return tokens
     if confirm_tou is None or not confirm_tou(HARMONY_TOU_URL):
