@@ -706,6 +706,73 @@ def main() -> int:
         assert r["ok"] is False and "links" in r["error"], r
         set_mode("")
 
+        # Continuous outbound keys with no other inbound traffic (a TV that
+        # resets its ping timer on incoming keys): probe once at ~15 s, keep
+        # the connection alive past 20 s.
+        set_mode("ping-reset-on-key")
+        pre_stop = len(fake.events)
+        daemon.terminate()
+        daemon.wait(5)
+        fake.wait_for("remote_closed", since=pre_stop)
+        log_pos = os.path.getsize(log_path)
+        mark = len(fake.events)
+        daemon = subprocess.Popen([args.codex_androidtv, "--dir", state, "--port", str(args.port), "-v",
+                                   "--log", log_path])
+        conn_t = fake.wait_for("remote_connected", since=mark)["t"]
+        fake.wait_for("remote_configured", since=mark)
+        end = time.time() + 5
+        while not (call(args.port, "/status")["tvs"] or [{}])[0].get("connected") and time.time() < end:
+            time.sleep(0.05)
+        connects_before = call(args.port, "/status")["tvs"][0]["connects"]
+        for _ in range(24):
+            cmd("DirectionDown")
+            time.sleep(1.0)
+        assert fake.count("ping_sent", since=mark) == 0, "fake TV sent a ping while keys arrived"
+        assert fake.count("ping_request", since=mark) == 1, f"expected 1 probe, saw {fake.events[mark:]}"
+        assert fake.count("ping_reply", since=mark) == 1, f"expected 1 probe reply, saw {fake.events[mark:]}"
+        probe_dt = fake.wait_for("ping_request", since=mark)["t"] - conn_t
+        assert 14.5 <= probe_dt <= 17.5, f"probe sent at {probe_dt:.2f}s"
+        assert fake.count("key", since=mark, code=20) == 24, fake.events[mark:]
+        assert fake.count("remote_closed", since=mark) == 0, "live scrolling connection was dropped"
+        assert call(args.port, "/status")["tvs"][0]["connects"] == connects_before, "daemon reconnected"
+        with open(log_path) as lf:
+            lf.seek(log_pos)
+            case_log = lf.read()
+        assert "unhandled field 9" in case_log, case_log
+        assert "no traffic from the TV for 20 s" not in case_log, case_log
+
+        # A TV that stops responding entirely (no server pings, no reply to the
+        # probe) is still torn down at ~20 s despite active outbound keys.
+        set_mode("ping-reset-on-key ignore-ping")
+        pre_stop = len(fake.events)
+        daemon.terminate()
+        daemon.wait(5)
+        fake.wait_for("remote_closed", since=pre_stop)
+        log_pos = os.path.getsize(log_path)
+        mark = len(fake.events)
+        daemon = subprocess.Popen([args.codex_androidtv, "--dir", state, "--port", str(args.port), "-v",
+                                   "--log", log_path])
+        conn_t = fake.wait_for("remote_connected", since=mark)["t"]
+        fake.wait_for("remote_configured", since=mark)
+        end = time.time() + 5
+        while not (call(args.port, "/status")["tvs"] or [{}])[0].get("connected") and time.time() < end:
+            time.sleep(0.05)
+        end = time.time() + 25
+        while time.time() < end and fake.count("remote_closed", since=mark) == 0:
+            cmd("DirectionDown")
+            time.sleep(1.0)
+        closed = fake.wait_for("remote_closed", since=mark, timeout=1)
+        assert fake.count("ping_sent", since=mark) == 0
+        assert fake.count("ping_request", since=mark) == 1, f"expected 1 probe, saw {fake.events[mark:]}"
+        assert fake.count("ping_reply", since=mark) == 0
+        close_dt = closed["t"] - conn_t
+        assert 19.5 <= close_dt <= 22.5, f"connection closed at {close_dt:.2f}s"
+        with open(log_path) as lf:
+            lf.seek(log_pos)
+            case_log = lf.read()
+        assert "no traffic from the TV for 20 s" in case_log, case_log
+        set_mode("")
+
         # An empty profile goes back to the built-in behaviour.
         assert post_text(f"/inputs?device={tv}", "")["ok"]
         assert not os.path.exists(profile_path)
