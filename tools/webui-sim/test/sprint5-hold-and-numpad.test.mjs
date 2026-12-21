@@ -1007,3 +1007,115 @@ describe("advanced editor activity menu navigation", () => {
     );
   });
 });
+
+describe("activities reorder draft", () => {
+  let env;
+  beforeEach(() => { env = installDom(); });
+  afterEach(() => { env?.restore(); });
+
+  function threeActivityConfig() {
+    const config = makeConfig();
+    const second = structuredClone(config.activityList.Activities[0]);
+    second["Id-"] = 200;
+    second.Name = second.ActivityDisplayName = "Dune HD";
+    second.ActivityOrder = 1;
+    second.IsTuningDefault = false;
+    const third = structuredClone(config.activityList.Activities[0]);
+    third["Id-"] = 300;
+    third.Name = third.ActivityDisplayName = "Radio";
+    third.ActivityOrder = 2;
+    third.IsTuningDefault = false;
+    config.activityList.Activities.push(second, third);
+    return config;
+  }
+
+  async function openView(config) {
+    const hub = await import("../public/js/state.js");
+    const { createActivitiesHomeView } = await import("../public/js/views/activities-home.js");
+    const wired = wireHubFetch(config, hub);
+    hub.state.currentId = "-1";
+    const section = env.doc.createElement("section");
+    env.doc.body.querySelector("#main").appendChild(section);
+    const view = createActivitiesHomeView(section);
+    view.onShow();
+    env.doc.documentElement.clientWidth = 800;
+    globalThis.window.innerHeight = 600;
+    return { hub, section, view, ...wired };
+  }
+
+  function choose(section, id, choice) {
+    const button = section.querySelector(`[data-menu-for="${id}"]`);
+    assert.ok(button, `activity ${id} has a menu button`);
+    button.getBoundingClientRect = () => ({ right: 100, bottom: 100, top: 80 });
+    button.click();
+    const item = env.doc.querySelector(`[data-menu-item="${choice}"]`);
+    assert.ok(item, `menu offers ${choice}`);
+    item.click();
+  }
+
+  const rowNames = (section) => section.querySelectorAll(".act-row-name").map((n) => n.textContent.trim());
+  const tick = () => new Promise((r) => setTimeout(r, 20));
+
+  it("three moves in a row send no request", async () => {
+    const { section, saves, getServer } = await openView(threeActivityConfig());
+    choose(section, "300", "up");
+    choose(section, "300", "up");
+    choose(section, "100", "down");
+    assert.equal(saves.length, 0);
+    assert.deepEqual(getServer().activityList.Activities.map((a) => a["Id-"]), [100, 200, 300]);
+    assert.deepEqual(rowNames(section), ["Radio", "Dune HD", "Watch TV"]);
+    assert.ok(section.querySelector('[data-act="apply-order"]'), "Apply is offered");
+    assert.ok(section.querySelector('[data-act="discard-order"]'), "Discard is offered");
+  });
+
+  it("Apply sends one ActivityList-only save with the final order", async () => {
+    const { section, saves, getServer } = await openView(threeActivityConfig());
+    choose(section, "300", "up");
+    choose(section, "300", "up");
+    choose(section, "100", "down");
+    section.querySelector('[data-act="apply-order"]').click();
+    await tick();
+    assert.equal(saves.length, 1);
+    assert.ok(saves[0].activityList, "save carries activityList");
+    assert.equal("mapList" in saves[0], false, "save omits mapList");
+    assert.equal("functionList" in saves[0], false, "save omits functionList");
+    assert.deepEqual(
+      saves[0].activityList.Activities.map((a) => [a["Id-"], a.ActivityOrder]),
+      [[300, 0], [200, 1], [100, 2]],
+    );
+    assert.deepEqual(
+      getServer().activityList.Activities.map((a) => a["Id-"]),
+      [300, 200, 100],
+    );
+    assert.equal(section.querySelector('[data-act="apply-order"]'), null, "Apply is gone after saving");
+  });
+
+  it("Discard restores the hub's order", async () => {
+    const { section, saves } = await openView(threeActivityConfig());
+    choose(section, "300", "up");
+    assert.deepEqual(rowNames(section), ["Watch TV", "Radio", "Dune HD"]);
+    section.querySelector('[data-act="discard-order"]').click();
+    assert.equal(saves.length, 0);
+    assert.deepEqual(rowNames(section), ["Watch TV", "Dune HD", "Radio"]);
+    assert.equal(section.querySelector('[data-act="apply-order"]'), null, "Apply is gone after Discard");
+  });
+
+  it("a failed Apply keeps the local order and reports, so Apply can be retried", async () => {
+    const { section, saves } = await openView(threeActivityConfig());
+    choose(section, "300", "up");
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => (String(url).includes("/api/activity-save")
+      ? { ok: false, status: 500, headers: { get: () => null }, text: async () => JSON.stringify({ error: "boom" }), json: async () => ({ error: "boom" }) }
+      : realFetch(url, init));
+    section.querySelector('[data-act="apply-order"]').click();
+    await tick();
+    globalThis.fetch = realFetch;
+    assert.equal(saves.length, 0);
+    assert.deepEqual(rowNames(section), ["Watch TV", "Radio", "Dune HD"]);
+    assert.match(env.doc.querySelector("#snackbars").textContent, /Couldn't save the new order/);
+    assert.ok(section.querySelector('[data-act="apply-order"]'), "Apply stays for a retry");
+    section.querySelector('[data-act="apply-order"]').click();
+    await tick();
+    assert.equal(saves.length, 1);
+  });
+});
