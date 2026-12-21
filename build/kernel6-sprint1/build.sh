@@ -6,12 +6,14 @@
 # docker.sh (pinned Ubuntu 24.04 image, Dockerfile) or on an ubuntu-latest CI runner.
 #
 #   build.sh hub      harmony-hub-k6s2.uImage (+ .config, System.map, DTB, config-diff.txt) and
-#                     k6s2-modules.tar (modules + supplicant for mtd5), k6s2-stage2.tar, k6-stage
+#                     k6s2-modules.tar (modules + supplicant for mtd5), k6s2-stage2.tar, k6-stage,
+#                     k6-stage-recovery
 #   build.sh loader   one-slot mtd1 kexec trampoline (harmony-hub-loader.uImage, strict <= 983,040 B)
 #   build.sh malta    vmlinux-malta (+ vmlinux-malta.uImage, qemu-stage2.tar): QEMU malta BE kernel
 #   build.sh malta-loader  vmlinux-malta-loader: QEMU malta one-slot kexec trampoline test kernel
 #   build.sh busybox  static MIPS BusyBox for the QEMU test initramfs
 #   build.sh mtdflash static MIPS mtdflash binary (header-last mtd1/mtd2 writer)
+#   build.sh stage-recovery static MIPS k6-stage-recovery (recovery image onto the stock mtd5)
 #   build.sh qemu-ap  standalone nl80211 AP fixture for QEMU
 #   build.sh malta-cut  QEMU-only migration binary that pauses after one move
 #   build.sh all      hub, loader, malta, malta-loader, busybox, mtdflash
@@ -517,6 +519,25 @@ build_mtdflash() {
     echo "mtdflash: $(stat -c %s "$OUT_DIR/mtdflash") bytes"
 }
 
+build_stage_recovery() {
+    ensure_musl_sysroot
+    local sys="$WORK/musl-sysroot" cc="${CROSS}gcc" wpa_src="$WORK/wpa_supplicant-$WPAVER/src"
+    local includes="-nostdinc -isystem $sys/include -isystem $("$cc" -print-file-name=include) -idirafter /usr/mips-linux-gnu/include"
+    if [ ! -d "$wpa_src" ]; then
+        local w_tar="$DL/wpa_supplicant-$WPAVER.tar.gz"
+        fetch "https://w1.fi/releases/wpa_supplicant-$WPAVER.tar.gz" "$w_tar" "$WPASHA256"
+        tar -xzf "$w_tar" -C "$WORK"
+    fi
+    "$cc" -Os $includes -I "$wpa_src/utils" \
+        -c "$wpa_src/crypto/sha256-internal.c" -o "$WORK/stage-recovery-sha256.o"
+    "$cc" -Os -Wall -Wextra -Werror $includes -I "$wpa_src/crypto" -static -no-pie -nostdlib \
+        -Wl,--gc-sections -L"$sys/lib" "$sys/lib/crt1.o" \
+        "$HERE/tools/k6-stage-recovery.c" "$WORK/stage-recovery-sha256.o" -lc -lgcc \
+        -o "$OUT_DIR/k6-stage-recovery"
+    "${CROSS}strip" "$OUT_DIR/k6-stage-recovery"
+    echo "k6-stage-recovery: $(stat -c %s "$OUT_DIR/k6-stage-recovery") bytes"
+}
+
 # Minimal static MIPS musl BusyBox 1.36.1 for the Layout R mtd2 recovery initramfs:
 # includes httpd (with CGI + reverse proxy for /status, /flash/*, /restore-stock, /reboot),
 # udhcpd, ifconfig, mount/umount, ash, and core file/hash tools (~250-350 KiB static).
@@ -791,6 +812,7 @@ build_hub() {
     "${CROSS}gcc" "${init_flags[@]}" -Wall -Wextra -Werror -static -nostdlib -no-pie -s \
         -Wl,--build-id=none -I "$SRC/tools/include/nolibc" "$HERE/tools/k6-stage.c" \
         -o "$OUT_DIR/k6-stage"
+    build_stage_recovery
     # Module loading and loop attachment use the complete BusyBox 1.37 in the
     # slim root (insmod, losetup); there are no host-built helpers for them.
 
@@ -1149,10 +1171,11 @@ case "${1:-all}" in
     malta-norescue) build_supplicant; build_malta norescue ;;
     busybox) build_busybox ;;
     mtdflash) build_mtdflash ;;
+    stage-recovery) build_stage_recovery ;;
     slim-root) bash "$HERE/tools/build-slim-root.sh" ;;
     supplicant) build_supplicant ;;
     qemu-ap) build_supplicant ap ;;
     layout-r) build_supplicant; build_hub; build_loader; build_recovery; build_mtdflash; build_malta; build_malta norescue; build_malta_loader; build_malta_recovery; build_busybox ;;
     all) build_supplicant; build_hub; build_loader; build_recovery; build_malta; build_malta norescue; build_malta_loader; build_malta_recovery; build_busybox; build_mtdflash ;;
-    *) echo "usage: $0 hub|loader|trampoline|recovery|malta|malta-loader|malta-recovery|malta-cut|malta-norescue|busybox|mtdflash|slim-root|supplicant|qemu-ap|layout-r|all" >&2; exit 1 ;;
+    *) echo "usage: $0 hub|loader|trampoline|recovery|malta|malta-loader|malta-recovery|malta-cut|malta-norescue|busybox|mtdflash|stage-recovery|slim-root|supplicant|qemu-ap|layout-r|all" >&2; exit 1 ;;
 esac

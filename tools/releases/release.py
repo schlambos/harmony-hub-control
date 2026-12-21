@@ -171,6 +171,7 @@ KERNEL6_SOURCE_FILES = {
     "sprint1e.config", "sprint2.config",
     "tools/stage-module-set.sh", "tools/stage-dongle-set.sh",
     "tools/stage-stage2.sh", "tools/mtdflash.c", "tools/k6-stage.c",
+    "tools/k6-stage-recovery.c",
     "initramfs/wpa.config",
     "ar9330_logitech_harmony-hub.layout-r.dts",
     "ar9330_logitech_harmony-hub.recovery.dts", "recovery.config",
