@@ -33,7 +33,7 @@ ALL_BINS="$ZIG_BINS busybox dropbearmulti"
 
 usage() {
   cat <<'EOF'
-Usage: sh tools/repin.sh [--all] [--pin-only] [--base <ref>] [binary...]
+Usage: sh tools/repin.sh [--all] [--pin-only] [--ensure-conversion-toolchains] [--base <ref>] [binary...]
 
 Rebuilds changed (or requested) MIPS binaries from source using Official Zig
 0.16.0, updates build/pins/<name> and payload/bin/MANIFEST.txt, and verifies
@@ -494,6 +494,7 @@ changed_files() {
 
 ALL=0
 PIN_ONLY=0
+ENSURE_CONVERSION_TOOLCHAINS=0
 BASE="${REPIN_BASE:-}"
 REQUESTED=""
 
@@ -501,6 +502,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --all) ALL=1; shift ;;
     --pin-only) PIN_ONLY=1; shift ;;
+    --ensure-conversion-toolchains) ENSURE_CONVERSION_TOOLCHAINS=1; shift ;;
     --base)
       [ "$#" -ge 2 ] || { echo "error: --base requires a git ref" >&2; exit 1; }
       BASE="$2"
@@ -518,6 +520,13 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+if [ "$ENSURE_CONVERSION_TOOLCHAINS" -eq 1 ]; then
+  resolve_zig
+  ensure_bearssl
+  printf 'OFFICIAL_ZIG=%s\nBEARSSL=%s\n' "$OFFICIAL_ZIG" "$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION"
+  exit 0
+fi
 
 if [ -z "$BASE" ]; then
   if git rev-parse -q --verify origin/main >/dev/null 2>&1; then

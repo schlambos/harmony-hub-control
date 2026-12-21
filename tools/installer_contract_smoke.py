@@ -115,7 +115,11 @@ INST = load_installer_module()
 INST_SOURCE = INSTALLER_PY.read_text(encoding="utf-8")
 
 CONVERSION_PLUGIN_IDS = ("com.melodious.webos", "com.melodious.androidtv")
-CONVERSION_SOURCE_COMMIT = "fca4a3b0c716b7039fdba8556eb38d5a0e00304b"
+CONVERSION_FIXTURE_DIR = TOOLS_DIR / "plugins" / "fixtures"
+CONVERSION_FIXTURES = {
+    "com.melodious.webos": (197_580, "0729039ffbd3ef31e7543ced18e327ce079768b67c42efa30110ab3754a1c6d3"),
+    "com.melodious.androidtv": (238_601, "6e593b5ed069c24d217ac97ee5873715d69c51e4d5f4cb900e1e8795734b3e4d"),
+}
 CONVERSION_LEGACY_PATHS = {
     "com.melodious.webos": ("/data/codex/bin/codex_webos", "/data/codex/webos_service.sh"),
     "com.melodious.androidtv": ("/data/codex/bin/codex_androidtv", "/data/codex/androidtv_service.sh"),
@@ -124,13 +128,9 @@ _CONVERSION_PACKAGES: dict[str, bytes] = {}
 
 
 def conversion_package(plugin: str) -> bytes:
-    """The repository MPK from its pinned source commit, not a bundled payload file."""
+    """Local test-only conversion fixture, not a bundled payload file or git lookup."""
     if plugin not in _CONVERSION_PACKAGES:
-        rel = f"payload/plugins/{plugin}.mpk"
-        _CONVERSION_PACKAGES[plugin] = subprocess.run(
-            ["git", "show", f"{CONVERSION_SOURCE_COMMIT}:{rel}"],
-            cwd=REPO_ROOT, check=True, capture_output=True,
-        ).stdout
+        _CONVERSION_PACKAGES[plugin] = (CONVERSION_FIXTURE_DIR / f"{plugin}.mpk").read_bytes()
     return _CONVERSION_PACKAGES[plugin]
 
 
@@ -2030,6 +2030,20 @@ class PythonInstallerConversionFlash(unittest.TestCase):
         code, stdout, stderr = self.harness.run(self.harness.base_argv())
         self.assertEqual(code, 0, stderr or stdout)
         self.assertTrue(self.hub.legacy_retired)
+
+    def test_conversion_fixtures_are_local_and_match_pinned_identities(self):
+        payload_dir = (REPO_ROOT / "payload").resolve()
+        self.assertEqual(set(CONVERSION_FIXTURES), set(CONVERSION_PLUGIN_IDS))
+        _CONVERSION_PACKAGES.clear()
+        with mock.patch.object(subprocess, "run", side_effect=AssertionError("unexpected subprocess call")):
+            for plugin in CONVERSION_PLUGIN_IDS:
+                fixture = (CONVERSION_FIXTURE_DIR / f"{plugin}.mpk").resolve()
+                self.assertTrue(fixture.is_file(), f"missing conversion fixture: {fixture}")
+                self.assertFalse(fixture.is_relative_to(payload_dir), f"fixture must stay outside payload/: {fixture}")
+                data = conversion_package(plugin)
+                expected_size, expected_sha = CONVERSION_FIXTURES[plugin]
+                self.assertEqual(len(data), expected_size, plugin)
+                self.assertEqual(hashlib.sha256(data).hexdigest(), expected_sha, plugin)
 
 
 class PythonInstallerLowRam(unittest.TestCase):
