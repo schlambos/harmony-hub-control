@@ -397,6 +397,7 @@ test_migration() {
     local fixture="$T/migration-input.bin" after="$T/migration-after.bin"
     local checks='test "$(cat /data/resources/MapList.json)" = "flat map" && test -L /data/resources/dangling && test -d /data/resources/empty && test ! -e /etc/motd && test ! -e /etc/.wh.motd && test ! -e /etc/default/usbd && test ! -e /etc/default/.wh.__dir_opaque && test "$(cat /etc/default/custom)" = "opaque-only"'
     local mixed='test "$(cat /data/resources/MapList.json)" = "upper map" && test "$(cat /data/resources/unique)" = "flat-only sibling" && test "$(cat /data/resources/keep)" = "upper-only sibling"'
+    local upperwh='test ! -e /etc/motd && test ! -e /etc/.wh.motd && test "$(cat /etc/default/custom)" = "opaque-only" && test ! -e /etc/default/usbd && test ! -e /opt/gone && test "$(cat /data/resources/MapList.json)" = "upper map" && test "$(cat /data/resources/keep)" = "upper-only sibling"'
     local mode
     flash_image "$base"
     cache_fixture migration-cache "$base" "$prepared" credentials "$OUT_DIR/qemu-modules.tar"
@@ -404,7 +405,7 @@ test_migration() {
     cp "$HERE/migration_check.sh" "$T/migration-tests/fixture/migration.sh"
     recovery_initrd "$T/migration-tests" "$T/migration-recovery.cpio"
 
-    for mode in ${MIGRATION_MODES:-clean mixed collision floor cut}; do
+    for mode in ${MIGRATION_MODES:-clean mixed collision floor cut upperwh}; do
         case "$mode" in
             clean)
                 migration_fixture clean "$prepared" "$fixture"
@@ -420,10 +421,26 @@ test_migration() {
                 migration_recovery_boot collision "$fixture" "$after"
                 migration_normal_boot resolved "$after" "$mixed"' && test "$(cat /.k6-flat-conflicts.1/data/resources/MapList.json)" = "flat map"'
                 ;;
+            upperwh)
+                migration_fixture upperwh "$prepared" "$fixture"
+                migration_normal_boot upperwh "$fixture" "$upperwh" "$after"
+                migration_normal_boot upperwh_again "$after" "$upperwh"
+                # Raw-partition proof in a planned recovery boot: no marker
+                # remains, whiteouts are 0:0 char devices, opaque xattr set.
+                python3 "$HERE/qemu_run.py" --log "$R/migration-upperwh-raw.log" --seconds "${BOOT_SECONDS:-85}" \
+                    --expect "recovery root ready" --send '+1:\r' --send "+3:/bin/sh /fixture/migration.sh upperwh_raw\r" \
+                    --finish-on "RESULT migration_upperwh_raw=OK" -- \
+                    "${QEMU[@]}" -serial null -serial stdio -initrd "$T/migration-recovery.cpio" \
+                    -device loader,file="$after",addr=$FLASH_ADDR,force-raw=on -append "$MEMORY $MTD_DATA_RW sprint1f.restore=1"
+                guest_result migration_upperwh_raw "$R/migration-upperwh-raw.log"
+                ;;
             floor)
                 migration_fixture floor "$prepared" "$fixture" "${MIGRATION_LOW_KIB:-124}"
                 migration_recovery_boot floor "$fixture"
-                migration_fixture floor "$prepared" "$fixture" "${MIGRATION_FIT_KIB:-136}"
+                # 144, not 136: translating the prepared image's existing
+                # upper/ whiteouts (Hub 2's 44 opaque markers) needs ~12 KiB
+                # of the headroom the fit case must leave.
+                migration_fixture floor "$prepared" "$fixture" "${MIGRATION_FIT_KIB:-144}"
                 migration_normal_boot floor_fit "$fixture" "$mixed"
                 ;;
             cut)
@@ -1434,6 +1451,7 @@ test_ble() {
 #   mtd5 store    0xb50000 4736 KiB rw (JFFS2 stage-2 norescue + core.sqfs + dongle.sqfs, 448 KiB floor, D18)
 #   mtd6 mfg      0xff0000  64 KiB ro
 test_layout_r() {
+    local norescue_elf="$OUT_DIR/vmlinux-malta-norescue"
     local loader="$OUT_DIR/vmlinux-malta-loader"
     local loader_uimg="$OUT_DIR/vmlinux-malta-loader.uImage"
     local rec_elf="$OUT_DIR/vmlinux-malta-recovery"
@@ -1456,14 +1474,17 @@ test_layout_r() {
                           -no-reboot -vga none -kernel "$loader")
     local LR_REC_QEMU=(qemu-system-mips -M malta -cpu 24Kc -m 256 -display none -monitor none
                        -no-reboot -vga none -kernel "$rec_elf")
+    local LR_NORESCUE_QEMU=(qemu-system-mips -M malta -cpu 24Kc -m 256 -display none -monitor none
+                       -no-reboot -vga none -kernel "$norescue_elf")
 
     # Loud prerequisites (never skip)
     local req
-    for req in "$KERNEL" "$BUSYBOX" "$loader" "$loader_uimg" "$rec_elf" "$rec_uimg" \
+    for req in "$KERNEL" "$BUSYBOX" "$loader" "$loader_uimg" "$rec_elf" "$rec_uimg" "$norescue_elf" \
                "$stage2_uimg" "$stage2_tar" "$OUT_DIR/qemu-stage2-id" \
                "$OUT_DIR/qemu-core.sqfs" "$OUT_DIR/qemu-core-pack-id" \
                "$slim_root" "$stock_tar" "$OUT_DIR/k6-stage" "$OUT_DIR/mtdflash" \
                "$hub_loader" "$hub_rec" "$hub_stage2_tar" "$hub_core" "$hub_dongle" \
+               "$OUT_DIR/harmony-hub-k6s2.uImage" \
                "$OUT_DIR/k6s2-core-pack-id" "$OUT_DIR/k6s2-dongle-pack-id" \
                "$OUT_DIR/rcS.local" "$OUT_DIR/init.sh" "$OUT_DIR/dropbearmulti" \
                "$OUT_DIR/busybox" "$OUT_DIR/codex_webui" "$OUT_DIR/plugin-service" \
@@ -1483,6 +1504,7 @@ test_layout_r() {
     local lr_corrupt="$T/lr-corrupt.bin" lr_missing="$T/lr-missing.bin"
     local lr_dblcorrupt="$T/lr-dblcorrupt.bin" lr_reflashed="$T/lr-reflashed.bin"
     local lr_cut_malta="$T/lr-cut-malta.bin" lr_cut_hub="$T/lr-cut-hub.bin"
+    local lr_corruptcore="$T/lr-corruptcore.bin" lr_reqplanted="$T/lr-reqplanted.bin" lr_reckey="$T/lr-reckey.bin"
     local lr_fr1="$T/lr-fr1.after" hub2_data_tar="$T/lr-hub2-data.tar"
     local hub1_flash="$T/lr-hub1-stock.bin" hub1_data_img="$T/lr-hub1-data.img"
     local hub1_data_tar="$T/lr-hub1-data.tar" lr_hub1_out="$T/lr-hub1-budget.bin"
@@ -1560,7 +1582,7 @@ PY
         mkdir -p "$dir/fixture/payload" "$dir/fixture/stage2" "$dir/fixture/packs"
         printf '%s\n' "$mode" > "$dir/fixture/mode"
         cp "$OUT_DIR/k6-stage" "$HERE/../tools/stage-stage2.sh" "$HERE/../tools/stage-pack.sh" \
-           "$dir/fixture/"
+           "$HERE/../tools/stage-recovery-key.sh" "$dir/fixture/"
         if [ "$mode" = prep-hub2 ]; then
             cp "$hub2_data_tar" "$dir/fixture/hub2-data.tar"
             cp "$OUT_DIR/qemu-core.sqfs" "$dir/fixture/packs/core.sqfs"
@@ -1710,11 +1732,129 @@ PY
     ! grep -aq "Kernel panic" "$R/lr-proof2d-doublecorrupt.log"
     echo "RESULT lr_proof2d_doublecorrupt_halt=OK"
 
+    # ---- Proof 2e: norescue stage-2 with corrupt root/data/core writes the one-shot
+    # recovery-request and reboots; the loader honors a planted request ahead of stage-2
+    # and recovery clears it. A corrupt store too means the request cannot be written:
+    # the old halt stays, with no reboot loop. ----
+    lr_fixture_run corrupt-core "$lr_boot1" "$lr_corruptcore" lr-corrupt-core "$KARGS_LR_PREP"
+    lr_fixture_run plant-recovery-request "$lr_boot1" "$lr_reqplanted" lr-plant-recovery-request "$KARGS_LR_PREP"
+    python3 - "$lr_boot1" "$T/lr-corrupt-root.bin" "$T/lr-corrupt-data.bin" "$T/lr-corrupt-rootstore.bin" <<'PYEOF'
+import sys
+src = open(sys.argv[1], 'rb').read()
+def wipe(path, offs):
+    d = bytearray(src)
+    for o, b in offs:
+        d[o:o + 0x10000] = bytes([b]) * 0x10000
+    open(path, 'wb').write(d)
+# Zeroing kills the SquashFS magic; JFFS2 still mounts zeroed blocks, so the
+# data/store corruptions fill with garbage instead.
+wipe(sys.argv[2], [(0x2b0000, 0x00)])
+# JFFS2 mounts around a few bad blocks; an unmountable data/store means the
+# whole partition is garbage.
+wipe(sys.argv[3], [(o, 0xa5) for o in range(0x5c0000, 0xb50000, 0x10000)])
+wipe(sys.argv[4], [(0x2b0000, 0x00)] + [(o, 0xa5) for o in range(0xb50000, 0xff0000, 0x10000)])
+PYEOF
+    lr_norescue_case() { # $1 name, $2 flash
+        python3 "$HERE/qemu_run.py" --log "$R/lr-proof2e-$1.log" --seconds 60 \
+            --expect "recovery-request written and verified" -- \
+            "${LR_NORESCUE_QEMU[@]}" -nic none -serial null -serial stdio \
+            -device loader,file="$2",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR"
+        grep -aF "recovery-request written and verified; rebooting into the loader" "$R/lr-proof2e-$1.log"
+        echo "RESULT lr_proof2e_${1}_request=OK"
+    }
+    lr_norescue_case root "$T/lr-corrupt-root.bin"
+    lr_norescue_case data "$T/lr-corrupt-data.bin"
+    lr_norescue_case core "$lr_corruptcore"
+    python3 "$HERE/qemu_run.py" --log "$R/lr-proof2e-rootstore.log" --seconds 45 \
+        --expect "PID 1 halting safely" -- \
+        "${LR_NORESCUE_QEMU[@]}" -nic none -serial null -serial stdio \
+        -device loader,file="$T/lr-corrupt-rootstore.bin",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR"
+    grep -aF "recovery-request: store not mountable; keeping current recovery path" "$R/lr-proof2e-rootstore.log"
+    echo "RESULT lr_proof2e_request_failure_halts=OK"
+    local p2e_chk='! grep -q "mtdblock" /proc/mounts && echo RESULT lr_rec_handoff_zero_mtd=O""K; mount -t jffs2 -o ro /dev/mtdblock5 /mnt/ro && test ! -e /mnt/ro/kernel6/boot/recovery-request && echo RESULT lr_rec_request_cleared=O""K; umount /mnt/ro 2>/dev/null; echo RESULT lr_proof2e_done=O""K'
+    python3 "$HERE/qemu_run.py" --log "$R/lr-proof2e-planted.log" --seconds 60 \
+        --expect "recovery ready" --finish-on "RESULT lr_proof2e_done=OK" \
+        --send '+2:\r' --send "+4:$p2e_chk\r" -- \
+        "${LR_LOADER_QEMU[@]}" -netdev user,id=n0,net=192.168.76.0/24,host=192.168.76.2 -device pcnet,netdev=n0,romfile= \
+        -serial null -serial stdio \
+        -device loader,file="$lr_reqplanted",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR"
+    grep -aF "recovery-request on store; entering mtd2 recovery ahead of stage-2 pointers" "$R/lr-proof2e-planted.log"
+    grep -aF "k6-recovery: cleared recovery-request on store" "$R/lr-proof2e-planted.log"
+    guest_result lr_rec_handoff_zero_mtd "$R/lr-proof2e-planted.log"
+    guest_result lr_rec_request_cleared "$R/lr-proof2e-planted.log"
+    echo "RESULT lr_proof2e_planted_to_recovery=OK"
+
+    # ---- Proof 2f: a direct RAM boot of the recovery image (no loader
+    # handoff) must not attempt a writable flash mount or change one flash
+    # byte, over stock and two-slot 16 MiB fixtures with no request and with
+    # a leftover recovery-request.new, and over a readable Layout R store
+    # holding a final request nobody honored. No flash or restore HTTP
+    # calls are made in any of these boots. ----
+    lr_direct_rec_check() { # $1 name, $2 flash, $3 guest check (or ""), $4 done result (or "")
+        rm -f "$T/$1.after"
+        if [ -n "$3" ]; then
+            python3 "$HERE/qemu_run.py" --log "$R/$1.log" --seconds 60 \
+                --expect "recovery ready" --finish-on "RESULT $4=OK" \
+                --send '+2:\r' --send "+4:$3\r" \
+                --pmemsave "$FLASH_ADDR:0x1000000:$T/$1.after" -- \
+                "${LR_REC_QEMU[@]}" -netdev user,id=n0,net=192.168.76.0/24,host=192.168.76.2 -device pcnet,netdev=n0,romfile= \
+                -serial null -serial stdio \
+                -device loader,file="$2",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR"
+        else
+            python3 "$HERE/qemu_run.py" --log "$R/$1.log" --seconds 60 \
+                --finish-on "recovery ready" \
+                --pmemsave "$FLASH_ADDR:0x1000000:$T/$1.after" -- \
+                "${LR_REC_QEMU[@]}" -netdev user,id=n0,net=192.168.76.0/24,host=192.168.76.2 -device pcnet,netdev=n0,romfile= \
+                -serial null -serial stdio \
+                -device loader,file="$2",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR"
+        fi
+        grep -aF "k6-recovery: Layout R mtd2 USB CDC-NCM recovery starting" "$R/$1.log"
+        grep -aF "no loader recovery-request handoff; flash left read-only" "$R/$1.log"
+        ! grep -aq "cleared recovery-request on store" "$R/$1.log"
+        python3 - "$2" "$T/$1.after" "$1" <<'PYEOF' | tee -a "$R/$1.log"
+import hashlib, sys
+a = open(sys.argv[1], 'rb').read()
+b = open(sys.argv[2], 'rb').read()
+print('fixture %s before sha256=%s' % (sys.argv[3], hashlib.sha256(a).hexdigest()))
+print('fixture %s after  sha256=%s' % (sys.argv[3], hashlib.sha256(b).hexdigest()))
+assert len(a) == len(b) == 0x1000000 and a == b, 'direct recovery boot changed flash bytes'
+print('RESULT lr_direct_flash_unchanged=OK')
+PYEOF
+        guest_result lr_direct_flash_unchanged "$R/$1.log"
+    }
+    local p2f_new_chk='mount -t jffs2 -o ro /dev/mtdblock5 /mnt/ro && test -e /mnt/ro/kernel6/boot/recovery-request.new && echo RESULT lr_leftover_new_kept=O""K; umount /mnt/ro 2>/dev/null; echo RESULT lr_2f_new_done=O""K'
+    local p2f_req_chk='mount -t jffs2 -o ro /dev/mtdblock5 /mnt/ro && test -s /mnt/ro/kernel6/boot/recovery-request && echo RESULT lr_request_kept=O""K; umount /mnt/ro 2>/dev/null; echo RESULT lr_2f_req_done=O""K'
+    flash_image "$T/lr-stock-direct.bin"
+    lr_direct_rec_check lr-2f-stock-noreq "$T/lr-stock-direct.bin" "" ""
+    echo "RESULT lr_proof2f_stock_no_request=OK"
+    lr_fixture_run plant-leftover-new "$T/lr-stock-direct.bin" "$T/lr-stock-new.bin" lr-plant-leftover-new-stock "$KARGS_LR_PREP"
+    lr_direct_rec_check lr-2f-stock-new "$T/lr-stock-new.bin" "$p2f_new_chk" lr_2f_new_done
+    guest_result lr_leftover_new_kept "$R/lr-2f-stock-new.log"
+    echo "RESULT lr_proof2f_stock_leftover_new=OK"
+    python3 - "$T/lr-stock-direct.bin" "$OUT_DIR/harmony-hub-k6s2.uImage" "$T/lr-twoslot-direct.bin" <<'PYEOF'
+import sys
+img = bytearray(open(sys.argv[1], 'rb').read())
+kern = open(sys.argv[2], 'rb').read()
+assert len(kern) <= 0x1e0000, 'two-slot hub uImage does not fit the two stock kernel slots'
+img[0x10000:0x10000 + len(kern)] = kern
+open(sys.argv[3], 'wb').write(img)
+print('RESULT lr_twoslot_image=OK')
+PYEOF
+    lr_direct_rec_check lr-2f-twoslot-noreq "$T/lr-twoslot-direct.bin" "" ""
+    echo "RESULT lr_proof2f_twoslot_no_request=OK"
+    lr_fixture_run plant-leftover-new "$T/lr-twoslot-direct.bin" "$T/lr-twoslot-new.bin" lr-plant-leftover-new-twoslot "$KARGS_LR_PREP"
+    lr_direct_rec_check lr-2f-twoslot-new "$T/lr-twoslot-new.bin" "$p2f_new_chk" lr_2f_new_done
+    guest_result lr_leftover_new_kept "$R/lr-2f-twoslot-new.log"
+    echo "RESULT lr_proof2f_twoslot_leftover_new=OK"
+    lr_direct_rec_check lr-2f-req-nohandoff "$lr_reqplanted" "$p2f_req_chk" lr_2f_req_done
+    guest_result lr_request_kept "$R/lr-2f-req-nohandoff.log"
+    echo "RESULT lr_proof2f_request_without_handoff=OK"
+
     # ---- Proof 3: Recovery HTTP API flashes stage-2 -> normal boot; blank mtd4 HTTP works + /reboot ----
     rm -f "$lr_reflashed"
     python3 "$HERE/qemu_run.py" --log "$R/lr-proof3a-http-flash.log" --seconds 120 \
         --expect "recovery ready" \
-        --exec-on-expect "python3 '$HERE/layout_r_http_client.py' --port 18080 --mode full --no-reboot --stage2 '$stage2_uimg' --sqfs '$slim_root' | tee '$R/lr-proof3a-client.log'" \
+        --exec-on-expect "python3 '$HERE/layout_r_http_client.py' --port 18080 --mode full --dongle --no-reboot --stage2 '$stage2_uimg' --sqfs '$slim_root' | tee '$R/lr-proof3a-client.log'" \
         --pmemsave "$FLASH_ADDR:0x1000000:$lr_reflashed" -- \
         "${LR_LOADER_QEMU[@]}" -netdev user,id=n0,net=192.168.76.0/24,host=192.168.76.2,hostfwd=tcp:127.0.0.1:18080-192.168.76.1:80 \
         -device pcnet,netdev=n0,romfile= -serial null -serial stdio \
@@ -1723,6 +1863,7 @@ PY
     guest_result rec_http_status "$R/lr-proof3a-client.log"
     guest_result rec_http_guards "$R/lr-proof3a-client.log"
     guest_result rec_http_flash_stage2 "$R/lr-proof3a-client.log"
+    guest_result rec_http_flash_dongle "$R/lr-proof3a-client.log"
 
     # 3b. Cold-boot loader on the recovery-flashed image -> normal boot + Melodious running!
     python3 "$HERE/qemu_run.py" --log "$R/lr-proof3b-postflash.log" --seconds "$secs" \
@@ -1747,6 +1888,73 @@ PY
     guest_result rec_http_reboot "$R/lr-proof3c-client.log"
     grep -aF "reboot: Restarting system" "$R/lr-proof3c-nokeys.log"
     echo "RESULT lr_proof3c_reboot_verified=OK"
+
+    # ---- Proof 3d: POST /restore-stock restores both real backups byte-identically.
+    # The guest kernel is limited to mem=64M (KARGS_LR), the tar is the only copy
+    # held, and the final NOR image is compared against the backup members and
+    # must select stock slot 1 in the U-Boot simulation. ----
+    python3 - "$HUB1_BACKUP" "$T/lr-hub1-stock.tar" "$BACKUP" "$T/lr-hub2-stock.tar" <<'PYEOF'
+import os, sys, tarfile
+for src, out in ((sys.argv[1], sys.argv[2]), (sys.argv[3], sys.argv[4])):
+    with tarfile.open(out, 'w', format=tarfile.USTAR_FORMAT) as tf:
+        for i in range(7):
+            tf.add(os.path.join(src, 'mtd%d.bin' % i), arcname='mtd%d.bin' % i)
+print('RESULT lr_stock_tars=OK')
+PYEOF
+    lr_restore_run() { # $1 tar, $2 backup dir, $3 name, $4 port, $5 start image (default: blank Layout R)
+        # The verify-only mtd0/mtd6 members must match the starting flash, so
+        # start from the chosen Layout R image with this backup's own mtd0/mtd6.
+        python3 - "${5:-$lr_blank}" "$2" "$T/$3.start" <<'PYEOF2'
+import os, sys
+img = bytearray(open(sys.argv[1], 'rb').read())
+for i, off in ((0, 0x0), (6, 0xff0000)):
+    member = open(os.path.join(sys.argv[2], 'mtd%d.bin' % i), 'rb').read()
+    img[off:off + len(member)] = member
+open(sys.argv[3], 'wb').write(img)
+PYEOF2
+        rm -f "$T/$3.after"
+        python3 "$HERE/qemu_run.py" --log "$R/$3.log" --seconds 300 \
+            --expect "recovery ready" \
+            --exec-on-expect "python3 '$HERE/layout_r_http_client.py' --port $4 --mode restore --no-reboot --restore-tar '$1' | tee '$R/$3-client.log'" \
+            --pmemsave "$FLASH_ADDR:0x1000000:$T/$3.after" -- \
+            "${LR_REC_QEMU[@]}" -netdev user,id=n0,net=192.168.76.0/24,host=192.168.76.2,hostfwd=tcp:127.0.0.1:$4-192.168.76.1:80 \
+            -device pcnet,netdev=n0,romfile= -serial null -serial stdio \
+            -device loader,file="$T/$3.start",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR"
+        guest_result rec_http_restore_stock "$R/$3-client.log"
+        grep -aE "Memory: [0-9]+K/[0-9]+K available" "$R/$3.log" | head -n 1 || true
+        python3 - "$2" "$T/$3.after" <<'PYEOF'
+import os, sys
+backup, after = sys.argv[1], sys.argv[2]
+img = open(after, 'rb').read()
+assert len(img) == 0x1000000, 'restored flash is not 16 MiB'
+for i, off in enumerate((0x0, 0x10000, 0x100000, 0x1f0000, 0x5f0000, 0xaf0000, 0xff0000)):
+    member = open(os.path.join(backup, 'mtd%d.bin' % i), 'rb').read()
+    assert img[off:off + len(member)] == member, 'mtd%d does not match the backup' % i
+print('RESULT lr_restore_nor_matches=OK')
+PYEOF
+        python3 "$HERE/uboot_bootm_sim.py" --flash "$T/$3.after" --expect-slot 1 | tee "$R/$3-uboot.log"
+        guest_result uboot_sim "$R/$3-uboot.log"
+        echo "RESULT $3=OK"
+    }
+    lr_restore_run "$T/lr-hub1-stock.tar" "$HUB1_BACKUP" lr-proof3d-hub1 18083
+    lr_restore_run "$T/lr-hub2-stock.tar" "$BACKUP" lr-proof3d-hub2 18084
+    # Same restore starting from a live Layout R store (staged stage-2 with
+    # a live active pointer), not only the blank store above: quiesce must
+    # rename the real pointers in the guest before the first raw write.
+    lr_restore_run "$T/lr-hub2-stock.tar" "$BACKUP" lr-proof3d-live 18086 "$lr_boot1"
+
+    # ---- Proof 3e: recovery key provisioned on mtd5 survives an mtd4 erase ----
+    lr_fixture_run recovery-key "$lr_boot1" "$lr_reckey" lr-recovery-key "$KARGS_LR_PREP"
+    python3 "$HERE/qemu_run.py" --log "$R/lr-proof3e-mtd5key.log" --seconds 60 \
+        --expect "recovery ready" \
+        --exec-on-expect "python3 '$HERE/layout_r_http_client.py' --port 18085 --mode mtd5-keys | tee '$R/lr-proof3e-client.log'" \
+        --finish-on "reboot: Restarting system" -- \
+        "${LR_LOADER_QEMU[@]}" -netdev user,id=n0,net=192.168.76.0/24,host=192.168.76.2,hostfwd=tcp:127.0.0.1:18085-192.168.76.1:80 \
+        -device pcnet,netdev=n0,romfile= -serial null -serial stdio \
+        -device loader,file="$lr_reckey",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR k6.test_button=1"
+    guest_result rec_mtd5key_http_ok "$R/lr-proof3e-client.log"
+    guest_result rec_http_reboot "$R/lr-proof3e-client.log"
+    echo "RESULT lr_proof3e_mtd5_key=OK"
 
     # ---- Proof 4: Cut mtd1 write -> U-Boot bootm 0x9f010000 ; bootm 0x9f100000 falls into mtd2 recovery ----
     python3 - "$lr_boot1" "$lr_cut_malta" "$lr_hub_base" "$lr_cut_hub" <<'PY'
@@ -1807,6 +2015,19 @@ PY
     grep -aF "k6-loader: verified active stage-2 $stage2_id" "$R/lr-proof5-fr2.log"
     ! grep -aq "booting mtd2 recovery\|entering safe fault halt\|Kernel panic" "$R/lr-proof5-fr2.log"
     guest_result lr_fr2_done "$R/lr-proof5-fr2.log"
+
+    # ---- Proof 5b: cold-boot Pair hold released during the confirmation window
+    # enters mtd2 recovery instead of wiping mtd4 (finding #9 release guard). ----
+    python3 "$HERE/qemu_run.py" --log "$R/lr-proof5b-release.log" --seconds 60 \
+        --finish-on "recovery ready" -- \
+        "${LR_LOADER_QEMU[@]}" -netdev user,id=n0,net=192.168.76.0/24,host=192.168.76.2 -device pcnet,netdev=n0,romfile= \
+        -serial null -serial stdio \
+        -device loader,file="$lr_boot1",addr=$FLASH_ADDR,force-raw=on \
+        -append "$KARGS_LR factoryreset k6.test_button_release=1"
+    grep -aF "Pair released during factoryreset confirmation" "$R/lr-proof5b-release.log"
+    grep -aF "k6-recovery: Layout R mtd2 USB CDC-NCM recovery starting" "$R/lr-proof5b-release.log"
+    ! grep -aq "factory reset requested at boot" "$R/lr-proof5b-release.log"
+    echo "RESULT lr_proof5b_release_to_recovery=OK"
 
     # ---- Proof 6: Full Hub 1 free-space budget across ALL 7 partitions + real 448 KiB reserve (D18) ----
     cat "$HUB1_BACKUP"/mtd{0,1,2,3,4,5,6}.bin > "$hub1_flash"

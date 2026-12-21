@@ -131,6 +131,68 @@ case "$mode" in
         echo "RESULT lr_missing_stage2=OK"
         ;;
 
+    corrupt-core)
+        store_idx=$(find_mtd store cache)
+        mount -t jffs2 -o rw "/dev/mtdblock${store_idx}" /mnt/cache
+        for pack in /mnt/cache/kernel6/packs/*/core.sqfs; do
+            # Damage the pack in place (BusyBox dd has no conv=notrunc, so
+            # this also truncates: the staged SHA-256 no longer matches).
+            printf 'X' | dd of="$pack" bs=1 seek=2048 count=1
+        done
+        sync
+        umount /mnt/cache
+        echo "RESULT lr_corrupt_core=OK"
+        ;;
+
+    plant-recovery-request)
+        store_idx=$(find_mtd store cache)
+        mount -t jffs2 -o rw "/dev/mtdblock${store_idx}" /mnt/cache
+        mkdir -p /mnt/cache/kernel6/boot
+        printf 'data-unmountable\n' > /mnt/cache/kernel6/boot/recovery-request.new
+        sync
+        mv /mnt/cache/kernel6/boot/recovery-request.new /mnt/cache/kernel6/boot/recovery-request
+        sync
+        umount /mnt/cache
+        echo "RESULT lr_plant_recovery_request=OK"
+        ;;
+
+    plant-leftover-new)
+        store_idx=$(find_mtd store cache)
+        # Fresh JFFS2 in the Layout R store window over stock-derived
+        # bytes: erase the window (74 eraseblocks), then leave only the
+        # torn-write half of a recovery request behind.
+        dd if=/dev/zero bs=65536 count=74 2>/dev/null | tr '\000' '\377' > "/dev/mtdblock${store_idx}"
+        mount -t jffs2 -o rw "/dev/mtdblock${store_idx}" /mnt/cache
+        mkdir -p /mnt/cache/kernel6/boot
+        printf 'data-unmountable\n' > /mnt/cache/kernel6/boot/recovery-request.new
+        sync
+        umount /mnt/cache
+        echo "RESULT lr_plant_leftover_new=OK"
+        ;;
+
+    recovery-key)
+        data_idx=$(find_mtd data)
+        store_idx=$(find_mtd store cache)
+        mount -t jffs2 -o ro "/dev/mtdblock${data_idx}" /mnt/data
+        for k in /mnt/data/upper/home/root/.ssh/authorized_keys /mnt/data/home/root/.ssh/authorized_keys; do
+            if [ -s "$k" ]; then
+                cp "$k" /tmp/migration.pub
+                break
+            fi
+        done
+        [ -s /tmp/migration.pub ]
+        umount /mnt/data
+        /fixture/k6-stage /fixture/stage-recovery-key.sh /tmp/migration.pub
+        mount -t jffs2 -o ro "/dev/mtdblock${store_idx}" /mnt/cache
+        test -s /mnt/cache/kernel6/recovery/authorized_keys
+        [ "$(sha256sum /mnt/cache/kernel6/recovery/authorized_keys | awk '{ print $1 }')" = "$(sha256sum /tmp/migration.pub | awk '{ print $1 }')" ]
+        umount /mnt/cache
+        # Erase mtd4 (all 0xFF) through the block device: the production
+        # mtdflash refuses Malta phram, and recovery must find no mtd4 keys.
+        dd if=/dev/zero bs=65536 count=89 2>/dev/null | tr '\000' '\377' > "/dev/mtdblock${data_idx}"
+        echo "RESULT lr_recovery_key=OK"
+        ;;
+
     extract-hub1-data)
         data_idx=$(find_mtd data)
         mount -t jffs2 -o ro "/dev/mtdblock${data_idx}" /mnt/data

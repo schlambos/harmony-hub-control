@@ -38,6 +38,18 @@ def fake_uimage(name, payload_len=1024):
     return hdr + payload
 
 
+def fake_sqfs(total_len):
+    """A minimal SquashFS-looking blob: recovery verifies the superblock
+    (magic, version, compression, bytes_used), which is all staging checks."""
+    buf = bytearray(total_len)
+    struct.pack_into('<I', buf, 0, 0x73717368)   # "hsqs"
+    struct.pack_into('<H', buf, 20, 4)          # XZ
+    struct.pack_into('<H', buf, 28, 4)          # major
+    struct.pack_into('<H', buf, 30, 0)          # minor
+    struct.pack_into('<Q', buf, 40, total_len)  # bytes_used
+    return bytes(buf)
+
+
 def req(port, method, path, body=b'', headers=None):
     hdrs = dict(headers or {})
     if body:
@@ -67,7 +79,10 @@ def expect(cond, msg, detail=''):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--port', type=int, required=True)
-    ap.add_argument('--mode', choices=('full', 'no-keys'), default='full')
+    ap.add_argument('--mode', choices=('full', 'no-keys', 'mtd5-keys', 'restore'), default='full')
+    ap.add_argument('--dongle', action='store_true',
+                    help='Also test /flash/dongle: oversize pack refused by the 448 KiB floor, then a small pack accepted')
+    ap.add_argument('--restore-tar', help='Stock backup tar to POST /restore-stock (mode restore)')
     ap.add_argument('--stage2', help='Valid stage-2 uImage to flash via POST /flash/stage2')
     ap.add_argument('--sqfs', help='Sample SquashFS file for negative /flash/root tests')
     ap.add_argument('--no-reboot', action='store_true',
@@ -90,6 +105,28 @@ def main():
             print('RESULT rec_http_reboot=OK')
         return
 
+    if a.mode == 'mtd5-keys':
+        code, body = req(a.port, 'GET', '/status')
+        expect(code == 200, 'GET /status (mtd4 erased, key on mtd5) returns 200', f'{code} {body}')
+        d = json.loads(body)
+        expect(d.get('ssh') == 'enabled' and d.get('ssh_key_source') == 'mtd5',
+               'erased mtd4 falls back to mtd5 recovery key (SSH enabled)', body)
+        print('RESULT rec_mtd5key_http_ok=OK')
+        if not a.no_reboot:
+            code, body = req(a.port, 'POST', '/reboot')
+            expect(code == 200 and '"rebooting"' in body, 'POST /reboot returns 200', f'{code} {body}')
+            print('RESULT rec_http_reboot=OK')
+        return
+
+    if a.mode == 'restore':
+        tar = open(a.restore_tar, 'rb').read()
+        tar_sha = hashlib.sha256(tar).hexdigest()
+        code, body = req(a.port, 'POST', '/restore-stock', tar, {'X-Sha256': tar_sha})
+        expect(code == 200 and '"stock_restored"' in body,
+               'POST /restore-stock restores the seven-member backup', f'{code} {body}')
+        print('RESULT rec_http_restore_stock=OK')
+        return
+
     stage2 = open(a.stage2, 'rb').read()
     stage2_sha = hashlib.sha256(stage2).hexdigest()
     sqfs = open(a.sqfs, 'rb').read()
@@ -98,6 +135,8 @@ def main():
     code, body = req(a.port, 'GET', '/')
     expect(code == 200 and 'Harmony Hub USB Recovery' in body,
            'GET / serves recovery web UI', f'{code}')
+    expect('function sha256Bytes' in body and 'validSha256' in body,
+           'GET / page carries the pure-JS SHA-256 fallback for non-secure origins', f'{code}')
     print('RESULT rec_http_page=OK')
 
     # 2. GET /status
@@ -146,6 +185,23 @@ def main():
     expect(fd.get('ok') is True and fd.get('partition') == 'stage2' and len(fd.get('id', '')) == 64,
            f"POST /flash/stage2 published active id={fd.get('id')}", body)
     print('RESULT rec_http_flash_stage2=OK')
+
+    # 4b. /flash/dongle against the 448 KiB store floor: an oversize pack is
+    # refused with zero writes, then a small pack is staged and verified.
+    if a.dongle:
+        big = fake_sqfs(4 * 1024 * 1024)
+        code, body = req(a.port, 'POST', '/flash/dongle', big,
+                         {'X-Sha256': hashlib.sha256(big).hexdigest()})
+        expect(code == 500 and 'insufficient space' in body,
+               'POST /flash/dongle refuses a pack that breaks the 448 KiB floor', f'{code} {body}')
+        small = fake_sqfs(4 * 1024)
+        small_sha = hashlib.sha256(small).hexdigest()
+        code, body = req(a.port, 'POST', '/flash/dongle', small, {'X-Sha256': small_sha})
+        expect(code == 200, 'POST /flash/dongle accepts a pack that fits the 448 KiB floor', f'{code} {body}')
+        fd = json.loads(body)
+        expect(fd.get('sha256') == small_sha,
+               f"POST /flash/dongle published sha256={fd.get('sha256')}", body)
+        print('RESULT rec_http_flash_dongle=OK')
 
     # 5. POST /reboot (optional when caller pmemsaves flash afterward)
     if not a.no_reboot:

@@ -19,12 +19,18 @@
 #define MOCK_MTD1_FD	100
 #define MOCK_MTD2_FD	102
 #define MOCK_IMG_FD	101
+#define MOCK_MTD3_FD	103
+#define MOCK_MTD4_FD	104
 #define MOCK_PART1_SIZE	0xF0000u
 #define MOCK_PART2_SIZE	0x1B0000u	/* 1,728 KiB Layout R recovery */
+#define MOCK_PART3_SIZE	0x310000u	/* Layout R root */
+#define MOCK_PART4_SIZE	0x590000u	/* Layout R data */
 #define MOCK_BLOCK	0x10000u
 
 static uint8_t mock_flash1[MOCK_PART1_SIZE];
 static uint8_t mock_flash2[MOCK_PART2_SIZE];
+static uint8_t mock_flash3[MOCK_PART3_SIZE];
+static uint8_t mock_flash4[MOCK_PART4_SIZE];
 static uint8_t mock_img[MOCK_PART2_SIZE + 64];
 static size_t mock_img_len;
 static size_t mock_flash_pos;
@@ -51,8 +57,8 @@ static const char mock_proc_mtd_layoutr[] =
 	"mtd0: 00010000 00010000 \"u-boot\"\n"
 	"mtd1: 000f0000 00010000 \"loader\"\n"
 	"mtd2: 001b0000 00010000 \"recovery\"\n"
-	"mtd3: 002e0000 00010000 \"root\"\n"
-	"mtd4: 005c0000 00010000 \"data\"\n"
+	"mtd3: 00310000 00010000 \"root\"\n"
+	"mtd4: 00590000 00010000 \"data\"\n"
 	"mtd5: 004a0000 00010000 \"store\"\n"
 	"mtd6: 00010000 00010000 \"mfg\"\n";
 
@@ -65,6 +71,14 @@ static uint8_t *active_flash(int fd, size_t *sz)
 	if (fd == MOCK_MTD2_FD) {
 		*sz = mock_use_layout_r ? MOCK_PART2_SIZE : MOCK_PART1_SIZE;
 		return mock_flash2;
+	}
+	if (fd == MOCK_MTD3_FD) {
+		*sz = MOCK_PART3_SIZE;
+		return mock_flash3;
+	}
+	if (fd == MOCK_MTD4_FD) {
+		*sz = MOCK_PART4_SIZE;
+		return mock_flash4;
 	}
 	return NULL;
 }
@@ -94,6 +108,14 @@ static int mock_open(const char *path, int flags, ...)
 		mock_flash_pos = 0;
 		return MOCK_MTD2_FD;
 	}
+	if (!strcmp(path, "/dev/mtd3")) {
+		mock_flash_pos = 0;
+		return MOCK_MTD3_FD;
+	}
+	if (!strcmp(path, "/dev/mtd4")) {
+		mock_flash_pos = 0;
+		return MOCK_MTD4_FD;
+	}
 	if (!strcmp(path, "mock.uImage")) {
 		mock_img_pos = 0;
 		return MOCK_IMG_FD;
@@ -104,7 +126,8 @@ static int mock_open(const char *path, int flags, ...)
 
 static int mock_close(int fd)
 {
-	if (fd == MOCK_MTD1_FD || fd == MOCK_MTD2_FD || fd == MOCK_IMG_FD)
+	if (fd == MOCK_MTD1_FD || fd == MOCK_MTD2_FD || fd == MOCK_IMG_FD ||
+	    fd == MOCK_MTD3_FD || fd == MOCK_MTD4_FD)
 		return 0;
 	return close(fd);
 }
@@ -112,6 +135,16 @@ static int mock_close(int fd)
 static off_t mock_lseek(int fd, off_t offset, int whence)
 {
 	size_t sz = 0;
+	if (fd == MOCK_IMG_FD) {
+		off_t base = whence == SEEK_END ? (off_t)mock_img_len :
+			     whence == SEEK_CUR ? (off_t)mock_img_pos : 0;
+		off_t np = base + offset;
+		if ((whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END) ||
+		    np < 0 || (size_t)np > mock_img_len + MOCK_BLOCK)
+			{ errno = EINVAL; return (off_t)-1; }
+		mock_img_pos = (size_t)np;
+		return np;
+	}
 	if (active_flash(fd, &sz) && whence == SEEK_SET && offset >= 0 && (size_t)offset <= sz) {
 		mock_flash_pos = (size_t)offset;
 		return offset;
@@ -337,6 +370,98 @@ int main(void)
 		return 1;
 	}
 
-	printf("ok: mtdflash header-last write ordering, Layout R 1728 KiB mtd2, and cut-before-header safety\n");
+	/* Test 6 (Layout R): write-range-from streams a member out of a larger
+	 * source file at an offset, padding the rest of the range with 0xFF. */
+	{
+		char *argv_from[] = { "mtdflash", "write-range-from", "recovery",
+				      "10000", "20000", "200", "10000", "mock.uImage", NULL };
+		char *argv_vfrom[] = { "mtdflash", "verify-range-from", "recovery",
+				       "10000", "20000", "200", "10000", "mock.uImage", NULL };
+		fill_fake_uimage(mock_flash2, MOCK_PART2_SIZE, 0xcc);
+		memset(mock_img, 0x77, sizeof(mock_img));
+		mock_img_len = 0x200 + 0x10000;
+		memset(mock_img + 0x200, 0x5a, 0x10000);
+		mock_cut_before_header_write = 0;
+		if (mtdflash_main(8, argv_from) != 0) {
+			fprintf(stderr, "FAIL: write-range-from failed\n");
+			return 1;
+		}
+		for (size_t i = 0; i < 0x10000; i++) {
+			if (mock_flash2[0x10000 + i] != 0x5a) {
+				fprintf(stderr, "FAIL: write-range-from byte 0x%zx mismatch\n", i);
+				return 1;
+			}
+		}
+		for (size_t i = 0; i < 0x10000; i++) {
+			if (mock_flash2[0x20000 + i] != 0xff) {
+				fprintf(stderr, "FAIL: write-range-from pad byte 0x%zx not 0xFF\n", i);
+				return 1;
+			}
+		}
+		if (mtdflash_main(8, argv_vfrom) != 0) {
+			fprintf(stderr, "FAIL: verify-range-from failed\n");
+			return 1;
+		}
+		/* Source range past the end of the source file is refused pre-write. */
+		{
+			char *argv_short[] = { "mtdflash", "write-range-from", "recovery",
+					       "10000", "20000", "200", "40000", "mock.uImage", NULL };
+			uint8_t before = mock_flash2[0x10000];
+			if (mtdflash_main(8, argv_short) == 0 || mock_flash2[0x10000] != before) {
+				fprintf(stderr, "FAIL: short source range not refused pre-write\n");
+				return 1;
+			}
+		}
+	}
+
+	/* Test 7: invalidate erases only block 0 of loader/kernel, nothing else. */
+	{
+		char *argv_inv[] = { "mtdflash", "invalidate", "kernel", NULL };
+		char *argv_inv_root[] = { "mtdflash", "invalidate", "root", NULL };
+		mock_use_layout_r = 0;
+		fill_fake_uimage(mock_flash1, MOCK_PART1_SIZE, 0xaa);
+		if (mtdflash_main(3, argv_inv) != 0) {
+			fprintf(stderr, "FAIL: invalidate kernel failed\n");
+			return 1;
+		}
+		for (size_t i = 0; i < MOCK_BLOCK; i++) {
+			if (mock_flash1[i] != 0xff) {
+				fprintf(stderr, "FAIL: invalidate left block 0 byte 0x%zx\n", i);
+				return 1;
+			}
+		}
+		if (mock_flash1[MOCK_BLOCK] != 0xaa) {
+			fprintf(stderr, "FAIL: invalidate touched block 1\n");
+			return 1;
+		}
+		mock_use_layout_r = 1;
+		if (mtdflash_main(3, argv_inv_root) == 0) {
+			fprintf(stderr, "FAIL: invalidate root unexpectedly accepted\n");
+			return 1;
+		}
+	}
+
+	/* Test 8 (Layout R): root (0x310000) and data (0x590000) geometry writes. */
+	{
+		char *argv_root[] = { "mtdflash", "write", "root", "mock.uImage", NULL };
+		char *argv_data[] = { "mtdflash", "write", "data", "mock.uImage", NULL };
+		mock_use_layout_r = 1;
+		fill_fake_uimage(mock_flash3, MOCK_PART3_SIZE, 0xdd);
+		fill_fake_uimage(mock_flash4, MOCK_PART4_SIZE, 0xee);
+		mock_img_len = 0x8000;
+		fill_fake_uimage(mock_img, mock_img_len, 0x44);
+		if (mtdflash_main(4, argv_root) != 0 || mock_flash3[0] != 0x27 ||
+		    mock_flash3[0x8000] != 0xff) {
+			fprintf(stderr, "FAIL: Layout R root write failed\n");
+			return 1;
+		}
+		if (mtdflash_main(4, argv_data) != 0 || mock_flash4[0] != 0x27 ||
+		    mock_flash4[0x8000] != 0xff) {
+			fprintf(stderr, "FAIL: Layout R data write failed\n");
+			return 1;
+		}
+	}
+
+	printf("ok: mtdflash header-last write ordering, Layout R 1728 KiB mtd2, cut-before-header safety, streaming range-from, invalidate, and root/data geometry\n");
 	return 0;
 }

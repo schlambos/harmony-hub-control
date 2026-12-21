@@ -383,6 +383,79 @@ static int copy_resource(const char *src, const char *dst, mode_t mode)
 
 #include "module-store.h"
 
+#ifndef __NR_reboot
+#define __NR_reboot 4088
+#endif
+#define K6_REBOOT_MAGIC1	0xfee1dead
+#define K6_REBOOT_MAGIC2	672274793
+#define K6_REBOOT_RESTART	0x01234567
+#define RECOVERY_REQUEST_PATH	CACHE_ROOT "/kernel6/boot/recovery-request"
+#define RECOVERY_REQUEST_TMP	CACHE_ROOT "/kernel6/boot/recovery-request.new"
+
+/* One-shot request to the mtd1 loader (finding #8): on a norescue stage-2 a
+ * corrupt root/data/core otherwise halts or enters a recovery_root with no
+ * network and no USB. Write /kernel6/boot/recovery-request on the store
+ * (tmp + fsync + rename + sync + readback) and reboot only once it is safely
+ * on flash; the loader then kexecs mtd2 recovery ahead of stage-2. If the
+ * request cannot be written, return without rebooting so the caller keeps
+ * the current halt/recovery_root behaviour rather than risk a reboot loop.
+ * Rescue-equipped images keep recovery_root, which has working modules. */
+static int request_recovery_and_reboot(const char *reason)
+{
+#ifdef K6_NORESCUE
+	char store_blk[24], text[64], back[64];
+	int fd, length;
+	ssize_t n;
+
+	if (find_store_mtd(NULL, 0, store_blk, sizeof(store_blk)) < 0 ||
+	    mount(store_blk, CACHE_ROOT, "jffs2", 0, NULL) < 0) {
+		log_message("recovery-request: store not mountable; keeping current recovery path");
+		return -1;
+	}
+	mkdir(CACHE_ROOT "/kernel6", 0755);
+	mkdir(CACHE_ROOT "/kernel6/boot", 0755);
+	length = snprintf(text, sizeof(text), "%s\n", reason);
+	fd = open(RECOVERY_REQUEST_TMP, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+	if (fd < 0 || write(fd, text, length) != length ||
+	    my_syscall1(__NR_fsync, fd) < 0) {
+		if (fd >= 0)
+			close(fd);
+		umount2(CACHE_ROOT, 0);
+		log_message("recovery-request: cannot write request; keeping current recovery path");
+		return -1;
+	}
+	close(fd);
+	if (my_syscall2(__NR_rename, RECOVERY_REQUEST_TMP, RECOVERY_REQUEST_PATH) < 0) {
+		umount2(CACHE_ROOT, 0);
+		log_message("recovery-request: cannot commit request; keeping current recovery path");
+		return -1;
+	}
+	fd = open(CACHE_ROOT "/kernel6/boot", O_RDONLY);
+	if (fd >= 0) {
+		my_syscall1(__NR_fsync, fd);
+		close(fd);
+	}
+	my_syscall0(__NR_sync);
+	fd = open(RECOVERY_REQUEST_PATH, O_RDONLY | O_NOFOLLOW);
+	n = fd >= 0 ? read(fd, back, sizeof(back) - 1) : -1;
+	if (fd >= 0)
+		close(fd);
+	umount2(CACHE_ROOT, 0);
+	if (n <= 0 || strncmp(back, reason, strlen(reason)) != 0) {
+		log_message("recovery-request: readback failed; keeping current recovery path");
+		return -1;
+	}
+	log_message("recovery-request written and verified; rebooting into the loader for mtd2 recovery");
+	my_syscall0(__NR_sync);
+	my_syscall4(__NR_reboot, K6_REBOOT_MAGIC1, K6_REBOOT_MAGIC2, K6_REBOOT_RESTART, 0);
+	log_message("recovery-request: reboot failed; keeping current recovery path");
+	return -1;
+#else
+	(void)reason;
+	return -1;
+#endif
+}
+
 /* Stock rcS.local runs "hciattach ttyS0 bcsp" (the CSR8811 Bluetooth chip on the SoC UART);
  * Linux 6.18's ar933x_uart calls that port ttyATH0. Same device, stock name. */
 static void name_bt_uart(void)
@@ -874,7 +947,11 @@ int main(int argc, char **argv)
 		char root_blk[24], data_blk[24];
 
 		require(find_root_mtd(NULL, 0, root_blk, sizeof(root_blk)), "find root MTD");
-		mount_required(root_blk, "/root", "squashfs", MS_RDONLY, NULL);
+		if (mount(root_blk, "/root", "squashfs", MS_RDONLY, NULL) < 0) {
+			log_errno("mount root");
+			request_recovery_and_reboot("root-unmountable");
+			pid1_safe_halt("fatal boot step failed");
+		}
 		/* The data partition is the writable layer, as on the stock kernel: the overlay's
 		 * upper directory is on it, so every write goes to flash. */
 		data_mounted = data_rw = mount_data_rw();
@@ -905,8 +982,10 @@ int main(int argc, char **argv)
 		log_message("stock data restore requested; entering recovery");
 		recovery_root(data_mounted, data_rw, serial_restore, malta, cache_failed);
 	}
-	if (!data_rw || cache_failed)
+	if (!data_rw || cache_failed) {
+		request_recovery_and_reboot(!data_rw ? "data-unmountable" : "core-unavailable");
 		recovery_root(data_mounted, 0, 0, malta, cache_failed);
+	}
 	/* The stock kernel overlays the flat partition. With overlayfs any
 	 * raw entry left beside upper/ is hidden from the running system. */
 	if (migrate_data("/data", 0) != MIGRATION_OK) {
@@ -916,6 +995,7 @@ int main(int argc, char **argv)
 	if (mount("overlay", "/newroot", "overlay", 0,
 		  "lowerdir=/root,upperdir=/data/upper,workdir=/data/work,index=off") < 0) {
 		log_message("ERROR: cannot mount persistent overlay; entering recovery");
+		request_recovery_and_reboot("overlay-unmountable");
 		recovery_root(data_mounted, 0, 0, malta, 0);
 	}
 	log_message("mounted stock squashfs with the data partition (mtd4) as the writable upper layer");
