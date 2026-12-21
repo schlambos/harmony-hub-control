@@ -1528,6 +1528,51 @@ local function recordSusFwCheck(params, isUltimate)
   end
 end
 
+-- A sus check carries the remote's own skin while it is awake. The stored
+-- skin is written once at pairing (hal rf.skinid) and only re-read from the
+-- radio (rf.info), so a missed write misnames the remote forever. Only when
+-- exactly one paired screen remote exists in total and its stored skin is
+-- empty or disagrees with the fresh one, write it back once per connection
+-- and log the correction. Matching records are never rewritten; with two or
+-- more screen remotes the sender cannot be told apart, so nothing is written.
+-- Only the hub radio is touched; the remote is never woken or asked anything.
+local skinRefreshPeers = {}
+local function refreshPairedSkin(freshSkin, params)
+  local known = {
+    ["99"] = true, ["100"] = true, ["102"] = true, ["105"] = true,
+    ["108"] = true, ["111"] = true, ["112"] = true,
+  }
+  if not known[freshSkin] then return end
+  local peer = fwCheckPeerKey(params)
+  if skinRefreshPeers[peer] then return end
+  skinRefreshPeers[peer] = true
+  local okInfo, info = pcall(function() return hbus:command("rf.info") end)
+  if not okInfo or type(info) ~= "table" or tonumber(info.code) ~= 200 or
+      type(info.data) ~= "table" or type(info.data.Devices) ~= "table" then
+    return
+  end
+  local target, screenCount = nil, 0
+  for _, dev in ipairs(info.data.Devices) do
+    if type(dev) == "table" and tostring(dev.EquadID) == "16417" and
+        (tonumber(dev.DeviceIndex) or 0) > 0 then
+      screenCount = screenCount + 1
+      target = dev
+    end
+  end
+  if screenCount ~= 1 then return end
+  local stored = (type(target.SkinId) == "string" or type(target.SkinId) == "number") and tostring(target.SkinId) or ""
+  if stored == freshSkin then return end
+  local slot, rfid = tonumber(target.DeviceIndex), tonumber(target.RFID)
+  if not slot or not rfid or rfid == 0 then return end
+  local okWrite, reply = pcall(function()
+    return hbus:command("rf.skinid", { RFID = rfid, skinid = freshSkin })
+  end)
+  if okWrite and type(reply) == "table" and tonumber(reply.code) == 200 then
+    log.notice(string.format("codex skin refresh: slot %d skin corrected %q -> %q",
+      slot, stored, freshSkin))
+  end
+end
+
 local function offlineResourceGet(cmd, verb, params)
   if not cloudBlockerEnabled() then
     return nativeResourceHandler.processGetResource(cmd, verb, params)
@@ -2827,6 +2872,9 @@ local function installProvisionLogging()
           end
           if type(uri) == "string" and uri ~= "" and uri:sub(1, 6) ~= "sus://" then
             consumeStatedigestOfferForFetch(statedigestRemoteKey(message))
+          elseif cloudBlockerEnabled() and message.source == 3 and type(uri) == "string" then
+            local freshSkin = string.match(uri, "^sus://product/(%w+)/")
+            if freshSkin then refreshPairedSkin(freshSkin, params) end
           end
           return original(message, ...)
         elseif cmd == "setup.sync?end" then
