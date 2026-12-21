@@ -367,6 +367,9 @@ export function applyDeviceSettings(entry, settings) {
   const names = commandNames(next);
   const stored = (name) => names.find((n) => n.toLowerCase() === String(name ?? "").toLowerCase()) ?? null;
   const press = (name) => (name ? [{ __type: "IRPressAction", IRCommandName: name, Order: 0, Duration: null, ActionId: 0 }] : []);
+  /* Device settings carry only command names, so a stored list that already
+     starts with that command is kept as stored: waits, extra presses, Duration. */
+  const keep = (list, name) => (name && firstCommand(list).toLowerCase() === name.toLowerCase() ? list : press(name));
   const power = settings.power;
   next.Device.InterKeyDelay = settings.interKeyDelayMs;
   next.Device.InterDeviceDelay = settings.interDeviceDelayMs;
@@ -378,10 +381,12 @@ export function applyDeviceSettings(entry, settings) {
     feature = { __type: "PowerFeature", "DeviceId-": next.Device["Id-"], Id: 0, State: 1 };
     next.DeviceFeatures.push(feature);
   }
+  // A changed power type writes every list afresh.
+  const before = feature.PowerTypeId === TYPE_ID[power.type] ? feature : {};
   feature.PowerTypeId = TYPE_ID[power.type];
-  feature.PowerOnActions = press(power.type === "discrete" ? stored(power.on) : null);
-  feature.PowerOffActions = press(power.type === "discrete" ? stored(power.off) : null);
-  feature.PowerToggleActions = press(power.type === "toggle" ? stored(power.toggle) : null);
+  feature.PowerOnActions = keep(before.PowerOnActions, power.type === "discrete" ? stored(power.on) : null);
+  feature.PowerOffActions = keep(before.PowerOffActions, power.type === "discrete" ? stored(power.off) : null);
+  feature.PowerToggleActions = keep(before.PowerToggleActions, power.type === "toggle" ? stored(power.toggle) : null);
   feature.PowerOnDelay = power.delayMs;
   if (typeof feature.DefaultPowerOnDelay !== "number") feature.DefaultPowerOnDelay = power.delayMs;
   feature.IsPowerAlwaysOn = Boolean(power.alwaysOn);

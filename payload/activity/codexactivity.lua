@@ -2239,6 +2239,22 @@ local function pressActions(commandName)
   }}
 end
 
+-- Device settings carry only command names, so a stored list that already
+-- starts with that command is kept as stored: waits, extra presses, Duration.
+local function keptActions(list, commandName)
+  if commandName and type(list) == "table" then
+    for _, action in ipairs(list) do
+      if type(action) == "table" and type(action.IRCommandName) == "string" and action.IRCommandName ~= "" then
+        if string.lower(action.IRCommandName) == string.lower(commandName) then
+          return list
+        end
+        break
+      end
+    end
+  end
+  return pressActions(commandName)
+end
+
 local function powerFeatureOf(entry)
   if type(entry.DeviceFeatures) ~= "table" then
     entry.DeviceFeatures = {}
@@ -2610,10 +2626,12 @@ local function commitDeviceSettings(request)
     device.ControlPort = settings.irOutput
   end
   local feature = powerFeatureOf(entry)
+  -- A changed power type writes every list afresh.
+  local before = feature.PowerTypeId == settings.typeId and feature or {}
   feature.PowerTypeId = settings.typeId
-  feature.PowerOnActions = pressActions(settings.on)
-  feature.PowerOffActions = pressActions(settings.off)
-  feature.PowerToggleActions = pressActions(settings.toggle)
+  feature.PowerOnActions = keptActions(before.PowerOnActions, settings.on)
+  feature.PowerOffActions = keptActions(before.PowerOffActions, settings.off)
+  feature.PowerToggleActions = keptActions(before.PowerToggleActions, settings.toggle)
   feature.PowerOnDelay = settings.powerOnDelay
   if type(feature.DefaultPowerOnDelay) ~= "number" then
     feature.DefaultPowerOnDelay = settings.powerOnDelay

@@ -167,6 +167,75 @@ describe("applyDeviceSettings", () => {
   });
 });
 
+describe("stored power sequences survive a save", () => {
+  const press = (name, order, duration = null) => ({ __type: "IRPressAction", IRCommandName: name, Order: order, Duration: duration, ActionId: 0 });
+  const wait = (ms, order, actionId = 0) => ({ __type: "IRDelayAction", Delay: ms, Order: order, ActionId: actionId });
+  const FIELDS = ["PowerOnActions", "PowerOffActions", "PowerToggleActions"];
+  const powerOf = (entry) => entry.DeviceFeatures.find((f) => f.__type === "PowerFeature");
+  const lists = (entry) => Object.fromEntries(FIELDS.map((f) => [f, JSON.stringify(powerOf(entry)[f])]));
+  const stored = (typeId, on, off, toggle = []) => {
+    const entry = device(LG);
+    entry.Commands.push({ Name: "PowerOffConfirm" }, { Name: "Standby" });
+    Object.assign(powerOf(entry), { PowerTypeId: typeId, PowerOnActions: on, PowerOffActions: off, PowerToggleActions: toggle });
+    return entry;
+  };
+  const discrete = { type: "discrete", on: "PowerOn", off: "PowerOff" };
+  const toggle = { type: "toggle", toggle: "PowerToggle" };
+  const singleOn = [press("PowerOn", 0)];
+  const doubledOn = [press("PowerOn", 0), press("PowerOn", 1)];
+  const doubledOff = [press("PowerOff", 1), wait(2000, 4, 7), press("PowerOff", 9)];
+
+  const kept = [
+    ["a doubled Off with a wait", 1, singleOn, doubledOff, [], discrete],
+    ["three Off presses", 1, singleOn,
+      [press("PowerOff", 0), wait(500, 1), press("PowerOff", 2), wait(500, 3), press("PowerOff", 4)], [], discrete],
+    ["Off then a confirm command", 1, singleOn,
+      [press("PowerOff", 0), wait(500, 1), press("PowerOffConfirm", 2)], [], discrete],
+    ["Off presses with a Duration", 1, singleOn,
+      [press("PowerOff", 0, 1000), wait(500, 1), press("PowerOff", 2, 1000)], [], discrete],
+    ["a doubled On", 1, [press("PowerOn", 0), wait(1500, 1, 3), press("PowerOn", 2)], [press("PowerOff", 0)], [], discrete],
+    ["a doubled Toggle", 2, [], [], [press("PowerToggle", 0), wait(2000, 1, 3), press("PowerToggle", 2)], toggle],
+    ["a stored name in another case", 1, singleOn, [press("poweroff", 0), press("poweroff", 1)], [], discrete],
+    ["a single Off with its own Order and Duration", 1, singleOn, [press("PowerOff", 1, 0)], [], discrete],
+  ];
+
+  for (const [name, typeId, on, off, tog, power] of kept) {
+    it(`keeps ${name} byte-identical`, () => {
+      const entry = stored(typeId, on, off, tog);
+      const before = lists(entry);
+      // Current client: what it read, sent back with an unrelated change.
+      const read = readDeviceSettings(entry);
+      assert.deepEqual(lists(applyDeviceSettings(entry, { ...read, repeats: 2 })), before);
+      // Older client: the command names and timings only, no irOutput.
+      const older = valid({ repeats: 2, power: { on: "", off: "", ...power } });
+      assert.deepEqual(lists(applyDeviceSettings(entry, older)), before);
+    });
+  }
+
+  const save = (entry, power) => powerOf(applyDeviceSettings(entry, valid({ power })));
+
+  it("writes one press for a changed command and leaves the other list", () => {
+    const off = save(stored(1, doubledOn, doubledOff), { off: "PowerOffConfirm" });
+    assert.deepEqual(off.PowerOffActions, [press("PowerOffConfirm", 0)]);
+    assert.deepEqual(off.PowerOnActions, doubledOn);
+    const on = save(stored(1, doubledOn, doubledOff), { on: "PowerToggle" });
+    assert.deepEqual(on.PowerOnActions, [press("PowerToggle", 0)]);
+    assert.deepEqual(on.PowerOffActions, doubledOff);
+    const tog = save(stored(2, [], [], [press("PowerToggle", 0), press("PowerToggle", 1)]), { type: "toggle", toggle: "Standby" });
+    assert.deepEqual(tog.PowerToggleActions, [press("Standby", 0)]);
+  });
+
+  it("rewrites the lists for a changed power type even where the names match", () => {
+    const leftover = [press("PowerToggle", 0), press("PowerToggle", 1)];
+    const separate = save(stored(2, doubledOn, doubledOff, leftover), discrete);
+    assert.deepEqual(FIELDS.map((f) => separate[f]), [[press("PowerOn", 0)], [press("PowerOff", 0)], []]);
+    const one = save(stored(1, doubledOn, doubledOff, leftover), toggle);
+    assert.deepEqual(FIELDS.map((f) => one[f]), [[], [], [press("PowerToggle", 0)]]);
+    const none = save(stored(1, doubledOn, doubledOff), { type: "none" });
+    assert.deepEqual(FIELDS.map((f) => none[f]), [[], [], []]);
+  });
+});
+
 describe("inputs", () => {
   const discrete = (list, over = {}) => ({ type: "discrete", delayMs: 1000, list, next: "", previous: "", afterPowerOn: "", ...over });
 
