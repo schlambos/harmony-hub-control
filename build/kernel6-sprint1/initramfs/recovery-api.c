@@ -50,6 +50,7 @@
 #define IH_COMP_NONE		0
 #define IH_COMP_LZMA		3
 #define MAX_UNCOMP_KERNEL	(24U * 1024U * 1024U)
+#define MAX_UNCOMP_UBOOT	(16U * 1024U * 1024U)
 #define CACHE_FLOOR_KIB		448U
 
 #ifndef MTDFLASH_BIN
@@ -415,11 +416,14 @@ static int read_at(int fd, uint32_t off, uint8_t *buf, size_t len)
  * is accepted alongside the exact unpadded form, the load address must be the
  * verified stock 0x80002000, and an LZMA payload is decoded in full so a
  * CRC-valid but corrupt stream is refused. Normal uploads keep the Layout R
- * rule (exact size, load at or above 0x80060000). */
+ * rule (exact size, load at or above 0x80060000). With full_decode (the
+ * installed mtd2 recovery the stock restore relies on) that Layout R rule is
+ * kept, but an LZMA payload is also decoded in full within the 16 MiB U-Boot
+ * output bound and the entry point must lie inside the decoded image. */
 static int verify_uimage_at(int fd, uint32_t base, uint32_t len, size_t max_bytes,
-			    int stock, const char *must_have_name, const char *must_not_1,
-			    const char *must_not_2, char *name_out, size_t name_sz,
-			    char *err, size_t err_sz)
+			    int stock, int full_decode, const char *must_have_name,
+			    const char *must_not_1, const char *must_not_2,
+			    char *name_out, size_t name_sz, char *err, size_t err_sz)
 {
 	uint8_t hdr[64], hdr_copy[64], buf[16384];
 	uint32_t magic, hcrc, dsize, load_addr, entry_addr, dcrc, calc_crc;
@@ -559,8 +563,9 @@ static int verify_uimage_at(int fd, uint32_t base, uint32_t len, size_t max_byte
 		return -1;
 	}
 
-	if (stock) {
+	if (stock || full_decode) {
 		uint32_t decoded_len = dsize;
+		uint64_t max_uncomp = stock ? MAX_UNCOMP_KERNEL : MAX_UNCOMP_UBOOT;
 
 		if (comp_ == IH_COMP_LZMA) {
 			uint8_t *payload = malloc(dsize);
@@ -569,12 +574,12 @@ static int verify_uimage_at(int fd, uint32_t base, uint32_t len, size_t max_byte
 			size_t olen = 0;
 
 			if (!payload) {
-				snprintf(err, err_sz, "out of memory decoding stock kernel");
+				snprintf(err, err_sz, "out of memory decoding kernel");
 				return -1;
 			}
 			if (read_at(fd, base + 64U, payload, dsize) < 0 ||
 			    unlzma_header_size(payload, dsize, &uncomp) < 0 ||
-			    uncomp == 0 || uncomp > MAX_UNCOMP_KERNEL) {
+			    uncomp == 0 || uncomp > max_uncomp) {
 				free(payload);
 				snprintf(err, err_sz, "invalid LZMA payload header");
 				return -1;
@@ -582,14 +587,14 @@ static int verify_uimage_at(int fd, uint32_t base, uint32_t len, size_t max_byte
 			decoded = malloc((size_t)uncomp);
 			if (!decoded) {
 				free(payload);
-				snprintf(err, err_sz, "out of memory decoding stock kernel");
+				snprintf(err, err_sz, "out of memory decoding kernel");
 				return -1;
 			}
 			if (unlzma_decode(payload, dsize, decoded, (size_t)uncomp, &olen) < 0 ||
 			    olen != (size_t)uncomp) {
 				free(decoded);
 				free(payload);
-				snprintf(err, err_sz, "stock kernel LZMA stream does not decode");
+				snprintf(err, err_sz, "kernel LZMA stream does not decode");
 				return -1;
 			}
 			free(decoded);
@@ -597,7 +602,7 @@ static int verify_uimage_at(int fd, uint32_t base, uint32_t len, size_t max_byte
 			decoded_len = (uint32_t)uncomp;
 		}
 		if (entry_addr < load_addr || entry_addr >= load_addr + decoded_len) {
-			snprintf(err, err_sz, "stock uImage entry point outside decoded image");
+			snprintf(err, err_sz, "uImage entry point outside decoded image");
 			return -1;
 		}
 	}
@@ -618,7 +623,7 @@ static int verify_uimage_file(const char *path, size_t max_bytes,
 		snprintf(err, err_sz, "cannot read uploaded uImage");
 		return -1;
 	}
-	rc = verify_uimage_at(fd, 0, (uint32_t)st.st_size, max_bytes, 0,
+	rc = verify_uimage_at(fd, 0, (uint32_t)st.st_size, max_bytes, 0, 0,
 			      must_have_name, must_not_1, must_not_2,
 			      name_out, name_sz, err, err_sz);
 	close(fd);
@@ -1651,7 +1656,7 @@ static int verify_current_recovery(const struct mtd_part *parts, int nparts,
 		snprintf(err, err_sz, "current recovery image size invalid");
 		return -1;
 	}
-	if (verify_uimage_at(fd, 0, 64U + dsize, rec->size, 0, "recovery", "loader", NULL,
+	if (verify_uimage_at(fd, 0, 64U + dsize, rec->size, 0, 1, "recovery", "loader", NULL,
 			     NULL, 0, err, err_sz) < 0) {
 		close(fd);
 		return -1;
@@ -2249,9 +2254,9 @@ static void handle_restore_stock(const struct mtd_part *parts, int nparts)
 
 	/* Pass 1: validate the archive and every member before writing a byte. */
 	if (parse_restore_tar(tar_fd, (uint32_t)st.st_size, members, err, sizeof(err)) < 0 ||
-	    verify_uimage_at(tar_fd, members[1].data_off, members[1].size, 0x0F0000U, 1,
+	    verify_uimage_at(tar_fd, members[1].data_off, members[1].size, 0x0F0000U, 1, 0,
 			     NULL, "recovery", NULL, NULL, 0, err, sizeof(err)) < 0 ||
-	    verify_uimage_at(tar_fd, members[2].data_off, members[2].size, 0x0F0000U, 1,
+	    verify_uimage_at(tar_fd, members[2].data_off, members[2].size, 0x0F0000U, 1, 0,
 			     NULL, "recovery", NULL, NULL, 0, err, sizeof(err)) < 0 ||
 	    verify_squashfs_at(tar_fd, members[3].data_off, members[3].size, 0x400000U,
 			       1, 0, 1, err, sizeof(err)) < 0 ||
@@ -2268,15 +2273,14 @@ static void handle_restore_stock(const struct mtd_part *parts, int nparts)
 		return;
 	}
 
-	/* Quiesce stage-2 first, then write store -> data -> root while the
-	 * verified mtd2 recovery is intact, invalidate mtd1 block 0, write the
-	 * overlap span with the stock mtd2 header last, and stock mtd1 last.
-	 * A cut in the overlap span itself remains the unavoidable window. */
+	/* Quiesce stage-2 first, then invalidate mtd1 block 0 as the first
+	 * raw writer call so no later store erase can resurrect a stage-2
+	 * pointer for the loader. Write store -> data -> root while the
+	 * verified mtd2 recovery is intact, then the overlap span with the
+	 * stock mtd2 header last, and stock mtd1 last. A cut in the overlap
+	 * span itself remains the unavoidable window. */
 	if (require_part_unmounted(p_data, err, sizeof(err)) < 0 ||
-	    quiesce_stage2(p_store, err, sizeof(err)) < 0 ||
-	    write_stock_span(parts, nparts, up_path, members, 0xB50000U, 0x4A0000U, -1, err, sizeof(err)) < 0 ||
-	    write_stock_span(parts, nparts, up_path, members, 0x5C0000U, 0x590000U, -1, err, sizeof(err)) < 0 ||
-	    write_stock_span(parts, nparts, up_path, members, 0x2B0000U, 0x310000U, -1, err, sizeof(err)) < 0) {
+	    quiesce_stage2(p_store, err, sizeof(err)) < 0) {
 		close(tar_fd);
 		unlink(up_path);
 		send_err(500, "Internal Server Error", err);
@@ -2291,7 +2295,10 @@ static void handle_restore_stock(const struct mtd_part *parts, int nparts)
 			return;
 		}
 	}
-	if (write_stock_span(parts, nparts, up_path, members, 0x100000U, 0x1B0000U, 2, err, sizeof(err)) < 0 ||
+	if (write_stock_span(parts, nparts, up_path, members, 0xB50000U, 0x4A0000U, -1, err, sizeof(err)) < 0 ||
+	    write_stock_span(parts, nparts, up_path, members, 0x5C0000U, 0x590000U, -1, err, sizeof(err)) < 0 ||
+	    write_stock_span(parts, nparts, up_path, members, 0x2B0000U, 0x310000U, -1, err, sizeof(err)) < 0 ||
+	    write_stock_span(parts, nparts, up_path, members, 0x100000U, 0x1B0000U, 2, err, sizeof(err)) < 0 ||
 	    write_stock_span(parts, nparts, up_path, members, 0x010000U, 0x0F0000U, 1, err, sizeof(err)) < 0) {
 		close(tar_fd);
 		unlink(up_path);

@@ -327,6 +327,25 @@ static size_t build_stock_uimage(uint8_t *out, const uint8_t *lzma, size_t lzma_
 	return total;
 }
 
+static size_t build_lzma_recovery_uimage(uint8_t *out, const uint8_t *lzma,
+					 size_t lzma_len, uint32_t entry_off)
+{
+	memset(out, 0, 64);
+	memcpy(out + 64, lzma, lzma_len);
+	put_be32(out + 0, UIMAGE_MAGIC);
+	put_be32(out + 12, (uint32_t)lzma_len);
+	put_be32(out + 16, 0x80060000U);
+	put_be32(out + 20, 0x80060000U + entry_off);
+	put_be32(out + 24, crc32_update(0xFFFFFFFFU, out + 64, lzma_len) ^ 0xFFFFFFFFU);
+	out[28] = IH_OS_LINUX;
+	out[29] = IH_ARCH_MIPS;
+	out[30] = IH_TYPE_KERNEL;
+	out[31] = IH_COMP_LZMA;
+	snprintf((char *)(out + 32), 32, "%s", "Linux-6.18.65-recovery");
+	put_be32(out + 4, crc32_update(0xFFFFFFFFU, out, 64) ^ 0xFFFFFFFFU);
+	return 64 + lzma_len;
+}
+
 struct tar_member_spec { const char *name; const uint8_t *data; size_t len; };
 
 static void tar_header(uint8_t *h, const char *name, size_t len)
@@ -727,9 +746,11 @@ int main(void)
 			const char *s_rec = strstr(log, "write-range-from recovery");
 			const char *s_loader = strstr(log, "write-range-from loader");
 			CHECK(s_store && s_data && s_root && s_inv && s_rec && s_loader &&
-			      s_store < s_data && s_data < s_root && s_root < s_inv &&
-			      s_inv < s_rec && s_rec < s_loader,
-			      "write order must be quiesce, store, data, root, invalidate, overlap, mtd1");
+			      s_inv < s_store && s_store < s_data && s_data < s_root &&
+			      s_root < s_rec && s_rec < s_loader,
+			      "write order must be quiesce, invalidate, store, data, root, overlap, mtd1");
+			CHECK(strncmp(log, "invalidate loader", 17) == 0,
+			      "first raw writer call must be the loader block 0 invalidation");
 			CHECK(strstr(log, "restore-slice") == NULL, "restore must not use slice files");
 			free(log);
 		}
@@ -1109,10 +1130,156 @@ int main(void)
 			const char *s_rec = strstr(log, "write-range-from recovery");
 			const char *s_loader = strstr(log, "write-range-from loader");
 			CHECK(s_store && s_data && s_root && s_inv && s_rec && s_loader &&
-			      s_store < s_data && s_data < s_root && s_root < s_inv &&
-			      s_inv < s_rec && s_rec < s_loader,
+			      s_inv < s_store && s_store < s_data && s_data < s_root &&
+			      s_root < s_rec && s_rec < s_loader,
 			      "clean positive control must preserve full restore write order");
+			CHECK(strncmp(log, "invalidate loader", 17) == 0,
+			      "clean positive control first raw call must be invalidation");
 			free(log);
+		}
+
+		/* Cut-42: invalidation is the first raw writer call. A failed
+		 * invalidation stops with exactly one attempt and no span. */
+		reset_devices(mem0, mem6, recimg, rec_len);
+		reset_mtdflash_log();
+		reset_quiesce_faults();
+		snprintf(p, sizeof(p), "%s/mtdflash-fail-at", g_tmpdir);
+		write_file_bytes(p, (const uint8_t *)"1", 1);
+		tar_len = build_tar(tar, ms, 7);
+		sha256_bytes(tar, tar_len, sha);
+		invoke_cgi("POST", "/restore-stock", NULL, sha, tar, tar_len, resp, sizeof(resp));
+		CHECK(strstr(resp, "Status: 500"), "failed loader invalidation must refuse restore");
+		{
+			char *log = mtdflash_log_text();
+			int lines = 0;
+			char *q;
+			for (q = log; *q; q++)
+				if (*q == '\n') lines++;
+			CHECK(lines == 1 && strncmp(log, "invalidate loader", 17) == 0 &&
+			      strstr(log, "write-range-from") == NULL,
+			      "invalidation failure must be exactly one invalidate and no subsequent writes");
+			free(log);
+		}
+		CHECK(!boot_pointer_present("active") && boot_pointer_present("active.quiesced-restore"),
+		      "invalidation failure happens after quiesce and before any span");
+
+		/* Store failure after successful invalidation: loader block 0
+		 * erased, mtd2 recovery intact, no later spans. */
+		reset_devices(mem0, mem6, recimg, rec_len);
+		reset_mtdflash_log();
+		reset_quiesce_faults();
+		snprintf(p, sizeof(p), "%s/mtdflash-fail-at", g_tmpdir);
+		write_file_bytes(p, (const uint8_t *)"2", 1);
+		tar_len = build_tar(tar, ms, 7);
+		sha256_bytes(tar, tar_len, sha);
+		invoke_cgi("POST", "/restore-stock", NULL, sha, tar, tar_len, resp, sizeof(resp));
+		CHECK(strstr(resp, "Status: 500"), "store failure after invalidation must be reported");
+		{
+			char *log = mtdflash_log_text();
+			int lines = 0;
+			char *q;
+			for (q = log; *q; q++)
+				if (*q == '\n') lines++;
+			CHECK(lines == 2 && strncmp(log, "invalidate loader", 17) == 0 &&
+			      strstr(log, "write-range-from store") != NULL &&
+			      strstr(log, "write-range-from data") == NULL &&
+			      strstr(log, "write-range-from root") == NULL &&
+			      strstr(log, "write-range-from recovery") == NULL &&
+			      strstr(log, "write-range-from loader") == NULL,
+			      "store failure after invalidation must stop before data, root and overlap spans");
+			free(log);
+		}
+		{
+			uint8_t *dev;
+			size_t dn = 0, i;
+			int erased = 1;
+			device_path(p, sizeof(p), 1, "");
+			dev = read_file_bytes(p, &dn);
+			if (!dev || dn != 0x0F0000U)
+				erased = 0;
+			for (i = 0; erased && i < 0x10000U; i++)
+				if (dev[i] != 0xff)
+					erased = 0;
+			free(dev);
+			CHECK(erased, "loader block 0 must be erased after successful invalidation");
+			CHECK(device_matches_member(2, recimg, rec_len, 0x1B0000U),
+			      "mtd2 recovery must stay intact after a store failure");
+		}
+
+		/* Live mtd2 fallback must decode: missing, CRC-valid
+		 * undecodable and entry-outside images refuse before any
+		 * pointer change or raw write. */
+		reset_devices(mem0, mem6, recimg, rec_len);
+		device_path(p, sizeof(p), 2, "");
+		unlink(p);
+		reset_mtdflash_log();
+		reset_quiesce_faults();
+		tar_len = build_tar(tar, ms, 7);
+		sha256_bytes(tar, tar_len, sha);
+		invoke_cgi("POST", "/restore-stock", NULL, sha, tar, tar_len, resp, sizeof(resp));
+		CHECK(strstr(resp, "Status: 400"), "missing current mtd2 recovery refused");
+		CHECK(mtdflash_log_empty(), "missing-recovery case must make zero raw writer calls");
+		CHECK(boot_pointer_present("active") && boot_pointer_present("previous") &&
+		      !boot_pointer_present("active.quiesced-restore"),
+		      "missing-recovery refusal must leave boot pointers untouched");
+		{
+			static uint8_t badlz[8192];
+			size_t badlz_len = build_lzma_recovery_uimage(badlz, lzma, 32, 0x100U);
+			reset_devices(mem0, mem6, badlz, badlz_len);
+			reset_mtdflash_log();
+			reset_quiesce_faults();
+			tar_len = build_tar(tar, ms, 7);
+			sha256_bytes(tar, tar_len, sha);
+			invoke_cgi("POST", "/restore-stock", NULL, sha, tar, tar_len, resp, sizeof(resp));
+			CHECK(strstr(resp, "Status: 400"), "CRC-valid undecodable current mtd2 recovery refused");
+			CHECK(mtdflash_log_empty(), "undecodable-recovery case must make zero raw writer calls");
+			CHECK(boot_pointer_present("active") && boot_pointer_present("previous") &&
+			      !boot_pointer_present("active.quiesced-restore"),
+			      "undecodable-recovery refusal must leave boot pointers untouched");
+		}
+		{
+			static uint8_t outrec[8192];
+			size_t outrec_len = build_lzma_recovery_uimage(outrec, lzma, lzma_len, (uint32_t)sizeof(plain));
+			reset_devices(mem0, mem6, outrec, outrec_len);
+			reset_mtdflash_log();
+			reset_quiesce_faults();
+			tar_len = build_tar(tar, ms, 7);
+			sha256_bytes(tar, tar_len, sha);
+			invoke_cgi("POST", "/restore-stock", NULL, sha, tar, tar_len, resp, sizeof(resp));
+			CHECK(strstr(resp, "Status: 400"), "current mtd2 recovery with entry outside decoded image refused");
+			CHECK(mtdflash_log_empty(), "entry-outside-recovery case must make zero raw writer calls");
+			CHECK(boot_pointer_present("active") && boot_pointer_present("previous") &&
+			      !boot_pointer_present("active.quiesced-restore"),
+			      "entry-outside-recovery refusal must leave boot pointers untouched");
+		}
+		{
+			static uint8_t outraw[8192];
+			size_t outraw_len = build_uimage(outraw, "Linux-6.18.65-recovery", 2048);
+			put_be32(outraw + 20, 0x80060000U + 2048U);
+			put_be32(outraw + 4, 0);
+			put_be32(outraw + 4, crc32_update(0xFFFFFFFFU, outraw, 64) ^ 0xFFFFFFFFU);
+			reset_devices(mem0, mem6, outraw, outraw_len);
+			reset_mtdflash_log();
+			reset_quiesce_faults();
+			tar_len = build_tar(tar, ms, 7);
+			sha256_bytes(tar, tar_len, sha);
+			invoke_cgi("POST", "/restore-stock", NULL, sha, tar, tar_len, resp, sizeof(resp));
+			CHECK(strstr(resp, "Status: 400"), "uncompressed current mtd2 recovery with entry outside image refused");
+			CHECK(mtdflash_log_empty(), "uncompressed entry-outside case must make zero raw writer calls");
+			CHECK(boot_pointer_present("active") && boot_pointer_present("previous"),
+			      "uncompressed entry-outside refusal must leave boot pointers untouched");
+		}
+		{
+			static uint8_t goodlz[8192];
+			size_t goodlz_len = build_lzma_recovery_uimage(goodlz, lzma, lzma_len, 0x100U);
+			reset_devices(mem0, mem6, goodlz, goodlz_len);
+			reset_mtdflash_log();
+			reset_quiesce_faults();
+			tar_len = build_tar(tar, ms, 7);
+			sha256_bytes(tar, tar_len, sha);
+			invoke_cgi("POST", "/restore-stock", NULL, sha, tar, tar_len, resp, sizeof(resp));
+			CHECK(strstr(resp, "Status: 200 OK") && strstr(resp, "stock_restored"),
+			      "valid LZMA current mtd2 recovery must still restore");
 		}
 
 		free(tar);
