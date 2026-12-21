@@ -1,0 +1,29 @@
+# Settings for the Melodious web gateway. The full list is in
+# web-gateway-README.md in the package's documentation directory.
+
+# The Harmony Hub's IP address or host name (no scheme, no port). Required.
+# The gateway must reach the hub on ports 8080 and 8088.
+#HUB_HOST="192.0.2.10"
+
+# Where the gateway listens. The default is this machine only; a reverse
+# proxy on another machine needs an address it can reach.
+#LISTEN_HOST="127.0.0.1"
+#LISTEN_PORT="8090"
+
+# The gateway has no login. Keep it on a trusted network or put
+# authentication in front of it at the reverse proxy.
+# The HTTPS origin the reverse proxy serves (comma-separated for several):
+#PUBLIC_ORIGIN="https://remote.example.com"
+# Extra host names the gateway may be reached under directly (IP addresses
+# and localhost always work):
+#ALLOWED_HOSTS="gateway.example.com"
+
+# Sign-in for the hub's web API, if it needs one. Keep the password in a
+# file that only root and the melodious group can read, not in this file.
+#HUB_HTTP_USER="admin"
+#HUB_HTTP_PASSWORD_FILE="/etc/melodious/hub-password"
+
+#LOG_LEVEL="info"
+
+# Where the gateway's log lines go (the default is syslog):
+#error_logger="logger -t melodious-web-gateway -p daemon.info"
