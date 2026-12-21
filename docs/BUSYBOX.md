@@ -11,7 +11,7 @@ replaces both the stock Logitech BusyBox 1.13.4 and the old gap-filling
 - PID 1 (`/init`) hands over to the stock `/sbin/init` -> BusyBox;
 - the stock `rcS`, `inittab`, `rcS.local` and `udhcpc` default script run on
   `ash`;
-- every Melodious script (`init.sh`, `usb_port_service.sh`, `matter_usb.sh`,
+- every Melodious script (`init.sh`, `usb_port_service.sh`,
   the services and the desktop updater) uses the plain commands, with no
   `$BB`, `ls -l` size tricks or `which` workarounds. One exception: the
   updater's hub-side `hub_update.sh` also runs over SSH on 2.x hubs, where
@@ -33,7 +33,7 @@ Zig 0.16.0 (musl) and one patch; the configuration is
 the stock 332 KB binary with 779,224 B (924,520 B untrimmed) in the read-only
 squashfs-xz image: 135 feature options nothing uses are off (unicode, xz/lzma/
 bzip2 archive autodetect, the TLS/wget-https stack, volumeid probes except the
-swap signature `matter_usb.sh` reads, vi/less/top/editing extras) while every
+swap signature, vi/less/top/editing extras) while every
 applet and the stock scripts' behaviour is kept. mtd3 carries it in 3,136 KiB
 (2,944 + 3 erase blocks), and removing `busybox-extra` from mtd4 more than
 pays that back on Hub 1 (see

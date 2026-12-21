@@ -223,11 +223,6 @@ FLASH_WRITERS: dict[str, tuple[str, str, str]] = {
         "installer/hub_update: temp+rename, capacity planned before any byte is sent",
         "refused or rolled back",
     ),
-    "/data/codex/matter_usb.sh": (
-        "the payload script itself, replaced whole",
-        "installer/hub_update: temp+rename, capacity planned before any byte is sent",
-        "refused or rolled back",
-    ),
     "/data/codex/androidtv_service.sh": (
         "removed only after the Android TV plugin takes over; an unconverted legacy TV keeps it",
         "bundled_plugins.sh removes it after conversion; init.sh starts it while unconverted",
