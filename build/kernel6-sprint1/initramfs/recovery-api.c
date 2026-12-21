@@ -2067,8 +2067,9 @@ static void handle_flash(const struct mtd_part *parts, int nparts, const char *t
 	/* Per-partition verification & write */
 	if (!strcmp(target, "loader") || !strcmp(target, "kernel") || !strcmp(target, "mtd1")) {
 		char *argv[] = { (char *)MTDFLASH_BIN, "write", (char *)p->label, up_path, NULL };
-		if (verify_uimage_file(up_path, p->size, "loader", "recovery", "k6s2",
-				       ih_name, sizeof(ih_name), err, sizeof(err)) < 0) {
+		if (verify_uimage_file(up_path, p->size,
+				       find_part(parts, nparts, "recovery", NULL) ? "loader-r" : "loader",
+				       "recovery", "k6s2", ih_name, sizeof(ih_name), err, sizeof(err)) < 0) {
 			unlink(up_path);
 			send_err(400, "Bad Request", err);
 			return;
