@@ -29,7 +29,7 @@ if [ -d "$REPO_ROOT/payload/scripts" ]; then
     # The layout-r Hub 1 budget overlays the full mtd4 payload inventory, so
     # the installer's /pkg Lua files and every /data/codex/bin binary are
     # staged too. Plugin packages come from the repository, not this payload.
-    for f in activity/codexactivity.lua mqtt/codexmqtt.lua; do
+    for f in activity/codexactivity.lua mqtt/codexmqtt.lua haautomation/haautomation.lua; do
         [ -f "$REPO_ROOT/payload/$f" ] || { echo "docker.sh: missing staged input $REPO_ROOT/payload/$f" >&2; exit 1; }
         cp "$REPO_ROOT/payload/$f" "$HERE/out/$(basename "$f")"
     done
