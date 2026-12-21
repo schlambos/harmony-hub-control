@@ -23,6 +23,7 @@ import {
   inputOptions,
   mappingSourceLabel,
   offerSwapRetarget,
+  padButtonsFromMap,
   parseActivityActions,
   preferredDeviceForButtonKey,
   reconcileWizardButtons,
@@ -420,6 +421,12 @@ export function createWizardView(section) {
     for (const [key, mapping] of Object.entries(draftButtonsFromMap(surface))) {
       const name = canonicalKey(key) ?? key;
       if (!next.buttons[name]) next.buttons[name] = mapping;
+    }
+    if (!Object.keys(next.buttons).some((k) => /^Number\d$/.test(k))) {
+      const touch = maps.find((m) => /^16417Activity/.test(String(m?.ButtonMapIdentifier ?? "")));
+      for (const [key, mapping] of Object.entries(padButtonsFromMap(touch))) {
+        if (!next.buttons[key]) next.buttons[key] = mapping;
+      }
     }
     return next;
   }
