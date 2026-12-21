@@ -1,0 +1,714 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { createRequire } from "node:module";
+import { createFakeHubEnv } from "./helpers/fake-ssh.mjs";
+
+const require = createRequire(import.meta.url);
+const {
+  STOCK_PARTITIONS,
+  TOTAL_FLASH_BYTES,
+  MIN_MEM_TOTAL_KB,
+  KNOWN_MTD0_SHA256,
+  KNOWN_MTD3_SHA256,
+  BackupError,
+  createBinarySsh,
+  evaluateStockRestoreSuitability,
+  runPreflight,
+  captureBackup,
+  verifyLocalBackup,
+} = require("../src/layout-r-backup.js");
+
+const { tmp, writeKey, writeFakeSshScript } = createFakeHubEnv();
+
+const sha256 = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
+const md5 = (buf) => crypto.createHash("md5").update(buf).digest("hex");
+const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const EMPTY_MD5 = "d41d8cd98f00b204e9800998ecf8427e";
+
+const STOCK_PROC_MTD = [
+  "dev:    size   erasesize  name",
+  'mtd0: 00010000 00010000 "u-boot"',
+  'mtd1: 000f0000 00010000 "kernel"',
+  'mtd2: 000f0000 00010000 "kernel2"',
+  'mtd3: 00400000 00010000 "root"',
+  'mtd4: 00500000 00010000 "data"',
+  'mtd5: 00500000 00010000 "cache"',
+  'mtd6: 00010000 00010000 "mfg"',
+].join("\n");
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let j = 0; j < 8; j++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function makeLzmaHeader(uncompBytes = 1024 * 1024) {
+  const h = Buffer.alloc(13);
+  h[0] = 0x5d;
+  h.writeUInt32LE(4096, 1);
+  h.writeBigUInt64LE(BigInt(uncompBytes), 5);
+  return h;
+}
+
+function makeSyntheticUimage({ name = "Linux-2.6.31-synthetic", loadAddr = 0x80002000, payloadLen = 256, padTo = 0x0f0000 }) {
+  const payload = Buffer.alloc(payloadLen);
+  makeLzmaHeader().copy(payload, 0);
+  // Include NUL and invalid UTF-8 bytes so binary-safety tests catch decoding bugs.
+  for (let i = 13; i < payload.length; i++) payload[i] = (i * 37 + 0x80) & 0xff;
+  if (payloadLen > 20) {
+    payload[13] = 0x00;
+    payload[14] = 0xff;
+    payload[15] = 0xfe;
+    payload[16] = 0xc0;
+    payload[17] = 0xaf;
+  }
+  const hdr = Buffer.alloc(64);
+  hdr.writeUInt32BE(0x27051956, 0);
+  hdr.writeUInt32BE(0, 4);
+  hdr.writeUInt32BE(0, 8);
+  hdr.writeUInt32BE(payload.length, 12);
+  hdr.writeUInt32BE(loadAddr, 16);
+  hdr.writeUInt32BE(loadAddr, 20);
+  hdr.writeUInt32BE(crc32(payload), 24);
+  hdr[28] = 5; // Linux
+  hdr[29] = 5; // MIPS
+  hdr[30] = 2; // Kernel
+  hdr[31] = 3; // LZMA
+  hdr.write(name.slice(0, 31), 32, "ascii");
+  hdr.writeUInt32BE(crc32(hdr), 4);
+  if (padTo === null) return Buffer.concat([hdr, payload]);
+  const out = Buffer.alloc(padTo, 0xff);
+  hdr.copy(out, 0);
+  payload.copy(out, 64);
+  return out;
+}
+
+function makeSyntheticStockSquashfs(bytesUsed = 1024) {
+  const buf = Buffer.alloc(STOCK_PARTITIONS[3].size, 0xff);
+  buf.writeUInt32LE(0x73717368, 0); // "hsqs"
+  buf.writeUInt16LE(2, 20); // legacy LZMA
+  buf.writeUInt16LE(4, 28); // major
+  buf.writeUInt16LE(0, 30); // minor
+  buf.writeBigUInt64LE(BigInt(bytesUsed), 40);
+  // Put raw binary marker bytes inside used area.
+  for (let i = 96; i < bytesUsed; i++) buf[i] = i & 0xff;
+  const align = (bytesUsed + 4095) & ~4095;
+  buf.fill(0x00, bytesUsed, align);
+  return buf;
+}
+
+function makeSyntheticJffs2(size, fillSeed) {
+  const buf = Buffer.alloc(size, 0xff);
+  buf[0] = 0x19;
+  buf[1] = 0x85;
+  buf[2] = 0x20;
+  buf[3] = fillSeed & 0xff;
+  buf[4] = 0x00;
+  buf[5] = 0xff;
+  buf[6] = 0xfe;
+  return buf;
+}
+
+function makeUstarEntry(name, body, typeflag = "0") {
+  const hdr = Buffer.alloc(512, 0);
+  hdr.write(name, 0, Math.min(100, name.length), "utf8");
+  hdr.write(typeflag === "5" ? "0000755\0" : "0000644\0", 100, "ascii");
+  hdr.write("0000000\0", 108, "ascii");
+  hdr.write("0000000\0", 116, "ascii");
+  hdr.write(`${body.length.toString(8).padStart(11, "0")}\0`, 124, "ascii");
+  hdr.write("00000000000\0", 136, "ascii");
+  hdr.fill(0x20, 148, 156);
+  hdr[156] = typeflag.charCodeAt(0);
+  hdr.write("ustar\0", 257, "ascii");
+  hdr.write("00", 263, "ascii");
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += hdr[i];
+  hdr.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, "ascii");
+  const pad = (512 - (body.length % 512)) % 512;
+  return Buffer.concat([hdr, body, Buffer.alloc(pad, 0)]);
+}
+
+function makeSyntheticTar(entries = [
+  { name: "./", body: Buffer.alloc(0), typeflag: "5" },
+  { name: "./codex/test.conf", body: Buffer.from([0x00, 0x01, 0xfe, 0xff, 0x6f, 0x6b]), typeflag: "0" },
+]) {
+  return Buffer.concat([...entries.map((e) => makeUstarEntry(e.name, e.body, e.typeflag)), Buffer.alloc(1024, 0)]);
+}
+
+function makeStockFixture() {
+  const mtd0 = Buffer.alloc(STOCK_PARTITIONS[0].size, 0xaa);
+  mtd0[0] = 0x00;
+  mtd0[1] = 0xff;
+  mtd0[2] = 0xfe;
+  const mtd1 = makeSyntheticUimage({ name: "Linux-2.6.31-syn1", loadAddr: 0x80002000, payloadLen: 512 });
+  const mtd2 = makeSyntheticUimage({ name: "Linux-2.6.31-syn2", loadAddr: 0x80002000, payloadLen: 512 });
+  const mtd3 = makeSyntheticStockSquashfs(1200);
+  const mtd4 = makeSyntheticJffs2(STOCK_PARTITIONS[4].size, 0x41);
+  const mtd5 = makeSyntheticJffs2(STOCK_PARTITIONS[5].size, 0x52);
+  const mtd6 = Buffer.alloc(STOCK_PARTITIONS[6].size, 0x55);
+  return {
+    parts: [mtd0, mtd1, mtd2, mtd3, mtd4, mtd5, mtd6],
+    tar: makeSyntheticTar(),
+  };
+}
+
+function makeTwoSlotFixture(base = makeStockFixture()) {
+  const slotSize = STOCK_PARTITIONS[1].size;
+  const combined = makeSyntheticUimage({
+    name: "Linux-6.18.65-harmony-k6s2",
+    loadAddr: 0x80060000,
+    payloadLen: slotSize + 1024,
+    padTo: slotSize * 2,
+  });
+  return {
+    parts: [
+      base.parts[0], // shared mtd0
+      combined.subarray(0, slotSize),
+      combined.subarray(slotSize, slotSize * 2),
+      base.parts[3], // shared mtd3
+      base.parts[4],
+      base.parts[5],
+      base.parts[6],
+    ],
+    tar: base.tar,
+  };
+}
+
+function buildPreflightText({
+  osrelease = "2.6.31-g89d565c",
+  fwVersion = "4.15.600",
+  memTotalKb = 60928,
+  memFreeKb = 16384,
+  procMtd = STOCK_PROC_MTD,
+  mounts = "/dev/mtdblock5 /cache jffs2 rw,relatime 0 0\n/dev/mtdblock4 /mnt/data jffs2 rw,relatime 0 0",
+  flags = Object.fromEntries([0, 1, 2, 3, 4, 5, 6].map((i) => [`mtd${i}`, "0xc00"])),
+  devices = Object.fromEntries([0, 1, 2, 3, 4, 5, 6].map((i) => [`mtd${i}`, `/dev/mtd${i}ro`])),
+  df = "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/mtdblock5 5120 780 4340 15% /cache\n/dev/mtdblock4 5120 1200 3920 23% /mnt/data",
+  hasSha256 = true,
+  hasMd5 = true,
+  hasTar = true,
+} = {}) {
+  const flagLines = [0, 1, 2, 3, 4, 5, 6].map((i) => `mtd${i}=${flags[`mtd${i}`] ?? "UNAVAILABLE"}`).join("\n");
+  const devLines = [0, 1, 2, 3, 4, 5, 6].map((i) => `mtd${i}=${devices[`mtd${i}`] ?? "UNAVAILABLE"}`).join("\n");
+  return [
+    "@@OSRELEASE@@",
+    osrelease,
+    "@@VERSION@@",
+    `Linux pimentoblue ${osrelease}`,
+    "@@FW_VERSION@@",
+    fwVersion,
+    "@@CMDLINE@@",
+    "console=none init=/sbin/init mem=64M mtdparts=ar7240-nor0:64k(u-boot),960k(kernel),960k(kernel2),4096k(root),5120k(data),5120k(cache),64k(mfg)",
+    "@@MEMINFO@@",
+    memTotalKb === null ? `MemFree: ${memFreeKb} kB` : `MemTotal: ${memTotalKb} kB\nMemFree: ${memFreeKb} kB`,
+    "@@MTD@@",
+    procMtd,
+    "@@MOUNTS@@",
+    mounts,
+    "@@FLAGS@@",
+    flagLines,
+    "@@DEVICES@@",
+    devLines,
+    "@@DF@@",
+    df === null ? "UNAVAILABLE" : df,
+    "@@CAP_SHA256@@",
+    hasSha256 ? `${EMPTY_SHA256}  -` : "UNAVAILABLE",
+    "@@CAP_MD5@@",
+    hasMd5 ? `${EMPTY_MD5}  -` : "UNAVAILABLE",
+    "@@CAP_TAR@@",
+    hasTar ? "AVAILABLE" : "UNAVAILABLE",
+  ].join("\n") + "\n";
+}
+
+function assertReadOnlyCommands(commands) {
+  assert.ok(commands.length > 0, "expected at least one recorded remote command");
+  for (const cmd of commands) {
+    assert.doesNotMatch(
+      cmd,
+      /\b(rm|mv|cp|mkdir|rmdir|chmod|chown|dd|mtdflash|mount|umount|reboot|poweroff|halt|realpath|flock|mktemp|readlink|stat|gzip|gunzip|base64|python|wget|curl|nc)\b/,
+      `unexpected mutating or extra-applet command: ${cmd}`,
+    );
+    // Strip harmless read-only redirections before checking for output redirects.
+    const stripped = cmd
+      .replace(/2>\/dev\/null/g, "")
+      .replace(/<\/dev\/null/g, "")
+      .replace(/>\/dev\/null/g, "")
+      .replace(/>&2/g, "")
+      .replace(/2>&1/g, "");
+    assert.doesNotMatch(stripped, /[<>]/, `unexpected redirection in read-only command: ${cmd}`);
+  }
+}
+
+function makeFakeTransport(fixture, preflightOpts = {}, hooks = {}) {
+  const commands = [];
+  const hashCounts = new Map();
+  const preflightText = buildPreflightText(preflightOpts);
+  const tarHash = (alg) => (alg === "sha256" ? sha256(fixture.tar) : md5(fixture.tar));
+
+  function partIndexFromDev(dev) {
+    const m = /^\/dev\/mtd([0-6])(?:ro)?$/.exec(dev);
+    return m ? Number(m[1]) : null;
+  }
+
+  return {
+    commands,
+    async exec(command) {
+      commands.push(command);
+      if (command.startsWith('echo "@@OSRELEASE@@";')) {
+        return { stdout: Buffer.from(preflightText, "utf8"), stderr: "" };
+      }
+      const hm = /^(sha256sum|md5sum) (\/dev\/mtd[0-6](?:ro)?)$/.exec(command);
+      if (hm) {
+        const alg = hm[1] === "sha256sum" ? "sha256" : "md5";
+        const dev = hm[2];
+        const idx = partIndexFromDev(dev);
+        const count = (hashCounts.get(idx) || 0) + 1;
+        hashCounts.set(idx, count);
+        if (hooks.onHash) {
+          const override = hooks.onHash({ idx, alg, count, dev, data: fixture.parts[idx] });
+          if (override) return override;
+        }
+        const digest = alg === "sha256" ? sha256(fixture.parts[idx]) : md5(fixture.parts[idx]);
+        return { stdout: Buffer.from(`${digest}  ${dev}\n`, "utf8"), stderr: "" };
+      }
+      const tm = /^\{ tar -cf - -C \/data \. ; echo "@@TAR_EXIT=\$\?@@" >&2; \} \| (sha256sum|md5sum)$/.exec(command);
+      if (tm) {
+        const alg = tm[1] === "sha256sum" ? "sha256" : "md5";
+        if (hooks.onTarHash) {
+          const override = hooks.onTarHash({ alg, data: fixture.tar });
+          if (override) return override;
+        }
+        return { stdout: Buffer.from(`${tarHash(alg)}  -\n`, "utf8"), stderr: "@@TAR_EXIT=0@@\n" };
+      }
+      throw new Error(`Unexpected exec command: ${command}`);
+    },
+    async streamToFile(command, destPath) {
+      commands.push(command);
+      let data;
+      let stderr = "";
+      if (command.startsWith("cat /dev/mtd")) {
+        const idx = partIndexFromDev(command.slice(4));
+        if (hooks.onStreamPart) {
+          const override = hooks.onStreamPart({ idx, destPath, data: fixture.parts[idx] });
+          if (override?.error) {
+            if (override.partial) fs.writeFileSync(destPath, override.partial);
+            const err = new BackupError(override.error);
+            err.bytesWritten = override.partial ? override.partial.length : 0;
+            throw err;
+          }
+          data = override?.data ?? fixture.parts[idx];
+        } else {
+          data = fixture.parts[idx];
+        }
+      } else if (command === "tar -cf - -C /data .") {
+        if (hooks.onStreamTar) {
+          const override = hooks.onStreamTar({ destPath, data: fixture.tar });
+          if (override?.error) {
+            const err = new BackupError(override.error);
+            err.bytesWritten = 0;
+            throw err;
+          }
+          data = override?.data ?? fixture.tar;
+          stderr = override?.stderr ?? "";
+        } else {
+          data = fixture.tar;
+        }
+      } else {
+        throw new Error(`Unexpected stream command: ${command}`);
+      }
+      fs.writeFileSync(destPath, data, { flag: "wx", mode: 0o600 });
+      return { bytes: data.length, sha256: sha256(data), md5: md5(data), stderr };
+    },
+  };
+}
+
+test("known stock reference SHA-256 constants match the documented values", () => {
+  assert.deepEqual(KNOWN_MTD0_SHA256, ["a9be175ce0730171fc6cdf1a01f9b07c983d9099637cbd7a3a4d47238188115a"]);
+  assert.deepEqual(KNOWN_MTD3_SHA256, ["795dfddfccebbf04438c0d59cbf7bbd99ba2bef6e17805e418424cedb163b053"]);
+  assert.equal(MIN_MEM_TOTAL_KB, 40000);
+  assert.equal(STOCK_PARTITIONS.reduce((sum, p) => sum + p.size, 0), TOTAL_FLASH_BYTES);
+});
+
+test("stock 2.6.31 capture with md5sum-only and missing flags distinguishes unknown writability and verifies locally", async () => {
+  const dir = tmp();
+  try {
+    const fixture = makeStockFixture();
+    const transport = makeFakeTransport(fixture, {
+      osrelease: "2.6.31-g89d565c",
+      hasSha256: false,
+      hasMd5: true,
+      hasTar: true,
+      flags: {}, // stock 2.6.31 may lack /sys/class/mtd/mtd*/flags
+      devices: Object.fromEntries([0, 1, 2, 3, 4, 5, 6].map((i) => [`mtd${i}`, `/dev/mtd${i}`])),
+    });
+    const res = await captureBackup({ transport, baseDir: dir, now: new Date("2026-12-21T12:00:00Z") });
+    assertReadOnlyCommands(transport.commands);
+    assert.equal(res.captureVerified, true);
+    assert.equal(res.ok, false); // unknown writability and synthetic mtd0/mtd3 hashes prevent ok=true
+    assert.equal(res.preflight.writability.status, "unknown");
+    assert.equal(res.preflight.writability.mtd1, "unknown");
+    assert.equal(res.preflight.writability.mtd5, "unknown");
+    assert.equal(res.preflight.mountedFreeSpace.mtd5MountedFreeKb, 4340);
+    assert.equal(res.preflight.capabilities.sha256sum, false);
+    assert.equal(res.startingState, "stock-2.6.31");
+    assert.equal(res.manifest.atomicSnapshot, false);
+    assert.equal(res.stockRestoreSuitability.lzmaFullDecodeChecked, false);
+    assert.equal(res.stockRestoreSuitability.mtd1Inspection.validStock, true);
+    assert.equal(res.stockRestoreSuitability.mtd2Inspection.validStock, true);
+    assert.equal(res.stockRestoreSuitability.mtd3Inspection.validStock, true);
+    // Production checks refuse synthetic mtd0/mtd3 hashes instead of weakening checks for fixtures.
+    assert.equal(res.knownHashes.mtd0.status, "unsupported");
+    assert.equal(res.knownHashes.mtd3.status, "unsupported");
+    assert.equal(res.stockRestoreSuitability.suitable, false);
+    // mtd3.bin stays raw and byte-identical for #719.
+    assert.deepEqual(fs.readFileSync(path.join(res.backupDir, "mtd3.bin")), fixture.parts[3]);
+    assert.ok(fs.existsSync(path.join(res.backupDir, "data-backup.tar")));
+    assert.ok(fs.existsSync(path.join(res.backupDir, "SHA256SUMS.txt")));
+    assert.ok(fs.existsSync(path.join(res.backupDir, "MD5_LOCAL.txt")));
+    // Manifest must not leak member paths from /data.
+    assert.doesNotMatch(fs.readFileSync(path.join(res.backupDir, "manifest.json"), "utf8"), /test\.conf/);
+    const recheck = verifyLocalBackup(res.backupDir);
+    assert.equal(recheck.ok, true);
+    assert.equal(recheck.verified, true);
+    assert.equal(recheck.startingState, "stock-2.6.31");
+    assert.equal(recheck.stockRestoreSuitability.suitable, false);
+
+    // Pure evaluator confirms stock-restore-candidate when mtd0 and mtd3 match known digests.
+    const matched = evaluateStockRestoreSuitability({
+      backupDir: res.backupDir,
+      osrelease: "2.6.31-g89d565c",
+      captureVerified: true,
+      partitionsMatchesStock: true,
+      mtd0Sha256: sha256(fixture.parts[0]),
+      mtd3Sha256: sha256(fixture.parts[3]),
+      knownMtd0Sha256: [sha256(fixture.parts[0])],
+      knownMtd3Sha256: [sha256(fixture.parts[3])],
+    });
+    assert.equal(matched.stockRestoreSuitability.suitable, true);
+    assert.equal(matched.stockRestoreSuitability.status, "stock-restore-candidate");
+    assert.equal(matched.stockRestoreSuitability.lzmaFullDecodeChecked, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("two-slot 6.18 sharing stock labels, mtd0, and mtd3 is verified as a capture but never a stock restore set", async () => {
+  const dir = tmp();
+  try {
+    const fixture = makeTwoSlotFixture();
+    const transport = makeFakeTransport(fixture, {
+      osrelease: "6.18.65-harmony-k6s2",
+      fwVersion: "",
+      mounts: "/dev/mtdblock4 /raw-data jffs2 rw,relatime 0 0",
+      df: "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/mtdblock4 5120 4364 756 85% /raw-data\ntmpfs 16384 0 16384 0% /cache",
+      hasSha256: true,
+      hasMd5: true,
+      hasTar: true,
+    });
+    const res = await captureBackup({ transport, baseDir: dir, now: new Date("2026-12-21T12:00:00Z") });
+    assertReadOnlyCommands(transport.commands);
+    assert.equal(res.captureVerified, true);
+    assert.equal(res.preflight.writability.status, "writable");
+    // tmpfs mounted at /cache must not be reported as mtd5 flash space.
+    assert.equal(res.preflight.mountedFreeSpace.mtd5MountedFreeKb, null);
+    assert.equal(res.preflight.mountedFreeSpace.dataMountedFreeKb, 756);
+    assert.equal(res.startingState, "two-slot-6.18");
+    assert.equal(res.stockRestoreSuitability.suitable, false);
+    assert.equal(res.stockRestoreSuitability.status, "not-stock-restore-set");
+    assert.equal(res.stockRestoreSuitability.twoSlotSpan.spansTwoSlots, true);
+    assert.equal(res.stockRestoreSuitability.twoSlotSpan.validCrc, true);
+
+    // Even when mtd0 and mtd3 match known digests, two-slot 6.18 is never labeled a stock restore set.
+    const matched = evaluateStockRestoreSuitability({
+      backupDir: res.backupDir,
+      osrelease: "6.18.65-harmony-k6s2",
+      captureVerified: true,
+      partitionsMatchesStock: true,
+      mtd0Sha256: sha256(fixture.parts[0]),
+      mtd3Sha256: sha256(fixture.parts[3]),
+      knownMtd0Sha256: [sha256(fixture.parts[0])],
+      knownMtd3Sha256: [sha256(fixture.parts[3])],
+    });
+    assert.equal(matched.stockRestoreSuitability.suitable, false);
+    assert.equal(matched.stockRestoreSuitability.status, "not-stock-restore-set");
+
+    // Spoofed osrelease=2.6.31 with two-slot mtd1+mtd2 still fails stock restore suitability.
+    const spoofed = evaluateStockRestoreSuitability({
+      backupDir: res.backupDir,
+      osrelease: "2.6.31-g89d565c",
+      captureVerified: true,
+      partitionsMatchesStock: true,
+      mtd0Sha256: sha256(fixture.parts[0]),
+      mtd3Sha256: sha256(fixture.parts[3]),
+      knownMtd0Sha256: [sha256(fixture.parts[0])],
+      knownMtd3Sha256: [sha256(fixture.parts[3])],
+    });
+    assert.equal(spoofed.startingState, "two-slot-6.18");
+    assert.equal(spoofed.stockRestoreSuitability.suitable, false);
+    assert.equal(spoofed.stockRestoreSuitability.status, "not-stock-restore-set");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("bad geometry, unsupported memory, missing memory, and read-only flags block capture", async () => {
+  const dir = tmp();
+  try {
+    const fixture = makeStockFixture();
+    const layoutRMtd = [
+      "dev:    size   erasesize  name",
+      'mtd0: 00010000 00010000 "u-boot"',
+      'mtd1: 000f0000 00010000 "loader"',
+      'mtd2: 001b0000 00010000 "recovery"',
+      'mtd3: 00310000 00010000 "root"',
+      'mtd4: 00590000 00010000 "data"',
+      'mtd5: 004a0000 00010000 "store"',
+      'mtd6: 00010000 00010000 "mfg"',
+    ].join("\n");
+
+    const cases = [
+      ["Layout R map", { procMtd: layoutRMtd }, "unsupported"],
+      ["short flash", { procMtd: STOCK_PROC_MTD.replace('00500000 00010000 "cache"', '00400000 00010000 "cache"') }, "unsupported"],
+      ["32 MiB RAM", { memTotalKb: 32768 }, "unsupported"],
+      ["missing MemTotal", { memTotalKb: null }, "indeterminate"],
+      ["read-only mtd1", { flags: { mtd1: "0x800", mtd5: "0xc00" } }, "unsupported"],
+      ["read-only mtd5", { flags: { mtd1: "0xc00", mtd5: "0x800" } }, "unsupported"],
+    ];
+    for (const [label, opts, wantStatus] of cases) {
+      const transport = makeFakeTransport(fixture, opts);
+      const res = await captureBackup({ transport, baseDir: dir });
+      assert.equal(res.ok, false, label);
+      assert.equal(res.captureVerified, false, label);
+      assert.equal(res.backupDir, null, label);
+      assert.equal(res.preflight.status, wantStatus, label);
+      assert.equal(transport.commands.length, 1, `${label} must stop after preflight`);
+      assertReadOnlyCommands(transport.commands);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("missing verification capability, changed data, truncation, disconnect, and incomplete /data tar never claim verification", async () => {
+  const dir = tmp();
+  try {
+    const fixture = makeStockFixture();
+
+    // Missing both sha256sum and md5sum.
+    {
+      const t = makeFakeTransport(fixture, { hasSha256: false, hasMd5: false });
+      const res = await captureBackup({ transport: t, baseDir: dir, now: new Date("2026-12-21T00:00:00Z") });
+      assert.equal(res.captureVerified, false);
+      assert.equal(fs.existsSync(path.join(res.backupDir, "SHA256SUMS.txt")), false);
+      assert.match(res.limitations.join(" "), /Neither sha256sum nor md5sum/);
+      assert.equal(verifyLocalBackup(res.backupDir).verified, false);
+    }
+
+    // mtd4 changes during capture (before != after).
+    {
+      const t = makeFakeTransport(fixture, {}, {
+        onHash({ idx, alg, count, dev, data }) {
+          if (idx === 4 && count === 2) {
+            const mutated = Buffer.from(data);
+            mutated[10] ^= 0x01;
+            const d = alg === "sha256" ? sha256(mutated) : md5(mutated);
+            return { stdout: Buffer.from(`${d}  ${dev}\n`), stderr: "" };
+          }
+          return null;
+        },
+      });
+      const res = await captureBackup({ transport: t, baseDir: dir, now: new Date("2026-12-21T00:00:00Z") });
+      assert.equal(res.captureVerified, false);
+      assert.equal(res.manifest.partitions[4].changedDuringCapture, true);
+      assert.equal(fs.existsSync(path.join(res.backupDir, "SHA256SUMS.txt")), false);
+    }
+
+    // Truncated mtd3 stream.
+    {
+      const t = makeFakeTransport(fixture, {}, {
+        onStreamPart({ idx, data }) {
+          return idx === 3 ? { data: data.subarray(0, data.length - 1024) } : null;
+        },
+      });
+      const res = await captureBackup({ transport: t, baseDir: dir, now: new Date("2026-12-21T00:00:00Z") });
+      assert.equal(res.captureVerified, false);
+      assert.match(res.manifest.partitions[3].reason, /Length mismatch/);
+      assert.equal(fs.existsSync(path.join(res.backupDir, "SHA256SUMS.txt")), false);
+    }
+
+    // Disconnect mid-stream on mtd4 stops remaining transfers.
+    {
+      const t = makeFakeTransport(fixture, {}, {
+        onStreamPart({ idx }) {
+          return idx === 4 ? { error: "Connection reset by peer", partial: Buffer.alloc(1024, 0x11) } : null;
+        },
+      });
+      const res = await captureBackup({ transport: t, baseDir: dir, now: new Date("2026-12-21T00:00:00Z") });
+      assert.equal(res.captureVerified, false);
+      assert.match(res.manifest.partitions[4].reason, /Connection reset/);
+      assert.match(res.manifest.partitions[5].reason, /Skipped after an earlier stream failure/);
+      assert.equal(fs.existsSync(path.join(res.backupDir, "SHA256SUMS.txt")), false);
+    }
+
+    // tar missing, tar truncated, tar non-zero exit, and /data changed during capture.
+    for (const [label, pre, hooks, pattern] of [
+      ["tar missing", { hasTar: false }, {}, /tar is unavailable/],
+      ["tar truncated", {}, { onStreamTar: ({ data }) => ({ data: data.subarray(0, data.length - 1024) }) }, /end-of-archive|Truncated|incomplete/i],
+      ["tar stderr warning", {}, { onStreamTar: () => ({ stderr: "tar: can't open file\n" }) }, /warnings\/errors/],
+      ["tar remote exit 1", {}, { onTarHash: ({ alg, data }) => ({ stdout: Buffer.from(`${alg === "sha256" ? sha256(data) : md5(data)}  -\n`), stderr: "@@TAR_EXIT=1@@\n" }) }, /remote verification/],
+      ["tar changed", {}, { onTarHash: ({ alg }) => ({ stdout: Buffer.from(`${"0".repeat(alg === "sha256" ? 64 : 32)}  -\n`), stderr: "@@TAR_EXIT=0@@\n" }) }, /changed or tar output differed/],
+    ]) {
+      const t = makeFakeTransport(fixture, pre, hooks);
+      const res = await captureBackup({ transport: t, baseDir: dir, now: new Date("2026-12-21T00:00:00Z") });
+      assert.equal(res.captureVerified, false, label);
+      assert.equal(res.manifest.dataBackup.verified, false, label);
+      assert.match(res.manifest.dataBackup.reason, pattern, label);
+      assert.equal(fs.existsSync(path.join(res.backupDir, "SHA256SUMS.txt")), false, label);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("local tampering is caught and retry never overwrites an earlier backup folder", async () => {
+  const dir = tmp();
+  try {
+    const fixture = makeStockFixture();
+    const when = new Date("2026-12-21T12:00:00Z");
+    const first = await captureBackup({ transport: makeFakeTransport(fixture), baseDir: dir, now: when });
+    assert.equal(first.captureVerified, true);
+    const firstManifestBefore = fs.readFileSync(path.join(first.backupDir, "manifest.json"));
+    const firstMtd3Stat = fs.statSync(path.join(first.backupDir, "mtd3.bin"));
+
+    // Retry on the same day creates a sibling folder and leaves the original untouched.
+    const second = await captureBackup({ transport: makeFakeTransport(fixture), baseDir: dir, now: when });
+    assert.notEqual(second.backupDir, first.backupDir);
+    assert.match(path.basename(first.backupDir), /^harmony-backup-2026-12-21$/);
+    assert.match(path.basename(second.backupDir), /^harmony-backup-2026-12-21-2$/);
+    assert.deepEqual(fs.readFileSync(path.join(first.backupDir, "manifest.json")), firstManifestBefore);
+    assert.equal(fs.statSync(path.join(first.backupDir, "mtd3.bin")).mtimeMs, firstMtd3Stat.mtimeMs);
+
+    // Failed third attempt still allocates a fresh folder and leaves first two intact.
+    const third = await captureBackup({ transport: makeFakeTransport(fixture, { hasSha256: false, hasMd5: false }), baseDir: dir, now: when });
+    assert.match(path.basename(third.backupDir), /^harmony-backup-2026-12-21-3$/);
+    assert.equal(third.captureVerified, false);
+    assert.equal(verifyLocalBackup(first.backupDir).verified, true);
+    assert.equal(verifyLocalBackup(second.backupDir).verified, true);
+
+    // Flip one byte in mtd3.bin on the second copy.
+    const tamperedMtd3 = path.join(second.backupDir, "mtd3.bin");
+    const buf = fs.readFileSync(tamperedMtd3);
+    buf[500] ^= 0x01;
+    fs.writeFileSync(tamperedMtd3, buf);
+    assert.equal(verifyLocalBackup(second.backupDir).verified, false);
+    assert.equal(verifyLocalBackup(first.backupDir).verified, true);
+
+    // Tamper manifest.json to falsely claim stock-restore-candidate on a two-slot backup.
+    const twoSlot = await captureBackup({ transport: makeFakeTransport(makeTwoSlotFixture(fixture)), baseDir: dir, now: when });
+    const mPath = path.join(twoSlot.backupDir, "manifest.json");
+    const m = JSON.parse(fs.readFileSync(mPath, "utf8"));
+    m.startingState = "stock-2.6.31";
+    m.stockRestoreSuitability.suitable = true;
+    m.stockRestoreSuitability.status = "stock-restore-candidate";
+    fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
+    const check = verifyLocalBackup(twoSlot.backupDir);
+    assert.equal(check.verified, false);
+    assert.match(check.errors.join(" "), /does not match the saved files/);
+
+    // Replace mtd0.bin with a symlink.
+    const symPath = path.join(first.backupDir, "mtd0.bin");
+    const realCopy = path.join(dir, "real-mtd0.bin");
+    fs.renameSync(symPath, realCopy);
+    fs.symlinkSync(realCopy, symPath);
+    assert.equal(verifyLocalBackup(first.backupDir).verified, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("real spawn via fake-ssh preserves raw binary bytes and SSH host identity options", async () => {
+  const dir = tmp();
+  try {
+    const keyPath = writeKey(dir);
+    const knownHosts = path.join(dir, "known_hosts");
+    const argsLog = path.join(dir, "ssh-args.log");
+    const cmdLog = path.join(dir, "ssh-cmds.log");
+    const binSrc = path.join(dir, "binary.bin");
+    const raw = Buffer.from([0x00, 0x01, 0x7f, 0x80, 0xc0, 0xaf, 0xfe, 0xff, 0x0a, 0x0d, 0x00, 0xff]);
+    fs.writeFileSync(binSrc, raw);
+
+    const sshPath = path.join(dir, "fake-ssh");
+    fs.writeFileSync(sshPath, [
+      "#!/bin/sh",
+      `printf '%s\\n' "$@" > "${argsLog}"`,
+      "shift $(( $# - 1 ))",
+      `printf '%s\\n' "$1" >> "${cmdLog}"`,
+      'case "$1" in',
+      `  "cat /dev/mtd0ro") cat "${binSrc}" ;;`,
+      '  "host-changed") echo "REMOTE HOST IDENTIFICATION HAS CHANGED!" >&2; exit 255 ;;',
+      "  *) exit 2 ;;",
+      "esac",
+    ].join("\n"), { mode: 0o755 });
+
+    const ssh = createBinarySsh({ host: "127.0.0.1", keyPath, sshPath, knownHosts });
+    const outPath = path.join(dir, "out.bin");
+    const streamed = await ssh.streamToFile("cat /dev/mtd0ro", outPath);
+    assert.deepEqual(fs.readFileSync(outPath), raw);
+    assert.equal(streamed.bytes, raw.length);
+    assert.equal(streamed.sha256, sha256(raw));
+    assert.equal(streamed.md5, md5(raw));
+
+    const args = fs.readFileSync(argsLog, "utf8").split(/\r?\n/).filter(Boolean);
+    assert.ok(args.includes("IdentitiesOnly=yes"));
+    assert.ok(args.includes("BatchMode=yes"));
+    assert.ok(args.includes("StrictHostKeyChecking=accept-new"));
+    assert.ok(args.includes(`UserKnownHostsFile=${knownHosts}`));
+    assert.ok(!args.some((a) => /StrictHostKeyChecking=no|\/dev\/null/i.test(a)));
+    assertReadOnlyCommands(fs.readFileSync(cmdLog, "utf8").split(/\r?\n/).filter(Boolean));
+
+    await assert.rejects(
+      () => ssh.exec("host-changed"),
+      /SSH host identity changed/,
+    );
+    assert.throws(() => createBinarySsh({ host: "-oProxyCommand=x", keyPath, sshPath }), BackupError);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runPreflight works end-to-end through fake-ssh helper script", async () => {
+  const dir = tmp();
+  try {
+    const keyPath = writeKey(dir);
+    const cmdLog = path.join(dir, "cmds.log");
+    const prePath = path.join(dir, "preflight.txt");
+    fs.writeFileSync(prePath, buildPreflightText({ osrelease: "2.6.31-g89d565c", hasSha256: false, flags: {} }));
+    const sshPath = path.join(dir, "fake-ssh");
+    writeFakeSshScript(sshPath, [
+      `  echo*) cat "${prePath}" ;;`,
+      "  *) exit 1 ;;",
+    ], { log: cmdLog });
+    const pre = await runPreflight({ host: "127.0.0.1", keyPath, sshPath });
+    assert.equal(pre.status, "indeterminate");
+    assert.equal(pre.canCapture, true);
+    assert.equal(pre.writability.status, "unknown");
+    assert.equal(pre.capabilities.sha256sum, false);
+    assert.equal(pre.capabilities.md5sum, true);
+    assertReadOnlyCommands(fs.readFileSync(cmdLog, "utf8").split(/\r?\n/).filter(Boolean));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
