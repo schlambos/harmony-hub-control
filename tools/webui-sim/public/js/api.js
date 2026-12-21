@@ -456,6 +456,11 @@ export function saveSwitch2Devices({ devices, dryRun = false }) {
   return request("/api/switch2/devices", { method: "POST", body: { devices, dryRun } });
 }
 
+/** The hub's whole set of Wake on LAN targets (codexactivity CommitWolDevices). */
+export function saveWolDevices({ devices, dryRun = false }) {
+  return request("/api/wol/devices", { method: "POST", body: { devices, dryRun } });
+}
+
 /* -- native LG webOS TVs (codex_webos, proxied by codex_webui) -------------- */
 
 export function getWebOsStatus() {

@@ -243,12 +243,14 @@ tar -C "$BUILD" -xzf "$BEARSSL_TARBALL"
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -Ibearssl-$BEARSSL_VERSION/inc -Ibearssl-$BEARSSL_VERSION/src \
-    -o "$OUT/codex_androidtv" "$SRC/codex_androidtv.c" \
+    -I"$SRC/webui" \
+    -o "$OUT/codex_androidtv" "$SRC/codex_androidtv.c" "$SRC/webui/wol.c" \
     $(find "bearssl-$BEARSSL_VERSION/src" -name '*.c' | LC_ALL=C sort)
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -Ibearssl-$BEARSSL_VERSION/inc -Ibearssl-$BEARSSL_VERSION/src \
-    -o "$OUT/codex_webos" "$SRC/codex_webos.c" \
+    -I"$SRC/webui" \
+    -o "$OUT/codex_webos" "$SRC/codex_webos.c" "$SRC/webui/wol.c" \
     $(find "bearssl-$BEARSSL_VERSION/src" -name '*.c' | LC_ALL=C sort)
 )
 check_pin codex_androidtv "$OUT/codex_androidtv"

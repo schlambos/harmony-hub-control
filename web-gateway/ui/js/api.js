@@ -335,6 +335,7 @@ export const tryTvInput = unavailable;
 export const getTvInputPresets = unavailable;
 export const saveAndroidTvDevices = unavailable;
 export const saveSwitch2Devices = unavailable;
+export const saveWolDevices = unavailable;
 export const getWebOsStatus = unavailable;
 export const saveWebOsTv = unavailable;
 export const startWebOsPairing = unavailable;

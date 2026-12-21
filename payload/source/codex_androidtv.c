@@ -50,6 +50,7 @@
 #include <unistd.h>
 
 #include "bearssl.h"
+#include "wol.h"
 
 #define VERSION "1.1.0"
 #define MAX_TVS 8
@@ -1114,63 +1115,16 @@ static void arp_lookup(const char *host, char *mac, size_t cap) {
  * so one broadcast address, and the kernel picks one of their broadcast routes whatever the
  * routing table prefers. With Wi-Fi switched off that was Wi-Fi's: the send succeeded, and
  * the packet was dropped by the disconnected radio. */
-static int wol_sendto(int fd, const unsigned char *pkt, size_t len, struct in_addr dst) {
-	struct sockaddr_in sa;
-	memset(&sa, 0, sizeof sa);
-	sa.sin_family = AF_INET;
-	sa.sin_addr = dst;
-	int sent = 0;
-	for (int port = 7; port <= 9; port += 2) {
-		sa.sin_port = htons((uint16_t)port);
-		for (int k = 0; k < 2; k++)
-			if (sendto(fd, pkt, len, 0, (struct sockaddr *)&sa, sizeof sa) == (ssize_t)len) sent = 1;
-	}
-	return sent;
-}
-
-/* One interface's broadcast. Without SO_BINDTODEVICE (not root) it goes unbound. */
-static int wol_send_on(const char *ifname, const unsigned char *pkt, size_t len, struct in_addr dst) {
-	int fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (fd < 0) return 0;
-	int one = 1;
-	setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
-	setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, ifname, (socklen_t)strlen(ifname) + 1);
-	int sent = wol_sendto(fd, pkt, len, dst);
-	close(fd);
-	return sent;
-}
-
 static void send_wol(const char *mac) {
 	unsigned m[6];
 	if (sscanf(mac, "%x:%x:%x:%x:%x:%x", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) != 6) return;
-	unsigned char pkt[102];
-	memset(pkt, 0xff, 6);
-	for (int i = 0; i < 16; i++) for (int j = 0; j < 6; j++) pkt[6 + i * 6 + j] = (unsigned char)m[j];
-	int fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (fd < 0) return;
-	int one = 1;
-	setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
-	char via[200] = "";
-	size_t used = 0;
-	struct ifaddrs *ifs = NULL;
-	if (getifaddrs(&ifs) == 0) {
-		for (struct ifaddrs *a = ifs; a; a = a->ifa_next) {
-			if (!a->ifa_name || !a->ifa_addr || a->ifa_addr->sa_family != AF_INET || !a->ifa_broadaddr) continue;
-			if (!(a->ifa_flags & IFF_UP) || !(a->ifa_flags & IFF_RUNNING) || !(a->ifa_flags & IFF_BROADCAST) ||
-			    (a->ifa_flags & IFF_LOOPBACK)) continue;
-			struct in_addr b = ((struct sockaddr_in *)a->ifa_broadaddr)->sin_addr;
-			if (b.s_addr == htonl(INADDR_BROADCAST) || b.s_addr == 0) continue;
-			if (wol_send_on(a->ifa_name, pkt, sizeof pkt, b) && used + 40 < sizeof via)
-				used += (size_t)snprintf(via + used, sizeof via - used, "%s%s (%.15s)", used ? ", " : "", inet_ntoa(b), a->ifa_name);
-		}
-		freeifaddrs(ifs);
-	}
-	struct in_addr all = { htonl(INADDR_BROADCAST) };
-	int global = wol_sendto(fd, pkt, sizeof pkt, all);
-	int err = errno;
-	close(fd);
-	if (used || global)
-		logmsg("sent Wake-on-LAN to %s via %s%s%s", mac, via, used && global ? ", " : "", global ? "255.255.255.255" : "");
+	unsigned char b[6];
+	for (int i = 0; i < 6; i++) b[i] = (unsigned char)m[i];
+	char via[200];
+	int global = 0, err = 0;
+	if (wol_send(b, via, sizeof via, &global, &err, NULL, 0))
+		logmsg("sent Wake-on-LAN to %s via %s%s%s", mac, via, via[0] && global ? ", " : "",
+		       global ? "255.255.255.255" : "");
 	else
 		logmsg("Wake-on-LAN to %s failed: %s", mac, strerror(err));
 }

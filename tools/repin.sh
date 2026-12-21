@@ -316,7 +316,9 @@ build_one() {
         "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$_pdr" \
           -ffunction-sections -fdata-sections -Wl,--gc-sections \
           -Ibearssl-$BEARSSL_VERSION/inc -Ibearssl-$BEARSSL_VERSION/src \
+          -I"$REPO_ROOT/payload/source/webui" \
           -o "$REPO_ROOT/payload/bin/$_name" "$REPO_ROOT/payload/source/$_name.c" \
+          "$REPO_ROOT/payload/source/webui/wol.c" \
           $(find "bearssl-$BEARSSL_VERSION/src" -name '*.c' | LC_ALL=C sort)
       )
       ;;
@@ -510,6 +512,11 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
       payload/source/webui/hub_hbus.c|payload/source/webui/hub_hbus.h)
         add_build codex_webui
         add_build codex_hbus
+        ;;
+      payload/source/webui/wol.c|payload/source/webui/wol.h)
+        add_build codex_webui
+        add_build codex_androidtv
+        add_build codex_webos
         ;;
       payload/source/codex_webui.c|payload/source/webui/*|payload/source/harmony_shell_assets.h|payload/source/activity_ui_assets.h|payload/source/remote_skin_jpg.h)
         add_build codex_webui

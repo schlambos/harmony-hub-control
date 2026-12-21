@@ -13,6 +13,7 @@
 #include "../payload/source/webui/json.c"
 #include "../payload/source/webui/semjson.c"
 #include "../payload/source/webui/engine.c"
+#include "../payload/source/webui/wol.c"
 #include "../payload/source/webui/routes_tv_lan.c"
 #include "../payload/source/webui/routes_activities.c"
 #include "../payload/source/webui/routes_ir.c"

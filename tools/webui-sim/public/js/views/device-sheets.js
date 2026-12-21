@@ -13,6 +13,7 @@ import { escapeHtml, icon, iconTile, listRow, openSheet, snackbar, spinner } fro
 import { LIMITS, analyzeCapture, deviceTypeOptions, isSafeLabel, normalizeSignal } from "./ir-model.js";
 import { openAndroidTvSheet } from "./androidtv-sheet.js";
 import { openSwitch2Sheet } from "./switch2-sheet.js";
+import { openWolSheet } from "./wol-sheet.js";
 import { openWebOsSheet } from "./webos-sheet.js";
 
 /* -- the hub's /ir/* forms --------------------------------------------------- */
@@ -131,6 +132,12 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
             leading: iconTile("sports_esports", { size: 40 }),
             chevron: true,
             attrs: 'data-act="switch2"',
+          })}${listRow({
+            title: "Wake on LAN",
+            subtitle: "Wake a computer or other device on your network",
+            leading: iconTile("computer", { size: 40 }),
+            chevron: true,
+            attrs: 'data-act="wol"',
           })}</div>
           <p class="sheet-text">Or a device you control by IR. Then learn its buttons from its own remote, or import codes for it.</p>`}
           ${textField({ id: ids.name, label: "Name", value: stored.Name ?? "", placeholder: "Living room TV", maxlength: LIMITS.name })}
@@ -174,6 +181,11 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
         if (event.target.closest("[data-act='switch2']")) {
           close();
           openSwitch2Sheet({ onDone });
+          return;
+        }
+        if (event.target.closest("[data-act='wol']")) {
+          close();
+          openWolSheet({ onDone });
           return;
         }
         const chip = event.target.closest("[data-type]");

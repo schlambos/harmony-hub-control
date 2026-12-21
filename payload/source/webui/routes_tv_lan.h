@@ -11,6 +11,8 @@ void render_home_control_devices_json(int fd);
 void render_home_control_remove_json(int fd, const struct request *req);
 void render_home_control_restore_json(int fd, const struct request *req);
 void render_switch2_cmd_json(int fd, const struct request *req);
+void render_wol_devices_json(int fd, const struct request *req);
+void render_wol_cmd_json(int fd, const struct request *req);
 int tv_setup_present(const char *tvs_file, const char *device_tag);
 void tv_service_start(const char *script);
 void start_setup_tv_services(void);

@@ -35,6 +35,12 @@ import {
   switch2NameProblem,
 } from "./public/js/views/switch2-model.js";
 import {
+  isWolEntry,
+  wolConfigOf,
+  wolIdOf,
+  wolNameProblem,
+} from "./public/js/views/wol-model.js";
+import {
   isWebOsEntry,
   makeWebOsId,
   normalizeWebOsHost,
@@ -501,6 +507,21 @@ function handleActivityRun(res, params) {
       if (!devId || seen.has(devId)) continue;
       seen.add(devId);
       const entry = deviceEntries().find((e) => String(e?.Device?.["Id-"]) === devId);
+      if (entry && isWolEntry(entry)) {
+        const cfg = wolConfigOf(entry);
+        const pf = (entry.DeviceFeatures ?? []).find((f) => String(f?.__type ?? "").includes("PowerFeature"));
+        const hasWake = Number(pf?.PowerTypeId) === 1 && Array.isArray(pf?.PowerOnActions) && pf.PowerOnActions.length > 0;
+        if (hasWake && cfg.mac) {
+          logEvent({
+            type: "wol-wake",
+            source: "activity-start",
+            activityId,
+            deviceId: devId,
+            entity: cfg.entity,
+            mac: cfg.mac,
+          });
+        }
+      }
       if (entry && isSwitch2Entry(entry)) {
         const cfg = switch2ConfigOf(entry);
         const pf = (entry.DeviceFeatures ?? []).find((f) => String(f?.__type ?? "").includes("PowerFeature"));
@@ -2645,6 +2666,143 @@ function handleSwitch2Cmd(res, params) {
   sendJson(res, 200, { ok: true, payloadHex });
 }
 
+function handleWolDevices(res, params) {
+  const devices = Array.isArray(params.devices) ? params.devices : null;
+  if (!devices) {
+    sendError(res, 400, "body must be one JSON object with a devices list");
+    return;
+  }
+  const entries = deviceEntries();
+  const owned = new Map(entries.filter(isWolEntry).map((e) => [wolIdOf(e), e]));
+  const others = entries.filter((e) => !isWolEntry(e));
+  const seenIds = new Set();
+  const seenNames = new Set();
+  const normalized = [];
+  for (const d of devices) {
+    const entity = String(d?.entity ?? "");
+    if (!/^wol[0-9a-f]+$/.test(entity)) {
+      sendJson(res, 422, { ok: false, localOnly: true, error: "device needs a Wake-on-LAN id such as wol1a2b3c4d" });
+      return;
+    }
+    if (seenIds.has(entity)) {
+      sendJson(res, 422, { ok: false, localOnly: true, error: `${entity} is listed twice` });
+      return;
+    }
+    seenIds.add(entity);
+    const nameErr = wolNameProblem(d?.name);
+    if (nameErr) {
+      sendJson(res, 422, { ok: false, localOnly: true, error: nameErr });
+      return;
+    }
+    const name = String(d.name).trim();
+    if (seenNames.has(name.toLowerCase())) {
+      sendJson(res, 422, { ok: false, localOnly: true, error: `two devices are named ${name}` });
+      return;
+    }
+    if (others.some((e) => String(e.Device?.Name ?? "").toLowerCase() === name.toLowerCase())) {
+      sendJson(res, 422, { ok: false, localOnly: true, error: `another device is already named ${name}` });
+      return;
+    }
+    seenNames.add(name.toLowerCase());
+    const mac = normalizeSwitch2Mac(d?.mac, "MAC address");
+    if (mac.error) {
+      sendJson(res, 422, { ok: false, localOnly: true, error: mac.error });
+      return;
+    }
+    normalized.push({ entity, name, mac: mac.mac });
+  }
+  for (const [token, entry] of owned) {
+    if (!seenIds.has(token)) {
+      const devId = String(entry.Device["Id-"]);
+      const usedInActivity = (state.activityList?.Activities ?? []).some((a) =>
+        (a.Roles ?? []).some((r) => String(r?.["DeviceId-"]) === devId),
+      );
+      if (usedInActivity) {
+        sendJson(res, 422, { ok: false, localOnly: true, error: `${entry.Device.Name} is still used by ActivityList; remove it from its activities and buttons first` });
+        return;
+      }
+    }
+  }
+  const result = { ok: true, localOnly: true, added: [], updated: [], removed: [], unchanged: [], devices: [] };
+  const kept = [...others];
+  for (const d of normalized) {
+    let entry = owned.get(d.entity);
+    const tokens = {
+      Parameters: [
+        { Key: "{d}", Value: d.entity },
+        { Key: "{mac}", Value: d.mac },
+      ],
+    };
+    if (!entry) {
+      const id = nextId([...entries, ...kept].map((e) => e.Device?.["Id-"]), 39000000);
+      entry = {
+        Device: {
+          "Id-": id, Name: d.name, Manufacturer: "Melodious", Model: "Wake on LAN",
+          DeviceTypeDisplayName: "Home Appliance", DeviceType: 44, Transport: 64, Icon: 44,
+          Tokens: tokens,
+          AutoDetectedDevice: { Id: `melodious-wol-${id}` },
+        },
+        Commands: [{
+          Name: "Wake", "Id-": id * 100 + 1, TransportType: 64, KeyCode: "", Raw: null,
+          Parameters: [{ Key: "{c}", Value: "Wake" }], IsLearned: false,
+        }],
+        DeviceFeatures: [{
+          __type: "PowerFeature",
+          "DeviceId-": id,
+          Id: 0,
+          State: 1,
+          PowerTypeId: 1,
+          PowerOnActions: [{ __type: "IRPressAction", IRCommandName: "Wake", Order: 0, Duration: null, ActionId: 0 }],
+          PowerOffActions: [],
+          PowerToggleActions: [],
+          PowerOnDelay: 0,
+          DefaultPowerOnDelay: 0,
+          IsPowerAlwaysOn: false,
+          IsPoweredOnBetweenActivities: false,
+        }],
+      };
+      result.added.push(d.name);
+    } else {
+      entry.Device.Name = d.name;
+      entry.Device.Tokens = tokens;
+      result.updated.push(d.name);
+    }
+    kept.push(entry);
+    result.devices.push({ entity: d.entity, deviceId: String(entry.Device["Id-"]), name: d.name });
+  }
+  for (const [token, entry] of owned) {
+    if (!seenIds.has(token)) result.removed.push(entry.Device.Name);
+  }
+  if (!params.dryRun) {
+    state.deviceList.DevicesWithFeatures = kept;
+    state.revision = newRevision();
+  }
+  result.changed = result.added.length > 0 || result.updated.length > 0 || result.removed.length > 0;
+  logEvent({ type: "wol-devices", ...result });
+  sendJson(res, 200, result);
+}
+
+function handleWolCmd(res, params) {
+  const command = String(params.command ?? "");
+  if (!/^(wake|poweron)$/i.test(command)) {
+    sendJson(res, 400, { ok: false, error: "unsupported Wake on LAN command; only Wake is supported" });
+    return;
+  }
+  const mac = normalizeSwitch2Mac(params.mac, "MAC address");
+  if (mac.error) {
+    sendJson(res, 400, { ok: false, error: mac.error });
+    return;
+  }
+  logEvent({
+    type: "wol-wake",
+    source: "cmd",
+    device: String(params.device ?? ""),
+    command,
+    mac: mac.mac,
+  });
+  sendJson(res, 200, { ok: true });
+}
+
 /* Native LG webOS TV simulator (mirrors codex_webos + CommitWebOsDevices). */
 const WEBOS_BASE_COMMANDS = [
   "PowerOff", "PowerToggle",
@@ -3872,7 +4030,7 @@ const SAME_ORIGIN_JSON_ROUTES = new Set([
   // Pairing and the network TV and Switch 2 device sets.
   "POST /api/androidtv/pair-start", "POST /api/androidtv/pair-finish", "POST /api/androidtv/pair-cancel",
   "POST /api/androidtv/forget", "POST /api/androidtv/rename", "POST /api/androidtv/devices",
-  "POST /api/switch2/devices", "POST /api/pairing/start", "POST /api/pairing/finish", "POST /api/pairing/cancel",
+  "POST /api/switch2/devices", "POST /api/wol/devices", "POST /api/pairing/start", "POST /api/pairing/finish", "POST /api/pairing/cancel",
   // Checked by the hub already: Android TV inputs, and the webOS changes
   // (webos/cmd and switch2/cmd also take loopback, so the sim leaves them).
   "POST /api/androidtv/inputs", "POST /api/androidtv/try",
@@ -4206,6 +4364,12 @@ async function handleApi(req, res, pathname, url) {
     case "POST /api/switch2/cmd":
       handleSwitch2Cmd(res, params);
       return;
+    case "POST /api/wol/devices":
+      handleWolDevices(res, params);
+      return;
+    case "POST /api/wol/cmd":
+      handleWolCmd(res, params);
+      return;
     case "POST /api/webos/devices":
       handleWebOsDevices(res, params);
       return;
@@ -4503,7 +4667,7 @@ async function handleApi(req, res, pathname, url) {
         features: [
           "activity-save", "activity-sync", "catalog-import", "device-commands",
           "androidtv-devices", "androidtv-inputs", "device-screen", "device-settings", "favorites", "ha-devices", "ha-devices-v2",
-          "ha-state", "home-control-devices", "import-raw", "irdb-import", "remote-background", "remote-diagnostics", "remote-pair", "remote-images", "switch2-wake"
+          "ha-state", "home-control-devices", "import-raw", "irdb-import", "remote-background", "remote-diagnostics", "remote-pair", "remote-images", "switch2-wake", "wol-devices"
         ],
         hubId: SIM_HUB_ID,
         webuiAuthEnabled: false,

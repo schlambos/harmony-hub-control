@@ -2269,6 +2269,7 @@ local function powerFeatureOf(entry)
 end
 
 local SWITCH2_DEVICE_TAG = "melodious-switch2-"
+local WOL_DEVICE_TAG = "melodious-wol-"
 
 -- Device.ControlPort values as stock Harmony stores them: 7 all of the hub's
 -- outputs (built-in and both external mini-blasters, not the remote), 0 the
@@ -2331,13 +2332,15 @@ local function deviceSettingsFrom(entry, settings)
     local detected = type(device) == "table" and device.AutoDetectedDevice or nil
     local isSwitch2 = type(detected) == "table" and type(detected.Id) == "string" and
       string.sub(detected.Id, 1, #SWITCH2_DEVICE_TAG) == SWITCH2_DEVICE_TAG
+    local isWol = type(detected) == "table" and type(detected.Id) == "string" and
+      string.sub(detected.Id, 1, #WOL_DEVICE_TAG) == WOL_DEVICE_TAG
     out.on = storedCommandName(entry, power.on)
-    if isSwitch2 and (power.off == nil or power.off == json.null or power.off == "") then
+    if (isSwitch2 or isWol) and (power.off == nil or power.off == json.null or power.off == "") then
       out.off = nil
     else
       out.off = storedCommandName(entry, power.off)
     end
-    if not out.on or (not isSwitch2 and not out.off) then
+    if not out.on or (not isSwitch2 and not isWol and not out.off) then
       return nil, "separate power needs an On and an Off command that the device has"
     end
     if out.off and out.on == out.off then
@@ -5132,6 +5135,10 @@ function HA_FAMILY.callLog.isHaCall(params)
   return type(params) == "table" and type(params.protocol) == "table" and
     params.protocol.name == HA_PROTOCOL_NAME
 end
+function HA_FAMILY.callLog.isWolCall(params)
+  return type(params) == "table" and type(params.protocol) == "table" and
+    params.protocol.name == "Melodious Wake on LAN"
+end
 function HA_FAMILY.callLog.origin(url)
   -- Only the origin is safe to log: the webhook path contains a secret.
   local scheme, host = string.match(type(url) == "string" and url or "", "^(https?://)([^/?#]+)")
@@ -5170,26 +5177,43 @@ end
 function HA_FAMILY.callLog.wrapSend(original)
   return function(params, fallback)
     local ok, code, msg = original(params, fallback)
-    if ok ~= true and HA_FAMILY.callLog.isHaCall(params) then
-      local device, command, origin = HA_FAMILY.callLog.describe(params)
-      -- Free-form error text can echo the request URL.
-      local status = tonumber(code) or "unknown status"
-      log.notice("codexactivity: Home Assistant call failed: " .. device ..
-        " command " .. command .. " to " .. origin .. ": " .. status)
-      HA_FAMILY.callLog.report(params, code)
+    if ok ~= true then
+      if HA_FAMILY.callLog.isHaCall(params) then
+        local device, command, origin = HA_FAMILY.callLog.describe(params)
+        -- Free-form error text can echo the request URL.
+        local status = tonumber(code) or "unknown status"
+        log.notice("codexactivity: Home Assistant call failed: " .. device ..
+          " command " .. command .. " to " .. origin .. ": " .. status)
+        HA_FAMILY.callLog.report(params, code)
+      elseif HA_FAMILY.callLog.isWolCall(params) then
+        local device, command = HA_FAMILY.callLog.describe(params)
+        local status = tonumber(code) or "unknown status"
+        log.notice("codexactivity: Wake on LAN call failed: " .. device ..
+          " command " .. command .. ": " .. status)
+      end
     end
     return ok, code, msg
   end
 end
 function HA_FAMILY.callLog.wrapProcess(original)
   return function(params)
+    if HA_FAMILY.callLog.isWolCall(params) and (params.command == nil or params.command == "") and
+        type(params.name) == "string" and params.name ~= "" then
+      params.command = params.name
+    end
     local ok, code, msg = original(params)
-    if ok ~= true and code == 595 and HA_FAMILY.callLog.isHaCall(params) then
-      local device, command, origin = HA_FAMILY.callLog.describe(params)
-      log.notice("codexactivity: Home Assistant call discarded: " .. device ..
-        " command " .. command .. " to " .. origin ..
-        ": queued too long on the hub, never sent")
-      HA_FAMILY.callLog.report(params, code)
+    if ok ~= true and code == 595 then
+      if HA_FAMILY.callLog.isHaCall(params) then
+        local device, command, origin = HA_FAMILY.callLog.describe(params)
+        log.notice("codexactivity: Home Assistant call discarded: " .. device ..
+          " command " .. command .. " to " .. origin ..
+          ": queued too long on the hub, never sent")
+        HA_FAMILY.callLog.report(params, code)
+      elseif HA_FAMILY.callLog.isWolCall(params) then
+        local device, command = HA_FAMILY.callLog.describe(params)
+        log.notice("codexactivity: Wake on LAN call discarded: " .. device ..
+          " command " .. command .. ": queued too long on the hub, never sent")
+      end
     end
     return ok, code, msg
   end
@@ -5341,9 +5365,15 @@ HA_FAMILY.ipSend = (function()
     if code == 200 then
       return true, 200, "OK"
     end
-    local device = type(params.device) == "table" and params.device or {}
-    log.notice("codexactivity: network device call failed: device " .. tostring(device.id or "?") ..
-      " command " .. tostring(params.name or "?") .. " status " .. tostring(code))
+    if HA_FAMILY.callLog.isWolCall(params) then
+      local name, command = HA_FAMILY.callLog.describe(params)
+      log.notice("codexactivity: Wake on LAN call failed: " .. name ..
+        " command " .. command .. ": " .. tostring(code))
+    else
+      local device = type(params.device) == "table" and params.device or {}
+      log.notice("codexactivity: network device call failed: device " .. tostring(device.id or "?") ..
+        " command " .. tostring(params.name or "?") .. " status " .. tostring(code))
+    end
     return false, code, "Failed to send Command / Code for IP device"
   end
 
@@ -5438,6 +5468,20 @@ local SWITCH2_FAMILY = {
   protocolBody = '{"device":"{d}","command":"{c}","switch2Mac":"{s2mac}","controllerMac":"{cmac}","pid":"{pid}"}',
   protocolTimeout = "6",
   commandNames = SWITCH2_COMMAND_NAMES, inputs = {}, switch2 = true,
+  power = {on = "Wake", off = nil}
+}
+
+-- Wake on LAN targets: a name and a MAC address, woken by codex_webui's
+-- /api/wol/cmd (the magic packet the TV sidecars send, from the web UI
+-- process). Wake only, like the Switch 2: Power Off is a no-op.
+local WOL_FAMILY = {
+  label = "Wake on LAN", tag = WOL_DEVICE_TAG, protocolName = "Melodious Wake on LAN",
+  defaultManufacturer = "Melodious", defaultModel = "Wake on LAN",
+  deviceType = 44, typeName = "Home Appliance", icon = 44,
+  idPattern = "^wol[0-9a-f]+$", idHint = "a Wake-on-LAN id such as wol1a2b3c4d",
+  webhook = "http://127.0.0.1:8080/api/wol/cmd",
+  protocolBody = '{"device":"{d}","command":"{c}","mac":"{mac}"}',
+  commandNames = {"Wake"}, inputs = {}, wol = true,
   power = {on = "Wake", off = nil}
 }
 
@@ -5818,6 +5862,12 @@ local function haDeviceSpecFrom(raw, index, family)
     return nil, label .. ": manufacturer must be 1-64 characters without quotes or backslashes"
   end
   if family.commandNames then
+    if family.wol then
+      spec.mac = switch2MacFrom(raw.mac)
+      if not spec.mac then
+        return nil, label .. ": mac must be a valid 6-byte MAC address (e.g. AA:BB:CC:11:22:33)"
+      end
+    end
     if family.switch2 then
       spec.switch2Mac = switch2MacFrom(raw.switch2Mac)
       if not spec.switch2Mac then
@@ -6270,7 +6320,14 @@ local function haDeviceEntry(spec, old, deviceId, protocolId, nextId, now, famil
   device.Manufacturer = spec.manufacturer
   device.ParentDeviceManufacturer = spec.manufacturer
   device.Transport = 64
-  if family.switch2 then
+  if family.wol then
+    device.Tokens = {
+      Parameters = {
+        {Key = "{d}", Value = spec.key or spec.entity},
+        {Key = "{mac}", Value = spec.mac}
+      }
+    }
+  elseif family.switch2 then
     device.Tokens = {
       Parameters = {
         {Key = "{d}", Value = spec.key or spec.entity},
@@ -7800,6 +7857,8 @@ local function processRequest(raw)
     response = commitHaDevices(request, ANDROIDTV_FAMILY)
   elseif request.op == "CommitSwitch2Devices" then
     response = commitHaDevices(request, SWITCH2_FAMILY)
+  elseif request.op == "CommitWolDevices" then
+    response = commitHaDevices(request, WOL_FAMILY)
   elseif request.op == "CommitWebOsDevices" then
     response = commitHaDevices(request, WEBOS_FAMILY)
   elseif request.op == "CommitBtDevices" then
