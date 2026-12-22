@@ -227,7 +227,7 @@ export function createTouchScreenView(section) {
     try {
       const reply = await api.getRemotes();
       if (token !== showToken || reply.pairing) return; // a pairing window is open: unknown
-      const parsed = parseRfInfo(reply.reply);
+      const parsed = parseRfInfo(reply.reply, reply.modelOverrides);
       if (!parsed) return;
       paired = new Map(parsed.remotes.map((r) => [r.equadId, r]));
     } catch (_) {

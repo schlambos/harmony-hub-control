@@ -146,6 +146,62 @@ static int cached_rf_info(char *out, size_t outlen) {
 
 #define RF_SLOTS 6
 
+/* The model picked in Settings, Remotes for a paired remote with a screen,
+ * for when the skin its radio record holds is missing or wrong: one
+ * "<RFID>=<SkinId>" line each, newest first, at most one per radio slot. The
+ * RFID is the remote's own radio serial, so another remote in the same slot
+ * never gets it. rf.info's reply is not changed by any of this. */
+#ifndef REMOTE_MODELS_CONF
+#define REMOTE_MODELS_CONF "/data/codex/remote_models.conf"
+#endif
+
+struct remote_model { char rfid[11]; int skin; };
+
+/* SCREEN_SKIN_IDS in views/remotes-model.js. */
+static int screen_skin_known(int skin) {
+    return skin == 99 || skin == 100 || skin == 102 || skin == 105 ||
+        skin == 108 || skin == 111 || skin == 112;
+}
+
+static int read_remote_models(struct remote_model *list) {
+    char raw[RF_SLOTS * 16 + 1], *line;
+    int n = 0;
+    read_text(REMOTE_MODELS_CONF, raw, sizeof(raw));
+    for (line = strtok(raw, "\n"); line && n < RF_SLOTS; line = strtok(NULL, "\n")) {
+        if (sscanf(line, "%10[0-9]=%d", list[n].rfid, &list[n].skin) == 2 &&
+            screen_skin_known(list[n].skin)) n++;
+    }
+    return n;
+}
+
+/* skin 0 is automatic: the remote's line goes. Every other remote's line
+ * stays, listed by the radio now or not: hal leaves a paired remote out of a
+ * list when one of its radio queries times out. */
+static int save_remote_model(const char *rfid, int skin) {
+    struct remote_model list[RF_SLOTS];
+    char text[RF_SLOTS * 16 + 1] = "";
+    int i, n = read_remote_models(list), lines = 0;
+    size_t len = 0;
+    if (skin) {
+        len = (size_t)snprintf(text, sizeof(text), "%s=%d\n", rfid, skin);
+        lines = 1;
+    }
+    for (i = 0; i < n && lines < RF_SLOTS; i++) {
+        if (strcmp(list[i].rfid, rfid) == 0) continue;
+        len += (size_t)snprintf(text + len, sizeof(text) - len, "%s=%d\n", list[i].rfid, list[i].skin);
+        lines++;
+    }
+    return write_file_atomic_binary(REMOTE_MODELS_CONF, text, len);
+}
+
+static void write_remote_models(FILE *f) {
+    struct remote_model list[RF_SLOTS];
+    int i, n = read_remote_models(list);
+    fputs(",\"modelOverrides\":{", f);
+    for (i = 0; i < n; i++) fprintf(f, "%s\"%s\":\"%d\"", i ? "," : "", list[i].rfid, list[i].skin);
+    fputc('}', f);
+}
+
 /* The gates rcS.local gave the hal_remotes copy, which also serves two-screen
  * and USB Ethernet: two-screen, multi-remote, serial, then USB Ethernet. 0 when
  * that copy isn't the one bound. */
@@ -214,8 +270,72 @@ void render_remotes_json(int fd) {
         ok ? "true" : "false", multi_remote_active() ? "true" : "false", RF_SLOTS);
     if (cached) fputs(",\"cached\":true", f);
     if (!ok) fputs(",\"error\":\"The hub's radio didn't list its paired remotes.\"", f);
+    write_remote_models(f);
     fputs(",\"reply\":", f);
     json_write_string(f, reply[0] ? reply : "no response");
+    fputs("}\n", f);
+    fclose(f);
+}
+
+/* The EquadID of the paired remote with this RFID in rf.info's reply; 0 when it lists none. */
+static int rf_equad_of(const char *info, const char *rfid) {
+    const char *devices = strstr(info, "\"Devices\""), *obj, *end;
+    char id[16], equad[16];
+    for (obj = devices ? strchr(devices, '{') : NULL; obj; obj = strchr(end, '{')) {
+        end = strchr(obj, '}');
+        if (!end) return 0;
+        json_string_range(obj, end, "RFID", id, sizeof(id));
+        json_string_range(obj, end, "EquadID", equad, sizeof(equad));
+        if (strcmp(id, rfid) == 0) return atoi(equad);
+    }
+    return 0;
+}
+
+/* Say which model a paired remote with a screen is, or with skinId 0 go back
+ * to the skin the radio has for it. The remote is named by its RFID and looked
+ * up in the slot table as the radio gives it now, never in the cached one. */
+void render_remote_model_set_json(int fd, const struct request *req) {
+    char info[4096], rfid[16];
+    int lock, equad, saved, skin = req->body ? json_top_int(req->body, "skinId", -1) : -1;
+    FILE *f;
+    if ((skin != 0 && !screen_skin_known(skin)) || json_top_string(req->body, "rfid", rfid, sizeof(rfid)) != 1) {
+        send_multi_remote_error(fd, "400 Bad Request",
+            "Send the remote's \"rfid\" and its \"skinId\": 99, 100, 102, 105, 108, 111 or 112, or 0 for automatic.", NULL, NULL);
+        return;
+    }
+    lock = rf_pair_lock();
+    if (lock < 0) {
+        send_rf_pair_lock_error(fd, lock);
+        return;
+    }
+    if (read_rf_info(info, sizeof(info)) != 0) {
+        close(lock);
+        send_multi_remote_error(fd, "502 Bad Gateway",
+            "The hub's radio didn't list its paired remotes, so the model wasn't changed.", NULL, NULL);
+        return;
+    }
+    equad = rf_equad_of(info, rfid);
+    saved = equad == 16417 && save_remote_model(rfid, skin) == 0;
+    close(lock);
+    if (!equad) {
+        send_multi_remote_error(fd, "404 Not Found",
+            "The hub's radio doesn't list that remote now, so its model wasn't changed.", NULL, NULL);
+        return;
+    }
+    if (equad != 16417) {
+        send_multi_remote_error(fd, "409 Conflict", "Only a remote with a screen has a model to set.", NULL, NULL);
+        return;
+    }
+    if (!saved) {
+        send_multi_remote_error(fd, "500 Internal Server Error", "The hub couldn't save the remote's model.", NULL, NULL);
+        return;
+    }
+    f = send_json_start(fd, "200 OK");
+    if (!f) return;
+    fputs("{\"ok\":true", f);
+    write_remote_models(f);
+    fputs(",\"reply\":", f);
+    json_write_string(f, info);
     fputs("}\n", f);
     fclose(f);
 }

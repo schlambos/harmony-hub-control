@@ -123,6 +123,23 @@ describe("parseRfInfo", () => {
     assert.equal(parseRfInfo(`warning\n${rfInfo([SMART])}`).remotes.length, 1);
   });
 
+  it("names a remote by the model picked for it, and keeps the radio's skin beside it", () => {
+    const ELITE = [2, "16417", "2000000001", ""];
+    const TWIN = [3, "16417", "2000000002", "99"];
+    const picked = { 2000000001: "111" };
+    const parsed = parseRfInfo(rfInfo([SMART, ELITE, TWIN]), picked);
+    assert.deepEqual(parsed.remotes.map((r) => [r.name, r.short, r.skinId, r.override]), [
+      ["Harmony Smart Control remote", "Smart Control", "", ""],
+      ["Harmony Elite", "Elite", "", "111"],
+      ["Harmony Touch", "Touch", "99", ""],
+    ]);
+    // By the remote's own radio serial: another remote in slot 2 isn't an Elite.
+    assert.equal(parseRfInfo(rfInfo([[2, "16417", "2000000003", ""]]), picked).remotes[0].name, "Harmony remote with a screen");
+    // Nothing picked, or a hub that doesn't say.
+    for (const none of [{}, undefined, null]) assert.equal(parseRfInfo(rfInfo([ELITE]), none).remotes[0].name, "Harmony remote with a screen");
+    assert.deepEqual(remoteModels(parsed.remotes).map((m) => [m.equadId, m.skinIds]), [["16414", [""]], ["16417", ["111", "99"]]]);
+  });
+
   it("refuses failed or unreadable replies", () => {
     assert.equal(parseRfInfo(rfInfo([SMART], 500)), null);
     assert.equal(parseRfInfo("decode_ltcp_payload failed (raw_len=0)"), null);

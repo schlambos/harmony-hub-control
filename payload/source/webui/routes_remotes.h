@@ -5,6 +5,7 @@
 
 void render_led_json(int fd, const struct request *req);
 void render_remotes_json(int fd);
+void render_remote_model_set_json(int fd, const struct request *req);
 void render_remote_pair_json(int fd, const struct request *req);
 void render_multi_remote_json(int fd);
 /* For the setup diagnostics: 0 with hal's rf.info reply in out, -1 when the
