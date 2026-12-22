@@ -641,6 +641,19 @@ class Kernel6AndSourcesTest(ReleaseToolTest):
             release.build_manifest(self.dir, "hub", VERSION, "1.2.0", None,
                                    apk_reader=fake_apk, kernel6=True)
 
+    def test_kernel6_staging_tools_are_required(self):
+        name = "k6s2-staging-tools.tar"
+        self.assertIn(name, release.KERNEL6_REQUIRED_ASSETS)
+        self.assertNotIn(name, release.KERNEL6_OPTIONAL_ASSETS)
+        self.make_release(kernel6=True)
+        (self.dir / name).unlink()
+        for kernel6, message in ((True, "--kernel6 but missing 6.18 assets"),
+                                 (None, "half-baked Linux 6.18 set")):
+            with self.subTest(kernel6=kernel6):
+                with self.assertRaisesRegex(release.ReleaseError, rf"{message}.*{re.escape(name)}"):
+                    release.build_manifest(self.dir, "hub", VERSION, "1.2.0", None,
+                                           apk_reader=fake_apk, kernel6=kernel6)
+
     def test_kernel6_missing_each_gpl_tarball_is_rejected(self):
         for name in K6_CONTENTS:
             with self.subTest(missing=name):
@@ -809,6 +822,14 @@ class HubFilesDriftTest(unittest.TestCase):
             self.assertEqual((want_dest, want_mode), (dest, mode), rel)
         for rel in release.HUB_FILES:
             self.assertTrue((self.root / rel).is_file(), f"HUB_FILES lists {rel}, not in the repo")
+
+    def test_hub_zip_archive_paths_cover_every_hub_file(self):
+        """The `git archive` path list carries every file hub_zip_files() requires."""
+        for kernel6 in (False, True):
+            paths = release.hub_zip_archive_paths(kernel6=kernel6)
+            missing = [rel for rel in release.HUB_FILES
+                       if not any(rel == p or rel.startswith(p + "/") for p in paths)]
+            self.assertEqual(missing, [], f"kernel6={kernel6}")
 
     def test_payload_plugins_are_not_bundled(self):
         paths = release.hub_zip_archive_paths(kernel6=True)

@@ -55,7 +55,7 @@ async function main() {
       if (/^path$/i.test(key)) env[key] = path.win32.join(env.SystemRoot || "C:\\Windows", "System32", "OpenSSH");
     }
     execFileSync(python, ["-I", "-B", "-c",
-      "import ctypes, hashlib, json, pathlib, secrets, socket, ssl, subprocess, urllib.request, xml.etree.ElementTree, zipfile; import sys; assert sys.flags.isolated and sys.flags.no_site; assert sys.version_info[:3] == (3, 12, 10)"], { env, stdio: "inherit" });
+      "import ctypes, hashlib, json, lzma, pathlib, secrets, socket, ssl, subprocess, urllib.request, xml.etree.ElementTree, zipfile, zlib; import sys; assert sys.flags.isolated and sys.flags.no_site; assert sys.version_info[:3] == (3, 12, 10)"], { env, stdio: "inherit" });
     for (const script of ["../tools/hub-root/wizard_bridge.py", "../install_webui.py"]) {
       execFileSync(python, ["-B", path.resolve(script), "--help"], { env, stdio: "pipe" });
     }

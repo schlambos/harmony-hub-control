@@ -7,7 +7,7 @@
 #
 #   build.sh hub      harmony-hub-k6s2.uImage (+ .config, System.map, DTB, config-diff.txt) and
 #                     k6s2-modules.tar (modules + supplicant for mtd5), k6s2-stage2.tar, k6-stage,
-#                     k6-stage-recovery
+#                     k6-stage-recovery, mtdflash, k6s2-staging-tools.tar (those three tools)
 #   build.sh loader   one-slot mtd1 kexec trampoline (harmony-hub-loader.uImage, strict <= 983,040 B)
 #   build.sh malta    vmlinux-malta (+ vmlinux-malta.uImage, qemu-stage2.tar): QEMU malta BE kernel
 #   build.sh malta-loader  vmlinux-malta-loader: QEMU malta one-slot kexec trampoline test kernel
@@ -411,6 +411,19 @@ package_stage2() {  # $1 uImage path, $2 bundle prefix (e.g. k6s2 or qemu)
         --transform "s/^\./$id/" -cf "$OUT_DIR/$name-stage2.tar" .
     echo "$id" > "$OUT_DIR/$name-stage2-id"
     echo "$name-stage2.tar: $id ($(stat -c %s "$uimg") bytes)"
+}
+
+package_staging_tools() {  # flat archive: k6-stage-recovery, mtdflash, k6-stage and their SHA256SUMS
+    local st="$WORK/staging-tools-pkg" out="$OUT_DIR/$TAG-staging-tools.tar" f
+    rm -rf "$st" "$out" && mkdir -p "$st"
+    for f in k6-stage-recovery mtdflash k6-stage; do
+        [ -s "$OUT_DIR/$f" ] || { echo "Error: $OUT_DIR/$f is missing or empty" >&2; exit 1; }
+        cp "$OUT_DIR/$f" "$st/$f"
+    done
+    (cd "$st" && sha256sum k6-stage-recovery mtdflash k6-stage > SHA256SUMS)
+    tar -C "$st" --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" \
+        -cf "$out" SHA256SUMS k6-stage k6-stage-recovery mtdflash
+    echo "$TAG-staging-tools.tar: $(stat -c %s "$out") bytes"
 }
 
 build_loader_init() {
@@ -1112,7 +1125,7 @@ build_busybox() {
 }
 
 case "${1:-all}" in
-    hub) build_supplicant; build_hub; build_mtdflash ;;
+    hub) build_supplicant; build_hub; build_mtdflash; package_staging_tools ;;
     loader|trampoline) build_loader ;;
     recovery) build_recovery ;;
     malta) build_supplicant; build_malta ;;
@@ -1126,7 +1139,7 @@ case "${1:-all}" in
     slim-root) bash "$HERE/tools/build-slim-root.sh" ;;
     supplicant) build_supplicant ;;
     qemu-ap) build_supplicant ap ;;
-    layout-r) build_supplicant; build_hub; build_loader; build_recovery; build_mtdflash; build_malta; build_malta norescue; build_malta_loader; build_malta_recovery; build_busybox ;;
+    layout-r) build_supplicant; build_hub; build_loader; build_recovery; build_mtdflash; package_staging_tools; build_malta; build_malta norescue; build_malta_loader; build_malta_recovery; build_busybox ;;
     all) build_supplicant; build_hub; build_loader; build_recovery; build_malta; build_malta norescue; build_malta_loader; build_malta_recovery; build_busybox; build_mtdflash ;;
     *) echo "usage: $0 hub|loader|trampoline|recovery|malta|malta-loader|malta-recovery|malta-cut|malta-norescue|busybox|mtdflash|stage-recovery|slim-root|supplicant|qemu-ap|layout-r|all" >&2; exit 1 ;;
 esac

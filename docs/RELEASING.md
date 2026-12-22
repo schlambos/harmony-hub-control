@@ -14,8 +14,9 @@ A release is a GitHub release `v<version>` ("Melodious <major.minor>") with:
   module set + wolfSSL `wpa_supplicant`), the Layout R assets
   `harmony-hub-loader-layout-r.uImage` (Layout R mtd1 loader),
   `harmony-hub-recovery.uImage` (RAM recovery), `k6s2-layout-r-stage2.tar` and
-  `k6s2-core.sqfs`, optionally `k6s2-dongle-modules.tar`, `k6s2-dongle.sqfs` and
-  `k6s2-staging-tools.tar`, and — when a dongle set ships — its firmware licences
+  `k6s2-core.sqfs`, `k6s2-staging-tools.tar` (`k6-stage-recovery`, `mtdflash`,
+  `k6-stage` and their `SHA256SUMS`), optionally `k6s2-dongle-modules.tar` and
+  `k6s2-dongle.sqfs`, and — when a dongle set ships — its firmware licences
   `LICENCE.mediatek`, `LICENCE.rtlwifi_firmware.txt`, `LICENSE.wireless-regdb`
   alongside it. `slim-root-extra.sqfs` is never a release asset: it contains
   Logitech's binaries, so the installer builds it on the owner's PC from their
@@ -86,7 +87,7 @@ APK's own versionCode, and the rc2 APK's file name.
      ```sh
      git archive --format=zip --prefix="melodious-hub-$v/" -o "$folder/melodious-hub-$v.zip" HEAD \
        Install_Harmony_Control.cmd install_webui.py install_webui.ps1 dropbear_source.py \
-       payload/bin payload/helpers payload/activity payload/mqtt payload/scripts payload/androidtv payload/modules \
+       payload/bin payload/helpers payload/activity payload/mqtt payload/haautomation payload/scripts payload/androidtv payload/modules \
        LICENSE third_party/busybox-1.37.0 third_party/linux-2.6.31-harmony \
        third_party/bearssl-0.6 third_party/nimble-1.8.0 third_party/tinycrypt \
        build/build_harmony_tools_kali.sh \
@@ -124,8 +125,8 @@ APK's own versionCode, and the rc2 APK's file name.
      `k6s2-stage2.tar` and `k6s2-modules.tar` from `build/kernel6-sprint1/out/`,
      the Layout R assets `harmony-hub-loader-layout-r.uImage`,
      `harmony-hub-recovery.uImage`, `k6s2-layout-r-stage2.tar` and
-     `k6s2-core.sqfs` (plus the optional `k6s2-dongle-modules.tar` /
-     `k6s2-dongle.sqfs` / `k6s2-staging-tools.tar`), the pinned tarballs
+     `k6s2-core.sqfs`, and `k6s2-staging-tools.tar` (plus the optional
+     `k6s2-dongle-modules.tar` / `k6s2-dongle.sqfs`), the pinned tarballs
      above (including the recovery image's own BusyBox tarball,
      `busybox-<BBVER>.tar.bz2` from `build/kernel6-sprint1/build.sh`), and,
      with a dongle set, the three firmware licences. Stage them with the helper (it lists every pin and
@@ -326,8 +327,8 @@ For a `desktop-v<v>` release, add `--series desktop --commit <sha>` in step 2.
    list (wolfSSL notices + `build/kernel6-sprint1/` included).
 2. Copy `harmony-hub-loader.uImage`, `k6s2-stage2.tar`, `k6s2-modules.tar`,
    `harmony-hub-loader-layout-r.uImage`, `harmony-hub-recovery.uImage`,
-   `k6s2-layout-r-stage2.tar` and `k6s2-core.sqfs` (and optionally
-   `k6s2-dongle-modules.tar`, `k6s2-dongle.sqfs`, `k6s2-staging-tools.tar`
+   `k6s2-layout-r-stage2.tar`, `k6s2-core.sqfs` and `k6s2-staging-tools.tar`
+   (and optionally `k6s2-dongle-modules.tar`, `k6s2-dongle.sqfs`
    with the dongle firmware licences) from `build/kernel6-sprint1/out/` into
    the folder. Never copy `slim-root-extra.sqfs` into the folder: it is built
    on each owner's PC at migration time, and `release.py` refuses it.
