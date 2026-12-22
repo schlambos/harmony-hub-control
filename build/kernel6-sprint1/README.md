@@ -353,6 +353,16 @@ before it): the two-slot `harmony-hub-k6s2.uImage` drops from `1,905,609 B` to
 `mtd4` measured 1,220 KiB free payload-only (1,212 KiB before); the gate still
 fails closed on that pre-existing floor only.
 
+Payload and idle RAM (2026-12-21, same payload). `tools/ci/check_payload_budget.py`
+models the payload alone: 30 files, `3,861,815 B` raw, `2,190,496 B` estimated on
+JFFS2 (cap `2,228,224 B`), which leaves 3,300 KiB of an empty `mtd4` free and at
+most 1,764 KiB for kept user data above the floor. `qemu_test.sh mtd4-migrated`
+measured 2,288 KiB free on the migrated Hub 1 image (2,548 KiB with its TVs
+converted) and 3,132 KiB on the Hub 2 stock one. `qemu_test.sh idle-rss`
+(`mem=64M`, six boots, no plugin installed) measured `5,232 kB` of idle VmRSS over
+the 13 processes every 3.0 hub runs, each at its highest; the regression caps add
+up to `5,760 kB` and are not a product RAM budget.
+
 ## Updating the store when the new pack does not fit beside the old one
 
 The review's "live atomic updates intact" holds only for the extracted sets: a

@@ -126,16 +126,18 @@ processes for memory. So the rule is: **what the setup doesn't use doesn't run.*
 some setups need starts at boot only on a hub that has such a device, and starts the moment the
 web app adds or pairs one, with no restart.
 
-| Program | When it runs | Idle RSS | What it is |
+| Program | When it runs | Idle RSS (3.0: Linux 6.18, `mem=64M`, QEMU `idle-rss` gate) | What it is |
 | --- | --- | ---: | --- |
-| `offline_egress_guard.sh monitor` | Always | 852 kB | The cloud blocker's route guard, with `init.sh`'s respawn shell and its `sleep 2` |
-| `recovery_ap.sh monitor` | Always | 628 kB | Watches the reset button for Wi-Fi recovery, with its `sleep 1`. Every five minutes it also runs the flash breadcrumb's flush, and every five seconds it checks that `codex_webui` is still running (see below) |
-| `codex_webui` | Always | 300 kB | The web UI and API, with its Touch sync probe child |
-| `dropbear` | Always | 208 kB | SSH: every install and update arrives over it |
-| `plugin-service` | On every hub with at least 48 MB of RAM (it leaves with exit 3 below that) | Not measured | 3.0 only: runs the device plugins (network Android/Google TVs, LG webOS, Roku, Samsung, Fire TV, Xbox, Denon/HEOS) and their workers, and keeps the compatibility ports 8095 and 8096 the engine sends to. It replaces the two TV services of 2.x |
+| `offline_egress_guard.sh monitor` | Always | 852 kB (3.0: 1,592 kB) | The cloud blocker's route guard, with `init.sh`'s respawn shell and its `sleep 2` |
+| `recovery_ap.sh monitor` | Always | 628 kB (3.0: 1,028 kB) | Watches the reset button for Wi-Fi recovery, with its `sleep 1`. Every five minutes it also runs the flash breadcrumb's flush, and every five seconds it checks that `codex_webui` is still running (see below) |
+| `codex_webui` | Always | 300 kB (3.0: 320 kB) | The web UI and API, with its Touch sync probe child |
+| `dropbear` | Always | 208 kB (3.0: 260 kB) | SSH: every install and update arrives over it |
+| `plugin-service` | On every hub with at least 48 MB of RAM (it leaves with exit 3 below that) | 3.0: 1,064 kB with `init.sh`'s respawn shell and no plugin installed; a worker is not measured | 3.0 only: runs the device plugins (network Android/Google TVs, LG webOS, Roku, Samsung, Fire TV, Xbox, Denon/HEOS) and their workers, and keeps the compatibility ports 8095 and 8096 the engine sends to. It replaces the two TV services of 2.x |
 | `androidtv_service.sh` | Only while its legacy TV is unconverted | Not measured | Keeps the 2.x Android/Google TV daemon working when the repository is offline. Stops after the plugin install |
 | `webos_service.sh` | Only while its legacy TV is unconverted | Not measured | Keeps the 2.x LG webOS daemon working when the repository is offline. Stops after the plugin install |
-| `hubd_service.sh` with `codex_hubd` | On 3.0 hubs with at least 40,000 kB of RAM (`init.sh` checks) | Not measured | The engine and hal connection broker. Below the floor `codex_webui` keeps its in-process client |
+| `hubd_service.sh` with `codex_hubd` | On 3.0 hubs with at least 40,000 kB of RAM (`init.sh` checks) | 3.0: 728 kB, no client connected | The engine and hal connection broker. Below the floor `codex_webui` keeps its in-process client |
+| `melodious-usbd` | Always on 3.0 (stock `rcS` starts it as `/usr/bin/usbhid`) | 3.0: 100 kB | The USB port daemon, in place of the stock `usbhid` |
+| `/init` | Always on 3.0 | 3.0: 140 kB | The stage-2 image's heartbeat: touches `/var/watchdog/hal` every four seconds |
 | `ble_service.sh` with `codex_ble` | Only on Linux 6.18 with `usb_ble_dongle.conf` `ENABLED=1` | Not measured | BLE on the USB dongle. The script leaves at once anywhere else |
 | `codex_bthid_keyboard` | Only with a Bluetooth keyboard target | 100 kB | Exact typing for the hub's Bluetooth keyboard. The setup has a target when `bthid_target` or `bthid_profile` is saved, or `bt-devices.json` has a device |
 | `codex_bt_pair_agent` | Only with a Bluetooth keyboard target | Not measured | The Bluetooth HID control daemon (same three files). The hub VM has no Bluetooth controller, so its RSS is not in any figure here |

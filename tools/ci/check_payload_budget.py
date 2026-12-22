@@ -27,16 +27,18 @@ payload's flash use can grow before it fails.
 Raising TIGHTEST_DATA_FREE (dropping support for fuller hubs) is a product
 decision: say so in the PR and in docs/INSTALL.md's requirements table.
 
-On `next` (3.0) this model is the wrong one, so the check SKIPS with a loud
-reason instead of passing or failing on it. 3.0 needs Linux 6.18 and Layout R
-(D22), whose /data is `mtd4`, 5,696 KiB, with a 1,536 KiB floor that
-plugin-service, the plugin vault and stage-dongle-set.sh all enforce; there is
-no stock 32 MB /data and no busybox-extra. The measured Layout R budget is the
-QEMU `layout-r` and `budget` gates (build/kernel6-sprint1/README.md), which
-need Hub 1's flash backup. Until the check models that, the skip is declared
-here (LAYOUT_R_SKIP) and lasts only while Layout R's device tree is in the
-tree; `--stock-2x` runs the 2.x model anyway (it fails on `next`, by the
-amounts it prints).
+On `next` (3.0) that model is the wrong one: 3.0 needs Linux 6.18 and Layout R
+(D22), whose /data is `mtd4`, 5,696 KiB, with a 1,536 KiB floor. While Layout
+R's device tree is in the tree the check models that instead: the files a 3.0
+image installs (the D27 builder's own payload loader, so no 2.6.31 USB modules,
+the pinned Dropbear, and no bundled plugin packages), each at the installer's
+flash_estimate, on an empty mtd4. It fails when the payload passes
+LAYOUT_R_PAYLOAD_CAP or leaves less than the floor.
+
+That is a payload-growth gate. It knows nothing about what a user keeps, so it
+does not prove that a real hub's migrated data fits: the QEMU `mtd4-migrated`
+gate measures that on images built from backups. `--stock-2x` runs the 2.x
+model anyway (it fails on `next`, by the amounts it prints).
 """
 from __future__ import annotations
 
@@ -114,12 +116,11 @@ TIGHTEST_DATA_FREE = 671_744
 
 
 LAYOUT_R_DTS = ROOT / "build/kernel6-sprint1/ar9330_logitech_harmony-hub.layout-r.dts"
-LAYOUT_R_SKIP = (
-    "this tree is 3.0: Linux 6.18 on Layout R (mtd4 5,696 KiB, 1,536 KiB floor), not the stock "
-    "/data this check models. The measured Layout R budget is the QEMU `layout-r` and `budget` "
-    "gates (build/kernel6-sprint1/README.md), which need Hub 1's flash backup. "
-    "`--stock-2x` runs the 2.x model anyway."
-)
+LAYOUT_R_BUILDER = ROOT / "build/kernel6-sprint1/tools/build_migrated_mtd4.py"
+# The most the 3.0 payload may take on mtd4 (flash_estimate bytes): 2,190,496
+# when recorded on 2026-12-21, rounded up to the next 64 KiB eraseblock. A
+# regression cap, not a target; raise it in the PR that needs it, saying why.
+LAYOUT_R_PAYLOAD_CAP = 2_228_224
 
 
 def load_installer():
@@ -128,6 +129,62 @@ def load_installer():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def load_builder():
+    spec = importlib.util.spec_from_file_location("build_migrated_mtd4_budget", LAYOUT_R_BUILDER)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def layout_r_inventory(builder, root: Path = ROOT) -> dict[str, bytes]:
+    """Every file a 3.0 image installs, by destination. Raises the builder's
+    MigratedMtd4Error on a bundled plugin package or stamp."""
+    files, dropbear, _version = builder._load_payload(
+        root, root / "payload/bin/dropbearmulti", builder.DEFAULT_DROPBEAR_PIN)
+    inventory = {f"/{dest}": data for dest, _mode, data in files}
+    inventory["/data/codex/bin/dropbearmulti"] = dropbear
+    for dest in inventory:
+        if dest.endswith(".mpk") or builder.BUNDLED_STAMP_RE.match(dest.lstrip("/")):
+            raise builder.MigratedMtd4Error(f"refusing bundled plugin file in the payload inventory: {dest}")
+    return inventory
+
+
+def check_layout_r(mod, builder, root: Path = ROOT, report: bool = False) -> int:
+    try:
+        inventory = layout_r_inventory(builder, root)
+    except builder.MigratedMtd4Error as error:
+        print(f"payload-budget: FAILED (Layout R): {error}")
+        return 1
+    flash = {dest: mod.flash_estimate(data, dest.rsplit("/", 1)[-1]) for dest, data in inventory.items()}
+    largest = sorted(flash, key=flash.get, reverse=True)
+    if report:
+        for dest in largest:
+            print(f"  {dest}: {len(inventory[dest])} bytes ({flash[dest]} on flash)")
+    total = sum(flash.values())
+    # df's free space on an empty mtd4: JFFS2 holds back its GC eraseblocks.
+    empty = builder.LAYOUT_R_MTD4_BYTES - builder.GC_RESERVE_BLOCKS * builder.ERASEBLOCK_SIZE
+    free = empty - total
+    keep = free - builder.DEFAULT_FLOOR_KIB * 1024
+    print(f"payload-budget: Layout R, {len(inventory)} files: {sum(map(len, inventory.values()))} bytes raw, "
+          f"{total} bytes estimated on JFFS2 (cap {LAYOUT_R_PAYLOAD_CAP}). On an empty "
+          f"{builder.LAYOUT_R_MTD4_KIB:,} KiB mtd4 that leaves {free // 1024:,} KiB free; kept user data may take "
+          f"at most {keep // 1024:,} KiB of flash before the {builder.DEFAULT_FLOOR_KIB:,} KiB floor.")
+    print("payload-budget: this gates payload growth only. It is not proof that a real hub's migrated data fits: "
+          "the QEMU `mtd4-migrated` gate measures that on backup-derived images.")
+    problems = []
+    if total > LAYOUT_R_PAYLOAD_CAP:
+        problems.append(f"the payload is {total - LAYOUT_R_PAYLOAD_CAP} bytes over its regression cap of "
+                        f"{LAYOUT_R_PAYLOAD_CAP}")
+    if keep < 0:
+        problems.append(f"the payload alone leaves mtd4 {-keep} bytes under its floor")
+    if problems:
+        print(f"payload-budget: FAILED: {'; '.join(problems)}. Largest on flash: "
+              + ", ".join(f"{dest.rsplit('/', 1)[-1]} {flash[dest]}" for dest in largest[:5]))
+        return 1
+    print(f"payload-budget: OK. {LAYOUT_R_PAYLOAD_CAP - total} bytes of growth left under the cap.")
+    return 0
 
 
 def plan(mod, scale: float = 1.0):
@@ -162,8 +219,7 @@ def main(argv: list[str]) -> int:
                     help="run the 2.x stock-/data model even though this tree is Layout R")
     args = ap.parse_args(argv)
     if LAYOUT_R_DTS.is_file() and not args.stock_2x:
-        print(f"payload-budget: SKIPPED (not passed): {LAYOUT_R_SKIP}")
-        return 0
+        return check_layout_r(load_installer(), load_builder(), report=args.report)
     mod = load_installer()
     rows, fits, required, batches, refused = plan(mod)
     grew = sorted(((b - old, d, old, b) for d, b, old, _nf, _of in rows if b > old), reverse=True)

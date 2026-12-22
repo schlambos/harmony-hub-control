@@ -47,6 +47,9 @@
 #                         interrupted store update leaves behind)
 #   qemu_test.sh budget   measured mtd5 (stage-2 + core.sqfs + dongle.sqfs) and Hub 1 mtd4
 #                         usage; needs HUB1_BACKUP
+#   qemu_test.sh idle-rss idle VmRSS of every Melodious process on Layout R at mem=64M, checked
+#                         against its cap by tools/ci/check_idle_budget.py; needs the repository
+#                         (REPO_ROOT)
 #   qemu_test.sh all      fs and rw; the recovery mode also needs the test-only binaries below
 #
 # BACKUP (read-only mount in docker.sh) holds mtd0.bin..mtd6.bin and SHA256SUMS.txt.
@@ -2585,6 +2588,61 @@ PY
     echo "RESULT mtd4_migrated_all=OK"
 }
 
+test_idle_rss() {
+    # The whole 3.0 payload, installed by build_migrated_mtd4.py over the Hub 2 stock backup: no
+    # plugins, no BLE dongle, no Bluetooth keyboard, so only what every 3.0 hub runs.
+    local repo_root="${REPO_ROOT:-$(cd "$HERE/../../.." && pwd)}"
+    local loader="$OUT_DIR/vmlinux-malta-loader" slim_root="$OUT_DIR/slim-root-extra.sqfs"
+    local MTD_LR="phram.phram=nor,$FLASH_ADDR,16Mi,64ki mtdparts=nor:64k(u-boot)ro,960k(loader),1728k(recovery),3136k(root),5696k(data),4736k(store),64k(mfg)ro"
+    local workdir="$T/idle-rss" req
+    local stage="$workdir/stage" cpio="$workdir/stage.cpio"
+    for req in "$KERNEL" "$loader" "$slim_root" "$SLIM_BUSYBOX" "$OUT_DIR/k6-stage" "$OUT_DIR/qemu-stage2.tar" \
+               "$OUT_DIR/qemu-core.sqfs" "$OUT_DIR/qemu-core-pack-id" \
+               "$repo_root/tools/ci/check_idle_budget.py" "$repo_root/payload/bin/dropbearmulti"; do
+        [ -s "$req" ] || { echo "idle-rss: missing prerequisite $req" >&2; return 1; }
+    done
+    rm -rf "$workdir" && mkdir -p "$workdir"
+    python3 - "$repo_root" "$BACKUP" "$slim_root" "$workdir" <<'PY'
+import sys
+from pathlib import Path
+repo, backup, slim_root, work = map(Path, sys.argv[1:5])
+sys.path[:0] = [str(repo / "build/kernel6-sprint1/tools"), str(repo / "build/kernel6-sprint1/tests")]
+import build_migrated_mtd4 as bmm
+import test_build_migrated_mtd4 as tb
+step0 = tb._backup_wrapper(work, backup, "h2-stock", "stock-2.6.31", "2.6.31-g89d565c")
+bmm.build_migrated_mtd4(step0, repo, repo / "payload/bin/dropbearmulti", work / "mtd4.jffs2")
+img = bytearray(b"\xff" * 0x1000000)
+for off, path in ((0x000000, backup / "mtd0.bin"), (0x2b0000, slim_root),
+                  (0x5c0000, work / "mtd4.jffs2"), (0xff0000, backup / "mtd6.bin")):
+    data = path.read_bytes()
+    img[off:off + len(data)] = data
+(work / "base.bin").write_bytes(img)
+PY
+    initramfs "$stage" "$HERE/idle_rss_fixture.sh" "$cpio"
+    mkdir -p "$stage/fixture/stage2" "$stage/fixture/packs"
+    cp "$OUT_DIR/k6-stage" "$HERE/../tools/stage-stage2.sh" "$HERE/../tools/stage-pack.sh" "$stage/fixture/"
+    cp "$OUT_DIR/qemu-core.sqfs" "$stage/fixture/packs/core.sqfs"
+    cp "$OUT_DIR/qemu-core-pack-id" "$stage/fixture/expected-pack-id"
+    tar -C "$stage/fixture/stage2" -xf "$OUT_DIR/qemu-stage2.tar"
+    (cd "$stage" && find . | cpio -o -H newc --quiet) > "$cpio"
+    python3 "$HERE/qemu_run.py" --log "$R/idle-rss-prep.log" --seconds 180 \
+        --finish-on "RESULT idle_rss_prep=OK" --pmemsave "$FLASH_ADDR:0x1000000:$workdir/staged.bin" -- \
+        "${QEMU[@]}" -serial null -serial stdio -initrd "$cpio" \
+        -device loader,file="$workdir/base.bin",addr=$FLASH_ADDR,force-raw=on -append "$MEMORY $MTD_LR"
+    guest_result idle_rss_prep "$R/idle-rss-prep.log"
+    python3 "$HERE/qemu_run.py" --log "$R/idle-rss.log" --seconds 1200 \
+        --expect "handing over to stock /sbin/init" --finish-on "RESULT idle_rss_done=OK" \
+        --send '+18:\r' --send '+20:sh /idle-rss.sh probe\r' -- \
+        qemu-system-mips -M malta -cpu 24Kc -m 256 -display none -monitor none -no-reboot -vga none \
+        -kernel "$loader" -nic none -serial null -serial stdio \
+        -device loader,file="$workdir/staged.bin",addr=$FLASH_ADDR,force-raw=on \
+        -append "mem=64M console=ttyS1 $MTD_LR rdinit=/init"
+    guest_result idle_rss_done "$R/idle-rss.log"
+    grep -aE '^K6(HUB|GATE|RSS)\|' "$R/idle-rss.log"
+    python3 "$repo_root/tools/ci/check_idle_budget.py" --k6-log "$R/idle-rss.log"
+    echo "RESULT idle_rss_all=OK"
+}
+
 case "${1:-all}" in
     ble) test_ble ;;
     hal) test_hal ;;
@@ -2606,6 +2664,7 @@ case "${1:-all}" in
     budget) test_budget ;;
     layout-r) test_layout_r ;;
     mtd4-migrated) test_mtd4_migrated ;;
+    idle-rss) test_idle_rss ;;
     all) test_fs; test_rw ;;
-    *) echo "usage: $0 fs|boot|rw|mtd-rw|hal|night|ble|recovery|migration|recovery-ap|store|capacity|wifi3|wifi5g|oneslot|stage-recovery|factoryreset|pack|budget|layout-r|mtd4-migrated|all" >&2; exit 1 ;;
+    *) echo "usage: $0 fs|boot|rw|mtd-rw|hal|night|ble|recovery|migration|recovery-ap|store|capacity|wifi3|wifi5g|oneslot|stage-recovery|factoryreset|pack|budget|layout-r|mtd4-migrated|idle-rss|all" >&2; exit 1 ;;
 esac

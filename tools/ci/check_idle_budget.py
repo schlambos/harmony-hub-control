@@ -22,7 +22,13 @@ and fails when:
     unconditional start on any one path means it runs on every hub);
   * the always-on programs' measured RSS adds up to more than
     IDLE_BUDGET_KB;
-  * docs/ARCHITECTURE.md's idle table does not name a declared program.
+  * docs/ARCHITECTURE.md's idle table does not name a declared program;
+  * a 3.0-only program has no measured RSS (K6_RSS_KB) and no gate (K6_GATED).
+
+With --k6-log it checks a 3.0 hub instead, from the serial log of
+`build/kernel6-sprint1/qemu/qemu_test.sh idle-rss` (Layout R, mem=64M), and
+fails when an expected process is missing, an undeclared one keeps running, or
+one is over its cap. CI has no hub backup to boot, so that gate runs by hand.
 
 Adding an always-on program is a product decision for 32 MB hubs: measure it
 on the hub VM (tools/hub-vm, --kernel 2631, --ram 32-tight and 32-real),
@@ -32,6 +38,7 @@ belongs behind a gate instead, like the ones below.
 
     python3 tools/ci/check_idle_budget.py            # check
     python3 tools/ci/check_idle_budget.py --report   # also list every start found
+    python3 tools/ci/check_idle_budget.py --k6-log idle-rss.log
 """
 from __future__ import annotations
 
@@ -60,9 +67,8 @@ K6_ONLY = "k6-only"       # 3.0: Linux 6.18 and a RAM floor gate it out of a 32 
 #   K6_ONLY   3.0 programs (D22: 3.0 needs Linux 6.18 and a hub with more
 #             than 32 MB). Each leaves at once below its RAM floor or off 6.18,
 #             and SELF_GATE proves the marker for that is still in the code, so
-#             none runs on the 32 MB hub this budget is about. Their idle RSS is
-#             NOT measured here (the hub VM boots the 2.6.31 kernel, not 6.18):
-#             the budget does not count them, and says so in its OK line.
+#             none runs on the 32 MB hub this budget is about, and the budget
+#             does not count them. K6_RSS_KB below has their idle RSS on 6.18.
 RESIDENTS = {
     "offline_egress_guard.sh monitor": dict(kind=ALWAYS, rss_kb=852),   # guard + init.sh respawn shell + sleep 2
     "dropbear": dict(kind=ALWAYS, rss_kb=208),
@@ -98,6 +104,33 @@ SELF_GATE: dict[str, tuple[str, str]] = {
     "hubd_service.sh": ("payload/scripts/init.sh", 'if [ "$MEMTOTAL" -lt 40000 ]; then'),
     "ble_service.sh": ("payload/scripts/ble_service.sh", "grep -q '^ENABLED=1$' /data/codex/usb_ble_dongle.conf 2>/dev/null || exit 0"),
 }
+
+# 3.0: what every hub keeps running on Linux 6.18, and the VmRSS of each
+# process (kB; a shell's figure includes its sleep), the most seen by
+# `qemu_test.sh idle-rss` in six boots on 2026-12-21: a process moved by at
+# most 8 kB between boots. k6_cap() rounds each up to the next 64 kB. Those are
+# regression caps from that measurement, not a product RAM budget for 3.0.
+K6_RSS_KB = {
+    "/init": 140,                               # the /var/watchdog/hal heartbeat
+    "init.sh (plugin-service)": 580,            # respawn shell
+    "plugin-service": 148,                      # ingress
+    "plugin-service (child)": 336,              # supervisor
+    "init.sh (offline_egress_guard.sh)": 520,   # respawn shell
+    "offline_egress_guard.sh monitor": 1072,
+    "recovery_ap.sh monitor": 1028,
+    "hubd_service.sh": 584,
+    "codex_hubd": 144,
+    "codex_webui": 192,
+    "codex_webui (child)": 128,                 # Touch sync probe
+    "dropbear": 260,
+    "melodious-usbd": 100,                      # rcS starts it as /usr/bin/usbhid
+}
+# 3.0 processes a hub may lack, by the setup gate that must then be off
+# (idle_rss_fixture.sh reads it on the hub). Not measured: that fixture has no
+# BLE dongle and no plugin installed.
+K6_GATED = {"ble_service.sh": "ble", "codex_ble": "ble", "plugin worker": "plugins"}
+K6_SAMPLES = ("1", "2", "3")
+K6_RESIDENT_S = 60   # younger than this at a sample is a passing command, not a resident
 
 DOC = "docs/ARCHITECTURE.md"
 DOC_HEADING = "## What runs while the hub is idle"
@@ -248,6 +281,87 @@ def check_budget() -> list[str]:
     return []
 
 
+def k6_cap(rss_kb: int) -> int:
+    return -(-rss_kb // 64) * 64
+
+
+def check_k6_declared() -> list[str]:
+    return [f"{key} is a 3.0 program with no measured idle RSS: run `qemu_test.sh idle-rss` and record it in "
+            f"tools/ci/check_idle_budget.py (K6_RSS_KB)."
+            for key, entry in RESIDENTS.items()
+            if entry["kind"] == K6_ONLY and key not in K6_RSS_KB and key not in K6_GATED]
+
+
+def k6_samples(log: str) -> dict[str, dict[str, int]]:
+    """{sample: {process: VmRSS kB}} of the Melodious residents in an idle-rss log."""
+    samples: dict[str, dict[str, int]] = {}
+    for sample in K6_SAMPLES:
+        procs = {}
+        for m in re.finditer(rf"^K6RSS\|{sample}\|(\d+)\|(\d+)\|(\d+)\|(\d+)\|([^|\r\n]*)\|([^\r\n]+)", log, re.M):
+            pid, ppid, age, rss = map(int, m.groups()[:4])
+            procs[pid] = (ppid, age, rss, m.group(5), m.group(6).split())
+        names: dict[int, str] = {}
+        for pid, (_ppid, age, _rss, exe, words) in procs.items():
+            program, script = exe.rsplit("/", 1)[-1], "".join(words[1:2])
+            if age < K6_RESIDENT_S:
+                continue
+            if exe == "/init":
+                # One with a child is the QEMU test kernel's console, never in a hub image.
+                if not any(p[0] == pid for p in procs.values()):
+                    names[pid] = exe
+            elif exe.startswith("/data/codex/plugins/"):
+                names[pid] = "plugin worker"
+            elif exe.startswith("/data/codex/"):
+                names[pid] = "dropbear" if program == "dropbearmulti" else program
+            elif script.startswith("/data/codex/"):
+                names[pid] = " ".join([script.rsplit("/", 1)[-1], *words[2:3]])
+        found: dict[str, int] = {}
+        for pid, (ppid, _age, rss, _exe, words) in procs.items():
+            name = names.get(pid)
+            if name is None and words[0].rsplit("/", 1)[-1] == "sleep":
+                pid, name = ppid, names.get(ppid)   # the shell it belongs to
+            if name == "init.sh":   # its respawn loops: named after what each keeps running
+                child = next((names[c] for c, p in procs.items() if p[0] == pid and c in names), "?")
+                name = f"init.sh ({child.split()[0]})"
+            elif name and names.get(procs[pid][0]) == name:
+                name += " (child)"
+            if name:
+                found[name] = found.get(name, 0) + rss
+        samples[sample] = found
+    return samples
+
+
+def check_k6_log(log: str) -> tuple[list[str], list[str]]:
+    """(problems, report lines) for one idle-rss log."""
+    samples = k6_samples(log)
+    gates = dict(re.findall(r"^K6GATE\|(\w+)\|(on|off)\r?$", log, re.M))
+    problems, report = [], []
+    for name in sorted({name for found in samples.values() for name in found} | set(K6_RSS_KB)):
+        seen = [found.get(name) for found in samples.values()]
+        figures = " / ".join("missing" if kb is None else str(kb) for kb in seen)
+        if name in K6_GATED:
+            continue
+        if name not in K6_RSS_KB:
+            problems.append(f"{name} keeps running ({figures} kB) and is not declared in K6_RSS_KB.")
+            continue
+        cap = k6_cap(K6_RSS_KB[name])
+        report.append(f"{name}: {figures} kB, cap {cap}")
+        if None in seen:
+            problems.append(f"{name} runs on every 3.0 hub, but was not measured in every sample ({figures} kB).")
+        if any(kb is not None and kb > cap for kb in seen):
+            problems.append(f"{name}: {figures} kB, over its cap of {cap} kB.")
+    for name, gate in K6_GATED.items():
+        state = gates.get(gate, "not reported")
+        running = any(name in found for found in samples.values())
+        report.append(f"{name}: {'running' if running else 'not running, not measured'} (setup gate {gate}: {state})")
+        if state != "off" or running:
+            problems.append(f"{name} is not measured, so it may only be absent with its setup gate off "
+                            f"(gate {gate}: {state}, {'running' if running else 'absent'}).")
+    totals = [sum(found.values()) for found in samples.values()]
+    report.append(f"total: {' / '.join(map(str, totals))} kB, cap {sum(map(k6_cap, K6_RSS_KB.values()))}")
+    return problems, report
+
+
 def check_docs(doc: str) -> list[str]:
     if DOC_HEADING not in doc:
         return [f"{DOC}: the section {DOC_HEADING!r} is missing."]
@@ -258,17 +372,29 @@ def check_docs(doc: str) -> list[str]:
             continue
         if f"`{key}`" not in section:
             problems.append(f"{DOC}: the idle table does not list `{key}` ({entry['kind']}).")
+    for key in K6_RSS_KB:
+        if f"`{key.split(' (')[0]}`" not in section:
+            problems.append(f"{DOC}: the idle table does not list `{key}`, which every 3.0 hub runs.")
     return problems
 
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--report", action="store_true", help="list every program start found")
+    ap.add_argument("--k6-log", type=Path, help="check this `qemu_test.sh idle-rss` serial log instead")
     args = ap.parse_args(argv)
+    if args.k6_log:
+        problems, report = check_k6_log(args.k6_log.read_text(encoding="utf-8", errors="replace"))
+        print("idle-budget (3.0, idle VmRSS on Layout R at mem=64M; regression caps, not a RAM budget):")
+        for line in report + [f"FAILED: {problem}" for problem in problems]:
+            print(f"  {line}")
+        print(f"idle-budget (3.0): {'FAILED' if problems else 'OK'}")
+        return 1 if problems else 0
     problems = check_paths(start_paths(), args.report)
     problems += check_self_gates()
     problems += check_webui_startup((ROOT / "payload/source/webui/main.c").read_text(encoding="utf-8"))
     problems += check_budget()
+    problems += check_k6_declared()
     problems += check_docs((ROOT / DOC).read_text(encoding="utf-8"))
     always = {k: e["rss_kb"] for k, e in RESIDENTS.items() if e["kind"] == ALWAYS}
     on_demand = [k for k, e in RESIDENTS.items() if e["kind"] == ON_DEMAND]
@@ -280,8 +406,8 @@ def main(argv: list[str]) -> int:
         return 1
     print(f"idle-budget: OK. Always on: {len(always)} programs, {sum(always.values())} kB RSS of a "
           f"{IDLE_BUDGET_KB} kB budget ({', '.join(always)}). Only when the setup uses them: "
-          f"{', '.join(on_demand)}. Not in the budget, gated to 6.18 hubs with the RAM for them "
-          f"(RSS not measured): {', '.join(k6_only)}.")
+          f"{', '.join(on_demand)}. Not in the budget, gated to 6.18 hubs with the RAM for them: "
+          f"{', '.join(k6_only)}.")
     return 0
 
 
