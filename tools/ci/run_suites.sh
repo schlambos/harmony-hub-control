@@ -62,6 +62,7 @@ usbd|python3 tools/usbd-test/test_usbd.py
 usbmgr-stub|luajit tools/usbd-test/test_usbmgr_stub.lua
 python-floor|python3 tools/ci/check_python_floor.py
 payload-budget|python3 tools/ci/check_payload_budget.py
+payload-budget-test|python3 -m unittest tools/ci/test_payload_budget.py
 idle-budget|python3 tools/ci/check_idle_budget.py
 idle-budget-test|python3 -m unittest tools/ci/test_idle_budget.py
 setup-gates|python3 -m unittest tools/ci/test_setup_gates.py

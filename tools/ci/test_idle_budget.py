@@ -10,6 +10,7 @@ import importlib.util
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("check_idle_budget", HERE / "check_idle_budget.py")
@@ -154,6 +155,89 @@ class IdleBudget(unittest.TestCase):
             "# /data/codex/bin/codex_commented &\n"
         )
         self.assertEqual(budget.scan(text), [])
+
+    def test_a_k6_program_without_a_measured_rss_fails(self):
+        self.assertEqual(budget.check_k6_declared(), [])
+        with mock.patch.dict(budget.RESIDENTS, {"codex_newd": dict(kind=budget.K6_ONLY)}):
+            problems = budget.check_k6_declared()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("codex_newd is a 3.0 program with no measured idle RSS", problems[0])
+
+
+# One sample of a real `qemu_test.sh idle-rss` log (2026-12-21), %s its number.
+K6_SAMPLE = """\
+K6RSS|%s|1|0|382|476|/bin/busybox|init
+K6RSS|%s|45|1|381|140|/init|/init
+K6RSS|%s|46|1|381|140|/init|/init
+K6RSS|%s|47|46|381|580|/bin/busybox|/bin/sh --
+K6RSS|%s|73|1|381|1300|/usr/sbin/wpa_supplicant|/usr/sbin/wpa_supplicant -s -iath0 -c /etc/wpa_supplicant.conf
+K6RSS|%s|74|1|381|588|/bin/busybox|/bin/sh /usr/bin/netmonitor
+K6RSS|%s|4259|74|20|380|/bin/busybox|sleep 30
+K6RSS|%s|92|1|381|580|/bin/busybox|/bin/sh /data/codex/init.sh
+K6RSS|%s|94|92|381|148|/data/codex/bin/plugin-service|/data/codex/bin/plugin-service
+K6RSS|%s|100|94|380|336|/data/codex/bin/plugin-service|/data/codex/bin/plugin-service
+K6RSS|%s|95|1|381|520|/bin/busybox|/bin/sh /data/codex/init.sh
+K6RSS|%s|96|95|381|684|/bin/busybox|/bin/sh /data/codex/offline_egress_guard.sh monitor
+K6RSS|%s|4471|96|0|380|/bin/busybox|sleep 2
+K6RSS|%s|126|1|380|256|/data/codex/bin/dropbearmulti|/data/codex/bin/dropbear -K 300
+K6RSS|%s|128|1|380|584|/bin/busybox|/bin/sh /data/codex/hubd_service.sh
+K6RSS|%s|131|128|380|144|/data/codex/bin/codex_hubd|/data/codex/bin/codex_hubd
+K6RSS|%s|135|1|380|188|/data/codex/bin/codex_webui|/data/codex/bin/codex_webui 8080
+K6RSS|%s|148|135|380|124|/data/codex/bin/codex_webui|/data/codex/bin/codex_webui 8080
+K6RSS|%s|141|1|380|644|/bin/busybox|/bin/sh /data/codex/recovery_ap.sh monitor
+K6RSS|%s|4473|141|0|384|/bin/busybox|sleep 1
+K6RSS|%s|263|1|372|96|/data/codex/bin/melodious-usbd|/usr/bin/usbhid -s
+"""
+K6_LOG = "K6GATE|ble|off\nK6GATE|plugins|off\n" + "".join(K6_SAMPLE.replace("%s", n) for n in budget.K6_SAMPLES)
+
+
+class K6IdleRss(unittest.TestCase):
+    def problems(self, old="", new="", extra=""):
+        self.assertIn(old, K6_LOG)
+        log = K6_LOG.replace(old, new) if old else K6_LOG
+        return budget.check_k6_log(log + "".join(extra.replace("%s", n) for n in budget.K6_SAMPLES))[0]
+
+    def test_a_recorded_log_passes_and_reports_what_is_gated_off(self):
+        problems, report = budget.check_k6_log(K6_LOG.replace("\n", "\r\n"))
+        self.assertEqual(problems, [])
+        self.assertEqual(set(budget.k6_samples(K6_LOG)["2"]), set(budget.K6_RSS_KB))
+        self.assertIn("codex_ble: not running, not measured (setup gate ble: off)", report)
+        self.assertIn("plugin worker: not running, not measured (setup gate plugins: off)", report)
+
+    def test_a_process_over_its_cap_fails(self):
+        self.assertEqual([budget.k6_cap(kb) for kb in (1, 64, 65)], [64, 64, 128])
+        self.assertEqual(self.problems("|144|/data/codex/bin/codex_hubd", "|192|/data/codex/bin/codex_hubd"), [])
+        problems = self.problems("|144|/data/codex/bin/codex_hubd", "|196|/data/codex/bin/codex_hubd")
+        self.assertEqual(problems, ["codex_hubd: 196 / 196 / 196 kB, over its cap of 192 kB."])
+
+    def test_a_missing_process_fails(self):
+        problems = self.problems("|/data/codex/bin/codex_hubd|", "|/bin/other|")
+        self.assertEqual(problems, ["codex_hubd runs on every 3.0 hub, but was not measured in every sample "
+                                    "(missing / missing / missing kB)."])
+        # In one sample only, and a log that measured nothing at all.
+        self.assertEqual(len(self.problems("K6RSS|3|263|", "K6RSS|x|263|")), 1)
+        self.assertEqual(sum("runs on every 3.0 hub" in p for p in budget.check_k6_log("")[0]), len(budget.K6_RSS_KB))
+
+    def test_an_undeclared_resident_fails_and_a_passing_command_does_not(self):
+        newd = "K6RSS|%s|900|1|380|300|/data/codex/bin/codex_newd|/data/codex/bin/codex_newd\n"
+        problems = self.problems(extra=newd)
+        self.assertEqual(problems, ["codex_newd keeps running (300 / 300 / 300 kB) and is not declared in K6_RSS_KB."])
+        self.assertEqual(self.problems(extra=newd.replace("|380|", "|2|")), [])
+
+    def test_a_gated_program_may_only_be_absent_with_its_gate_off(self):
+        for state in ("K6GATE|ble|on", ""):
+            problems = self.problems("K6GATE|ble|off", state)
+            self.assertEqual([p.split()[0] for p in problems], ["ble_service.sh", "codex_ble"], problems)
+        problems = self.problems(
+            extra="K6RSS|%s|902|1|380|500|/data/codex/bin/codex_ble|/data/codex/bin/codex_ble --device 1\n")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("codex_ble is not measured", problems[0])
+
+    def test_the_docs_table_lists_what_every_3_0_hub_runs(self):
+        doc = (ROOT / budget.DOC).read_text(encoding="utf-8")
+        problems = budget.check_docs(doc.replace("`melodious-usbd`", "the USB daemon"))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("`melodious-usbd`", problems[0])
 
 
 if __name__ == "__main__":
