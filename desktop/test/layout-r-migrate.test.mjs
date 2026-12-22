@@ -585,7 +585,7 @@ test("a stock hub is moved in the exact order, and nothing is written before Ste
   await env.run({ migrationDir: result.backupDir });
   await assert.rejects(env.run(), refusedWith("already-moved"));
   hub.mode = "recovery"; // later on, for a reason of its own: that is not done, and nothing here is left to do
-  await assert.rejects(env.run({ migrationDir: result.backupDir }), refusedWith("in-recovery"));
+  for (const migrationDir of [null, result.backupDir]) await assert.rejects(env.run({ migrationDir }), refusedWith("in-recovery"));
   assert.equal(hub.log.length, length);
 });
 
@@ -699,7 +699,8 @@ test("Step 0 stopped by a build starts over with a new backup, and can use anoth
   delete process.env.FAKE_FREE_KIB;
   const dir = fs.mkdtempSync(path.join(scratch, "release-"));
   writeRelease(dir, { ...release.files, "harmony-hub-loader.uImage": uimage("Linux-6.18.66-loader", Buffer.alloc(100)) });
-  const { backupDir } = await env.run({ releaseDir: dir });
+  await assert.rejects(env.run({ releaseDir: dir, onStep: (e) => { if (`${e.step} ${e.status}` === "recovery done") throw new Error("stopped"); } }), /stopped/);
+  const { backupDir } = await env.run({ releaseDir: dir }); // in recovery now, and the first folder is still not the one to continue
   assert.equal(env.hub.mode, "layout-r");
   assert.match(path.basename(backupDir), /-2$/);
   const now = env.saved();
@@ -883,7 +884,7 @@ test("another hub is refused, on either address and at any point", async (t) => 
   const env = await setupReady(t);
   const other = () => new FakeHub(makeStock(2));
 
-  env.again(); // over SSH: with its folder named, and without, when it is simply another hub's first run
+  env.again(); // over SSH, with this hub's folder named
   env.hub = other();
   await assert.rejects(env.run({ migrationDir: env.migration() }), refusedWith("wrong-hub"));
   assert.deepEqual(env.hub.log, []);
@@ -902,6 +903,13 @@ test("another hub is refused, on either address and at any point", async (t) => 
     }), refusedWith("wrong-hub"), step);
     assert.deepEqual(swapped.log, [], step);
   }
+
+  env.again(); // with no folder named it is a first run, and this hub's folder is left alone
+  env.hub = other();
+  const [folder, journal] = [env.migration(), env.journal()];
+  assert.notEqual((await env.run()).migrationDir, folder);
+  assert.equal(env.hub.mode, "layout-r");
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(folder, "journal.json"), "utf8")), journal);
 });
 
 test("recovery is never written once loader-r has been started, even when mtd2 is damaged", async (t) => {
@@ -1027,6 +1035,13 @@ test("a move continues only with its own release, backup and folder", async (t) 
   assert.deepEqual(env.hub.log, []);
   await env.run();
   assert.equal(env.hub.mode, "layout-r");
+
+  // Back in recovery one day, the older move that never finished doesn't put its settings over today's.
+  env.hub.fallBacks = 1;
+  env.hub.restart();
+  const { length: writes } = env.hub.log;
+  await assert.rejects(env.run(), refusedWith("in-recovery"));
+  assert.equal(env.hub.log.length, writes);
 });
 
 test("a hub that answers nowhere: a first run fails at once, a started one waits for it", async (t) => {

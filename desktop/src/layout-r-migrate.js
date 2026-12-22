@@ -354,21 +354,29 @@ class Migration {
     if (mfg !== this.journal.hub.mtd6Sha256) throw new MigrateError("wrong-hub", "This isn't the hub you backed up. Nothing was changed on it.");
   }
 
-  /** Moves in progress beside the backups: this hub's, or any hub's when `live` is empty. */
+  /** Folders of moves in progress beside the backups: this hub's, or any hub's when `live` is empty. */
   unfinished(live) {
     const names = fs.existsSync(this.backupBaseDir) ? fs.readdirSync(this.backupBaseDir) : [];
-    return names.filter((n) => n.endsWith(journals.SUFFIX)).map((n) => path.join(this.backupBaseDir, n)).filter((dir) => {
-      const steps = journals.readJournal(dir)?.steps;
-      if (steps?.["recovery-key"].status === "done") return false;
-      // On 2.6.31, one that wrote nothing yet starts over with a new backup, and one that got as far as
-      // writing recovery is over: the hub was restored to stock since.
-      if (live.state === "stock" && steps && (steps["stage-recovery"].status === "pending" || steps.recovery.status !== "pending")) return false;
+    const moves = names.filter((n) => n.endsWith(journals.SUFFIX)).flatMap((n) => {
+      const dir = path.join(this.backupBaseDir, n);
+      const journal = journals.readJournal(dir);
+      const saved = (file) => fs.readFileSync(path.join(journals.backupDirOf(dir), file));
       try {
-        return !live.mfg || sha256(fs.readFileSync(path.join(journals.backupDirOf(dir), "mtd6.bin"))) === live.mfg;
+        return [{ dir, steps: journal?.steps, mfg: sha256(saved("mtd6.bin")), at: journal?.createdAt ?? JSON.parse(saved("manifest.json")).createdAt }];
       } catch {
-        return false; // its backup is gone
+        return []; // its backup is gone
       }
     });
+    return moves.filter(({ steps, mfg, at }) => {
+      // A new move only starts once the one before is over, so of one hub's moves only the latest can be going on.
+      if ((live.mfg && mfg !== live.mfg) || moves.some((m) => m.mfg === mfg && m.at > at)) return false;
+      // A finished one is over too: openRun says so if the hub is in recovery all the same.
+      if (steps?.["recovery-key"].status === "done" && live.state !== "recovery") return false;
+      // One that wrote nothing yet starts over with a new backup.
+      if (steps?.["stage-recovery"].status === "pending") return false;
+      // On 2.6.31, so is one that got as far as writing recovery: the hub was restored to stock since.
+      return !(live.state === "stock" && steps && steps.recovery.status !== "pending");
+    }).map((m) => m.dir);
   }
 
   // ---------------------------------------------------------------- backup and journal
