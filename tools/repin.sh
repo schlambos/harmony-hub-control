@@ -527,7 +527,7 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
       payload/source/codex_hbus.c) add_build codex_hbus ;;
       payload/source/codex_dhcpd.c) add_build codex_dhcpd ;;
       payload/source/codex_portal.c) add_build codex_portal ;;
-      payload/source/codex_usbeth.c) add_build codex_usbeth ;;
+      payload/source/codex_usbeth.c|payload/source/hal_remotes_edits.h) add_build codex_usbeth ;;
       payload/source/codex_flash_free.c) add_build codex_flash_free ;;
       payload/source/codex_androidtv.c) add_build codex_androidtv ;;
       payload/source/codex_webos.c) add_build codex_webos ;;

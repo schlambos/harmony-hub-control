@@ -5026,6 +5026,102 @@ sleep() {{ :; }}
         self.assertEqual(self.boot(REMOTES_MD5="904560dfaa3dc84a175524c2a80ec240"), "hal_remotes")
         self.assertEqual(self.get("run/codex_hal_gates"), "100\n")
 
+    # rcS.local builds the copy for USB Ethernet (codex_usbeth hal-copy). In
+    # these a file's second line is its MD5, and "-h" runs it.
+    OLD = "904560dfaa3dc84a175524c2a80ec240"
+    NEW_LOG, FAIL_LOG = "hal copy for USB Ethernet built", "hal copy for USB Ethernet not built"
+
+    @staticmethod
+    def hal(md5: str, usage: str = "Usage: hal") -> str:
+        return f"#!/bin/sh\n#md5 {md5}\necho '{usage}'\nexit 1\n"
+
+    def put_exe(self, name: str, text: str) -> None:
+        self.put(name, text)
+        (self.root / "data/codex" / name).chmod(0o755)
+
+    def put_builder(self, body: str) -> None:
+        self.put_exe("bin/codex_usbeth", f'#!/bin/sh\necho "$1 $2" >> "{self.root}/builds"\n{body}\n')
+
+    def setup_build(self, *, copy: str = "", two: str = "", multi: str = "0", eth: str = "1", stock: str = "") -> None:
+        for name in ("bin/hal_remotes", "bin/hal_remotes.codex-new", "bin/codex_usbeth", "hal_remotes.tries"):
+            (self.root / "data/codex" / name).unlink(missing_ok=True)
+        for name in ("builds", "var/volatile/codex-init.log"):
+            (self.root / name).unlink(missing_ok=True)
+        (self.root / "usr/bin/hal").write_text(self.hal(stock or self.STOCK))
+        if copy:
+            self.put_exe("bin/hal_remotes", self.hal(copy))
+        self.put_exe("bin/hal_multiremote", self.hal(self.MULTI))
+        self.put("two_screen.conf", two + "\n")
+        self.put("multi_remote.conf", multi + "\n")
+        self.put("usb_eth.conf", f"ENABLED={eth}\n")
+        self.put_builder(f"cat > \"$3\" <<'EOF'\n{self.hal(self.remotes_md5)}EOF\nchmod 755 \"$3\"")
+
+    def boot_build(self, **env: str) -> tuple[str, str | None, str | None]:
+        """One boot: (the copy bound, its MD5 on flash, the gates)."""
+        script = self.script
+        by_content = 'md5sum() { [ -f "$1" ] && echo "$(sed -n "s/^#md5 //p" "$1")  $1"; }\n'
+        self.script = script.replace("\nmount() {", "\n" + by_content + "mount() {", 1)
+        try:
+            bound = self.boot(**env)
+        finally:
+            self.script = script
+        self.assertIsNone(self.get("data/codex/bin/hal_remotes.codex-new"))
+        copy = self.get("data/codex/bin/hal_remotes")
+        return bound, copy and copy.split("#md5 ")[-1].split("\n")[0], self.get("run/codex_hal_gates")
+
+    def test_usb_ethernet_builds_a_missing_or_older_copy(self):
+        for name, setup, gates in (
+            ("no copy", {}, "0001\n"),
+            ("old copy, two-screen", {"copy": self.OLD, "two": "1"}, "1001\n"),
+            ("old copy alone", {"copy": self.OLD}, "0001\n"),
+            ("multi-remote", {"multi": "1"}, "0101\n"),
+            ("truncated copy", {"copy": "2" * 32}, "0001\n"),
+        ):
+            with self.subTest(name):
+                self.setup_build(**setup)
+                self.put("bin/hal_remotes.codex-new", "left by a power cut")
+                self.assertEqual(self.boot_build(), ("hal_remotes", self.remotes_md5, gates))
+                self.assertIn(self.NEW_LOG, self.get("var/volatile/codex-init.log"))
+                for _ in range(2):  # built once: later boots only check it
+                    self.assertEqual(self.boot_build(), ("hal_remotes", self.remotes_md5, gates))
+                self.assertEqual(self.get("builds"), f"hal-copy {self.root}/usr/bin/hal\n")
+
+    def test_the_copy_is_not_built_without_usb_ethernet_or_the_stock_hal(self):
+        self.setup_build(copy=self.OLD, two="1", eth="0")
+        self.assertEqual(self.boot_build(), ("hal_remotes", self.OLD, "100\n"))
+        self.setup_build(stock="0" * 32)
+        self.assertEqual(self.boot_build(), ("", None, None))
+        self.setup_build(copy=self.OLD, two="1", stock="0" * 32)
+        self.assertEqual(self.boot_build(), ("", self.OLD, None))
+        self.assertIsNone(self.get("builds"))
+
+    def test_a_failed_build_leaves_what_was_there(self):
+        wont_load = self.hal(self.remotes_md5, "Segmentation fault")
+        for name, body, why in (
+            ("junk", 'echo junk > "$3"', "it failed its checks"),
+            ("won't load", f"cat > \"$3\" <<'EOF'\n{wont_load}EOF\nchmod 755 \"$3\"", "it failed its checks"),
+            ("killed while writing", 'echo half > "$3"; exit 137', ""),
+            ("low flash", 'echo "106 KB of flash free, 483 KB needed" >&2; exit 1', "106 KB of flash free, 483 KB needed"),
+            ("older codex_usbeth", "echo \"codex_usbeth: unknown subcommand '$1'\" >&2; exit 2", "unknown subcommand 'hal-copy'"),
+            ("no codex_usbeth", None, ""),
+        ):
+            for copy, two, want in (("", "", ("", None, None)), (self.OLD, "1", ("hal_remotes", self.OLD, "1001\n"))):
+                with self.subTest(name, copy=copy):
+                    self.setup_build(copy=copy, two=two)
+                    self.put_builder(body or "")
+                    if body is None:
+                        (self.root / "data/codex/bin/codex_usbeth").unlink()
+                    self.assertEqual(self.boot_build(), want)
+                    log = self.get("var/volatile/codex-init.log")
+                    self.assertIn(self.FAIL_LOG, log)
+                    self.assertIn(why, log)
+
+    def test_building_the_copy_does_not_reset_the_boot_counter(self):
+        self.setup_build(copy=self.OLD, two="1")
+        self.put("hal_remotes.tries", "3\n")
+        self.assertEqual(self.boot_build(), ("", self.remotes_md5, None))
+        self.assertEqual(self.get("data/codex/hal_remotes.tries"), "3\n")
+
     def test_the_copy_stays_while_it_is_all_that_carries_multi_remote(self):
         """USB Ethernet switched off after multi-remote went on inside the copy."""
         self.put("bin/hal_remotes", "copy")
@@ -5647,12 +5743,16 @@ elif len(args) >= 2 and args[:2] == ["del", "default"]:
         self.put("/proc/uptime", "540.20 500.00\n")
         self._write_shims()
 
+    keep_hal_remotes = False  # leave data/codex/bin/hal_remotes to the test and the boot
+
     def _refresh_hal_helpers(self) -> None:
         ltcp = self.root / "data/codex/bin/codex_hal_ltcp"
         ltcp.write_text(f"#!/bin/sh\ncat <<'EOF'\n{self.rf_reply}\nEOF\n")
         ltcp.chmod(0o755)
 
         hal_rem = self.root / "data/codex/bin/hal_remotes"
+        if self.keep_hal_remotes:
+            return
         if self.hal_loads:
             # Executable script when invoked with -h, whose md5 we match via patch mock in tests.
             hal_rem.write_text('#!/bin/sh\nprintf "Usage: hal [-f] [-s]" >&2\nexit 1\n')
@@ -5714,7 +5814,7 @@ sleep() {{ :; }}
 md5sum() {{
   case "$1" in
     */usr/bin/hal) echo "{self.STOCK_HAL_MD5}  $1" ;;
-    */hal_remotes) echo "{real_remotes_md5}  $1" ;;
+    */hal_remotes | */hal_remotes.codex-new) [ -f "$1" ] && echo "{real_remotes_md5}  $1" ;;
     */hal_multiremote) echo "{real_multi_md5}  $1" ;;
   esac
 }}
@@ -6211,7 +6311,30 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
         self.assertEqual(kv_value(out_on, "active_on"), "yes")
         self.assertIn("Melodious is back on (hal: two-screen).", out_on)
 
-        # 4. Already on -> no-op.
+        # 4. No copy when --turn-on looks: the restart builds it for USB Ethernet.
+        for two, multi, want in (("0", "0", "stock"), ("0", "1", "multi-remote"), ("1", "0", "stock")):
+            with self.subTest(two=two, multi=multi):
+                code_off, out_off, err_off = self.run_cli("--turn-off", "--no-prompt", "--i-understand-experimental")
+                self.assertEqual(code_off, 0, err_off or out_off)
+                self.tree.put("/data/codex/two_screen.conf", two + "\n")
+                self.tree.put("/data/codex/multi_remote.conf", multi + "\n")
+                self.tree.put("/data/codex/bin/hal_multiremote", fake_patched_hal(), 0o755)
+                copy = self.tree.root / "data/codex/bin/hal_remotes"
+                self.tree.put(
+                    "/data/codex/bin/codex_usbeth",
+                    f"#!/bin/sh\n[ \"$1\" = hal-copy ] || exit 0\ncat > \"$3\" <<'EOF'\n{copy.read_text()}EOF\nchmod 755 \"$3\"\n",
+                    0o755,
+                )
+                copy.unlink()
+                self.tree.keep_hal_remotes = True
+                code_on, out_on, err_on = self.run_cli("--turn-on", "--no-prompt", "--i-understand-experimental")
+                self.assertEqual(code_on, 0, err_on or out_on)
+                self.assertEqual(kv_value(out_on, "expected_hal"), want)
+                self.assertEqual(kv_value(out_on, "hal_mount"), "bound")
+                self.assertEqual(self.tree.read("/var/run/codex_hal_gates").decode()[3:], "1\n")
+                self.tree.keep_hal_remotes = False
+
+        # 5. Already on -> no-op.
         self.ports_waited.clear()
         code_again, out_again, err_again = self.run_cli("--turn-on", "--no-prompt", "--i-understand-experimental")
         self.assertEqual(code_again, 0, err_again or out_again)
