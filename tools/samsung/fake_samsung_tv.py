@@ -195,6 +195,7 @@ class FakeSamsungTV:
         self.ws_tokens_issued = 0
         self.ip_tokens_issued = 0
         self.allow_delay = 0.25
+        self.connect_delay = 0.5                     # saved token; long enough to fail a send that doesn't wait
         self.deny_ws = False
         self.perm_unsupported: set[str] = set()      # methods answering -32001
         self.temp_not_found: set[str] = set()        # methods answering -32601
@@ -323,6 +324,7 @@ class FakeSamsungTV:
                     "data": {"token": new_token, "name": "[TV] Samsung"},
                 }))
             elif token == current:
+                time.sleep(self.connect_delay)
                 ws_send_text(conn, json.dumps({
                     "event": "ms.channel.connect",
                     "data": {"name": "[TV] Samsung"},
