@@ -42,6 +42,7 @@ import {
   PAIRING_STEPS,
   RF_SLOTS,
   SCREEN_PROVISIONING_STEPS,
+  SCREEN_SKIN_IDS,
   SEND_HUB_ACCOUNT_CONFIRM,
   SMART_CONTROL_EQUAD,
   buildRemoteActivityMapsMapList,
@@ -58,6 +59,7 @@ import {
   parseRfInfo,
   readActivityButtons,
   remoteActivityMapsSaveOutcome,
+  remoteKindName,
   remoteModels,
 } from "./remotes-model.js";
 import {
@@ -134,6 +136,8 @@ export function diagnosticsAccountCard(snapshot, state, selectedSlot) {
 
 export function createRemotesView(section) {
   let remotes = undefined; // parsed rf.info; null when it couldn't be read
+  let overrides; // the models picked for remotes, by rfid; undefined on an older hub, which can't keep them
+  let savingModel = false;
   let remotesBusy = false; // the hub says a pairing window is open
   let windowSeconds = DEFAULT_WINDOW;
   let pairing = null; // { endsAt } while this page holds a window open
@@ -190,7 +194,7 @@ export function createRemotesView(section) {
   fileInput.hidden = true;
   section.append(fileInput);
 
-  const busy = () => Boolean(pairing) || Boolean(unpairing) || addingKeys;
+  const busy = () => Boolean(pairing) || Boolean(unpairing) || addingKeys || savingModel;
   const paired = () => remotes?.remotes ?? [];
   // One entry per model: remotes of one model share its maps.
   const models = () => remoteModels(paired());
@@ -202,12 +206,20 @@ export function createRemotesView(section) {
     const skin = r.role === "screen" && r.short === "screen remote" && r.skinId ? ` · skin ${r.skinId}` : "";
     const twins = paired().filter((o) => o.equadId === r.equadId && o.slot !== r.slot).map((o) => o.slot);
     const shares = twins.length ? ` · same buttons as slot ${twins.join(", ")}` : "";
+    const manual = r.override ? " · model set manually" : "";
     return listRow({
       title: r.name,
-      subtitle: `Slot ${r.slot}${skin}${shares}`,
+      subtitle: `Slot ${r.slot}${manual}${skin}${shares}`,
       leading: iconTile("settings_remote", { size: 44, tone: "hub" }),
       trailing: `<button type="button" class="btn btn-text btn-sm" data-unpair="${r.slot}"${busy() || remotesBusy ? " disabled" : ""}>${unpairing === r.slot ? "Unpairing…" : "Unpair"}</button>`,
-    });
+    }) + (r.role === "screen" && overrides ? modelRow(r) : "");
+  }
+
+  /* Which model a remote with a screen is, for when the hub has it wrong. */
+  function modelRow(r) {
+    const options = [["0", "Automatic"], ...SCREEN_SKIN_IDS.map((id) => [String(id), remoteKindName(r.equadId, id)])];
+    return `<label class="m-row">Model <select data-model="${escapeHtml(r.rfid)}" aria-label="Model of the remote in slot ${r.slot}"${busy() ? " disabled" : ""}>${options.map(([id, name]) =>
+      `<option value="${id}"${id === (r.override || "0") ? " selected" : ""}>${escapeHtml(name)}</option>`).join("")}</select></label>`;
   }
 
   function remotesCard() {
@@ -804,7 +816,8 @@ export function createRemotesView(section) {
       const reply = await api.getRemotes();
       remotesBusy = Boolean(reply.pairing);
       if (!remotesBusy) {
-        remotes = parseRfInfo(reply.reply);
+        overrides = reply.modelOverrides;
+        remotes = parseRfInfo(reply.reply, overrides);
         multiRemote = Boolean(reply.multiRemote);
       }
     } catch (_) {
@@ -849,8 +862,8 @@ export function createRemotesView(section) {
     try {
       const reply = await api.pairRemote({ seconds: windowSeconds });
       if (typeof reply.multiRemote === "boolean") multiRemote = reply.multiRemote;
-      outcome = pairOutcome(reply);
-      if (outcome.remotes) remotes = parseRfInfo(reply.after);
+      outcome = pairOutcome({ ...reply, overrides });
+      if (outcome.remotes) remotes = parseRfInfo(reply.after, overrides);
       remotesBusy = false;
     } catch (error) {
       // 409 and 502 come before the window opens; anything else may come after.
@@ -903,7 +916,7 @@ export function createRemotesView(section) {
     try {
       const reply = await api.unpairRemote({ slot });
       snackbar(`Unpaired the ${remote.short} in slot ${slot}.`);
-      const after = parseRfInfo(reply.after);
+      const after = parseRfInfo(reply.after, overrides);
       if (after) remotes = after;
       else {
         // The hub unpaired it but couldn't list the slots afterwards: never keep
@@ -923,9 +936,29 @@ export function createRemotesView(section) {
     render();
   }
 
+  async function setModel(rfid, skinId) {
+    if (busy()) return;
+    savingModel = true;
+    render();
+    try {
+      const reply = await api.setRemoteModel({ rfid, skinId });
+      overrides = reply.modelOverrides;
+      remotes = parseRfInfo(reply.reply, overrides);
+      snackbar("Saved the remote's model.");
+    } catch (error) {
+      snackbar(error.message || "The hub didn't save the remote's model.", { error: true });
+      await loadRemotes();
+    }
+    savingModel = false;
+    render();
+    root.querySelector(`select[data-model="${CSS.escape(rfid)}"]`)?.focus();
+  }
+
   root.addEventListener("change", (event) => {
     if (event.target.matches("select[data-window]")) {
       windowSeconds = Number(event.target.value) || DEFAULT_WINDOW;
+    } else if (event.target.matches("select[data-model]")) {
+      setModel(event.target.dataset.model, Number(event.target.value));
     }
   });
 

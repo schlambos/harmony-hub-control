@@ -221,6 +221,12 @@ export function getRemotes() {
   return request("/api/remotes");
 }
 
+// Which model a paired remote with a screen is, by its rfid; skinId 0 goes
+// back to automatic. Answers { modelOverrides, reply } as getRemotes() does.
+export function setRemoteModel({ rfid, skinId }) {
+  return request("/api/remote-model", { method: "POST", body: { rfid, skinId } });
+}
+
 // Remote setup diagnostics (#422, #380, #278): the hub's saved setup, the
 // paired remotes, what the 5-minute capture is doing and a plain-English
 // verdict. `lines` adds the captured lines, already masked on the hub.

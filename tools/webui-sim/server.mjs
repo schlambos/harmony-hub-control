@@ -24,6 +24,7 @@ import { MAX_ACTIVITIES, isRestrictableId, normalizeWindows, restrictedAt } from
 import { validateStatic } from "./public/js/views/ethernet-model.js";
 import { IMPORT_LABELS, MAX_IMPORT_BODY, describeRestore, rawImportTarget, validateImportPayload } from "./public/js/views/backup-model.js";
 import { isPairingHost, pairingKindOf } from "./public/js/views/pairing-model.js";
+import { SCREEN_SKIN_IDS } from "./public/js/views/remotes-model.js";
 import { MAX_SLOTS, parseProfile, slotCommand, slotOf } from "./public/js/views/androidtv-inputs-model.js";
 import {
   buildSwitch2WakePayload,
@@ -1621,6 +1622,8 @@ function handleRemoteImageFile(res, params) {
 const SIM_PAIR_MS = 3000;
 const SIM_RF_SLOTS = 6;
 let simRemotes = [];
+let simRemoteModels = new Map(); // like codex_webui's remote_models.conf: the skin picked for a remote, by RFID, oldest first
+let simRemotesPartial = false; // rf.info may lack a paired remote (hal leaves out a slot it got no answer for)
 let simPairing = false;
 let simNextRfid = 3000000001;
 let simMultiRemote = false; // the multi-remote hal runs (bind-mounted)
@@ -1662,6 +1665,8 @@ function resetSimRemotes() {
     { EquadID: "16414", SkinId: "", DeviceIndex: "1", RFID: "1000000001" },
     { EquadID: "16417", SkinId: "99", DeviceIndex: "2", RFID: "2000000001" }
   ];
+  simRemoteModels = new Map();
+  simRemotesPartial = false;
   simPairing = false;
   simMultiRemote = process.env.SIM_MULTI_REMOTE === "1";
   simMultiEnabled = simMultiRemote;
@@ -2229,6 +2234,47 @@ function simRfInfo() {
     data: { EquadID: "34827", RFID: "9000000001", Devices: simRemotes, DeviceCount: simRemotes.length },
     code: 200
   });
+}
+
+/* POST /api/remote-model, like codex_webui's render_remote_model_set_json(). */
+function handleRemoteModelSet(res, params) {
+  const token = jsonTopToken(params.__raw, "skinId");
+  const skin = token !== null && /^-?\d+$/.test(token) ? Number(token) : -1;
+  const { rfid } = params;
+  if ((skin !== 0 && !SCREEN_SKIN_IDS.includes(skin)) || typeof rfid !== "string" || rfid.length > 15) {
+    sendJson(res, 400, { ok: false, error: 'Send the remote\'s "rfid" and its "skinId": 99, 100, 102, 105, 108, 111 or 112, or 0 for automatic.' });
+    return;
+  }
+  if (simPairing) {
+    sendJson(res, 409, { ok: false, pairing: true, error: "A pairing window is already open on the hub." });
+    return;
+  }
+  if (simRadioHung) {
+    sendJson(res, 502, { ok: false, error: "The hub's radio didn't list its paired remotes, so the model wasn't changed." });
+    return;
+  }
+  const remote = simRemotes.find((r) => r.RFID === rfid);
+  if (!remote) {
+    sendJson(res, 404, { ok: false, error: "The hub's radio doesn't list that remote now, so its model wasn't changed." });
+    return;
+  }
+  if (remote.EquadID !== "16417") {
+    sendJson(res, 409, { ok: false, error: "Only a remote with a screen has a model to set." });
+    return;
+  }
+  if (skin && !simRemoteModels.has(rfid) && simRemoteModels.size === SIM_RF_SLOTS) {
+    // Like save_remote_model(): it replaces the oldest whose remote isn't paired, if the list is sure to have every paired one.
+    const gone = simRemotesPartial ? undefined : [...simRemoteModels.keys()].find((id) => !simRemotes.some((r) => r.RFID === id));
+    if (!gone) {
+      sendJson(res, 502, { ok: false, error: "Six remotes already have a model, and the hub couldn't tell which of them are still paired, so the model wasn't changed. Try again." });
+      return;
+    }
+    simRemoteModels.delete(gone);
+  }
+  simRemoteModels.delete(rfid);
+  if (skin) simRemoteModels.set(rfid, String(skin));
+  logEvent({ kind: "remote-model", message: `Remote in slot ${remote.DeviceIndex} set to ${skin ? `skin ${skin}` : "automatic"}` });
+  sendJson(res, 200, { ok: true, modelOverrides: Object.fromEntries(simRemoteModels), reply: simRfInfo() });
 }
 
 async function handleRemotePair(res, params) {
@@ -4024,7 +4070,7 @@ function handleExport(res, pathname) {
    host. */
 const SAME_ORIGIN_JSON_ROUTES = new Set([
   "POST /api/import",
-  "POST /api/multi-remote", "POST /api/remote-unpair", "POST /api/remotes/diagnostics", "POST /api/remote-background", "POST /api/usb-eth",
+  "POST /api/multi-remote", "POST /api/remote-model", "POST /api/remote-unpair", "POST /api/remotes/diagnostics", "POST /api/remote-background", "POST /api/usb-eth",
   "POST /api/remote-images", "POST /api/activity-icon", "POST /api/favorites",
   "POST /api/activity-restrictions",
   // Pairing and the network TV and Switch 2 device sets.
@@ -4411,7 +4457,10 @@ async function handleApi(req, res, pathname, url) {
     case "GET /api/remotes":
       sendJson(res, 200, simPairing
         ? { ok: true, pairing: true }
-        : { ok: true, pairing: false, multiRemote: simMultiRemote, slots: SIM_RF_SLOTS, reply: simRfInfo() });
+        : { ok: true, pairing: false, multiRemote: simMultiRemote, slots: SIM_RF_SLOTS, modelOverrides: Object.fromEntries(simRemoteModels), reply: simRfInfo() });
+      return;
+    case "POST /api/remote-model":
+      handleRemoteModelSet(res, params);
       return;
     case "GET /api/remotes/diagnostics":
       handleDiagGet(res, req.url ?? "");
@@ -4598,7 +4647,8 @@ async function handleApi(req, res, pathname, url) {
       await handleRemotePair(res, params);
       return;
     case "POST /api/sim/remotes":
-      // Sim only: set the radio's slot table, e.g. {"devices":[{"EquadID":"16417","SkinId":"5","DeviceIndex":"1"}]}.
+      // Sim only: set the radio's slot table, e.g. {"devices":[{"EquadID":"16417","SkinId":"5","DeviceIndex":"1"}]};
+      // "partial": true when a paired remote may be missing from it.
       if (!Array.isArray(params.devices)) {
         sendError(res, 400, "body must contain a devices array");
         return;
@@ -4609,6 +4659,7 @@ async function handleApi(req, res, pathname, url) {
         DeviceIndex: String(d.DeviceIndex ?? i + 1),
         RFID: String(d.RFID ?? 1000000001 + i)
       }));
+      simRemotesPartial = params.partial === true;
       sendJson(res, 200, { ok: true, reply: simRfInfo() });
       return;
     case "GET /api/bt-call":

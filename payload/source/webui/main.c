@@ -298,6 +298,9 @@ static void handle_client(int client) {
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/remotes/diagnostics") == 0) {
         if (request_same_origin_json(&req)) render_remote_diag_set_json(client, &req);
         else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/remote-model") == 0) {
+        if (request_same_origin_json(&req)) render_remote_model_set_json(client, &req);
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/remote-pair") == 0) {
         render_remote_pair_json(client, &req);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/remote-unpair") == 0) {
