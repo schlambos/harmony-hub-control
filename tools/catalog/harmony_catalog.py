@@ -142,14 +142,24 @@ class JsonClient:
         for candidate in candidates:
             try:
                 with self._opener.open(build(candidate), timeout=self._timeout) as response:
-                    return response.status, _decode(response.read())
+                    return self._reply(response.status, response, candidate)
             except urllib.error.HTTPError as error:
-                return error.code, _decode(error.read())
+                return self._reply(error.code, error, candidate)
             except (urllib.error.URLError, OSError):
                 continue
         if len(candidates) > 1:
             raise CatalogError(SERVICE_GONE_MESSAGE)
         raise CatalogError(f"could not reach {urllib.parse.urlsplit(url).netloc}") from None
+
+    def _reply(self, status: int, response, candidate: str) -> tuple[int, object]:
+        body = response.read()
+        payload = _decode(body)
+        if status != 200:
+            try:
+                self.refusal_clues = _refusal_clues(response, candidate, body, payload)
+            except Exception:  # odd metadata must not hide the refusal, or leave an older reply's clues
+                self.refusal_clues = None
+        return status, payload
 
     def get(self, url: str, *, token: str | None = None,
             headers: dict[str, str] | None = None) -> tuple[int, object]:
@@ -200,6 +210,31 @@ def _decode(body: bytes) -> object:
         return json.loads(body.decode("utf-8", errors="replace"))
     except ValueError:
         return None
+
+
+# How known Server headers start, and the only words printed about them.
+SERVER_FAMILIES = ("microsoft-iis", "microsoft-httpapi", "awselb", "cloudfront", "cloudflare", "akamai", "nginx", "apache")
+
+
+def _refusal_clues(response, candidate: str, body: bytes, payload: object) -> str:
+    """What kind of reply this non-200 was, in fixed words that are safe to
+    paste in a public issue. Clues, not a diagnosis (#738)."""
+    # After a redirect urllib won't follow, an HTTPError's url is the target; its fp is the reply itself.
+    url = getattr(response.fp, "url", None) or response.url
+    host = urllib.parse.urlsplit(url or "").hostname
+    headers = response.headers or {}
+    server = (headers.get("Server") or "").lower()
+    kind = ("empty" if not body.strip()
+            else "json" if payload is not None or body.strip() == b"null"
+            else "html" if "html" in (headers.get("Content-Type") or "").lower()
+            or re.search(rb"<(!doctype\s+)?html", body[:1024], re.IGNORECASE)
+            else "other")
+    # The error field stock Harmony reads from these services (harmonywebservices/core/common.lua:263).
+    code = payload.get("ErrorCode") if isinstance(payload, dict) else None
+    return (f"host={host if host in CATALOG_HOSTS else 'other' if host else 'unknown'}, "
+            f"url_changed={'unknown' if not url else 'no' if url == candidate else 'yes'}, "
+            f"server={next((s for s in SERVER_FAMILIES if server.startswith(s)), 'other') if server else 'unknown'}, "
+            f"body={kind}" + (f", error_code={code}" if type(code) is int and 0 <= code < 100000 else ""))
 
 
 def client_id() -> str:
@@ -524,6 +559,10 @@ def harmony_signin(client: JsonClient, tokens: LipTokens, *, after_browser_signi
         body["id_token"] = tokens.id_token
     status, payload = client.post(HARMONY_SIGNIN_URL, body, token=tokens.access_token)
     if status != 200:
+        if after_browser_signin:
+            clues = (getattr(client, "refusal_clues", None)
+                     or "host=unknown, url_changed=unknown, server=unknown, body=unknown")
+            print(f"harmony_catalog: final sign-in reply: HTTP {status}, {clues}", file=sys.stderr)
         raise CatalogError(_refused_after_browser(status) if after_browser_signin
                            else _rejected("Harmony rejected the bootstrap", status))
     if not isinstance(payload, dict):
