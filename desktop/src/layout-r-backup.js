@@ -1,8 +1,9 @@
 "use strict";
 
 // Path B | T1 Step 0: read-only preflight and verified PC backup for Harmony Hub.
-// Pre-write only: never modifies the hub, mounts filesystems, uploads helpers,
-// flashes, reboots, restores, or authorizes a migration.
+// Pre-write only: never writes the hub's flash, mounts filesystems, reboots,
+// restores, or authorizes a migration. The only upload is a caller-supplied
+// BusyBox, to hub RAM, deleted when finished.
 //
 // Reuses hub-update.js's SSH key discovery and default OpenSSH path, while
 // keeping binary reads strictly raw Buffers/streams (never UTF-8 decoded).
@@ -51,7 +52,13 @@ const KNOWN_MTD3_SHA256 = Object.freeze([
   "795dfddfccebbf04438c0d59cbf7bbd99ba2bef6e17805e418424cedb163b053",
 ]);
 
-const PREFLIGHT_COMMAND = [
+// Stock BusyBox 1.13.4 has no df, sha256sum or tar. Melodious 2.x carries them
+// here, off the SSH PATH; 3.0's slim root has them on PATH.
+const HUB_BUSYBOX = "/data/codex/bin/busybox-extra";
+const UPLOAD_RAM_MARGIN_BYTES = 4 * 1024 * 1024; // the spare RAM hub-update.js keeps
+
+// "$@" is the BusyBox to run the tools from, or empty for the ones on PATH.
+const preflightCommand = (busybox) => [
   'echo "@@OSRELEASE@@"; cat /proc/sys/kernel/osrelease 2>/dev/null || true',
   'echo "@@VERSION@@"; cat /proc/version 2>/dev/null || true',
   'echo "@@FW_VERSION@@"; cat /etc/version 2>/dev/null || true',
@@ -61,10 +68,14 @@ const PREFLIGHT_COMMAND = [
   'echo "@@MOUNTS@@"; cat /proc/self/mounts 2>/dev/null || cat /proc/mounts 2>/dev/null || true',
   'echo "@@FLAGS@@"; for i in 0 1 2 3 4 5 6; do echo "mtd$i=$(cat /sys/class/mtd/mtd$i/flags 2>/dev/null || echo UNAVAILABLE)"; done',
   'echo "@@DEVICES@@"; for i in 0 1 2 3 4 5 6; do if [ -c /dev/mtd${i}ro ]; then echo "mtd$i=/dev/mtd${i}ro"; elif [ -c /dev/mtd$i ]; then echo "mtd$i=/dev/mtd$i"; else echo "mtd$i=UNAVAILABLE"; fi; done',
-  'echo "@@DF@@"; df -k 2>/dev/null || echo UNAVAILABLE',
-  'echo "@@CAP_SHA256@@"; sha256sum </dev/null 2>/dev/null || echo UNAVAILABLE',
-  'echo "@@CAP_MD5@@"; md5sum </dev/null 2>/dev/null || echo UNAVAILABLE',
-  'echo "@@CAP_TAR@@"; if (command -v tar >/dev/null 2>&1 || type tar >/dev/null 2>&1); then echo AVAILABLE; else echo UNAVAILABLE; fi',
+  // tar must archive this /data without a word: busybox-extra's skips names of 100 characters or more
+  // (Melodious's own webui-handoff backups have them) with only a warning and exit 0.
+  `echo "@@TOOLS@@"; set -- '${busybox}'; if [ -x "$1" ] && "$@" df -k / >/dev/null 2>&1 && "$@" sha256sum </dev/null >/dev/null 2>&1 && "$@" md5sum </dev/null >/dev/null 2>&1 && o=$("$@" tar -cf /dev/null -C /data . 2>&1) && [ -z "$o" ]; then echo BUSYBOX; else set --; fi`,
+  // The exit status is not checked: on 2.6.31 the root union hides /mnt/data, so df prints its table and exits 1.
+  'echo "@@DF@@"; "$@" df -k 2>/dev/null',
+  'echo "@@CAP_SHA256@@"; "$@" sha256sum </dev/null 2>/dev/null || echo UNAVAILABLE',
+  'echo "@@CAP_MD5@@"; "$@" md5sum </dev/null 2>/dev/null || echo UNAVAILABLE',
+  'echo "@@CAP_TAR@@"; if [ $# -gt 0 ] || (command -v tar >/dev/null 2>&1 || type tar >/dev/null 2>&1); then echo AVAILABLE; else echo UNAVAILABLE; fi',
 ].join("; ");
 
 const CRC32_TABLE = (() => {
@@ -140,7 +151,7 @@ function createBinarySsh({ host, keyPath, port = 22, sshPath = defaultSshPath(),
   const base = sshArgs({ port, keyPath, knownHosts });
   const target = `root@${host}`;
 
-  function exec(command, { timeoutMs = 120000 } = {}) {
+  function exec(command, { input, timeoutMs = 120000 } = {}) {
     return new Promise((resolve, reject) => {
       const child = spawn(sshPath, [...base, target, command], { stdio: ["pipe", "pipe", "pipe"] });
       const outChunks = [];
@@ -157,7 +168,7 @@ function createBinarySsh({ host, keyPath, port = 22, sshPath = defaultSshPath(),
         if (code === 0 && !timedOut) resolve({ stdout: Buffer.concat(outChunks), stderr });
         else reject(new BackupError(formatSshError(stderr, code, timedOut, command)));
       });
-      child.stdin.end();
+      child.stdin.end(input);
     });
   }
 
@@ -815,7 +826,7 @@ function evaluateStockRestoreSuitability({
   const isKernel618 = /^6\.18\b/.test(osrelease || "");
   const isKernelStock = /^2\.6\.31\b/.test(osrelease || "");
   let startingState = "indeterminate";
-  if (twoSlotSpan.spansTwoSlots || isKernel618) startingState = "two-slot-6.18";
+  if (twoSlotSpan.spansTwoSlots && twoSlotSpan.validCrc) startingState = "two-slot-6.18";
   else if (isKernelStock && mtd1Inspection.validStock && mtd2Inspection.validStock) startingState = "stock-2.6.31";
 
   const reasons = [];
@@ -878,7 +889,7 @@ function getTransport(options) {
   });
 }
 
-function parsePreflightOutput(rawText) {
+function parsePreflightOutput(rawText, busybox) {
   const sections = splitSections(rawText);
   const osrelease = sections.OSRELEASE || null;
   const version = sections.VERSION || null;
@@ -906,7 +917,7 @@ function parsePreflightOutput(rawText) {
   }
   if (!shaCap && !md5Cap) indeterminateReasons.push("Neither sha256sum nor md5sum is available on the hub for independent checksum verification.");
   else if (!shaCap) indeterminateReasons.push("sha256sum is unavailable on the hub; falling back to remote md5sum plus local SHA-256.");
-  if (!tarCap) indeterminateReasons.push("tar is unavailable on the hub; file-level /data backup cannot be captured.");
+  if (!tarCap) indeterminateReasons.push("tar is unavailable on the hub or cannot archive all of /data; file-level /data backup cannot be captured.");
   if (!mountedFreeSpace.dfAvailable) indeterminateReasons.push("df -k is unavailable or produced no mounted filesystem space output.");
 
   let status = "ok";
@@ -926,14 +937,45 @@ function parsePreflightOutput(rawText) {
     writability,
     mtdDevices,
     capabilities: { sha256sum: shaCap, md5sum: md5Cap, tar: tarCap, df: mountedFreeSpace.dfAvailable },
+    hubBusybox: sections.TOOLS === "BUSYBOX" ? busybox : null, // null: the tools on PATH
   };
 }
 
-/** Run the strictly read-only Step 0 preflight probe over SSH. */
+/**
+ * Probe the hub and hand the result to `use`. When the hub's own tools fall
+ * short, options.busyboxPath (a hub BusyBox on this computer) runs from hub
+ * RAM instead and is deleted once `use` is done.
+ */
+async function withPreflight(transport, options, timeoutMs, use) {
+  const probe = async (busybox) => {
+    const { stdout } = await transport.exec(preflightCommand(busybox), { timeoutMs });
+    return parsePreflightOutput(Buffer.from(stdout).toString("utf8"), busybox);
+  };
+  const preflight = await probe(HUB_BUSYBOX);
+  const { sha256sum, tar, df } = preflight.capabilities;
+  if (!options.busyboxPath || !preflight.canCapture || (sha256sum && tar && df)) return use(preflight);
+
+  const body = fs.readFileSync(options.busyboxPath);
+  const freeKb = preflight.memory.memAvailableKb ?? preflight.memory.memFreeKb;
+  const ramDisk = preflight.mounts.some((m) => m.mountPoint === "/var/volatile" && /^(tmpfs|ramfs)$/.test(m.fsType));
+  if (!ramDisk || freeKb * 1024 < body.length + UPLOAD_RAM_MARGIN_BYTES) {
+    preflight.indeterminateReasons.push("The supplied BusyBox was not uploaded: /var/volatile is not a RAM disk, or the hub has too little free RAM.");
+    return use(preflight);
+  }
+  // BusyBox takes the applet from its first argument only when its own name starts with "busybox".
+  const remote = `/var/volatile/busybox-${crypto.randomBytes(8).toString("hex")}`;
+  try {
+    await transport.exec(`cat > ${remote} && chmod 700 ${remote}`, { input: body });
+    return await use(await probe(remote));
+  } finally {
+    // This fails only when the hub is unreachable; a reboot then clears the copy.
+    await transport.exec(`rm -f ${remote}`).catch(() => {});
+  }
+}
+
+/** Run the Step 0 preflight probe over SSH. */
 async function runPreflight(options) {
-  const transport = getTransport(options);
-  const { stdout } = await transport.exec(PREFLIGHT_COMMAND, { timeoutMs: options.timeoutMs || 30000 });
-  return parsePreflightOutput(Buffer.from(stdout).toString("utf8"));
+  return withPreflight(getTransport(options), options, options.timeoutMs || 30000, (preflight) => preflight);
 }
 
 function formatDateStamp(now = new Date()) {
@@ -984,11 +1026,14 @@ function isSafeMtdPath(devicePath) {
  */
 async function captureBackup(options) {
   const transport = getTransport(options);
+  return withPreflight(transport, options, options.preflightTimeoutMs || 30000,
+    (preflight) => captureWithPreflight(transport, preflight, options));
+}
+
+async function captureWithPreflight(transport, preflight, options) {
   const baseDir = options.baseDir || defaultBackupBaseDir();
   const timeoutMs = options.timeoutMs || 180000;
   const now = options.now instanceof Date ? options.now : new Date();
-  const { stdout } = await transport.exec(PREFLIGHT_COMMAND, { timeoutMs: options.preflightTimeoutMs || 30000 });
-  const preflight = parsePreflightOutput(Buffer.from(stdout).toString("utf8"));
 
   if (!preflight.canCapture) {
     return {
@@ -996,7 +1041,7 @@ async function captureBackup(options) {
       captureVerified: false,
       backupDir: null,
       preflight,
-      startingState: /^6\.18\b/.test(preflight.kernel.osrelease || "") ? "two-slot-6.18" : "indeterminate",
+      startingState: "indeterminate",
       stockRestoreSuitability: {
         suitable: false,
         status: "indeterminate",
@@ -1010,7 +1055,8 @@ async function captureBackup(options) {
 
   const backupDir = createFreshBackupDir(baseDir, { label: options.label || "", now });
   const remoteAlg = preflight.capabilities.sha256sum ? "sha256" : (preflight.capabilities.md5sum ? "md5" : null);
-  const hashTool = remoteAlg === "sha256" ? "sha256sum" : (remoteAlg === "md5" ? "md5sum" : null);
+  const tool = preflight.hubBusybox ? `'${preflight.hubBusybox}' ` : "";
+  const hashTool = remoteAlg === "sha256" ? `${tool}sha256sum` : (remoteAlg === "md5" ? `${tool}md5sum` : null);
   const limitations = [ATOMIC_NOTICE, ...preflight.indeterminateReasons];
   const partitions = [];
   let streamAborted = false;
@@ -1111,7 +1157,7 @@ async function captureBackup(options) {
   } else {
     const tarDest = path.join(backupDir, DATA_BACKUP_FILE);
     try {
-      const streamed = await transport.streamToFile("tar -cf - -C /data .", tarDest, { timeoutMs });
+      const streamed = await transport.streamToFile(`${tool}tar -cf - -C /data .`, tarDest, { timeoutMs });
       dataBackup.bytes = streamed.bytes;
       dataBackup.localSha256 = streamed.sha256;
       dataBackup.localMd5 = streamed.md5;
@@ -1129,7 +1175,7 @@ async function captureBackup(options) {
       } else {
         const remote = await readRemoteHash(
           transport,
-          `{ tar -cf - -C /data . ; echo "@@TAR_EXIT=$?@@" >&2; } | ${hashTool}`,
+          `{ ${tool}tar -cf - -C /data . ; echo "@@TAR_EXIT=$?@@" >&2; } | ${hashTool}`,
           remoteAlg,
           "-",
           timeoutMs,
