@@ -23,6 +23,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,6 +54,9 @@
 #define MAX_UNCOMP_UBOOT	(16U * 1024U * 1024U)
 #define CACHE_FLOOR_KIB		448U
 
+#ifndef UPLOAD_IDLE_TIMEOUT_MS
+#define UPLOAD_IDLE_TIMEOUT_MS	60000
+#endif
 #ifndef MTDFLASH_BIN
 #define MTDFLASH_BIN		"/sbin/mtdflash"
 #endif
@@ -851,7 +855,20 @@ static int read_upload_body(const char *dst_path, size_t max_bytes,
 	sha256_init(&ctx);
 	while (got < cl) {
 		size_t want = (cl - got) < sizeof(buf) ? (cl - got) : sizeof(buf);
-		ssize_t r = read(0, buf, want);
+		struct pollfd pfd = { .fd = 0, .events = POLLIN };
+		int ready;
+		ssize_t r;
+
+		while ((ready = poll(&pfd, 1, UPLOAD_IDLE_TIMEOUT_MS)) < 0 && errno == EINTR)
+			;
+		if (ready <= 0) {
+			close(fd);
+			unlink(dst_path);
+			snprintf(err, err_sz, "upload stalled (%lu of %lu bytes)",
+				 (unsigned long)got, cl);
+			return -1;
+		}
+		r = read(0, buf, want);
 		if (r <= 0) {
 			close(fd);
 			unlink(dst_path);
@@ -1946,14 +1963,86 @@ static int write_stock_span(const struct mtd_part *parts, int nparts,
 }
 
 /* ---- Endpoint handlers ------------------------------------------------- */
+/* True while a POST holds the flash lock. The probe drops it at once. */
+static int flash_busy(void)
+{
+	char lock_path[96];
+	int fd, busy;
+
+	snprintf(lock_path, sizeof(lock_path), "%s/recovery-flash.lock", TMP_DIR);
+	fd = open(lock_path, O_RDONLY);
+	if (fd < 0)
+		return 0;
+	busy = flock(fd, LOCK_EX | LOCK_NB) < 0;
+	close(fd);
+	return busy;
+}
+
+/* Optional sha256=<label> on GET /status: 0 absent, 1 present, -1 refused. */
+static int status_sha_label(const char *qs, char out[32])
+{
+	int found = 0;
+
+	while (qs && *qs) {
+		size_t len = strcspn(qs, "&");
+
+		if (len >= 6 && !strncmp(qs, "sha256", 6) && (len == 6 || qs[6] == '=')) {
+			size_t i, vlen = len > 7 ? len - 7 : 0;
+
+			if (found++ || vlen == 0 || vlen >= 32)
+				return -1;
+			for (i = 0; i < vlen; i++)
+				if (!isalnum((unsigned char)qs[7 + i]) && qs[7 + i] != '-' && qs[7 + i] != '_')
+					return -1;
+			memcpy(out, qs + 7, vlen);
+			out[vlen] = '\0';
+		}
+		qs += len;
+		if (*qs == '&')
+			qs++;
+	}
+	return found;
+}
+
 static void handle_status(const struct mtd_part *parts, int nparts)
 {
 	char ssh_state[64] = "disabled_no_keys:none", *colon;
+	char label[32], sha[65], dev[128], sha_json[128] = "";
+	int busy = flash_busy();
+	int want_sha = status_sha_label(getenv("QUERY_STRING"), label);
 	const char *ssh_status = "disabled_no_keys", *ssh_src = "none";
 	int is_layout_r = find_part(parts, nparts, "recovery", NULL) != NULL;
-	FILE *f = fopen(SSH_STATE_PATH, "r");
+	FILE *f;
 	int i;
 
+	if (want_sha < 0) {
+		send_err(400, "Bad Request", "invalid sha256 parameter (one partition label)");
+		return;
+	}
+	if (want_sha) {
+		const struct mtd_part *p = find_part(parts, nparts, label, NULL);
+
+		if (!p) {
+			send_err(404, "Not Found", "target MTD partition not found");
+			return;
+		}
+		if (busy) {
+			send_err(409, "Conflict", "another flash operation is already in progress");
+			return;
+		}
+		snprintf(dev, sizeof(dev), "%s/mtd%uro", MTD_DEV_DIR, p->index);
+		if (sha256_file_hex(dev, sha) < 0) {
+			snprintf(dev, sizeof(dev), "%s/mtd%u", MTD_DEV_DIR, p->index);
+			if (sha256_file_hex(dev, sha) < 0) {
+				send_err(500, "Internal Server Error", "cannot read MTD partition");
+				return;
+			}
+		}
+		snprintf(sha_json, sizeof(sha_json), "\"sha256\":\"%s\",\"sha256_label\":\"%s\",",
+			 sha, label);
+	}
+
+	f = fopen(SSH_STATE_PATH, "r");
 	if (f) {
 		if (fgets(ssh_state, sizeof(ssh_state), f)) {
 			size_t l = strlen(ssh_state);
@@ -1971,8 +2060,9 @@ static void handle_status(const struct mtd_part *parts, int nparts)
 
 	printf("Status: 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n\r\n");
 	printf("{\"ok\":true,\"mode\":\"recovery\",\"layout\":\"%s\",\"ip\":\"192.168.76.1\","
-	       "\"ssh\":\"%s\",\"ssh_key_source\":\"%s\",\"partitions\":[",
-	       is_layout_r ? "layout-r" : "stock", ssh_status, ssh_src);
+	       "\"ssh\":\"%s\",\"ssh_key_source\":\"%s\",\"busy\":%s,%s\"partitions\":[",
+	       is_layout_r ? "layout-r" : "stock", ssh_status, ssh_src,
+	       busy ? "true" : "false", sha_json);
 	for (i = 0; i < nparts; i++) {
 		printf("%s{\"mtd\":\"mtd%u\",\"label\":\"%s\",\"offset\":\"0x%06x\","
 		       "\"size\":%u,\"writable\":%s}",
@@ -2149,7 +2239,9 @@ static void handle_flash(const struct mtd_part *parts, int nparts, const char *t
 		} else {
 			snprintf(uimg_use, sizeof(uimg_use), "%s", up_path);
 		}
-		if (verify_uimage_file(uimg_use, max_bytes, NULL, "loader", "recovery",
+		if (verify_uimage_file(uimg_use, max_bytes,
+				       find_part(parts, nparts, "recovery", NULL) ? "k6s2-r" : NULL,
+				       "loader", "recovery",
 				       ih_name, sizeof(ih_name), err, sizeof(err)) < 0) {
 			if (is_tar) rm_rf_dir(tar_dir);
 			unlink(up_path);
