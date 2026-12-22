@@ -1381,10 +1381,11 @@ export function createTouchScreenView(section) {
           if (hsearch) hsearch.placeholder = seqList ? "Search sequences" : "Search commands";
           if (seqList) {
             const lq = q.trim().toLowerCase();
+            const check = icon("check", { cls: "pick-check", label: "Current" });
             const smatches = longSequences.filter((s) => !lq || s.name.toLowerCase().includes(lq));
             $("[data-h-list]").innerHTML = smatches.map((s) => {
               const on = seqPick && String(seqPick.sequenceId) === String(s.sequenceId);
-              return `<button type="button" class="pick-row${on ? " is-current" : ""}" data-h-seq="${escapeHtml(s.sequenceId)}"><span>${escapeHtml(s.name || `Sequence ${s.sequenceId}`)}</span></button>`;
+              return `<button type="button" class="pick-row${on ? " is-current" : ""}" data-h-seq="${escapeHtml(s.sequenceId)}"><span>${escapeHtml(s.name || `Sequence ${s.sequenceId}`)}</span>${on ? check : ""}</button>`;
             }).join("") || `<p class="list-note">${longSequences.length ? "No matching sequences." : "No sequences in this activity yet. Create one in the Sequences tab."}</p>`;
           } else {
             const matches = searchDeviceCommands(devices, deviceId, q);

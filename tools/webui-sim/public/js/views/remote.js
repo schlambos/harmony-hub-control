@@ -33,6 +33,7 @@ import {
 } from "./remote-model.js";
 import { PAIRING_BANNER_SLOT, mountPairingBanners } from "./pairing-banner.js";
 import { parseSequenceSteps } from "./sequence-model.js";
+import { holdSupported } from "../wizard-model.js";
 import { PAIRING_KINDS, pairingKindOf } from "./pairing-model.js";
 import { openPairingSheet } from "./pairing-sheet.js";
 import { startFailureText } from "./restrictions-model.js";
@@ -277,6 +278,7 @@ export function createRemoteView(section) {
      for its sequence soft buttons; starting another sequence replaces the
      one in progress. */
   let sequenceRun = 0;
+  let sequenceStop = null;
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   async function runSequence(action, label, el) {
@@ -296,6 +298,10 @@ export function createRemoteView(section) {
       return false;
     }
     const run = ++sequenceRun;
+    const previousStop = sequenceStop;
+    if (previousStop) await previousStop();
+    if (run !== sequenceRun) return false;
+    if (sequenceStop === previousStop) sequenceStop = null;
     vibrate();
     setStatus(`${label ?? name}: running sequence "${name}"…`, "sending");
     for (const step of steps) {
@@ -303,10 +309,18 @@ export function createRemoteView(section) {
       if (step.kind === "delay") {
         await sleep(Math.min(Math.max(step.seconds || 0, 0), 60) * 1000);
       } else {
-        const sent = await sendCommand(
-          { deviceId: step.deviceId, command: step.command, functionId: step.functionId },
-          { label: step.command, activityId, status: setStatus, note: sendNote },
-        );
+        const command = { deviceId: step.deviceId, command: step.command, functionId: step.functionId };
+        const options = { label: step.command, activityId, status: setStatus, note: sendNote };
+        let sent;
+        if (step.holdMs && holdSupported(hub.deviceById(step.deviceId), step.command)) {
+          const stop = repeatCommand(command, { ...options, holdMs: step.holdMs });
+          if (!stop) return false;
+          sequenceStop = stop;
+          sent = await stop.done;
+          if (sequenceStop === stop) sequenceStop = null;
+        } else {
+          sent = await sendCommand(command, options);
+        }
         if (!sent || run !== sequenceRun) return false;
         await sleep(250);
       }
