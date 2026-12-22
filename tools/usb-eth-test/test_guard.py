@@ -868,19 +868,19 @@ exit 0
 # address appears in FAKE_WIFI_IP, as its default.script would configure)
 # and stays alive as the client, its pid in the pid file being watched.
 FAKE_UDHCPC_CLIENT = """#!/bin/sh
-echo "udhcpc $*" >> "$FAKE_LOG"
 echo "192.168.1.50" > "$FAKE_WIFI_IP"
 echo $$ > "$FAKE_UDHCPC_PID"
+echo "udhcpc $*" >> "$FAKE_LOG"
 exec sleep 300
 """
 
 # wpa_supplicant for NetworkSupervision: logs the start and answers
 # wpa_cli again (its control interface is back and association completes).
 FAKE_WPA_SUPPLICANT = """#!/bin/sh
-echo "wpa_supplicant $*" >> "$FAKE_LOG"
 rm -f "$FAKE_SUPP_DEAD"
 echo COMPLETED > "$FAKE_WPA_STATE"
 echo $$ > "$FAKE_SUPP_PID"
+echo "wpa_supplicant $*" >> "$FAKE_LOG"
 exec sleep 300
 """
 
@@ -1202,6 +1202,7 @@ class GuardAndService(unittest.TestCase):
         self.assertTrue(self.wait(lambda: not lan.exists()), "codex-lan-dev still names the cable")
         self.assertTrue(self.wait(lambda: not wifi_off.exists()), "Wi-Fi stayed off")
         self.assertTrue(self.wait(lambda: multicast("ath0") and not multicast("eth2")), "multicast stayed on the cable")
+        self.assertTrue(self.wait(lambda: (sb.dir / "guard.log").exists() and "restored local traffic on Wi-Fi" in (sb.dir / "guard.log").read_text()), "recover never finished")
         calls = sb.calls()
         self.assertIn("wpa_cli -i ath0 reconnect", calls)
         self.assertIn("net-remove eth2 ath0", calls)
