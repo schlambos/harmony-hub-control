@@ -949,6 +949,32 @@ void render_update_status_json(int fd) {
     fclose(f);
 }
 
+/* USB Ethernet's hal copy, which lets a remote's Sync work with Wi-Fi off
+ * (issue #705). rcS.local builds and binds it at boot. */
+#define HAL_COPY_MD5 "a9105d66f3e7c683ce670541629b831c"
+#define HAL_COPY_STOCK_MD5 "a3fdd823440c43f36e235fe51c45f008"
+#define HAL_COPY_MULTI_MD5 "cafdd7930309c7d74a6a41a87642f0c1"
+#define HAL_COPY_FLASH_NEED (363640 + 128 * 1024)
+
+/* "bound" once it runs for USB Ethernet. Until then what the next restart
+ * starts from: "current", "old" or "missing"; or "blocked" when rcS.local
+ * would leave it out. NULL while USB Ethernet is off. */
+static const char *hal_copy_state(void) {
+    char conf[512], gates[8] = "", tries[16], md5[40] = "";
+    struct statvfs st;
+    if (read_text("/data/codex/usb_eth.conf", conf, sizeof(conf)) <= 0 || !strstr(conf, "ENABLED=1")) return NULL;
+    file_md5("/usr/bin/hal", md5, sizeof(md5));
+    read_text("/var/run/codex_hal_gates", gates, sizeof(gates));
+    if (strcmp(md5, HAL_COPY_MD5) == 0 && strlen(gates) > 3 && gates[3] == '1') return "bound";
+    if (!gates[0] && strcmp(md5, HAL_COPY_STOCK_MD5) != 0 && strcmp(md5, HAL_COPY_MULTI_MD5) != 0) return "blocked";
+    if (read_text("/data/codex/hal_remotes.tries", tries, sizeof(tries)) > 0 && atoi(tries) >= 3) return "blocked";
+    md5[0] = 0;
+    if (file_md5("/data/codex/bin/hal_remotes", md5, sizeof(md5)) == 0 && strcmp(md5, HAL_COPY_MD5) == 0) return "current";
+    if (statvfs("/data", &st) == 0 &&
+        (unsigned long long)st.f_bavail * st.f_frsize < HAL_COPY_FLASH_NEED) return "blocked";
+    return md5[0] ? "old" : "missing";
+}
+
 /* GET /api/version: which Melodious release this hub runs and what its API
  * offers, so an app can say "update the hub" before a feature fails. Hubs
  * older than 1.3.0 answer 404 here. */
@@ -977,6 +1003,7 @@ void render_version_json(int fd) {
         "wol-devices"
     };
     FILE *f = send_json_start(fd, "200 OK");
+    const char *hal_copy;
     size_t i;
     if (!f) return;
     fputs("{\"ok\":true,\"product\":\"melodious\",\"version\":\"" MELODIOUS_VERSION "\",", f);
@@ -1002,6 +1029,9 @@ void render_version_json(int fd) {
     /* Whether web sign-in is on: with it off, /export/bundle omits the
        Logitech account files, and the Backup screen says so. */
     fprintf(f, ",\"webuiAuthEnabled\":%s", webui_auth_is_enabled() ? "true" : "false");
+    /* The Wired Ethernet page says when Sync with Wi-Fi off needs a restart. */
+    hal_copy = hal_copy_state();
+    if (hal_copy) fprintf(f, ",\"halCopy\":\"%s\"", hal_copy);
     fputs("}\n", f);
     fclose(f);
 }

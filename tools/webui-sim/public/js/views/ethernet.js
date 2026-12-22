@@ -16,7 +16,7 @@
 import * as api from "../api.js";
 import { confirmDialog, escapeHtml, iconTile, listRow, screenTitle, sectionLabel, snackbar } from "../ui/shell.js";
 import {
-  addressChangeWarning, canEnable, canRetry, ethernetDetails, ethernetState, pollDelay, staticFormValues, turnOffText,
+  addressChangeWarning, canEnable, canRetry, ethernetDetails, ethernetState, pollDelay, staticFormValues, syncNeedsRestart, turnOffText,
   turnOnText, validateStatic, wifiOffText,
 } from "./ethernet-model.js";
 import { textField } from "./device-sheets.js";
@@ -38,6 +38,7 @@ export function createEthernetView(section) {
   let timer = null;
   let overview; // /api/network-overview; undefined while loading, null if it couldn't be read
   let overviewTimer = null;
+  let halCopy; // from /api/version, read with the overview
   let ipDraft = null; // { mode, values } while the IP form has unsaved edits
   let ipError = null; // { field, message }
 
@@ -79,7 +80,8 @@ export function createEthernetView(section) {
           <input type="checkbox" role="switch" class="m-switch" data-wifi-off${wifiOff ? " checked" : ""}${wifiDisabled ? " disabled" : ""} aria-label="Turn Wi-Fi off while the cable works">
         </label>
       </div>
-      <p class="list-note">With Wi-Fi off, the hub is reachable only at its wired address. It turns Wi-Fi off once the cable has carried local traffic for a minute and your router answers through it, and turns it back on by itself if the cable stops working, and after any restart.</p>`;
+      <p class="list-note">With Wi-Fi off, the hub is reachable only at its wired address. It turns Wi-Fi off once the cable has carried local traffic for a minute and your router answers through it, and turns it back on by itself if the cable stops working, and after any restart.</p>
+      ${syncNeedsRestart(status, halCopy) ? `<p class="list-note">Sync from the remote with Wi-Fi off starts working after the next hub restart.</p>` : ""}`;
   }
 
   function ipCard() {
@@ -200,9 +202,10 @@ export function createEthernetView(section) {
   // states (cable working, Wi-Fi off, router not answering), and a cable
   // unplugged or a router answering again must still show.
   async function loadOverview() {
-    const [o, s] = await Promise.allSettled([api.getNetworkOverview(), api.getUsbEth()]);
+    const [o, s, v] = await Promise.allSettled([api.getNetworkOverview(), api.getUsbEth(), api.getHubVersion()]);
     overview = o.status === "fulfilled" ? o.value : null;
     if (s.status === "fulfilled") status = s.value;
+    halCopy = v.value?.halCopy;
     if (!section.hidden && !editingIpForm()) render();
     scheduleOverview();
     if (!timer) schedule();

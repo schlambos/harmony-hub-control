@@ -232,6 +232,13 @@ export function pollDelay(status) {
   return 0;
 }
 
+/* While on: whether the next restart is what makes Sync work with Wi-Fi off.
+   `halCopy` is GET /api/version's: "bound" when it works already, "blocked"
+   when a restart won't help, absent on a hub that doesn't say. */
+export function syncNeedsRestart(status, halCopy) {
+  return Boolean(status?.enabled && status.supported) && ["missing", "old", "current"].includes(halCopy);
+}
+
 /* Text for the "turn on" dialog (here and in Settings). */
 export function turnOnText() {
   return "Experimental. Needs a self-powered OTG micro-USB Ethernet adapter with a supported chipset (see docs/USB_ETHERNET.md): the hub's micro-USB port can't power it. The hub switches that port to host mode, loads the adapter's driver and gets a wired address (DHCP, or a static address set on the Wired Ethernet page). Once your router answers through the cable, local traffic goes through it; Wi-Fi stays connected. While host mode is active, the micro-USB port can't be used as a USB device port until the hub restarts with Ethernet off. The hub doesn't restart now.";

@@ -5,10 +5,11 @@ The hub's hal is never shipped. This compiles the added code (hal_remotes.c,
 glue.s) with the pinned Zig, lays it over hal's unloaded .pdr bytes, and writes
 the edits the installers apply to the hub's own /usr/bin/hal: a program header
 that maps those bytes, the jumps into them, and PR #109's per-slot key-thread
-edits. See docs/TWO_SCREEN_REMOTES.md.
+edits. See docs/TWO_SCREEN_REMOTES.md. The same edits go to
+payload/source/hal_remotes_edits.h, for codex_usbeth hal-copy on the hub.
 
-    tools/build_hal_remotes.py                 build; write the patch file
-    tools/build_hal_remotes.py --check         build; fail if the patch file differs
+    tools/build_hal_remotes.py                 build; write the patch file and the header
+    tools/build_hal_remotes.py --check         build; fail if either differs
     tools/build_hal_remotes.py --stock <hal>   also apply to a stock hal and print the md5
     tools/build_hal_remotes.py --out <hal>     ... and write the patched hal there (never commit it)
 
@@ -30,6 +31,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "payload" / "source" / "hal_remotes"
 PATCH_FILE = ROOT / "payload" / "helpers" / "hal_remotes_patch.json"
+HEADER_FILE = ROOT / "payload" / "source" / "hal_remotes_edits.h"
 MULTI_PATCH_FILE = ROOT / "payload" / "helpers" / "hal_multiremote_patch.json"
 ZIG_VERSION = "0.16.0"
 
@@ -261,6 +263,34 @@ def apply(doc: dict, stock: bytes) -> bytes:
     return bytes(out)
 
 
+def header(doc: dict) -> str:
+    """The edits as C. The added code's zero padding is left out: hal-copy clears .pdr first."""
+    runs = []
+    for e in doc["edits"]:
+        offset, new = int(e["offset"], 16), bytes.fromhex(e["patched"])
+        if offset == PDR_OFFSET:
+            data = DATA_VADDR - BLOB_VADDR
+            runs += [(offset, new[:data].rstrip(b"\0")), (offset + data, new[data:].rstrip(b"\0"))]
+        else:
+            runs.append((offset, new))
+    joined = b"".join(new for _, new in runs)
+    return "\n".join([
+        "/* Built by tools/build_hal_remotes.py; do not edit by hand. The edits of",
+        " * payload/helpers/hal_remotes_patch.json, for codex_usbeth hal-copy. */",
+        f"#define HAL_COPY_SIZE {doc['size']}",
+        f"#define HAL_COPY_PDR_OFFSET 0x{PDR_OFFSET:05x}",
+        f"#define HAL_COPY_PDR_SIZE 0x{PDR_SIZE:04x}",
+        "static const struct { unsigned int offset, size; } HAL_COPY_RUNS[] = {",
+        *(f"    {{0x{offset:05x}, {len(new)}}}," for offset, new in runs),
+        "};",
+        "/* The runs' bytes, one after another. */",
+        "static const unsigned char HAL_COPY_BYTES[] = {",
+        *("    " + " ".join(f"0x{b:02x}," for b in joined[i : i + 16]) for i in range(0, len(joined), 16)),
+        "};",
+        "",
+    ])  # fmt: skip
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--check", action="store_true", help="fail if the committed patch file differs from this build")
@@ -287,9 +317,12 @@ def main() -> int:
     if args.check:
         if not PATCH_FILE.exists() or PATCH_FILE.read_text(encoding="utf-8") != text:
             sys.exit(f"{PATCH_FILE.relative_to(ROOT)} is not what this source builds")
+        if not HEADER_FILE.exists() or HEADER_FILE.read_text(encoding="utf-8") != header(doc):
+            sys.exit(f"{HEADER_FILE.relative_to(ROOT)} is not what this source builds")
         print(f"ok {doc['patched_md5']}")
         return 0
     PATCH_FILE.write_text(text, encoding="utf-8")
+    HEADER_FILE.write_text(header(doc), encoding="utf-8")
     code_bytes = next(len(e["patched"]) // 2 for e in doc["edits"] if e["offset"] == f"0x{PDR_OFFSET:05x}")
     print(f"{PATCH_FILE.relative_to(ROOT)}: {len(doc['edits'])} edits, blob {code_bytes} bytes, patched md5 {doc['patched_md5']}")
     return 0

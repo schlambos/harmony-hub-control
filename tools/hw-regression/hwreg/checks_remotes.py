@@ -107,14 +107,14 @@ def check_rf_inventory_and_maps(ctx: CheckContext) -> CheckResult:
 
     two_screen_hal_live = (
         caps.hal_running_md5 == HAL_TWO_SCREEN_MD5
-        and len(caps.hal_gates) == 3
+        and len(caps.hal_gates) in (3, 4)
         and caps.hal_gates[0] == "1"
     )
     multi_remote_hal_live = (
         (caps.hal_running_md5 == HAL_MULTI_REMOTE_MD5 and caps.hal_bind_mounted)
         or (
             caps.hal_running_md5 == HAL_TWO_SCREEN_MD5
-            and len(caps.hal_gates) == 3
+            and len(caps.hal_gates) in (3, 4)
             and caps.hal_gates[1] == "1"
         )
     )

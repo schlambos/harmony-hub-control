@@ -111,6 +111,29 @@ codex_need=$codex_two$codex_eth
 if [ "$(cat /data/codex/multi_remote.conf 2>/dev/null)" = "1" ] && [ ! -f /data/codex/bin/hal_multiremote ]; then
 	codex_need=1
 fi
+# USB Ethernet needs the current copy, and an update doesn't bring it: build it
+# from the stock hal, before anything is bound over that. Only a whole, checked
+# copy replaces what is there; if this fails, the block below goes on as before.
+if [ -n "$codex_eth" ]; then
+	codex_hal_md5=$(md5sum /usr/bin/hal)
+	codex_hal_remotes_md5=$(md5sum /data/codex/bin/hal_remotes 2>/dev/null)
+	if [ "${codex_hal_md5%% *}" = "a3fdd823440c43f36e235fe51c45f008" ] &&
+		[ "${codex_hal_remotes_md5%% *}" != "a9105d66f3e7c683ce670541629b831c" ]; then
+		codex_new=/data/codex/bin/hal_remotes.codex-new
+		codex_why=$(/data/codex/bin/codex_usbeth hal-copy /usr/bin/hal $codex_new 2>&1)
+		codex_hal_remotes_md5=$(md5sum $codex_new 2>/dev/null)
+		if [ "${codex_hal_remotes_md5%% *}" = "a9105d66f3e7c683ce670541629b831c" ] &&
+			$codex_new -h 2>&1 | grep 'Usage:' >/dev/null &&
+			mv -f $codex_new /data/codex/bin/hal_remotes; then
+			echo "$(date) codex hal copy for USB Ethernet built" >> /var/volatile/codex-init.log
+		else
+			rm -f $codex_new
+			echo "$(date) codex hal copy for USB Ethernet not built (${codex_why:-it failed its checks})" >> /var/volatile/codex-init.log
+		fi
+		unset codex_new codex_why
+	fi
+	unset codex_hal_md5 codex_hal_remotes_md5
+fi
 if [ -z "$codex_need" ] && [ -f /data/codex/bin/hal_remotes ]; then
 	# Switched off: the copy is no longer needed (it can't be deleted while it is bound).
 	rm -f /data/codex/bin/hal_remotes /data/codex/hal_remotes.tries

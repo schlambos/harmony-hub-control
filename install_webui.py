@@ -1385,6 +1385,8 @@ hal_matches_expected() {
   _bound=no
   grep " $HAL_PATH " "$R/proc/mounts" >/dev/null 2>&1 && _bound=yes
   _md5=$(md5sum "$R$HAL_PATH" 2>/dev/null | awk '{ print $1 }')
+  # the restart may have built the copy for USB Ethernet since _want was read
+  case "$_want:$(expected_hal_kind)" in stock:two-screen|stock:shared-copy|multi-remote:two-screen|multi-remote:shared-copy) _want=shared-copy _want_md5= ;; esac
   case "$_want" in
     two-screen|shared-copy)
       _exp=${_want_md5:-$(md5sum "$R$HAL_REMOTES" 2>/dev/null | awk '{ print $1 }')}

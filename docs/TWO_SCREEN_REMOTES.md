@@ -191,7 +191,9 @@ As for multi-remote, with four additions.
   says `1`, `once`, `serial` or `serial-once` and both files have exactly the
   md5s above. The stock file is never modified. The same copy is also bound
   while [USB Ethernet](USB_ETHERNET.md) is on, so the remote's Sync works with
-  Wi-Fi off. The installers put it on the hub when USB Ethernet is already on.
+  Wi-Fi off. The installers put it on the hub when USB Ethernet is already on;
+  otherwise `rcS.local` builds the same file at the next restart
+  (`codex_usbeth hal-copy`), if the hub has 483 KB of free flash.
 - **Gates.** `rcS.local` writes `/var/run/codex_hal_gates` before it binds the
   copy: `1` or `0` for two remotes with screens, multi-remote, serial, and a
   fourth `1` when USB Ethernet is on. `hal` reads that file once and nothing else. Without it every hook takes the stock path, so the
