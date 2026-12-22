@@ -583,8 +583,10 @@ test("a stock hub is moved in the exact order, and nothing is written before Ste
   // Asked again about this folder: it is done, and the hub is left alone.
   const { length } = hub.log;
   await env.run({ migrationDir: result.backupDir });
-  assert.equal(hub.log.length, length);
   await assert.rejects(env.run(), refusedWith("already-moved"));
+  hub.mode = "recovery"; // later on, for a reason of its own: that is not done, and nothing here is left to do
+  await assert.rejects(env.run({ migrationDir: result.backupDir }), refusedWith("in-recovery"));
+  assert.equal(hub.log.length, length);
 });
 
 test("hubs this can't move are refused with nothing written", async (t) => {

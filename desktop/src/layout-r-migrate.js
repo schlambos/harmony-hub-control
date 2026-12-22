@@ -427,6 +427,9 @@ class Migration {
     if (live.state === "stock" && this.status("recovery") !== "pending") {
       throw new MigrateError("restored", "This hub was put back on 2.6.31 since that move. Start a new one.");
     }
+    if (live.state === "recovery" && this.status("recovery-key") === "done") {
+      throw new MigrateError("in-recovery", "This hub was moved to 3.0 already, but it is in recovery now. Unplug its power, then plug it back in.");
+    }
     if (Object.entries(journal.release.assets).some(([name, { sha256: hash }]) => release.assets[name]?.sha256 !== hash)) {
       throw new MigrateError("other-release", `This move was started with Melodious ${journal.release.version}. Continue it with that release's files.`);
     }
