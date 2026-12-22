@@ -1097,7 +1097,7 @@ with open(sys.argv[2], 'r+b') as f:
 EOF
         mload="0x$(awk '$3 == "_text" { print $1 }' "$b/System.map")"
         mentry="0x$(awk '$3 == "kernel_entry" { print $1 }' "$b/System.map")"
-        mkimage -A mips -O linux -T kernel -C lzma -a "$mload" -e "$mentry" -n "Linux-$KVER-malta" \
+        mkimage -A mips -O linux -T kernel -C lzma -a "$mload" -e "$mentry" -n "Linux-$KVER-malta-k6s2-r" \
             -d "$b/vmlinux.lzma" "$OUT_DIR/vmlinux-malta.uImage" > /dev/null
         package_stage2 "$OUT_DIR/vmlinux-malta.uImage" qemu
     fi

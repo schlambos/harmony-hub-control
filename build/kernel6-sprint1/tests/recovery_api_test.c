@@ -19,6 +19,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -35,6 +36,11 @@ static char g_mtdflash_stub[192];
 static char g_mtdflash_log[192];
 
 #define K6_RECOVERY_API_HOST_TEST
+/* Upload idle timeout, shortened by the stall case so it does not wait 60 s. */
+static int g_upload_idle_ms = 60000;
+#define UPLOAD_IDLE_TIMEOUT_MS	g_upload_idle_ms
+/* Declare one byte more than is sent and keep the CGI's stdin open. */
+static int g_stall;
 #define MS_RDONLY 1
 #define MS_NOSUID 2
 #define MS_NODEV  4
@@ -166,7 +172,7 @@ static void invoke_cgi(const char *method, const char *path, const char *qs,
 		if (qs) setenv("QUERY_STRING", qs, 1); else unsetenv("QUERY_STRING");
 		if (xsha) setenv("HTTP_X_SHA256", xsha, 1); else unsetenv("HTTP_X_SHA256");
 		if (body && body_len > 0) {
-			snprintf(cl, sizeof(cl), "%lu", (unsigned long)body_len);
+			snprintf(cl, sizeof(cl), "%lu", (unsigned long)body_len + (g_stall ? 1 : 0));
 			setenv("CONTENT_LENGTH", cl, 1);
 		} else {
 			unsetenv("CONTENT_LENGTH");
@@ -183,12 +189,21 @@ static void invoke_cgi(const char *method, const char *path, const char *qs,
 			put += (size_t)w;
 		}
 	}
-	close(in_pipe[1]);
+	if (!g_stall) {
+		close(in_pipe[1]);
+	} else {
+		/* The CGI must answer by itself; kill it if it never does. */
+		struct pollfd pfd = { .fd = out_pipe[0], .events = POLLIN };
+		if (poll(&pfd, 1, 5000) == 0)
+			kill(pid, SIGKILL);
+	}
 	while (got + 1 < resp_sz && (n = read(out_pipe[0], resp_out + got, resp_sz - 1 - got)) > 0)
 		got += (size_t)n;
 	resp_out[got] = '\0';
 	close(out_pipe[0]);
 	waitpid(pid, NULL, 0);
+	if (g_stall)
+		close(in_pipe[1]);
 }
 
 
@@ -560,6 +575,52 @@ int main(void)
 	      strstr(resp, "\"label\":\"mfg\",\"offset\":\"0xff0000\",\"size\":65536"),
 	      "GET /status must report the full Layout R offset/size array");
 
+	/* 1b. GET /status: busy flag and ?sha256=<label> */
+	{
+		static const char *const bad[] = { "sha256=", "sha256", "sha256=../mfg", "sha256=mfg/",
+						   "sha256=%6dfg", "sha256=mfg&sha256=mfg" };
+		char p[256], want[128];
+		size_t i;
+		int lock;
+
+		snprintf(p, sizeof(p), "%s/recovery-flash.lock", g_tmpdir);
+		lock = open(p, O_RDWR | O_CREAT, 0600);
+		CHECK(lock >= 0 && flock(lock, LOCK_EX) == 0, "test must hold the flash lock");
+		invoke_cgi("GET", "/status", NULL, NULL, NULL, 0, resp, sizeof(resp));
+		CHECK(strstr(resp, "Status: 200 OK") && strstr(resp, "\"busy\":true"),
+		      "GET /status must report busy:true while the flash lock is held");
+		invoke_cgi("GET", "/status", "sha256=mfg", NULL, NULL, 0, resp, sizeof(resp));
+		CHECK(strstr(resp, "Status: 409"), "GET /status?sha256= must return 409 when busy");
+		close(lock);
+		invoke_cgi("GET", "/status", NULL, NULL, NULL, 0, resp, sizeof(resp));
+		CHECK(strstr(resp, "\"busy\":false"), "GET /status must report busy:false when unlocked");
+
+		memset(buf, 0x6d, 0x10000);
+		device_path(p, sizeof(p), 6, "");
+		write_file_bytes(p, buf, 0x10000);
+		sha256_bytes(buf, 0x10000, sha);
+		snprintf(want, sizeof(want), "\"sha256\":\"%s\",\"sha256_label\":\"mfg\"", sha);
+		invoke_cgi("GET", "/status", "sha256=mfg", NULL, NULL, 0, resp, sizeof(resp));
+		CHECK(strstr(resp, "Status: 200 OK") && strstr(resp, want),
+		      "GET /status?sha256=mfg must return that partition's SHA-256");
+		buf[0] ^= 1;
+		device_path(p, sizeof(p), 6, "ro");
+		write_file_bytes(p, buf, 0x10000);
+		sha256_bytes(buf, 0x10000, sha);
+		snprintf(want, sizeof(want), "\"sha256\":\"%s\",\"sha256_label\":\"mfg\"", sha);
+		invoke_cgi("GET", "/status", "sha256=mfg", NULL, NULL, 0, resp, sizeof(resp));
+		CHECK(strstr(resp, "Status: 200 OK") && strstr(resp, want),
+		      "GET /status?sha256= must read the read-only node first");
+		unlink(p);
+
+		invoke_cgi("GET", "/status", "sha256=mtd6", NULL, NULL, 0, resp, sizeof(resp));
+		CHECK(strstr(resp, "Status: 404"), "GET /status?sha256= unknown label must return 404");
+		for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+			invoke_cgi("GET", "/status", bad[i], NULL, NULL, 0, resp, sizeof(resp));
+			CHECK(strstr(resp, "Status: 400"), "malformed sha256 query must return 400");
+		}
+	}
+
 	/* 2. u-boot and mfg unconditionally refused (403) */
 	len = build_uimage(buf, "Linux-6.18.65-loader", 1024);
 	invoke_cgi("POST", "/flash/u-boot", NULL, NULL, buf, len, resp, sizeof(resp));
@@ -610,6 +671,9 @@ int main(void)
 		invoke_cgi("POST", "/flash/loader", NULL, NULL, buf, len, resp, sizeof(resp));
 		CHECK(strstr(resp, "Status: 200 OK") && strstr(resp, "\"ok\":true"),
 		      "stock map must still accept stock-map loader");
+		len = build_uimage(buf, "Linux-6.18.65-k6s2", 1024);
+		invoke_cgi("POST", "/flash/stage2", NULL, NULL, buf, len, resp, sizeof(resp));
+		CHECK(strstr(resp, "Status: 200 OK"), "stock map must still accept stock-map stage-2");
 		f = fopen(g_proc_mtd, "w");
 		fprintf(f,
 			"dev:    size   erasesize  name\n"
@@ -666,6 +730,26 @@ int main(void)
 	invoke_cgi("POST", "/flash/stage2", NULL, NULL, buf, len, resp, sizeof(resp));
 	CHECK(strstr(resp, "Status: 400") && strstr(resp, "wrong partition"), "recovery uImage refused on stage2");
 
+	/* 11b. Layout R takes only the k6s2-r stage-2 */
+	{
+		char p[256];
+
+		snprintf(p, sizeof(p), "%s/rec-store", g_tmpdir);
+		rm_rf_dir(p);
+		len = build_uimage(buf, "Linux-6.18.65-k6s2", 1024);
+		reset_mtdflash_log();
+		invoke_cgi("POST", "/flash/stage2", NULL, NULL, buf, len, resp, sizeof(resp));
+		CHECK(strstr(resp, "Status: 400") && strstr(resp, "wrong partition"),
+		      "stock-map stage-2 refused on Layout R");
+		CHECK(access(p, F_OK) != 0 && mtdflash_log_empty(),
+		      "refused stage-2 must make zero staging or writer calls");
+		len = build_uimage(buf, "Linux-6.18.65-k6s2-r", 1024);
+		invoke_cgi("POST", "/flash/stage2", NULL, NULL, buf, len, resp, sizeof(resp));
+		CHECK(strstr(resp, "Status: 200 OK") && strstr(resp, "\"partition\":\"stage2\""),
+		      "k6s2-r stage-2 accepted on Layout R");
+		rm_rf_dir(p);
+	}
+
 	/* 12. POST /restore-stock without SHA-256 -> 400 refused */
 	invoke_cgi("POST", "/restore-stock", NULL, NULL, buf, len, resp, sizeof(resp));
 	CHECK(strstr(resp, "Status: 400"), "restore-stock without SHA-256 refused");
@@ -685,6 +769,37 @@ int main(void)
 	CHECK(strstr(resp, "Status: 200 OK"), "valid dongle pack accepted by /flash/dongle");
 	invoke_cgi("POST", "/flash/dongle", NULL, NULL, buf, len, resp, sizeof(resp));
 	CHECK(strstr(resp, "Status: 400") && strstr(resp, "SHA-256"), "dongle without SHA-256 refused");
+
+	/* 14b. POST /flash/store?erase=1 */
+	reset_mtdflash_log();
+	invoke_cgi("POST", "/flash/store", "erase=1", NULL, NULL, 0, resp, sizeof(resp));
+	CHECK(strstr(resp, "Status: 200 OK") &&
+	      strstr(resp, "\"partition\":\"store\",\"action\":\"erased\""), "store erase must succeed");
+	{
+		char *log = mtdflash_log_text();
+		CHECK(strcmp(log, "erase store\n") == 0, "store erase must make exactly one erase call");
+		free(log);
+	}
+
+	/* 14c. A stalled upload times out, drops its temp file and the lock */
+	{
+		char p[256];
+
+		len = build_sqfs(buf, 8192, SQUASHFS_COMP_XZ);
+		sha256_bytes(buf, len, sha);
+		reset_mtdflash_log();
+		g_upload_idle_ms = 200;
+		g_stall = 1;
+		invoke_cgi("POST", "/flash/root", NULL, sha, buf, len, resp, sizeof(resp));
+		g_stall = 0;
+		g_upload_idle_ms = 60000;
+		CHECK(strstr(resp, "Status: 400") && strstr(resp, "stalled"), "stalled upload must time out");
+		snprintf(p, sizeof(p), "%s/recovery-upload.bin", g_tmpdir);
+		CHECK(access(p, F_OK) != 0 && mtdflash_log_empty(),
+		      "stalled upload must delete its temp file and write nothing");
+		invoke_cgi("GET", "/status", NULL, NULL, NULL, 0, resp, sizeof(resp));
+		CHECK(strstr(resp, "\"busy\":false"), "stalled upload must release the flash lock");
+	}
 
 	/* 15. POST /restore-stock: strict seven-member tar, two-pass streaming. */
 	{
