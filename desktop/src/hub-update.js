@@ -892,4 +892,4 @@ async function updateHub({
   }
 }
 
-module.exports = { DROPBEAR_BUILDS, DROPBEAR_DEST, DROPBEAR_SHA256, DROPBEAR_SIZE, FLASH_PROBE, FLASH_STAGE_RAM_MARGIN_BYTES, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HubUpdateError, changedFiles, defaultSshPath, fetchDropbear, flashEstimate, findHubKey, capacityPlacement, planBatches, readHubPayload, readLocalHubZip, readZipDropbear, unzipCommand, updateHub };
+module.exports = { CACHE_OTA_PROBE, DROPBEAR_BUILDS, DROPBEAR_DEST, DROPBEAR_SHA256, DROPBEAR_SIZE, FLASH_PROBE, FLASH_STAGE_RAM_MARGIN_BYTES, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HubUpdateError, changedFiles, createSsh, defaultSshPath, fetchDropbear, flashEstimate, findHubKey, capacityPlacement, planBatches, readHubPayload, readLocalHubZip, readZipDropbear, unzipCommand, updateHub };

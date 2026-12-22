@@ -12,7 +12,7 @@ export const SRC_FILES = [
   "src/plain-errors.js",
   "src/discovery.js", "src/ipc.js", "src/updates.js", "src/self-update.js",
   "src/hub-update.js", "src/hub-update/hub_update.sh", "src/hub-reinstall.js", "src/hub-names.js",
-  "src/layout-r-backup.js",
+  "src/layout-r-backup.js", "src/layout-r-migrate.js", "src/layout-r-journal.js",
   "src/catalog/oauth.js", "src/catalog/client.js", "src/catalog/signin-window.js", "src/catalog/images.js",
   "src/connect/index.html", "src/connect/connect.js", "src/connect/images.js",
   "src/wizard/index.js", "src/wizard/bridge.js", "src/wizard/classifier.js",
