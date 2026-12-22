@@ -270,6 +270,8 @@ class Rig:
         assert state.get("state") == "paired", f"pairing never finished: {state}\n{self.hub.log_text()}"
         self.tv_id = state.get("tvId")
         assert self.tv_id, state
+        # "paired" is reported before the worker connects with the saved token, which sends need.
+        wait_until(lambda: self.state().get("connected") is True, what="connected state after pairing")
         return state
 
     def send(self, command: str, phase: str = "fire", timeout: float = 15.0) -> dict:
@@ -419,6 +421,7 @@ def test_revoked_tokens(worker: str) -> None:
                 break
             time.sleep(0.15)
         assert state.get("state") == "paired", state
+        wait_until(lambda: rig.state().get("connected") is True, what="connected state after re-pairing")
         rig.send("directiondown")
         assert rig.tv.wait_for_key("KEY_DOWN", "Click")
 
