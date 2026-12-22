@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -870,6 +871,228 @@ test("runPreflight works end-to-end through fake-ssh helper script", async () =>
         `  echo*) cat "${prePath}" ;;`,
         "  *) exit 1 ;;",
       ], { log: cmdLog });
+      await runChecks(sshPath);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a one-slot 6.18 loader or a broken two-slot span is not labeled two-slot-6.18", async () => {
+  const dir = tmp();
+  try {
+    const osrelease = "6.18.65-harmony-k6s2";
+    const oneSlot = makeStockFixture();
+    oneSlot.parts[1] = makeSyntheticUimage({ name: "Linux-6.18.65-loader", loadAddr: 0x80060000, payloadLen: 512 });
+    const badSpan = makeTwoSlotFixture();
+    badSpan.parts[2] = Buffer.from(badSpan.parts[2]);
+    badSpan.parts[2][0] ^= 0x01;
+    for (const [label, fixture, spans] of [["one-slot loader", oneSlot, false], ["bad CRC", badSpan, true]]) {
+      const res = await captureBackup({ transport: makeFakeTransport(fixture, { osrelease }), baseDir: dir });
+      assert.equal(res.captureVerified, true, label);
+      assert.equal(res.stockRestoreSuitability.twoSlotSpan.spansTwoSlots, spans, label);
+      assert.equal(res.startingState, "indeterminate", label);
+      assert.equal(res.stockRestoreSuitability.status, "not-stock-restore-set", label);
+      assert.equal(verifyLocalBackup(res.backupDir).ok, true, label);
+    }
+    // Refused before mtd1 is read: the kernel version alone does not say two-slot.
+    const refused = await captureBackup({ transport: makeFakeTransport(oneSlot, { osrelease, memTotalKb: 32768 }), baseDir: dir });
+    assert.equal(refused.startingState, "indeterminate");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A 2.6.31 hub: the module's own command strings run under /bin/sh with only
+ * stock BusyBox 1.13.4 applets on PATH and the hub's paths moved under `dir`.
+ * `busybox` stands in for 3.0's BusyBox. The stand-ins answer as on a real
+ * hub: the root union hides /mnt/data, so df prints its table and exits 1, and
+ * busybox-extra's tar skips long names with only a warning.
+ */
+function makeStockHub(dir, fixture, { busyboxExtra = false } = {}) {
+  const root = path.join(dir, "hub");
+  const bin = path.join(dir, "stock-bin");
+  const applets = path.join(dir, "applets.cjs");
+  const busybox = path.join(dir, "busybox");
+  const log = path.join(dir, "hub.log");
+  const sshPath = path.join(dir, "fake-ssh");
+  const put = (name, body) => {
+    fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+    fs.writeFileSync(path.join(root, name), body);
+  };
+  put("proc/sys/kernel/osrelease", "2.6.31-g89d565c\n");
+  put("proc/meminfo", "MemTotal: 62524 kB\nMemFree: 25592 kB\n");
+  put("proc/mtd", `${STOCK_PROC_MTD}\n`);
+  put("proc/self/mounts", [
+    "rootfs / rootfs rw 0 0",
+    "/dev/mtdblock5 /cache jffs2 rw,relatime 0 0",
+    "/dev/mtdblock4 /mnt/data jffs2 rw,relatime 0 0",
+    "none / unionfs rw,relatime,dirs=/mnt/data=rw:/mnt/root=ro 0 0",
+    "tmpfs /var/volatile tmpfs rw,relatime 0 0",
+    "",
+  ].join("\n"));
+  fixture.parts.forEach((part, i) => {
+    put(`dev/mtd${i}`, part);
+    put(`sys/class/mtd/mtd${i}/flags`, "0xc00\n");
+  });
+  put("data.tar", fixture.tar);
+  fs.mkdirSync(path.join(root, "var/volatile"), { recursive: true });
+
+  fs.writeFileSync(applets, `
+    const fs = require("node:fs");
+    const root = ${JSON.stringify(root)};
+    const [build, applet, ...args] = process.argv.slice(2);
+    if (applet === "sha256sum" || applet === "md5sum") {
+      const body = fs.readFileSync(args[0] ? root + args[0] : 0);
+      console.log(require("node:crypto").createHash(applet.slice(0, -3)).update(body).digest("hex") + "  " + (args[0] || "-"));
+    } else if (applet === "tar") {
+      if (args[1] === "-") process.stdout.write(fs.readFileSync(root + "/data.tar"));
+      if (build === "2.x" && fs.existsSync(root + "/long-names")) console.error("tar: names longer than 100 chars not supported");
+    } else if (applet === "df") {
+      console.log("Filesystem 1K-blocks Used Available Use% Mounted on\\nrootfs 5120 3652 1468 71% /");
+      if (args.at(-1) !== "/") {
+        console.log("/dev/mtdblock5 5120 780 4340 15% /cache");
+        console.error("df: /mnt/data: No such file or directory");
+        process.exitCode = 1;
+      }
+    } else process.exitCode = 127;
+  `);
+  const script = (args) => `#!/bin/sh\nexec "${process.execPath}" "${applets}" ${args}"$@"\n`;
+  fs.writeFileSync(busybox, script("3.0 "), { mode: 0o755 });
+  fs.mkdirSync(bin);
+  for (const name of ["cat", "chmod", "rm"]) fs.symlinkSync(`/bin/${name}`, path.join(bin, name));
+  fs.writeFileSync(path.join(bin, "md5sum"), script("stock md5sum "), { mode: 0o755 });
+  fs.mkdirSync(path.join(root, "data/codex/bin"), { recursive: true });
+  if (busyboxExtra) fs.writeFileSync(path.join(root, "data/codex/bin/busybox-extra"), script("2.x "), { mode: 0o755 });
+
+  const moved = ["/proc/", "/etc/version", "/sys/class/", "/data/codex/", "/var/volatile/"].map((p) => `-e 's#${p}#${root}&#g'`).join(" ");
+  writeFakeSshScript(sshPath, [
+    `  *) cmd=$(printf '%s' "$cmd" | sed ${moved} -e 's#\\[ -c /dev/#[ -e ${root}/dev/#g' -e 's#^cat /dev/#cat ${root}/dev/#')`,
+    `     PATH="${bin}" exec /bin/sh -c "$cmd" ;;`,
+  ], { log });
+  return {
+    busybox,
+    put,
+    ssh: { host: "127.0.0.1", keyPath: writeKey(dir), sshPath },
+    commands: () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean),
+    ramFiles: () => fs.readdirSync(path.join(root, "var/volatile")),
+  };
+}
+
+test("a 2.6.31 hub with only stock applets on PATH is backed up through busybox-extra", { skip: win }, async () => {
+  const dir = tmp();
+  try {
+    const fixture = makeStockFixture();
+    const hub = makeStockHub(dir, fixture, { busyboxExtra: true });
+    // Logitech's bytes can't be in the repo: report the documented stock digests for mtd0 and mtd3.
+    const ssh = createBinarySsh(hub.ssh);
+    const asStock = (text) => text
+      .replace(sha256(fixture.parts[0]), KNOWN_MTD0_SHA256[0])
+      .replace(sha256(fixture.parts[3]), KNOWN_MTD3_SHA256[0]);
+    const transport = {
+      async exec(...args) {
+        const res = await ssh.exec(...args);
+        return { ...res, stdout: Buffer.from(asStock(res.stdout.toString("utf8"))) };
+      },
+      async streamToFile(...args) {
+        const res = await ssh.streamToFile(...args);
+        return { ...res, sha256: asStock(res.sha256) };
+      },
+    };
+    const res = await captureBackup({ transport, baseDir: dir, busyboxPath: hub.busybox });
+    assert.equal(res.captureVerified, true);
+    assert.equal(res.ok, true);
+    assert.equal(res.startingState, "stock-2.6.31");
+    assert.equal(res.manifest.preflight.hubBusybox, "/data/codex/bin/busybox-extra");
+    assert.equal(res.preflight.mountedFreeSpace.mtd5MountedFreeKb, 4340);
+
+    // With a name in /data that busybox-extra's tar skips, only a supplied BusyBox will do.
+    hub.put("long-names", "");
+    const partial = await captureBackup({ transport, baseDir: dir });
+    assert.equal(partial.captureVerified, false);
+    assert.match(partial.limitations.join(" "), /cannot archive all of \/data/);
+    assertReadOnlyCommands(hub.commands());
+    const supplied = await runPreflight({ ...hub.ssh, busyboxPath: hub.busybox });
+    assert.equal(supplied.status, "ok");
+    assert.match(String(supplied.hubBusybox), /^\/var\/volatile\/busybox-/);
+    assert.deepEqual(hub.ramFiles(), []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a hub without df, sha256sum or tar runs a supplied BusyBox from RAM, then deletes it", { skip: win }, async () => {
+  const dir = tmp();
+  try {
+    const hub = makeStockHub(dir, makeStockFixture());
+    const options = { ...hub.ssh, baseDir: dir, busyboxPath: hub.busybox };
+    const res = await captureBackup(options);
+    const remote = res.preflight.hubBusybox;
+    assert.match(String(remote), /^\/var\/volatile\/busybox-[0-9a-f]{16}$/);
+    assert.equal(res.preflight.status, "ok");
+    assert.equal(res.captureVerified, true);
+    assert.equal(verifyLocalBackup(res.backupDir).ok, true);
+    // The upload and its deletion are the only commands that write, and both stay in RAM.
+    const commands = hub.commands();
+    assert.equal(commands[1], `cat > ${remote} && chmod 700 ${remote}`);
+    assert.equal(commands.at(-1), `rm -f ${remote}`);
+    assertReadOnlyCommands([commands[0], ...commands.slice(2, -1)]);
+    assert.deepEqual(hub.ramFiles(), []);
+
+    // The migration's data builder accepts the folder as it is.
+    const py = spawnSync("python3", ["-I", "-B", "-c",
+      "import pathlib, sys; sys.path.insert(0, sys.argv[1]); import build_migrated_mtd4 as b; b._verify_step0_backup(pathlib.Path(sys.argv[2]), True)",
+      path.join(import.meta.dirname, "../../build/kernel6-sprint1/tools"), res.backupDir], { encoding: "utf8" });
+    if (py.error?.code !== "ENOENT") assert.equal(py.status, 0, py.stderr);
+
+    // Deleted too when the capture throws, or when the supplied file does not run on the hub.
+    await assert.rejects(captureBackup({ ...options, baseDir: hub.busybox }), /EEXIST/);
+    assert.deepEqual(hub.ramFiles(), []);
+    const broken = path.join(dir, "broken");
+    fs.writeFileSync(broken, "not a BusyBox\n");
+    assert.equal((await runPreflight({ ...options, busyboxPath: broken })).hubBusybox, null);
+    assert.deepEqual(hub.ramFiles(), []);
+    const uploads = () => hub.commands().filter((c) => c.startsWith("cat > ")).length;
+    assert.equal(uploads(), 3);
+
+    // No upload without the RAM for it, onto flash, or to a hub that can't be backed up.
+    for (const [label, name, body, reason] of [
+      ["low RAM", "proc/meminfo", "MemTotal: 62524 kB\nMemFree: 4096 kB\n", /not uploaded/],
+      ["32 MB hub", "proc/meminfo", "MemTotal: 30036 kB\nMemFree: 25592 kB\n", /tar is unavailable/],
+      ["no RAM disk", "proc/self/mounts", "rootfs / rootfs rw 0 0\n", /not uploaded/],
+    ]) {
+      hub.put(name, body);
+      const pre = await runPreflight(options);
+      assert.equal(pre.hubBusybox, null, label);
+      assert.match(pre.indeterminateReasons.join(" "), reason, label);
+      assert.equal(uploads(), 3, label);
+      if (name === "proc/meminfo") hub.put(name, "MemTotal: 62524 kB\nMemFree: 25592 kB\n");
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("exec sends its input to the hub byte for byte", async () => {
+  const dir = tmp();
+  try {
+    const got = path.join(dir, "got.bin");
+    const sent = Buffer.alloc(200000, Buffer.from([0x00, 0x0a, 0x0d, 0x1a, 0x7f, 0x80, 0xff]));
+    async function runChecks(sshPath) {
+      await createBinarySsh({ host: "127.0.0.1", keyPath: writeKey(dir), sshPath }).exec("cat > got", { input: sent });
+      assert.ok(fs.readFileSync(got).equals(sent));
+    }
+    if (win) {
+      await withWindowsFakeSsh(dir, [
+        "const chunks = [], buf = Buffer.alloc(65536);",
+        "for (;;) { let n = 0; try { n = fs.readSync(0, buf, 0, buf.length, null); } catch {} if (!n) break; chunks.push(Buffer.from(buf.subarray(0, n))); }",
+        `fs.writeFileSync(${JSON.stringify(got)}, Buffer.concat(chunks));`,
+        "process.exit(0);",
+      ], runChecks);
+    } else {
+      const sshPath = path.join(dir, "fake-ssh");
+      writeFakeSshScript(sshPath, [`  *) cat > "${got}" ;;`]);
       await runChecks(sshPath);
     }
   } finally {
