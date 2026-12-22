@@ -2058,8 +2058,9 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/favorites?deviceId=<id>"
   a tile: choosing it on the remote runs that device command instead of
   tuning ([REMOTE_IMAGES.md](REMOTE_IMAGES.md#action-tiles)).
 - `exists` is false for a device with no favorites resource yet. `canCreate`
-  then says whether the first save can make one; `reason` says why not (a
-  device made on the hub has no channel list, an id the hub doesn't know).
+  then says whether the first save can make one; `reason` says why not (an id
+  the hub doesn't know, a channel list another device uses, favorites the hub
+  has but can't read).
 - `400` for a `deviceId` that isn't 1 to 12 digits.
 
 ```powershell

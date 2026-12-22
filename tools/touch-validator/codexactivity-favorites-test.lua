@@ -150,6 +150,12 @@ local function resetHub(state)
     published = 0,
     deleted = {},
     failSave = nil,
+    cutSave = nil, -- a name whose next write is cut short; the stock store still answers true
+    onSave = nil, -- called with the name before each write: another writer getting in between
+    afterSave = nil, -- the same after it, before the plugin reads the record back
+    stuck = nil, -- a name whose file can't be deleted
+    onGet = nil, -- called with the name before each read; true fails it
+    saves = {}, -- every name written, in order
   }
   for name, value in pairs(state) do
     uuidCounter = uuidCounter + 1
@@ -184,18 +190,24 @@ package.preload["tasks.harmonywebservices.core.resourcemanager"] = function()
   return {
     isAnySyncInProgress = function() return false end,
     -- As the stock store answers: JSON as a table, an image as its file path,
-    -- and a deleted image's index entry as "file not found".
+    -- a deleted file's index entry as "not found", a damaged file as a failed
+    -- decode, and a file with no index entry (orphan) as not there.
     getResource = function(name)
       local file = hub.files[name]
-      if not file then return nil, "indexInfo not available for the resource " .. name end
+      if not file or file.orphan then return nil, "indexInfo not available for the resource " .. name end
+      if file.locked or hub.onGet and hub.onGet(name) then return nil, "Input/output error" end
+      if file.gone then return nil, "file [" .. name .. (file.image and ".png" or ".json") .. "] not found" end
       if file.image then
-        if file.gone then return nil, "file [" .. name .. ".png] not found" end
         return 200, file.etag, "resources/" .. name .. ".png"
       end
-      return "200", file.etag, decodeJson(file.text)
+      local ok, value = pcall(decodeJson, file.text)
+      if not ok then return nil, "Failed to decode json file" end
+      return "200", file.etag, value
     end,
     getHubEtag = function(name) return hub.files[name] and hub.files[name].hetag end,
     saveResource = function(contentType, etag, value, name, _, hetag)
+      if hub.onSave then hub.onSave(name) end
+      hub.saves[#hub.saves + 1] = name
       if hub.failSave == name then
         hub.failSave = nil -- one failed write; the restore after it succeeds
         return nil, "disk full"
@@ -203,17 +215,19 @@ package.preload["tasks.harmonywebservices.core.resourcemanager"] = function()
       if contentType == "image/png" then
         hub.files[name] = { bytes = value, etag = etag, hetag = hetag, image = true }
       else
-        hub.files[name] = {
-          text = type(value) == "string" and value or encodeJson(value),
-          etag = etag,
-          hetag = hetag,
-        }
+        local text = type(value) == "string" and value or encodeJson(value)
+        if hub.cutSave == name then
+          hub.cutSave = nil
+          text = text:sub(1, math.floor(#text / 2))
+        end
+        hub.files[name] = { text = text, etag = etag, hetag = hetag }
       end
+      if hub.afterSave then hub.afterSave(name) end
       return true
     end,
     deleteResource = function(contentType, name)
       hub.deleted[#hub.deleted + 1] = name
-      if hub.files[name] then hub.files[name].gone = true end
+      if hub.files[name] and hub.stuck ~= name then hub.files[name].gone = true end
     end,
   }
 end
@@ -244,8 +258,15 @@ io.open = function(path, mode)
     text = hub.discovery
   elseif path == "/data/resources/index.json" then
     local index = {}
-    for name in pairs(hub.files) do index[name] = '{"type":"application/json"}' end
+    for name, file in pairs(hub.files) do
+      if not file.orphan then index[name] = '{"type":"application/json"}' end
+    end
     text = encodeJson(index)
+  elseif path:find("^/data/resources/") then
+    local file = hub.files[path:match("([^/]+)%.json$") or ""]
+    if not file or file.gone or file.image then return nil, path .. ": No such file or directory", 2 end
+    if file.locked then return nil, path .. ": Input/output error", 5 end
+    text = file.text
   elseif hub.staged[path] ~= nil or path:find("^/var/volatile/") then
     text = hub.staged[path]
   else
@@ -521,9 +542,10 @@ seed({ ContentUser = false, CD_555 = false, CD_666 = false })
 r = call("CommitFavorites", { deviceId = "777", positions = { { number = "1", name = "One" } } })
 cd = fileJson("CD_777")
 local lineup = cd and next(cd.services)
-check("create: with no lineup anywhere a new one is made, and no user record",
+check("create: with no lineup anywhere a new one is made, and a user record that names it",
   r.ok == true and type(lineup) == "string" and lineup:match("^{[%x%-]+}$") ~= nil and
-  hub.files.ContentUser == nil, hub.files.CD_777 and hub.files.CD_777.text)
+  hub.files.ContentUser ~= nil and fileJson("ContentUser").preferences["777"][lineup] ~= nil,
+  hub.files.CD_777 and hub.files.CD_777.text)
 seed()
 r = call("CommitFavorites", { deviceId = "888", positions = { { number = "1", name = "One" } } })
 check("create: refused for a device made on the hub", r.ok == false and hub.files.CD_888 == nil and
@@ -1147,6 +1169,364 @@ r = call("CommitFavorites", { deviceId = "555", positions = {
 } })
 check("hidden station: a save can't claim an entry the remote wasn't showing",
   r.ok == false and hub.files.CD_555.text == hiddenBefore, encodeJson(r))
+
+-- #784: a box added in Melodious has its own number as its key and no
+-- address. Its first favorites give it an address, a CD_ record under the
+-- same address and, on a hub that has none, the user record the remote reads.
+do
+  local BOX, RECEIVER, TV = "90000005", "90000006", "777"
+  local again
+  local function address(id) return "svcs.melodious.invalid/res/device/" .. id .. "-melodious" end
+  local function localDevice(id, name, fields)
+    local device = {
+      ["Id-"] = tonumber(id), Name = name, ContentProfileKey = tonumber(id), DeviceProfileUri = "",
+      Manufacturer = "Acme", DeviceType = 44, Transport = 1, ControlPort = 7, BTAddress = NULL,
+      AutoDetectedDevice = NULL, DeviceCapabilitiesWithPriority = {}, InterKeyDelay = 300,
+    }
+    for key, value in pairs(fields or {}) do device[key] = value end
+    return { Device = device, Commands = { { Name = "1", ["Id-"] = 39000001 } }, DeviceFeatures = {
+      { __type = "PowerFeature", PowerTypeId = 2, PowerToggleActions = { { IRCommandName = "PowerToggle", Order = 0 } } } } }
+  end
+  local function seedLocal(extra, devices)
+    local state = {
+      DeviceList = { DevicesWithFeatures = devices or {
+        localDevice(BOX, "Cable box"),
+        localDevice(RECEIVER, "Receiver", { DeviceType = 19 }),
+        { Device = { ["Id-"] = 777, Name = "TV", ContentProfileKey = 777,
+          DeviceProfileUri = "svcs.example.invalid/res/device/777-x=" } },
+      } },
+      Context = { HouseholdUserProfileUri = "svcs.example.invalid/res//household/1-x/user/default" },
+      CD_555 = false, CD_666 = false, ContentUser = false,
+    }
+    for name, value in pairs(extra or {}) do state[name] = value end
+    seed(state)
+  end
+  local OTHER_USER = { id = "user", location = { country = "XX" }, preferences = {
+    ["444"] = { ["{svc}"] = { stations = { { id = "gone" } }, bookmarks = { a = "b" } } } } }
+  local FIRST = { { number = "702", name = "News" }, { number = "5.1", name = "Kids" } }
+  local function commit(id, positions, etag)
+    local copy = {}
+    for i, position in ipairs(positions) do
+      copy[i] = {}
+      for key, value in pairs(position) do copy[i][key] = value end
+    end
+    return call("CommitFavorites", { deviceId = id, positions = copy, etag = etag })
+  end
+  local function held(name) return hub.files[name] ~= nil and not hub.files[name].gone end
+  local function records(pattern)
+    local found = 0
+    for name in pairs(hub.files) do
+      if name:find(pattern) and held(name) then found = found + 1 end
+    end
+    return found
+  end
+  local function deviceIn(id)
+    for _, entry in ipairs(fileJson("DeviceList").DevicesWithFeatures) do
+      if tostring(entry.Device["Id-"]) == id then return entry.Device end
+    end
+  end
+  local function wrote(name)
+    for _, saved in ipairs(hub.saves) do
+      if saved == name then return true end
+    end
+    return false
+  end
+  -- DeviceList as one text with sorted keys and the given addresses taken out.
+  local function devicesWithout(text, ids)
+    local list = decodeJson(text)
+    for _, entry in ipairs(list.DevicesWithFeatures) do
+      if ids[tostring(entry.Device["Id-"])] then entry.Device.DeviceProfileUri = "" end
+    end
+    return encodeJson(list)
+  end
+  -- The records name each other: the same stations, in the shown order.
+  local function agrees(id, count)
+    local record, user = fileJson("CD_" .. id), fileJson("ContentUser")
+    local shown = call("Favorites", { deviceId = id })
+    if not record or not user or shown.count ~= count then return false end
+    local dial = record.services[shown.serviceId].dialPositions
+    local chosen = user.preferences[id][shown.serviceId].stations
+    if #dial ~= count or #chosen ~= count then return false end
+    for i = 1, count do
+      if chosen[i].id ~= dial[i].station or shown.positions[i].station ~= dial[i].station then return false end
+    end
+    return true
+  end
+
+  for label, user in pairs({ ["no user record"] = false, ["a user record"] = OTHER_USER }) do
+    seedLocal({ ContentUser = user })
+    local devicesBefore, userBefore = hub.files.DeviceList.text, user and hub.files.ContentUser.text
+    r = call("Favorites", { deviceId = BOX })
+    check("local box, " .. label .. ": it can get a list, and opening the editor writes nothing",
+      r.ok == true and r.exists == false and r.canCreate == true and r.reason == nil and r.count == 0 and
+      #hub.saves == 0 and hub.published == 0 and hub.files.DeviceList.text == devicesBefore, encodeJson(r))
+
+    hub.staged[logoFile(1)] = png(54, 54, "box logo")
+    r = commit(BOX, { { number = "702", name = "News", logo = useLogo(1) }, FIRST[2] })
+    check("local box, " .. label .. ": the first save lists what was sent, in order",
+      r.ok == true and r.exists == true and r.count == 2 and r.positions[1].number == "702" and
+      r.positions[1].name == "News" and r.positions[1].stored == true and r.positions[2].number == "5.1" and
+      r.configVersion == digest.configVersion and hub.published == 1, encodeJson(r))
+    check("local box, " .. label .. ": the box and its record have the same address",
+      deviceIn(BOX).DeviceProfileUri == address(BOX) and held("CD_" .. BOX) and
+      fileJson("CD_" .. BOX).device_profile_uri == address(BOX) and
+      deviceIn(BOX).DeviceProfileUri:match("/device/(%d+)%-") == tostring(deviceIn(BOX).ContentProfileKey),
+      hub.files.DeviceList.text)
+    check("local box, " .. label .. ": nothing else in DeviceList changes",
+      devicesWithout(hub.files.DeviceList.text, { [BOX] = true }) == devicesWithout(devicesBefore, {}) and
+      hub.files.DeviceList.text:find('{"Device":{', 1, true) ~= nil, hub.files.DeviceList.text)
+    check("local box, " .. label .. ": the user record and the list name the same stations", held("ContentUser") and
+      agrees(BOX, 2), hub.files.ContentUser and hub.files.ContentUser.text)
+    local userNow = held("ContentUser") and fileJson("ContentUser") or {}
+    if user then
+      local rest = held("ContentUser") and fileJson("ContentUser") or { preferences = {} }
+      rest.preferences[BOX] = nil
+      check("local box, a user record: everything else in it is kept",
+        encodeJson(rest) == encodeJson(decodeJson(userBefore)), encodeJson(rest))
+    else
+      check("local box, no user record: the new one has stock's fields", type(userNow.id) == "string" and
+        userNow.id ~= "" and userNow.user_profile_uri == "svcs.example.invalid/res//household/1-x/user/default" and
+        next(userNow.preferences or {}) == BOX, encodeJson(userNow))
+    end
+
+    -- Every read decodes the stored text again, so this is a fresh load.
+    local writes = #hub.saves
+    again = call("Favorites", { deviceId = BOX })
+    check("local box, " .. label .. ": reopening it lists the same favorites", again.ok == true and
+      again.exists == true and encodeJson(again.positions) == encodeJson(r.positions) and again.etag == r.etag and
+      #hub.saves == writes, encodeJson(again))
+    if again.count == 2 then
+      local record = fileJson("CD_" .. BOX).id
+      r = commit(BOX, {
+        { number = "5.1", name = "Children", station = again.positions[2].station },
+        { number = "9", name = "Sport" },
+        { number = "702", name = "News", station = again.positions[1].station, image = again.positions[1].image },
+      }, again.etag)
+      check("local box, " .. label .. ": edited and saved again, with no record twice",
+        r.ok == true and r.count == 3 and r.positions[1].name == "Children" and r.positions[2].name == "Sport" and
+        r.positions[3].stored == true and agrees(BOX, 3) and records("^CD_") == 1 and
+        fileJson("CD_" .. BOX).id == record and fileJson("ContentUser").id == userNow.id, encodeJson(r))
+      hub.saves = {}
+      r = commit(BOX, { { number = "9", name = "Sport", station = r.positions[2].station } }, r.etag)
+      check("local box, " .. label .. ": later saves leave DeviceList and its address alone", r.ok == true and
+        agrees(BOX, 1) and not wrote("DeviceList") and deviceIn(BOX).DeviceProfileUri == address(BOX), encodeJson(r))
+      r = commit(RECEIVER, FIRST)
+      check("local box, " .. label .. ": a second local device gets an address and list of its own", r.ok == true and
+        deviceIn(RECEIVER).DeviceProfileUri == address(RECEIVER) and address(RECEIVER) ~= address(BOX) and
+        agrees(RECEIVER, 2) and agrees(BOX, 1) and records("^CD_") == 2 and
+        deviceIn(TV).DeviceProfileUri == "svcs.example.invalid/res/device/777-x=", hub.files.DeviceList.text)
+    end
+  end
+
+  seedLocal()
+  r = commit(BOX, {})
+  check("local box: a first save with no favorites writes nothing", r.ok == true and r.exists == false and
+    r.count == 0 and #hub.saves == 0 and hub.published == 0, encodeJson(r))
+
+  -- A device from Logitech has an address. Without a user record its list was
+  -- saved and came back empty.
+  seedLocal()
+  r = commit(TV, FIRST)
+  check("profiled box, no user record: the first save makes it and reads back", r.ok == true and r.count == 2 and
+    held("ContentUser") and agrees(TV, 2) and not wrote("DeviceList") and
+    fileJson("CD_777").device_profile_uri == "svcs.example.invalid/res/device/777-x=", encodeJson(r))
+  seed({ ContentUser = false })
+  r = commit("555", { { number = "8", name = "Eight" } })
+  check("profiled box with a list, no user record: a save makes it and keeps the entries nothing showed",
+    r.ok == true and r.count == 1 and r.positions[1].name == "Eight" and not wrote("DeviceList") and
+    held("ContentUser") and #fileJson("ContentUser").preferences["555"]["{svc}"].stations == 1 and
+    #fileJson("CD_555").services["{svc}"].dialPositions == 4, hub.files.CD_555.text)
+
+  -- What a first save must not guess at or replace.
+  local function broken(name, state)
+    return function()
+      hub.files[name] = { text = '{"id":"kept","preferences":{', etag = '"b"', hetag = "9" }
+      for key, value in pairs(state or {}) do hub.files[name][key] = value end
+    end
+  end
+  local unsafe = {
+    { "a key that isn't a number", nil, { localDevice(BOX, "Box", { ContentProfileKey = BOX }) } },
+    { "no key", nil, { localDevice(BOX, "Box", { ContentProfileKey = NULL }) } },
+    { "another device's key, with no address on either", nil,
+      { localDevice(BOX, "Box", { ContentProfileKey = 90000006 }), localDevice(RECEIVER, "Receiver") } },
+    { "another device that keeps its list under this key", nil,
+      { localDevice(BOX, "Box"), localDevice(RECEIVER, "Receiver", { ContentProfileKey = 90000005 }) } },
+    { "another device whose address names this key", nil, { localDevice(BOX, "Box"),
+      localDevice(RECEIVER, "Receiver", { DeviceProfileUri = "svcs.example.invalid/res/device/90000005-y=" }) } },
+    { "an address that names another key", nil,
+      { localDevice(BOX, "Box", { DeviceProfileUri = "svcs.example.invalid/res/device/123-y=" }) } },
+    { "a list the hub can't decode", broken("CD_" .. BOX) },
+    { "a list file the store doesn't list", broken("CD_" .. BOX, { orphan = true }) },
+    { "a user record the hub can't decode", broken("ContentUser") },
+    { "a user record the hub can't open", broken("ContentUser", { locked = true }) },
+    { "a user record file the store doesn't list", broken("ContentUser", { orphan = true }) },
+    { "a user record whose preferences aren't an object", broken("ContentUser", { text = '{"id":"u","preferences":"x"}' }) },
+    { "a user record whose entry for the device isn't an object",
+      broken("ContentUser", { text = '{"id":"u","preferences":{"90000005":"x"}}' }) },
+    { "stations for the device and no list", broken("ContentUser",
+      { text = '{"id":"u","preferences":{"90000005":{"{svc}":{"stations":[{"id":"s1"}]}}}}' }) },
+    { "stations under any of its services and no list", broken("ContentUser", { text =
+      '{"id":"u","preferences":{"90000005":{"{a}":{"stations":[]},"{b}":{"stations":[{"id":"s1"}]},"{c}":{}}}}' }) },
+    { "a user record whose stations aren't a list", broken("ContentUser",
+      { text = '{"id":"u","preferences":{"90000005":{"{svc}":{"stations":"x"}}}}' }) },
+  }
+  for _, case in ipairs(unsafe) do
+    seedLocal(nil, case[3])
+    if case[2] then case[2]() end
+    local before = {}
+    for name, file in pairs(hub.files) do before[name] = file.text or file.bytes end
+    r = call("Favorites", { deviceId = BOX })
+    local reply = commit(BOX, FIRST)
+    local same = true
+    for name, file in pairs(hub.files) do
+      if file.gone or before[name] ~= (file.text or file.bytes) then same = false end
+    end
+    check("unsafe first list: " .. case[1] .. " is refused before anything is written",
+      r.ok == true and r.exists == false and r.canCreate == false and type(r.reason) == "string" and
+      reply.ok == false and reply.error == r.reason and same and #hub.saves == 0 and hub.published == 0,
+      encodeJson({ r, reply }))
+  end
+  for label, state in pairs({ ["can't decode"] = {}, ["can't open"] = { locked = true }, ["doesn't list"] = { orphan = true } }) do
+    seed()
+    broken("ContentUser", state)()
+    local listBefore, userBefore = hub.files.CD_555.text, hub.files.ContentUser.text
+    r = commit("555", FIRST)
+    check("a box with a list, and a user record the store " .. label .. ": the save is refused",
+      r.ok == false and #hub.saves == 0 and hub.files.CD_555.text == listBefore and
+      hub.files.ContentUser.text == userBefore and hub.published == 0, encodeJson(r))
+  end
+  -- An entry with nothing chosen in it is a blank setup: null, or no stations.
+  for _, entry in ipairs({ "null", "{}", '{"{svc}":{"stations":[],"bookmarks":{"a":"b"}}}' }) do
+    seedLocal()
+    broken("ContentUser", { text = '{"id":"u","preferences":{"90000005":' .. entry .. '}}' })()
+    r = call("Favorites", { deviceId = BOX })
+    local reply = commit(BOX, FIRST)
+    check("blank user entry " .. entry .. ": the first save works and keeps what else is there", r.canCreate == true and
+      reply.ok == true and agrees(BOX, 2) and (entry:find("bookmarks", 1, true) == nil or
+        fileJson("ContentUser").preferences[BOX]["{svc}"].bookmarks.a == "b"), encodeJson({ r, reply }))
+  end
+  seedLocal()
+  hub.files.DeviceList.locked = true
+  r = commit(BOX, FIRST)
+  check("a DeviceList the hub can't read: the save is refused", r.ok == false and #hub.saves == 0 and
+    records("^CD_") == 0 and not held("ContentUser"), encodeJson(r))
+
+  seedLocal()
+  hub.onGet = function(name)
+    if name == "DeviceList" then hub.onGet = nil return true end -- the first read fails, the next works
+  end
+  r = call("Favorites", { deviceId = BOX })
+  check("a DeviceList that fails to read once: the list still answers", r.ok == true and r.canCreate == true, encodeJson(r))
+
+  -- codex_webui edits DeviceList as a file while a save runs.
+  local function renamed(text) return (text:gsub('"Receiver"', '"Amp"')) end
+  seedLocal()
+  hub.staged[logoFile(1)] = png(54, 54)
+  hub.onSave = function(name)
+    if name:find("^ci_") then hub.files.DeviceList.text = renamed(hub.files.DeviceList.text) end
+  end
+  r = commit(BOX, { { number = "1", name = "One", logo = useLogo(1) } })
+  hub.onSave = nil
+  check("DeviceList changed before the address is saved: refused, and the newer list stays",
+    r.ok == false and type(r.error) == "string" and deviceIn(RECEIVER).Name == "Amp" and
+    deviceIn(BOX).DeviceProfileUri == "" and not wrote("DeviceList") and records("^CD_") == 0 and
+    not held("ContentUser") and records("^ci_") == 2 and hub.published == 0, encodeJson(r))
+  r = commit(BOX, FIRST)
+  check("DeviceList changed before the address is saved: trying again works on the newer list", r.ok == true and
+    agrees(BOX, 2) and deviceIn(RECEIVER).Name == "Amp" and deviceIn(BOX).DeviceProfileUri == address(BOX), encodeJson(r))
+
+  -- Each write in turn: refused by the store, or cut short on a full flash,
+  -- where the stock store still answers that it saved. DeviceList is written
+  -- last, so a small record that fails means it is never touched.
+  for _, name in ipairs({ "logo", "DeviceList", "CD_" .. BOX, "ContentUser" }) do
+    for _, how in ipairs({ "failSave", "cutSave" }) do
+      for label, user in pairs({ ["a new"] = false, ["an old"] = OTHER_USER }) do
+        if not (name == "logo" and how == "cutSave") then
+          seedLocal({ ContentUser = user })
+          hub.staged[logoFile(1)] = png(54, 54)
+          local devices = hub.files.DeviceList
+          local devicesText, devicesEtag, devicesHetag = devices.text, devices.etag, devices.hetag
+          local userBefore = user and hub.files.ContentUser.text
+          local userEtag = user and hub.files.ContentUser.etag
+          if name == "logo" then
+            hub.onSave = function(saving) if saving:find("^ci_") then hub.failSave, hub.onSave = saving, nil end end
+          else
+            hub[how] = name
+          end
+          r = commit(BOX, { { number = "1", name = "One", logo = useLogo(1) } })
+          local where = name .. (how == "failSave" and " not saved" or " cut short") .. ", " .. label .. " user record"
+          local now = hub.files.DeviceList
+          check("failure: " .. where .. ": the hub is as it was", r.ok == false and type(r.error) == "string" and
+            (name == "logo" or r.rolledBack == true) and wrote("DeviceList") == (name == "DeviceList") and
+            now.text == devicesText and now.etag == devicesEtag and
+            now.hetag == devicesHetag and records("^CD_") == 0 and records("^ci_") == 2 and hub.published == 0 and
+            (user and encodeJson(fileJson("ContentUser")) == encodeJson(decodeJson(userBefore)) and
+              hub.files.ContentUser.etag == userEtag or not user and not held("ContentUser")), encodeJson(r))
+          hub.staged[logoFile(1)] = png(54, 54)
+          r = commit(BOX, { { number = "1", name = "One", logo = useLogo(1) } })
+          check("failure: " .. where .. ": the same save then works, once", r.ok == true and r.count == 1 and
+            agrees(BOX, 1) and records("^CD_") == 1 and records("^ci_") == 3 and hub.published == 1 and
+            deviceIn(BOX).DeviceProfileUri == address(BOX), encodeJson(r))
+        end
+      end
+    end
+  end
+
+  -- Another writer replaced DeviceList before the save could check its own.
+  seedLocal()
+  hub.afterSave = function(name)
+    if name == "DeviceList" then
+      hub.afterSave = nil
+      hub.files.DeviceList.text = renamed(hub.files.DeviceList.text)
+    end
+  end
+  r = commit(BOX, FIRST)
+  check("undo: a DeviceList changed since is left as it is, and the save says so", r.ok == false and
+    r.rolledBack == false and deviceIn(RECEIVER).Name == "Amp" and records("^CD_") == 0 and
+    not held("ContentUser") and hub.published == 0, encodeJson(r))
+  r = commit(BOX, FIRST)
+  check("undo: trying again after that uses the same address", r.ok == true and agrees(BOX, 2) and
+    deviceIn(BOX).DeviceProfileUri == address(BOX) and deviceIn(RECEIVER).Name == "Amp", encodeJson(r))
+
+  seedLocal()
+  hub.onSave = function(name)
+    if name == "ContentUser" and held("CD_" .. BOX) then hub.files["CD_" .. BOX].locked = true end
+  end
+  r = commit(BOX, FIRST)
+  hub.onSave = nil
+  check("a first list that can't be read back isn't reported as saved", r.ok == false and r.rolledBack == true and
+    records("^CD_") == 0 and not held("ContentUser") and deviceIn(BOX).DeviceProfileUri == "" and
+    hub.published == 0, encodeJson(r))
+
+  -- The user record can't be taken back: its list and logo have to stay with
+  -- it, or the hub would have stations for a list it doesn't have.
+  seedLocal()
+  hub.staged[logoFile(1)] = png(54, 54)
+  hub.failSave, hub.stuck = "DeviceList", "ContentUser"
+  r = commit(BOX, { { number = "1", name = "One", logo = useLogo(1) } })
+  again = call("Favorites", { deviceId = BOX })
+  check("undo: a user record that can't be removed keeps its list and logo", r.ok == false and
+    r.rolledBack == false and hub.published == 0 and agrees(BOX, 1) and (again.positions or { {} })[1].stored == true and
+    deviceIn(BOX).DeviceProfileUri == "", encodeJson({ r, again }))
+  r = commit(BOX, { { number = "1", name = "One", station = (again.positions or { {} })[1].station } }, again.etag)
+  check("undo: the next save finishes that one", r.ok == true and agrees(BOX, 1) and records("^CD_") == 1 and
+    deviceIn(BOX).DeviceProfileUri == address(BOX), encodeJson(r))
+
+  -- An older DeviceList put back, or the box added again under its number.
+  seedLocal()
+  local older = hub.files.DeviceList.text
+  commit(BOX, FIRST)
+  hub.files.DeviceList.text = older
+  r = call("Favorites", { deviceId = BOX })
+  r = commit(BOX, { { number = "702", name = "News", station = r.positions and r.positions[1].station } }, r.etag)
+  check("a list this hub made gives its box the address back", r.ok == true and agrees(BOX, 1) and
+    deviceIn(BOX).DeviceProfileUri == address(BOX) and records("^CD_") == 1, encodeJson(r))
+  seedLocal({ ["CD_" .. BOX] = { id = "other", device_profile_uri = "svcs.example.invalid/res/device/90000005-z=",
+    services = {} } })
+  r = commit(BOX, FIRST)
+  check("a list with an address this hub didn't give leaves the box as it is", r.ok == true and agrees(BOX, 2) and
+    not wrote("DeviceList") and deviceIn(BOX).DeviceProfileUri == "", encodeJson(r))
+end
 
 print(string.format("%d/%d checks passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)

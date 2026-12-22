@@ -120,8 +120,9 @@ The Android app has the same editor: **Activities → ⋮ → Favorite channels*
   reorder, hide/show, rename and give logos to entries, while the app
   records the device reported are kept. Names and logos travel with the
   dial-position entry.
-- **Where the editor still can't edit.** A device made on the hub has no
-  Logitech channel list (plain message, as before). A list whose service
+- **Where the editor still can't edit.** A first list is refused, with the
+  reason, when another device uses the same channel list or when the hub has
+  favorites for the device that it can't read. A list whose service
   is not named in `ContentUser` has nothing the remote shows yet: the
   editor says that instead of showing a list the remote does not use.
 
@@ -281,12 +282,14 @@ step 2.
   - The station ids are repeated, in order, in the `ContentUser` resource
     under both the device id and its `ContentProfileKey`
     (`preferences.<key>.<service>.stations`), as Logitech kept them. A
-    hub without that resource gets none.
+    hub without that resource gets one with its first favorites.
   - Both resources are written as text: an empty list has to stay a JSON
     array, which the hub's JSON encoder can't promise.
   - A device with no `CD_` resource gets one on the first save, under the
     lineup id the hub's other favorites use, with the device's own profile
-    address. One revision follows, with `contentVersion`.
+    address. A device added in Melodious has none, so that save gives it one:
+    `svcs.melodious.invalid/res/device/<ContentProfileKey>-melodious`.
+    One revision follows, with `contentVersion`.
 - **Action tiles.** A tile's `action` (`{deviceId, command}`) is stored in
   the favorite's own `dialPositions` entry, not in a file of its own: it is
   saved, rolled back, moved and deleted with the favorite, and it is in a
