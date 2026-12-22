@@ -127,6 +127,7 @@ export function repeatCommand(action, { label, activityId, status, note, holdMs 
   let ended = false;
   let sent = false;
   let timer = null;
+  let stopping = false;
   let finished = false;
   let resolveDone;
   const done = holdMs == null ? null : new Promise((resolve) => { resolveDone = resolve; });
@@ -151,10 +152,20 @@ export function repeatCommand(action, { label, activityId, status, note, holdMs 
       })).then((reply) => {
         if (which === "press") {
           sent = true;
+          // A timed step counts from this answer, not from the click. The hub
+          // can already be sending by then, so the key itself is down longer.
+          if (done && !stopping) timer = setTimeout(() => stopHold(true), holdMs);
           const extra = note ? note() : "";
           addLog({ target, note: extra || "sent", ok: true });
         }
         return reply;
+      }, (error) => {
+        // startRepeat ignores a failed release; a timed step must not count as sent.
+        if (done && which === "release" && !ended) {
+          ended = true;
+          reportFailure(action, line, error, status);
+        }
+        throw error;
       }),
     {
       onEnd: (error, reason) => {
@@ -182,6 +193,7 @@ export function repeatCommand(action, { label, activityId, status, note, holdMs 
       });
       return;
     }
+    stopping = true;
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
@@ -202,7 +214,6 @@ export function repeatCommand(action, { label, activityId, status, note, holdMs 
   };
   if (done) {
     stopHold.done = done;
-    timer = setTimeout(() => stopHold(true), holdMs);
   }
   return stopHold;
 }
