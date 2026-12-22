@@ -295,6 +295,54 @@ describe("whose model it is", () => {
   });
 });
 
+describe("with a model kept for six remotes", () => {
+  // The first stays paired in slot 2, picked before the five that took turns in slot 3.
+  const paired = screen("");
+  const turn = (i) => screen("", { DeviceIndex: "3", RFID: `410000000${i}` });
+  const set = ({ RFID }, skinId) => post("/api/remote-model", { rfid: RFID, skinId });
+  const kept = async () => (await list()).modelOverrides;
+  const six = { 2000000001: "112", 4100000001: "111", 4100000002: "111", 4100000003: "111", 4100000004: "111", 4100000005: "111" };
+
+  beforeEach(async () => {
+    await radio(paired, turn(1));
+    await set(paired, 112);
+    for (let i = 1; i <= 5; i++) {
+      await radio(paired, turn(i));
+      await set(turn(i), 111);
+    }
+    assert.deepEqual(await kept(), six);
+  });
+
+  it("a seventh replaces the oldest that isn't paired any more, and the paired one keeps its own", async () => {
+    await radio(paired, turn(6));
+    const page = await openRemotes();
+    await page.choose(turn(6).RFID, 111);
+    const { 4100000001: _, ...others } = six;
+    assert.deepEqual(await kept(), { ...others, 4100000006: "111" });
+    assert.deepEqual((await openRemotes()).rows(), [
+      "2 Harmony 950 | Slot 2 · model set manually · same buttons as slot 3",
+      "3 Harmony Elite | Slot 3 · model set manually · same buttons as slot 2",
+    ]);
+  });
+
+  it("a seventh changes nothing while a paired remote may be missing from the radio's list", async () => {
+    await post("/api/sim/remotes", { devices: [turn(6)], partial: true });
+    const page = await openRemotes();
+    await page.choose(turn(6).RFID, 111);
+    assert.match(snackbars.innerHTML.replaceAll("&#39;", "'"),
+      /is-error.*Six remotes already have a model, and the hub couldn't tell which of them are still paired, so the model wasn't changed\. Try again\./);
+    assert.deepEqual(choices(page, turn(6).RFID).chosen, ["Automatic"]);
+    assert.deepEqual(await kept(), six);
+    // One that has a model needs no room made.
+    await post("/api/sim/remotes", { devices: [turn(5)], partial: true });
+    assert.equal((await set(turn(5), 100)).status, 200);
+    assert.deepEqual(await kept(), { ...six, 4100000005: "100" });
+    assert.equal((await set(turn(5), 0)).status, 200);
+    const { 4100000005: _, ...others } = six;
+    assert.deepEqual(await kept(), others);
+  });
+});
+
 describe("POST /api/remote-model in the simulator refuses what the hub refuses", () => {
   const set = (body, headers) => post("/api/remote-model", body, headers);
   const good = { rfid: "2000000001", skinId: 111 };

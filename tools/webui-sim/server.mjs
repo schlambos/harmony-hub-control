@@ -1622,7 +1622,8 @@ function handleRemoteImageFile(res, params) {
 const SIM_PAIR_MS = 3000;
 const SIM_RF_SLOTS = 6;
 let simRemotes = [];
-let simRemoteModels = {}; // like codex_webui's remote_models.conf: the skin picked for a remote, by RFID
+let simRemoteModels = new Map(); // like codex_webui's remote_models.conf: the skin picked for a remote, by RFID, oldest first
+let simRemotesPartial = false; // rf.info may lack a paired remote (hal leaves out a slot it got no answer for)
 let simPairing = false;
 let simNextRfid = 3000000001;
 let simMultiRemote = false; // the multi-remote hal runs (bind-mounted)
@@ -1664,7 +1665,8 @@ function resetSimRemotes() {
     { EquadID: "16414", SkinId: "", DeviceIndex: "1", RFID: "1000000001" },
     { EquadID: "16417", SkinId: "99", DeviceIndex: "2", RFID: "2000000001" }
   ];
-  simRemoteModels = {};
+  simRemoteModels = new Map();
+  simRemotesPartial = false;
   simPairing = false;
   simMultiRemote = process.env.SIM_MULTI_REMOTE === "1";
   simMultiEnabled = simMultiRemote;
@@ -2260,10 +2262,19 @@ function handleRemoteModelSet(res, params) {
     sendJson(res, 409, { ok: false, error: "Only a remote with a screen has a model to set." });
     return;
   }
-  const { [rfid]: _, ...others } = simRemoteModels;
-  simRemoteModels = skin ? { ...others, [rfid]: String(skin) } : others;
+  if (skin && !simRemoteModels.has(rfid) && simRemoteModels.size === SIM_RF_SLOTS) {
+    // Like save_remote_model(): it replaces the oldest whose remote isn't paired, if the list is sure to have every paired one.
+    const gone = simRemotesPartial ? undefined : [...simRemoteModels.keys()].find((id) => !simRemotes.some((r) => r.RFID === id));
+    if (!gone) {
+      sendJson(res, 502, { ok: false, error: "Six remotes already have a model, and the hub couldn't tell which of them are still paired, so the model wasn't changed. Try again." });
+      return;
+    }
+    simRemoteModels.delete(gone);
+  }
+  simRemoteModels.delete(rfid);
+  if (skin) simRemoteModels.set(rfid, String(skin));
   logEvent({ kind: "remote-model", message: `Remote in slot ${remote.DeviceIndex} set to ${skin ? `skin ${skin}` : "automatic"}` });
-  sendJson(res, 200, { ok: true, modelOverrides: simRemoteModels, reply: simRfInfo() });
+  sendJson(res, 200, { ok: true, modelOverrides: Object.fromEntries(simRemoteModels), reply: simRfInfo() });
 }
 
 async function handleRemotePair(res, params) {
@@ -4446,7 +4457,7 @@ async function handleApi(req, res, pathname, url) {
     case "GET /api/remotes":
       sendJson(res, 200, simPairing
         ? { ok: true, pairing: true }
-        : { ok: true, pairing: false, multiRemote: simMultiRemote, slots: SIM_RF_SLOTS, modelOverrides: simRemoteModels, reply: simRfInfo() });
+        : { ok: true, pairing: false, multiRemote: simMultiRemote, slots: SIM_RF_SLOTS, modelOverrides: Object.fromEntries(simRemoteModels), reply: simRfInfo() });
       return;
     case "POST /api/remote-model":
       handleRemoteModelSet(res, params);
@@ -4636,7 +4647,8 @@ async function handleApi(req, res, pathname, url) {
       await handleRemotePair(res, params);
       return;
     case "POST /api/sim/remotes":
-      // Sim only: set the radio's slot table, e.g. {"devices":[{"EquadID":"16417","SkinId":"5","DeviceIndex":"1"}]}.
+      // Sim only: set the radio's slot table, e.g. {"devices":[{"EquadID":"16417","SkinId":"5","DeviceIndex":"1"}]};
+      // "partial": true when a paired remote may be missing from it.
       if (!Array.isArray(params.devices)) {
         sendError(res, 400, "body must contain a devices array");
         return;
@@ -4647,6 +4659,7 @@ async function handleApi(req, res, pathname, url) {
         DeviceIndex: String(d.DeviceIndex ?? i + 1),
         RFID: String(d.RFID ?? 1000000001 + i)
       }));
+      simRemotesPartial = params.partial === true;
       sendJson(res, 200, { ok: true, reply: simRfInfo() });
       return;
     case "GET /api/bt-call":

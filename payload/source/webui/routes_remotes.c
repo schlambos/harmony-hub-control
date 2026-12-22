@@ -10,6 +10,7 @@
 
 static int multi_remote_off_pending(void);
 static int multi_remote_active(void);
+static int rf_equad_of(const char *info, const char *rfid);
 
 /* Direct front-LED control.  The hub's hardware daemon drives the front LED
  * through sys.led {action:"<state>"}; the valid states are the exact names the
@@ -176,18 +177,26 @@ static int read_remote_models(struct remote_model *list) {
 
 /* skin 0 is automatic: the remote's line goes. Every other remote's line
  * stays, listed by the radio now or not: hal leaves a paired remote out of a
- * list when one of its radio queries times out. */
-static int save_remote_model(const char *rfid, int skin) {
+ * list when one of its radio queries times out. When RF_SLOTS others have a
+ * line, a new one replaces the oldest whose remote isn't in paired, an rf.info
+ * reply taken to have every paired remote. Without one (NULL) nothing is
+ * written and this returns -2. */
+static int save_remote_model(const char *rfid, int skin, const char *paired) {
     struct remote_model list[RF_SLOTS];
     char text[RF_SLOTS * 16 + 1] = "";
-    int i, n = read_remote_models(list), lines = 0;
+    int i, n = read_remote_models(list), lines = 0, full = skin && n == RF_SLOTS, gone = -1;
     size_t len = 0;
+    for (i = 0; i < n; i++) {
+        if (strcmp(list[i].rfid, rfid) == 0) full = 0;
+        else if (paired && !rf_equad_of(paired, list[i].rfid)) gone = i;
+    }
+    if (full && gone < 0) return -2;
     if (skin) {
         len = (size_t)snprintf(text, sizeof(text), "%s=%d\n", rfid, skin);
         lines = 1;
     }
     for (i = 0; i < n && lines < RF_SLOTS; i++) {
-        if (strcmp(list[i].rfid, rfid) == 0) continue;
+        if (strcmp(list[i].rfid, rfid) == 0 || (full && i == gone)) continue;
         len += (size_t)snprintf(text + len, sizeof(text) - len, "%s=%d\n", list[i].rfid, list[i].skin);
         lines++;
     }
@@ -291,12 +300,18 @@ static int rf_equad_of(const char *info, const char *rfid) {
     return 0;
 }
 
+/* How long hal (libhal_get_paired_device_info) waits for the radio to answer
+ * for a slot, by the same clock as hold_now_ms(), before it leaves the slot
+ * out of rf.info. The radio says at once that a slot is empty. */
+#define RF_ANSWER_MS 2000
+
 /* Say which model a paired remote with a screen is, or with skinId 0 go back
  * to the skin the radio has for it. The remote is named by its RFID and looked
  * up in the slot table as the radio gives it now, never in the cached one. */
 void render_remote_model_set_json(int fd, const struct request *req) {
-    char info[4096], rfid[16];
+    char info[4096], again[4096], rfid[16];
     int lock, equad, saved, skin = req->body ? json_top_int(req->body, "skinId", -1) : -1;
+    long long started;
     FILE *f;
     if ((skin != 0 && !screen_skin_known(skin)) || json_top_string(req->body, "rfid", rfid, sizeof(rfid)) != 1) {
         send_multi_remote_error(fd, "400 Bad Request",
@@ -308,6 +323,7 @@ void render_remote_model_set_json(int fd, const struct request *req) {
         send_rf_pair_lock_error(fd, lock);
         return;
     }
+    started = hold_now_ms();
     if (read_rf_info(info, sizeof(info)) != 0) {
         close(lock);
         send_multi_remote_error(fd, "502 Bad Gateway",
@@ -315,7 +331,15 @@ void render_remote_model_set_json(int fd, const struct request *req) {
         return;
     }
     equad = rf_equad_of(info, rfid);
-    saved = equad == 16417 && save_remote_model(rfid, skin) == 0;
+    saved = equad == 16417 ? save_remote_model(rfid, skin, NULL) : -1;
+    /* Every line is taken. info may lack a paired remote whose slot didn't
+     * answer, or whose answer went to the engine reading rf.info at the same
+     * moment. Only the same list twice, in less than RF_ANSWER_MS, is taken to
+     * have them all. */
+    if (saved == -2 && read_rf_info(again, sizeof(again)) == 0 &&
+        strcmp(info, again) == 0 && hold_now_ms() - started < RF_ANSWER_MS) {
+        saved = save_remote_model(rfid, skin, info);
+    }
     close(lock);
     if (!equad) {
         send_multi_remote_error(fd, "404 Not Found",
@@ -326,7 +350,12 @@ void render_remote_model_set_json(int fd, const struct request *req) {
         send_multi_remote_error(fd, "409 Conflict", "Only a remote with a screen has a model to set.", NULL, NULL);
         return;
     }
-    if (!saved) {
+    if (saved == -2) {
+        send_multi_remote_error(fd, "502 Bad Gateway",
+            "Six remotes already have a model, and the hub couldn't tell which of them are still paired, so the model wasn't changed. Try again.", NULL, NULL);
+        return;
+    }
+    if (saved != 0) {
         send_multi_remote_error(fd, "500 Internal Server Error", "The hub couldn't save the remote's model.", NULL, NULL);
         return;
     }

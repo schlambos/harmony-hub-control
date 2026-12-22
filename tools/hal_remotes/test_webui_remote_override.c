@@ -2,15 +2,16 @@
  * The model picked for a paired remote with a screen (POST /api/remote-model
  * and modelOverrides in GET /api/remotes, routes_remotes.c). Raw HTTP requests
  * go through main.c's handle_client, so the dispatch, the write protections,
- * the handler and the file it keeps are the hub's own; only hal's rf.info is
- * a stand-in. test_webui_remote_override.py builds this with every path in a
- * temporary directory and runs it twice: "save", then "restart" in a new
- * process, which has nothing but the file.
+ * the handler and the file it keeps are the hub's own; only hal's rf.info and
+ * the clock that times it are stand-ins. test_webui_remote_override.py builds
+ * this with every path in a temporary directory and runs it twice: "save",
+ * then "restart" in a new process, which has nothing but the file.
  */
 #include <stdio.h>
 #include <string.h>
 
 #define run_hal_json test_run_hal_json
+#define hold_now_ms test_now_ms
 #define main codex_webui_main
 #include "../../payload/source/webui/routes_remotes.c"
 #include "../../payload/source/webui/main.c"
@@ -31,6 +32,14 @@ struct paired { int slot; const char *equad, *rfid, *skin; };
 static struct paired radio[6];
 static int radio_count, radio_down;
 static char radio_text[4096];
+static char radio_first[4096]; /* the next list, when it isn't radio_text */
+
+/* How long hal takes for a list: about 16 ms on a hub, empty slots included,
+ * and 2 seconds more for a slot that doesn't answer, which it leaves out. */
+static int radio_ms = 16;
+static long long clock_ms;
+
+long long test_now_ms(void) { return clock_ms; }
 
 static void pair_all(const struct paired *list, int count) {
     int i;
@@ -52,7 +61,9 @@ int test_run_hal_json(const char *cmd, const char *params, int timeout, char *ou
     (void)params; (void)timeout;
     out[0] = 0;
     if (radio_down || strcmp(cmd, "rf.info") != 0) return -1;
-    snprintf(out, outlen, "%s", radio_text);
+    clock_ms += radio_ms;
+    snprintf(out, outlen, "%s", radio_first[0] ? radio_first : radio_text);
+    radio_first[0] = 0;
     return 0;
 }
 
@@ -268,13 +279,82 @@ static void test_bound(void) {
     expect_list("a line that isn't one is left out", "{\"4000000002\":\"111\"}");
 }
 
+/* ELITE is paired in slot 2 all along and was picked first; the others take turns in slot 3. */
+static void take_turn(const char *rfid, int elite_listed) {
+    struct paired two[] = {{2, "16417", ELITE, ""}, {3, "16417", NULL, ""}};
+    two[1].rfid = rfid;
+    if (elite_listed) pair_all(two, 2);
+    else pair_all(two + 1, 1);
+}
+
+static void fill(void) {
+    static const char *const turns[] = {"4100000001", "4100000002", "4100000003", "4100000004", "4100000005"};
+    size_t i;
+    for (i = 0; i < sizeof(turns) / sizeof(turns[0]); i++) {
+        take_turn(turns[i], 1);
+        if (i == 0) set_model(ELITE, 112);
+        set_model(turns[i], 111);
+    }
+    expect_saved("six remotes have a pick, the paired one's is the oldest",
+        "4100000005=111\n4100000004=111\n4100000003=111\n4100000002=111\n4100000001=111\n" ELITE "=112\n");
+}
+
+static void test_still_paired(void) {
+    fill();
+    take_turn("4100000006", 1);
+    check("a seventh remote can be picked", set_model("4100000006", 100) == 200, body);
+    expect_saved("it replaces the oldest that isn't paired any more, not the one that is",
+        "4100000006=100\n4100000005=111\n4100000004=111\n4100000003=111\n4100000002=111\n" ELITE "=112\n");
+    expect_list("both paired remotes have theirs when the file is read again", "{\"4100000006\":\"100\",\"4100000005\":\"111\","
+        "\"4100000004\":\"111\",\"4100000003\":\"111\",\"4100000002\":\"111\",\"" ELITE "\":\"112\"}");
+    take_turn("4100000007", 1);
+    set_model("4100000007", 111);
+    expect_saved("and so does the next", "4100000007=111\n4100000006=100\n4100000005=111\n4100000004=111\n4100000003=111\n" ELITE "=112\n");
+}
+
+static void test_full(void) {
+    fill();
+    refused(NULL, 0, 0);
+    /* The engine lists the slots at the same moment and gets ELITE's answer. */
+    take_turn("4100000006", 0);
+    memcpy(radio_first, radio_text, sizeof(radio_first));
+    take_turn("4100000006", 1);
+    refused("a seventh while a list lacks the paired one once", 502, set_model("4100000006", 111));
+    check("and says why", strstr(body, "couldn't tell which of them are still paired") != NULL, body);
+    radio_first[0] = 0;
+    /* ELITE's slot doesn't answer. */
+    radio_ms = 2016;
+    take_turn("4100000006", 0);
+    refused("a seventh while the paired one's slot doesn't answer", 502, set_model("4100000006", 111));
+    take_turn("4100000005", 0);
+    check("one that has a pick can change it then", set_model("4100000005", 100) == 200, body);
+    expect_saved("and no other changes",
+        "4100000005=100\n4100000004=111\n4100000003=111\n4100000002=111\n4100000001=111\n" ELITE "=112\n");
+    check("or clear it", set_model("4100000005", 0) == 200, body);
+    expect_saved("and no other goes", "4100000004=111\n4100000003=111\n4100000002=111\n4100000001=111\n" ELITE "=112\n");
+    check("a sixth needs no room made", set_model("4100000005", 111) == 200, body);
+    radio_ms = 16;
+
+    take_turn("4100000006", 1);
+    mkdir(REMOTE_MODELS_CONF ".new", 0700);
+    refused("a seventh that can't be written", 500, set_model("4100000006", 111));
+    rmdir(REMOTE_MODELS_CONF ".new");
+    refused("automatic for one that has no pick", 200, set_model("4100000006", 0));
+    check("the paired one can change its pick", set_model(ELITE, 111) == 200, body);
+    expect_saved("and all six stay",
+        ELITE "=111\n4100000005=111\n4100000004=111\n4100000003=111\n4100000002=111\n4100000001=111\n");
+    check("and clear it", set_model(ELITE, 0) == 200, body);
+    expect_saved("and the other five stay",
+        "4100000005=111\n4100000004=111\n4100000003=111\n4100000002=111\n4100000001=111\n");
+}
+
 int main(int argc, char **argv) {
     static const struct paired both[] = {{2, "16417", ELITE, ""}, {3, "16417", NINE50, "99"}};
     if (argc > 1 && strcmp(argv[1], "restart") == 0) {
         pair_all(both, 2);
         expect_list("a new process shows what the last one saved", "{\"" NINE50 "\":\"112\",\"" ELITE "\":\"111\"}");
     } else {
-        void (*const tests[])(void) = {test_one_remote, test_two_remotes, test_refused, test_bound};
+        void (*const tests[])(void) = {test_one_remote, test_two_remotes, test_refused, test_bound, test_still_paired, test_full};
         size_t i;
         for (i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
             tests[i]();
