@@ -157,14 +157,14 @@ Melodious supports: 32 MB of RAM and Hub 1's flash filled to 106 KB free.
 It fails a change that makes that update impossible, naming the files that
 grew most, and otherwise prints how much the payload may still grow.
 
-On the 3.0 tree (`next`, where Layout R's device tree is present) this check
-**skips with its reason printed** and exits 0; it does not pass. It models 2.5.0
-updating onto stock `/data`, and 3.0 needs Linux 6.18 and Layout R: `mtd4` is
-5,696 KiB with a 1,536 KiB floor and there is no `busybox-extra`. The Layout R
-budget is measured by the QEMU `layout-r` and `budget` gates, which need Hub 1's
-flash backup, and `build/kernel6-sprint1/README.md` records that Hub 1 sits 216
-KiB under that floor today (an owner decision, not something to tune this check
-past). `--stock-2x` runs the 2.x model anyway and fails on this tree.
+On the 3.0 tree (`next`, where Layout R's device tree is present) it models
+Layout R instead: the files a 3.0 image installs, at their estimated JFFS2 size,
+on an empty 5,696 KiB `mtd4`. It fails when the payload passes its recorded cap
+(`LAYOUT_R_PAYLOAD_CAP`) or leaves less than the 1,536 KiB floor. That gates
+payload growth only; whether a real hub's migrated data fits is measured by the
+QEMU `mtd4-migrated` gate, which needs flash backups and is run by hand.
+`--stock-2x` runs the 2.x model anyway and fails on this tree.
+`payload-budget-test` grows a copy of the payload and expects the check to fail.
 
 `idle-budget` (`tools/ci/check_idle_budget.py`) reads every place that starts
 a Melodious program on the hub: `init.sh`, the restart step of the three
@@ -174,8 +174,11 @@ is started without its setup gate, or when the always-on programs' measured
 RSS passes the stated budget. The 3.0 programs (`plugin-service`,
 `hubd_service.sh`, `ble_service.sh`) are declared `k6-only`: each leaves at
 once below its RAM floor or off Linux 6.18, the check fails if the line that
-makes it leave goes missing, and their RSS is not in the budget because the
-hub VM boots the 2.6.31 kernel and has never measured them. The table it guards is in
+makes it leave goes missing, and their RSS is not in the 32 MB budget. What a
+3.0 hub keeps running is measured by `qemu_test.sh idle-rss` (Layout R,
+`mem=64M`), which passes its log to `--k6-log` and fails on a missing process,
+an undeclared one, or one over its cap. It needs a flash backup, so it is run by
+hand; CI checks that each 3.0 program is measured or gated. The table it guards is in
 [ARCHITECTURE.md](ARCHITECTURE.md#what-runs-while-the-hub-is-idle).
 `idle-budget-test` makes each of those changes in memory and expects the
 check to name it.
