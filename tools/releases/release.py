@@ -146,12 +146,12 @@ HARMONY_KERNEL_FILES = (
 )
 HARMONY_UPSTREAM = re.compile(r"\b(Harmony\.hub\.[^\s`|]+\.tar\.zip)[^\n]*`([0-9a-f]{64})`")
 # Linux 6.18 (Melodious 3.0) release assets beside the hub zip. Required set
-# ships together or not at all; the dongle set and the staging-tools archive
-# are optional, but a dongle set brings its firmware licences with it.
+# ships together or not at all; the dongle set is optional, but it brings its
+# firmware licences with it.
 KERNEL6_REQUIRED_ASSETS = ("harmony-hub-loader.uImage", "k6s2-stage2.tar", "k6s2-modules.tar",
                            "harmony-hub-loader-layout-r.uImage", "harmony-hub-recovery.uImage",
-                           "k6s2-layout-r-stage2.tar", "k6s2-core.sqfs")
-KERNEL6_OPTIONAL_ASSETS = ("k6s2-dongle-modules.tar", "k6s2-staging-tools.tar", "k6s2-dongle.sqfs")
+                           "k6s2-layout-r-stage2.tar", "k6s2-core.sqfs", "k6s2-staging-tools.tar")
+KERNEL6_OPTIONAL_ASSETS = ("k6s2-dongle-modules.tar", "k6s2-dongle.sqfs")
 KERNEL6_FIRMWARE_LICENCES = ("LICENCE.mediatek", "LICENCE.rtlwifi_firmware.txt", "LICENSE.wireless-regdb")
 # wolfSSL notices ride in the zip for a 6.18 release: wpa_supplicant is not
 # on wolfSSL's GPLv3 exception list, so the combined binary is GPLv3 and
@@ -522,7 +522,7 @@ def hub_zip_archive_paths(kernel6: bool = False, root: Path = ROOT) -> list[str]
     paths = [
         "Install_Harmony_Control.cmd", "install_webui.py", "install_webui.ps1", "dropbear_source.py",
         "payload/bin", "payload/helpers", "payload/activity", "payload/mqtt",
-        "payload/scripts", "payload/androidtv", "payload/modules",
+        "payload/haautomation", "payload/scripts", "payload/androidtv", "payload/modules",
         "LICENSE",
         f"third_party/{one('third_party/busybox-*', 'BusyBox third_party directory')}",
         HARMONY_KERNEL_DIR,
