@@ -32,6 +32,7 @@ const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b78
 const EMPTY_MD5 = "d41d8cd98f00b204e9800998ecf8427e";
 const MAX_STDERR_BYTES = 64 * 1024;
 const DATA_BACKUP_FILE = "data-backup.tar";
+const DAILY_DIGEST = "/data/dailydigest/DailyDigest.json";
 const ATOMIC_NOTICE = "Live partitions and /data were read sequentially over SSH; this is not an atomic live snapshot.";
 
 const STOCK_PARTITIONS = Object.freeze([
@@ -1012,6 +1013,24 @@ async function readRemoteHash(transport, command, alg, expectedTarget, timeoutMs
   }
 }
 
+/**
+ * Logitech's engine rewrites DAILY_DIGEST, and so mtd4, every 120 s. Wait until it just has, so that everything that
+ * needs mtd4 unchanged fits in before the next time. This only asks for the file's modification time.
+ */
+async function waitForDailyDigest(transport, tool, gateMs, pollMs) {
+  let first;
+  let last;
+  for (const until = Date.now() + gateMs; Date.now() < until; await new Promise((r) => setTimeout(r, pollMs))) {
+    const { stdout } = await transport.exec(`${tool}stat -c %Y ${DAILY_DIGEST}`, { timeoutMs: until - Date.now() });
+    const mtime = Buffer.from(stdout).toString("utf8").trim();
+    if (!/^\d+$/.test(mtime)) throw new BackupError("its modification time was unreadable.");
+    first ??= mtime;
+    if (mtime !== first && mtime === last) return; // rewritten, and the write is over
+    last = mtime;
+  }
+  throw new BackupError(`no write was seen within ${gateMs / 1000} s.`);
+}
+
 function writeTextFile(filePath, content) {
   fs.writeFileSync(filePath, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
 }
@@ -1023,6 +1042,7 @@ function isSafeMtdPath(devicePath) {
 /**
  * Capture all 7 full MTD partitions + separate file-level /data tar into a
  * fresh dated folder without modifying the hub or overwriting prior backups.
+ * options.quietGateMs limits the wait for DAILY_DIGEST; 0 turns it off.
  */
 async function captureBackup(options) {
   const transport = getTransport(options);
@@ -1033,6 +1053,7 @@ async function captureBackup(options) {
 async function captureWithPreflight(transport, preflight, options) {
   const baseDir = options.baseDir || defaultBackupBaseDir();
   const timeoutMs = options.timeoutMs || 180000;
+  const quietGateMs = options.quietGateMs ?? 180000;
   const now = options.now instanceof Date ? options.now : new Date();
 
   if (!preflight.canCapture) {
@@ -1061,7 +1082,9 @@ async function captureWithPreflight(transport, preflight, options) {
   const partitions = [];
   let streamAborted = false;
 
-  for (const part of STOCK_PARTITIONS) {
+  // mtd4 last, with /data right after it: the migrator hashes mtd4 once more when this is done, and a write before then
+  // costs a new backup.
+  for (const part of [...STOCK_PARTITIONS.filter((p) => p.dev !== "mtd4"), STOCK_PARTITIONS[4]]) {
     const devPath = preflight.mtdDevices[part.dev];
     const destPath = path.join(backupDir, part.file);
     const entry = {
@@ -1083,17 +1106,22 @@ async function captureWithPreflight(transport, preflight, options) {
       verified: false,
       reason: null,
     };
+    partitions[part.index] = entry;
 
     if (streamAborted) {
       entry.reason = "Skipped after an earlier stream failure.";
-      partitions.push(entry);
       continue;
     }
 
     if (!isSafeMtdPath(devPath)) {
       entry.reason = `No readable character device found for ${part.dev}.`;
-      partitions.push(entry);
       continue;
+    }
+
+    if (part.dev === "mtd4" && quietGateMs > 0) {
+      await waitForDailyDigest(transport, tool, quietGateMs, options.quietGatePollMs ?? 1000).catch((err) => {
+        limitations.push(`The capture was not timed to follow the hub's periodic ${DAILY_DIGEST} write: ${err.message}`);
+      });
     }
 
     const before = hashTool ? await readRemoteHash(transport, `${hashTool} ${devPath}`, remoteAlg, devPath, timeoutMs) : null;
@@ -1108,7 +1136,6 @@ async function captureWithPreflight(transport, preflight, options) {
       entry.actualBytes = Number.isInteger(err.bytesWritten) ? err.bytesWritten : 0;
       entry.reason = `Stream failed for ${part.dev}: ${err.message}`;
       streamAborted = true;
-      partitions.push(entry);
       continue;
     }
 
@@ -1131,7 +1158,6 @@ async function captureWithPreflight(transport, preflight, options) {
       entry.verified = true;
       writeTextFile(path.join(backupDir, `${part.dev}.remote-${remoteAlg}.txt`), `${entry.remoteAfter}  ${devPath}\n`);
     }
-    partitions.push(entry);
   }
 
   const dataBackup = {

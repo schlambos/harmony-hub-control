@@ -172,6 +172,7 @@ class FakeHub {
       log: [], commands: [], posts: [], faults: [], uploads: [],
       kernel: "2.6.31-g89d565c", memTotal: 62524, memFree: 25592, cacheFree: 4340, flags: "0xc00", ota: "",
       fallBacks: 0, busy: 0, unplugged: false, tar: tar([["./", null], ["./codex/a", Buffer.from("a")]]), onHash: () => {},
+      polls: 0, digestTime: () => 120 * (++this.polls >> 1), // DailyDigest.json's: rewritten every other time it is asked
     });
     this.mode = this.boots();
   }
@@ -342,6 +343,7 @@ class FakeHub {
     if (command.startsWith("{ '/var/volatile/busybox-")) return text(`${sha256(this.tar)}  -\n`, "@@TAR_EXIT=0@@\n");
     const m = /^'\/var\/volatile\/busybox-\w+' sha256sum (\S+)$/.exec(command);
     if (m) return text(this.hash(m[1]));
+    if (/^'\/var\/volatile\/busybox-\w+' stat -c %Y \/data\/dailydigest\/DailyDigest\.json$/.test(command)) return text(`${this.digestTime()}\n`);
     throw new Error(`the fake hub doesn't know: ${command}`);
   }
 
@@ -451,7 +453,7 @@ async function setup(t, hub = new FakeHub()) {
     return { ...checked.get(key), knownHashes: env.known };
   });
   t.mock.method(backup, "runPreflight", (o) => { env.given.push(["preflight", o.busyboxPath]); return runPreflight(o); });
-  t.mock.method(backup, "captureBackup", (o) => { env.given.push(["capture", o.busyboxPath]); return captureBackup(o); });
+  t.mock.method(backup, "captureBackup", (o) => { env.given.push(["capture", o.busyboxPath]); return captureBackup({ ...o, quietGatePollMs: 1 }); });
   env.run = ({ timeouts, onStep, ...options } = {}) => migrateHub({
     host: "hub", keyPath: path.join(scratch, "key"), releaseDir: release.dir, backupBaseDir: env.backups, pythonPath: python,
     recoveryHost: "127.0.0.1", recoveryPort: server.address().port, networkInterfaces: () => ({}),
@@ -725,6 +727,41 @@ test("a hub that writes while it is backed up gets three tries, each in a new fo
   await assert.rejects(env2.run(), refusedWith("hub-busy", /Leave it idle/));
   assert.equal(env2.names().length, 3);
   assert.deepEqual(busy.log, []);
+});
+
+test("a write to mtd4 while the backup waits for it costs no second backup", async (t) => {
+  const env = await setup(t);
+  const { hub } = env;
+  const { digestTime } = hub;
+  hub.digestTime = () => { if (hub.polls === 1) hub.part(4)[2] ^= 1; return digestTime(); };
+  await env.run();
+  assertMoved(env, "one write");
+  assert.ok(hub.polls >= 3);
+  const { originalBackup, dataBackup } = env.journal();
+  assert.equal(dataBackup.folder, originalBackup.folder);
+  assert.equal(env.names().length, 2);
+});
+
+test("a hub that writes to mtd4 every 120 s gets through Step 0 with one backup", async (t) => {
+  // It takes as long as a real one did, on a clock of its own. No write may fall between the wait and the last look at
+  // mtd4 before the hub is written, whenever in those 120 s the move starts.
+  const read = [1.8, 4.3, 4.9, 15.5, 11.6, 11.6, 0.9]; // seconds for one hash or transfer of mtd0 to mtd6
+  for (const start of [15, 45, 75, 105]) {
+    const hub = new FakeHub();
+    let [now, written, next] = [0, 0, start];
+    hub.digestTime = () => written;
+    for (const name of ["ssh", "exec", "streamToFile"]) {
+      hub[name] = (command, ...rest) => {
+        now += read[/ \/dev\/mtd(\d)/.exec(command)?.[1]] ?? 3;
+        for (; now >= next; next += 120) hub.part(4).writeUInt32BE(written = next, 4096);
+        return FakeHub.prototype[name].call(hub, command, ...rest);
+      };
+    }
+    const env = await setup(t, hub);
+    await assert.rejects(env.run({ onStep: (e) => { if (e.step) throw new Error("Step 0 is done"); } }), /Step 0 is done/, `${start}`);
+    assert.equal(env.names().length, 2, `${start}`);
+    t.mock.restoreAll();
+  }
 });
 
 test("settings changed after the backup are backed up and built again; the first backup stays as it was", async (t) => {
