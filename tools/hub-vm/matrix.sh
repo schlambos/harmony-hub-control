@@ -196,6 +196,7 @@ for s in $(echo "$STATES" | tr ',' ' '); do
         db-none) ssh_run 'rm -f /data/codex/bin/dropbearmulti' ;;
         half)
             ssh_run 'cp /data/codex/bin/codex_webos /data/codex/bin/codex_webui.codex-new; cp /data/codex/init.sh /data/codex/init.sh.codex-rb;
+                cp /usr/sbin/dropbear /usr/sbin/dropbear.codex-new;
                 mkdir -p /var/volatile/codex-update-1700000000/files /var/volatile/codex-update-1700000000/rb;
                 cp /data/codex/bin/codex_androidtv /var/volatile/codex-update-1700000000/files/x;
                 echo "RESULT ok reboot" > /var/volatile/codex-update-1700000000/log;

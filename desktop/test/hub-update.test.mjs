@@ -845,6 +845,7 @@ test("hub_update.sh cleanup removes dead legacy data and keeps the protected lis
     put("data/codex-backups/.incomplete-webui-handoff-20260101-000000/part", "p");
     put("data/codex/bin/codex_webui.codex-new", "partial");
     put("data/codex/bin/codex_webui.codex-rb", "partial");
+    put("usr/sbin/dropbear.codex-new", "partial");
     // Protected: user resources, the running SSH Dropbear, current files.
     put("data/resources/DeviceList.json", "{}");
     put("data/codex/bin/dropbearmulti", "installed dropbear");
@@ -853,7 +854,8 @@ test("hub_update.sh cleanup removes dead legacy data and keeps the protected lis
     put("usr/sbin/dropbear", "exec /data/codex/bin/dropbear\n");
     put("data/rootssh/bin/dropbearmulti", "root tool copy");
     fs.mkdirSync(stage, { recursive: true });
-    fs.writeFileSync(path.join(stage, "plan"), `${"0".repeat(32)} 755 0 payload_bin_codex_webui /data/codex/bin/codex_webui\n`);
+    fs.writeFileSync(path.join(stage, "plan"), `${"0".repeat(32)} 755 0 payload_bin_codex_webui /data/codex/bin/codex_webui\n` +
+      `${"0".repeat(32)} 755 0 payload_scripts_dropbear /usr/sbin/dropbear\n`);
     execFileSync("/bin/sh", [path.join(ROOT, "desktop/src/hub-update/hub_update.sh"), "cleanup", stage], {
       env: { ...process.env, HUB_UPDATE_ROOT: fakeRoot },
       encoding: "utf8",
@@ -865,6 +867,9 @@ test("hub_update.sh cleanup removes dead legacy data and keeps the protected lis
     for (let i = 3; i <= 5; i++) assert.equal(fs.existsSync(path.join(fakeRoot, `data/codex/resource-backups/2026010${i}_000000`)), true);
     assert.equal(fs.existsSync(path.join(fakeRoot, "data/codex-backups/.incomplete-webui-handoff-20260101-000000")), false);
     assert.equal(fs.existsSync(path.join(fakeRoot, "data/codex/bin/codex_webui.codex-new")), false);
+    // ha-melodious#60: outside /data too, and the live wrapper beside it stays.
+    assert.equal(fs.existsSync(path.join(fakeRoot, "usr/sbin/dropbear.codex-new")), false);
+    assert.equal(fs.readFileSync(path.join(fakeRoot, "usr/sbin/dropbear"), "utf8"), "exec /data/codex/bin/dropbear\n");
     assert.equal(fs.existsSync(path.join(fakeRoot, "data/resources/DeviceList.json")), true);
     assert.equal(fs.existsSync(path.join(fakeRoot, "data/codex/bin/dropbearmulti")), true);
     // The root tool copy goes only when it has no second name (link count 1).
