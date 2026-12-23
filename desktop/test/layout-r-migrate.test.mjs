@@ -244,7 +244,7 @@ class FakeHub {
 
   async ssh(command, { input } = {}) {
     this.commands.push(command);
-    if (!["stock", "layout-r"].includes(this.mode)) throw new Error("ssh: connect to host hub port 22: Connection refused");
+    if (this.unplugged || !["stock", "layout-r"].includes(this.mode)) throw new Error("ssh: connect to host hub port 22: Connection refused");
     const noWriter = () => assert.ok(!(this.writer?.polls > 0), "mtdflash is still running");
     const drop = (prefix) => { for (const f of this.ram.keys()) if (f.startsWith(prefix)) this.ram.delete(f); return ""; };
     const mounts = "/dev/mtdblock5 /cache jffs2 rw 0 0\ntmpfs /var/volatile tmpfs rw,relatime 0 0\n";
@@ -261,6 +261,8 @@ class FakeHub {
         const record = { schemaVersion: 1, sourceMtd4Sha256: this.part(4).toString("latin1", 2, 66) };
         return this.hash(m[1]) + (m[2] ? JSON.stringify(record, null, 2) : "");
       }],
+      [/^cat \/data\/codex\/layout-r-migration\.json 2>\/dev\/null \|\| true$/, () =>
+        (this.mode === "stock" ? "" : JSON.stringify({ sourceMtd4Sha256: this.part(4).toString("latin1", 2, 66) }, null, 2))],
       [/^rm -rf (\S+) && mkdir \1 && chmod 700 \1$/, (m) => { noWriter(); return drop(m[1]); }],
       [/^(?:pidof mtdflash >\/dev\/null \|\| )?rm -rf (\S+)(?: (\S+))?$/, (m) => { if (m[2]) drop(m[2]); return drop(m[1]); }],
       [/^mkdir \/var\/volatile\/k6mig\/[0-9a-f]{64}$/, () => ""],
@@ -313,7 +315,7 @@ class FakeHub {
   // The backup module's side. Its own tests cover what it does with a hub's tools; this hub has none, so
   // everything needs the BusyBox it is given.
   async exec(command, { input } = {}) {
-    if (!["stock", "layout-r"].includes(this.mode)) throw new Error("ssh: Connection refused");
+    if (this.unplugged || !["stock", "layout-r"].includes(this.mode)) throw new Error("ssh: Connection refused");
     const text = (stdout, stderr = "") => ({ stdout: Buffer.from(stdout), stderr });
     if (command === "cat /dev/mtd6ro 2>/dev/null || cat /dev/mtd6") return { stdout: this.part(6), stderr: "" };
     if (command.startsWith("cat > /var/volatile/busybox-")) {
@@ -382,6 +384,7 @@ class FakeHub {
     if (fault.powerCut) {
       this.restart();
       this.unplugged = true;
+      if (fault.backAfter) setTimeout(() => { this.unplugged = false; }, fault.backAfter);
     }
     if (fault.cut) return void socket.destroy();
     if (fault.status) return reply(fault.status, { ok: false, error: fault.error });
@@ -741,6 +744,84 @@ test("settings changed after the backup are backed up and built again; the first
   assert.deepEqual(env.hub.log, []);
 });
 
+/** Settings change after the first backup, so a second is taken. Then the move stops at `boundary` and its journal is lost. */
+async function loseJournal(env, boundary, setting = 0x77) {
+  env.again();
+  env.hub.part(4)[2] = setting;
+  await assert.rejects(env.run({ onStep: (e) => { if (`${e.step} ${e.status}` === boundary) throw new Error("stopped"); } }), /stopped/);
+  const { originalBackup, dataBackup } = env.journal();
+  assert.notEqual(dataBackup.folder, originalBackup.folder);
+  fs.rmSync(path.join(env.migration(), "journal.json"));
+  return [originalBackup, dataBackup].map((b) => path.join(env.backups, b.folder));
+}
+
+/** A folder with `from`'s manifest and these changes, which is what a lost journal's backups are told apart by. */
+function copyManifest(env, name, from, changes, otherPartition) {
+  const manifest = { ...JSON.parse(fs.readFileSync(path.join(from, "manifest.json"), "utf8")), ...changes };
+  if (otherPartition) manifest.partitions[otherPartition].localSha256 = "0".repeat(64);
+  fs.mkdirSync(path.join(env.backups, name));
+  fs.writeFileSync(path.join(env.backups, name, "manifest.json"), JSON.stringify(manifest));
+}
+const LATER = { createdAt: "2999-01-01T00:00:00.000Z" };
+
+test("journal lost after a second backup, on 3.0: the hub's own record says which one it was moved with", async (t) => {
+  const env = await setupReady(t);
+  const [first, second] = await loseJournal(env, "final-boot done");
+  copyManifest(env, "later", first, LATER, 4); // the newest isn't always the one
+  const good = Buffer.from(env.hub.flash);
+  env.hub.part(4).write("x", 2);
+  await assert.rejects(env.run(), refusedWith("not-confirmed"));
+  good.copy(env.hub.flash); // that refusal left nothing behind that stops this run
+  await env.run();
+  assertMoved(env, "on 3.0");
+  assert.equal(env.hub.log.filter((l) => l === "recovery key").length, 1);
+  const { originalBackup, dataBackup } = env.journal();
+  assert.deepEqual([originalBackup, dataBackup].map((b) => path.join(env.backups, b.folder)), [first, second]);
+});
+
+test("journal lost after a second backup, anywhere else: nothing is written until the newest backup is named", async (t) => {
+  const env = await setupReady(t);
+  let setting = 0x70;
+  for (const [boundary, mode] of [["recovery done", "recovery"], ["data done", "recovery"], ["loader done", "stock"]]) {
+    await loseJournal(env, boundary, setting++); // with this one there are three
+    const [first, newest] = await loseJournal(env, boundary, setting++);
+    assert.equal(env.hub.mode, mode);
+    const { length } = env.hub.log;
+    const flash = Buffer.from(env.hub.flash);
+    const moved = path.join(env.dir, "moved", path.basename(first));
+    fs.cpSync(first, moved, { recursive: true });
+    // Asking again doesn't help, nor does naming the first one, wherever it and the default folder are.
+    for (const options of [{}, {}, { migrationDir: first }, { migrationDir: first, backupBaseDir: path.join(env.dir, "none") }, { migrationDir: moved }]) {
+      await assert.rejects(env.run(options), (err) => refusedWith("choose-folder", /more than one backup/)(err) && err.message.endsWith(newest), boundary);
+    }
+    assert.ok(env.hub.log.length === length && env.hub.flash.equals(flash), boundary);
+
+    await env.run({ migrationDir: newest });
+    assertMoved({ hub: env.hub, migration: () => `${newest}.migration` }, boundary);
+    assertRecoveryNeverRepeated(env, boundary);
+    assert.equal(env.hub.part(4).toString("latin1", 2, 66), sha256(fs.readFileSync(path.join(newest, "mtd4.bin"))), boundary);
+    for (const dir of env.names().map((n) => path.join(env.backups, n))) if (![first, `${first}.migration`].includes(dir)) remove(dir);
+    remove(path.dirname(moved));
+  }
+
+  // An older backup, another hub's and one that wasn't verified are no reason to ask.
+  env.again();
+  await assert.rejects(env.run({ onStep: (e) => { if (`${e.step} ${e.status}` === "recovery done") throw new Error("stopped"); } }), /stopped/);
+  const only = env.migration().slice(0, -".migration".length);
+  copyManifest(env, "older", only, { createdAt: "2001-01-01T00:00:00.000Z" });
+  copyManifest(env, "another hub", only, LATER, 6);
+  copyManifest(env, "not verified", only, { ...LATER, captureVerified: false });
+  fs.rmSync(path.join(env.migration(), "journal.json"));
+  await env.run();
+  assertMoved(env, "only one that counts");
+
+  // A new move never asks, though a clock that was wrong once left a backup that looks newer.
+  copyManifest(env, "later", only, LATER);
+  env.hub = new FakeHub();
+  await env.run();
+  assert.equal(env.hub.mode, "layout-r");
+});
+
 test("stopped at any step boundary with the power cut, the hub still starts and the next run finishes", async (t) => {
   const env = await setupReady(t);
   for (const lost of [false, true]) {
@@ -800,6 +881,53 @@ test("a power cut inside any write leaves a hub that starts, and the next run fi
     assertRecoveryNeverRepeated(env, label);
     env.assertBackupUntouched(label);
   }
+});
+
+test("a hub that loses power once stage-2 is written starts 3.0, and the same run finishes there", async (t) => {
+  const env = await setupReady(t);
+  const lost = { target: "/flash/stage2", cut: "reply" };
+  env.again();
+  env.hub.faults.push({ ...lost, powerCut: true, backAfter: 100 });
+  const at = {};
+  await env.run({ onStep: (e) => { at[`${e.step} ${e.status}`] = Date.now(); } });
+  assertMoved(env, "same run");
+  assert.deepEqual(env.hub.log.slice(-2), ["/flash/stage2", "recovery key"]); // no second store and no restart
+  assert.ok(at["stage2 done"] - at["stage2 started"] < 4500, "found well before bootMs, 9000 here");
+
+  // An earlier run wrote it, and the power goes while this one, with or without that run's journal, is comparing partitions.
+  for (const journalLost of [false, true]) {
+    env.again();
+    env.hub.faults.push(lost);
+    await assert.rejects(env.run({ onStep: (e) => { if (/^Writing failed/.test(e.text)) throw new Error("stopped"); } }), /stopped/);
+    if (journalLost) fs.rmSync(path.join(env.migration(), "journal.json"));
+    const { hub } = env;
+    assert.equal(hub.mode, "recovery");
+    hub.http = (req, res) => {
+      if (req.url.endsWith("=data")) hub.restart();
+      return FakeHub.prototype.http.call(hub, req, res);
+    };
+    await env.run();
+    assertMoved(env, `next run, journal lost: ${journalLost}`);
+  }
+
+  // Another hub's 3.0 at that address isn't this one's, and neither is 2.6.31.
+  for (const other of [Object.assign(new FakeHub(makeStock(2)), { mode: "layout-r" }), new FakeHub()]) {
+    env.again();
+    env.hub.faults.push({ ...lost, powerCut: true });
+    await assert.rejects(env.run({
+      timeouts: { bootMs: 40 },
+      onStep: (e) => { if (e.step === "stage2") for (const f of ["ssh", "exec"]) env.hub[f] = (...args) => other[f](...args); },
+    }), refusedWith("recovery-offline"));
+    assert.ok(other.commands.length > 0 && other.log.length === 0);
+  }
+
+  // Recovery that goes silent before there is a journal to go by is waited for, as before.
+  env.again();
+  await assert.rejects(env.run({ onStep: (e) => { if (`${e.step} ${e.status}` === "recovery done") throw new Error("stopped"); } }), /stopped/);
+  let asked = 0;
+  env.hub.http = (req, res) => (++asked === 2 ? res.destroy() : FakeHub.prototype.http.call(env.hub, req, res));
+  await env.run();
+  assertMoved(env, "silent for a moment");
 });
 
 test("mtdflash is tried twice, and one left running by an earlier run is waited for", async (t) => {
