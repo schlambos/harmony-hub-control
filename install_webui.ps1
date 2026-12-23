@@ -417,6 +417,10 @@ for r in /data/codex/resource-backups /data/codex-backups /data/codex/update-bac
 $NeverRemovePrefixes = @("/data/resources", "/pkg/moosehead", "/usr", "/opt", "/etc", "/pkg", "/cache", "/home")
 
 function Assert-Removable([string]$Path, [string]$Kind) {
+    # The exact <dest>.codex-new/.codex-rb names this run probed and found to be
+    # regular files may go from under a protected prefix; the suffix alone
+    # proves nothing. -ccontains: names on the hub are case-sensitive.
+    if ($Kind -ceq "install_temp" -and $TempProbePaths -ccontains $Path -and $Probe[$Path]["kind"] -ceq "regular") { return }
     foreach ($prefix in $NeverRemovePrefixes) {
         if ($Path -eq $prefix -or $Path.StartsWith("$prefix/")) { throw "refusing to remove protected path '$Path'" }
     }
@@ -426,8 +430,19 @@ function Assert-Removable([string]$Path, [string]$Kind) {
     elseif ($Kind -eq "root_tool_dropbear") { $ok = $Path -in @("/data/rootssh/bin/dropbearmulti", "/data/rootssh/bin/dropbear", "/data/rootssh/bin/dropbearkey") }
     elseif ($Kind -eq "stale_binary") { $ok = $Path.StartsWith("$BinDir/") }
     elseif ($Kind -eq "old_backup") { $ok = ($Path -cmatch ('^' + [regex]::Escape($HandoffRoot) + '/webui-handoff-\d{8}-\d{6}$')) -or ($Path.StartsWith("$ResourceBackupRoot/") -and ($name -cmatch '^\d{8}_\d{6}$' -or $name -cmatch '^settings_\d{8}_\d{6}$')) }
-    elseif ($Kind -eq "install_temp") { $ok = ($Path -cmatch ('^' + [regex]::Escape($HandoffRoot) + '/\.incomplete-webui-handoff-\d{8}-\d{6}$')) -or $Path.EndsWith($NewSuffix) -or $Path.EndsWith($RestoreSuffix) }
+    elseif ($Kind -eq "install_temp") { $ok = $Path -cmatch ('^' + [regex]::Escape($HandoffRoot) + '/\.incomplete-webui-handoff-\d{8}-\d{6}$') }
     if (-not $ok) { throw "refusing to remove unclassified path '$Path' as $Kind" }
+}
+
+# Get-ClearTempCommand's exit status when the name is taken by something else.
+$TempNameTaken = 3
+
+function Get-ClearTempCommand([string]$Path) {
+    # Same text as clear_temp_command in install_webui.py, which says why: only
+    # a regular file is removed, and a name that is not clear stops what follows.
+    $q = Remote-Quote $Path
+    return "if [ -L $q ] || { [ -e $q ] && [ ! -f $q ]; }; then " +
+        "echo $q is not a regular file, left as it is >&2; exit $TempNameTaken; fi; rm -f $q"
 }
 
 # Phase 1 could not write a new copy; every copy was removed, nothing live changed.
@@ -2769,6 +2784,22 @@ function Invoke-DestinationProbe() {
             Stop-WithValidation "destination $($cand.Dest) is a $kind, not a regular file"
         }
     }
+    foreach ($path in $TempProbePaths) {
+        $kind = $Probe[$path]["kind"]
+        if ($kind -in @("symlink", "other")) {
+            if ($kind -eq "other") { $kind = "folder or special file" }
+            Stop-WithValidation "temporary path $path is a $kind, not a regular file; it was left as it is and nothing was installed. Check what it is and remove it yourself, then run this again."
+        }
+    }
+    foreach ($dest in $dests) {
+        $copy = "$dest$RestoreSuffix"
+        if ($Probe[$copy]["kind"] -eq "regular" -and $Probe[$dest]["kind"] -ne "regular") {
+            # An interrupted rollback can leave the original only here, so it
+            # is not cleanup's to remove or count.
+            $script:TempProbePaths = @($TempProbePaths | Where-Object { $_ -cne $copy })
+            Info "kept ${copy}: there is no regular file at $dest, so this may be the only copy of the original"
+        }
+    }
 }
 
 function Stop-WithValidation([string]$Reason) {
@@ -3047,7 +3078,10 @@ function Remove-LegacyData([string]$Title = "Removing dead legacy data (automati
         }
         $cmd = "rm -f " + (Remote-Quote $path)
         if ($kind -in @("root_tool_stage", "old_backup") -or $path -cmatch '\.incomplete-webui-handoff-') { $cmd = "rm -rf " + (Remote-Quote $path) }
+        $temp = $TempProbePaths -ccontains $path
+        if ($temp) { $cmd = Get-ClearTempCommand $path }
         $r = Invoke-RemoteRc $cmd $null 120000
+        if ($r.Code -ne 0 -and $temp) { throw "could not remove $path ($($r.Err.Trim())); nothing was installed" }
         if ($r.Code -ne 0) { Info "warning: could not remove ${path}: $($r.Err.Trim())"; continue }
         KV "removed_legacy class=$kind bytes=$($item.Bytes) files=$($item.Files) path=$path"
         if ($kind -eq "root_tool_stage") { KV "removed_leftover=$path" }
@@ -3808,18 +3842,28 @@ function Remove-NewCopies() {
     # Remove every <dest>.codex-new this run wrote; return those that failed.
     $failed = @()
     foreach ($path in @($NewCopies)) {
-        $r = Invoke-RemoteRc ("rm -f " + (Remote-Quote $path)) $null 30000
+        $r = Invoke-RemoteRc (Get-ClearTempCommand $path) $null 30000
         if ($r.Code -ne 0) { $failed += $path }
     }
     $NewCopies.Clear()
     return $failed
 }
 
+function Invoke-TempWrite([string]$New, [string]$Command, [int]$TimeoutMs) {
+    # Run $Command, which writes <dest>.codex-new, once that name is clear.
+    $r = Invoke-RemoteRc "$(Get-ClearTempCommand $New) && $Command" $null $TimeoutMs
+    if ($r.Code -eq $TempNameTaken) {
+        $NewCopies.Remove($New)  # not this run's, so the rollback leaves it alone too
+        throw (New-Object InstallFailure "could not write ${New}: $($r.Err.Trim())")
+    }
+    return $r
+}
+
 function Add-NewCopyLink($Cand, [string]$New) {
     # Hard-link an identical (or equivalent) file already on the hub as <dest>.codex-new.
     $cmd = "ln $(Remote-Quote $Cand.LinkSource) $(Remote-Quote $New) && " +
         "chmod $(Remote-Quote $Cand.Mode) $(Remote-Quote $New) && md5sum $(Remote-Quote $New)"
-    $r = Invoke-RemoteRc $cmd $null 60000
+    $r = Invoke-TempWrite $New $cmd 60000
     $last = ($r.Out.Trim() -split "`n")[-1].Trim()
     if (($r.Code -eq 0) -and ($last -cmatch '^[0-9a-f]{32}  .+$') -and (($last -split "  ", 2)[0] -ceq $Cand.LinkMd5)) {
         Info "linked dest=$New to $($Cand.LinkSource) (no extra flash)"
@@ -3854,7 +3898,7 @@ function Write-NewCopies() {
         if ($cand.LinkSource -and (Add-NewCopyLink $cand $new)) { continue }
         $cmd = "cp $(Remote-Quote "$WorkRoot/$($cand.StagedName)") $(Remote-Quote $new) && " +
             "chmod $(Remote-Quote $cand.Mode) $(Remote-Quote $new) && md5sum $(Remote-Quote $new)"
-        $r = Invoke-RemoteRc $cmd $null 180000
+        $r = Invoke-TempWrite $new $cmd 180000
         $last = ($r.Out.Trim() -split "`n")[-1].Trim()
         $ok = ($r.Code -eq 0) -and ($last -cmatch '^[0-9a-f]{32}  .+$') -and (($last -split "  ", 2)[0] -ceq $cand.Md5)
         if (-not $ok) {
@@ -3911,7 +3955,7 @@ function Write-NewCopy($Cand, [string]$New) {
     }
     $cmd = "cp $(Remote-Quote "$WorkRoot/$($Cand.StagedName)") $(Remote-Quote $New) && " +
         "chmod $(Remote-Quote $Cand.Mode) $(Remote-Quote $New) && md5sum $(Remote-Quote $New)"
-    $r = Invoke-RemoteRc $cmd $null 180000
+    $r = Invoke-TempWrite $New $cmd 180000
     $last = ($r.Out.Trim() -split "`n")[-1].Trim()
     $ok = ($r.Code -eq 0) -and ($last -cmatch '^[0-9a-f]{32}  .+$') -and (($last -split "  ", 2)[0] -ceq $Cand.Md5)
     if (-not $ok) {
@@ -4087,23 +4131,24 @@ function Restore-ChangedItem($Item) {
     $mode = [string]$Item.Mode
     $md5 = [string]$Item.Md5
     $tmp = $dest + $RestoreSuffix
+    $clear = Get-ClearTempCommand $tmp
     $write = "cp $(Remote-Quote $rb) $(Remote-Quote $tmp) && " +
         "chmod $(Remote-Quote $mode) $(Remote-Quote $tmp) && " +
         "mv -f $(Remote-Quote $tmp) $(Remote-Quote $dest)"
-    $r = Invoke-RemoteRc ("rm -f " + (Remote-Quote $tmp) + "; " + $write) $null 180000
+    $r = Invoke-RemoteRc "$clear && $write" $null 180000
     if ($r.Code -eq 0) { return "" }
     $reason = ($r.Err + $r.Out).Trim()
     if (-not $reason) { $reason = "restore failed" }
-    Invoke-RemoteRc ("rm -f " + (Remote-Quote $tmp)) $null 30000 | Out-Null
+    Invoke-RemoteRc $clear $null 30000 | Out-Null
     if (-not $reason.Contains($NoSpaceText)) { return $reason }
     Info "${dest}: no room to write the original beside the new copy; removing the new copy first"
-    $freeFirst = "set -- `$(md5sum $(Remote-Quote $rb)); [ ""`$1"" = $(Remote-Quote $md5) ] && rm -f $(Remote-Quote $tmp) $(Remote-Quote $dest) && $write"
+    $freeFirst = "$clear && set -- `$(md5sum $(Remote-Quote $rb)); [ ""`$1"" = $(Remote-Quote $md5) ] && rm -f $(Remote-Quote $tmp) $(Remote-Quote $dest) && $write"
     for ($attempt = 0; $attempt -lt $RestoreAttempts; $attempt++) {
         $r = Invoke-RemoteRc $freeFirst $null 180000
         if ($r.Code -eq 0) { return "" }
         $reason = ($r.Err + $r.Out).Trim()
         if (-not $reason) { $reason = "the rollback copy did not match its recorded MD5" }
-        Invoke-RemoteRc ("rm -f " + (Remote-Quote $tmp)) $null 30000 | Out-Null
+        Invoke-RemoteRc $clear $null 30000 | Out-Null
         if ((-not $reason.Contains($NoSpaceText)) -or ($attempt -eq $RestoreAttempts - 1)) { break }
         Start-Sleep -Seconds $FlashSettleSeconds
     }

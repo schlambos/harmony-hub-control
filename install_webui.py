@@ -372,8 +372,15 @@ UPDATE_GEN_RE = re.compile(r"^\d+$")
 NEVER_REMOVE_PREFIXES = ("/data/resources", EXTENDER_PACKAGE, "/usr", "/opt", "/etc", "/pkg", "/cache", "/home")
 
 
-def assert_removable(path: str, kind: str) -> None:
-    """Fail closed: only the positively identified dead-data classes go."""
+def assert_removable(path: str, kind: str, temp_files: list[str] | tuple[str, ...] = ()) -> None:
+    """Fail closed: only the positively identified dead-data classes go.
+
+    temp_files: the exact <dest>.codex-new/.codex-rb names this run probed and
+    found to be regular files. Only those may go from under a protected
+    prefix; the suffix alone proves nothing.
+    """
+    if kind == "install_temp" and path in temp_files:
+        return
     if any(path == p or path.startswith(p + "/") for p in NEVER_REMOVE_PREFIXES):
         raise RuntimeError(f"refusing to remove protected path {path!r}")
     ok = (
@@ -384,10 +391,28 @@ def assert_removable(path: str, kind: str) -> None:
         or (kind == "old_backup" and path.startswith(RESOURCE_BACKUP_ROOT + "/")
             and bool(RESOURCE_GEN_RE.match(path.rsplit("/", 1)[-1]) or SETTINGS_GEN_RE.match(path.rsplit("/", 1)[-1])))
         or (kind == "install_temp" and bool(INCOMPLETE_HANDOFF_RE.match(path)))
-        or (kind == "install_temp" and (path.endswith(NEW_SUFFIX) or path.endswith(RESTORE_SUFFIX)))
     )
     if not ok:
         raise RuntimeError(f"refusing to remove unclassified path {path!r} as {kind}")
+
+
+# clear_temp_command's exit status when the name is taken by something else.
+TEMP_NAME_TAKEN = 3
+
+
+def clear_temp_command(path: str) -> str:
+    """Clear a temporary name (<dest>.codex-new/.codex-rb) before it is written.
+
+    cp overwrites a leftover rm could not remove, which can be a hard link to
+    the running Dropbear, and replaces or follows a link. So only a regular
+    file is removed, anything else is left as it is, and either way a name
+    that is not clear stops the `&& cp` that comes next.
+    """
+    q = remote_quote(path)
+    return (
+        f"if [ -L {q} ] || {{ [ -e {q} ] && [ ! -f {q} ]; }}; then "
+        f"echo {q} is not a regular file, left as it is >&2; exit {TEMP_NAME_TAKEN}; fi; rm -f {q}"
+    )
 
 
 def hub_copy_current(dest: str, have: str, want: str) -> bool:
@@ -2996,6 +3021,20 @@ class Installer:
                 self.fail_validation(
                     f"destination {cand.dest} is a {self.probe[cand.dest]['kind']}, not a regular file"
                 )
+        for path in self.temp_probe_paths:
+            if self.probe[path]["kind"] in ("symlink", "other"):
+                what = "symlink" if self.probe[path]["kind"] == "symlink" else "folder or special file"
+                self.fail_validation(
+                    f"temporary path {path} is a {what}, not a regular file; it was left as it is and nothing "
+                    "was installed. Check what it is and remove it yourself, then run this again."
+                )
+        for dest in dests:
+            copy = dest + RESTORE_SUFFIX
+            if self.probe[copy]["kind"] == "regular" and self.probe[dest]["kind"] != "regular":
+                # An interrupted rollback can leave the original only here, so
+                # it is not cleanup's to remove or count.
+                self.temp_probe_paths.remove(copy)
+                info(f"kept {copy}: there is no regular file at {dest}, so this may be the only copy of the original")
 
     def fail_validation(self, reason: str) -> None:
         self.verdict = VERDICT_VALIDATION
@@ -3304,7 +3343,7 @@ class Installer:
         removed_bytes = 0
         for item in list(self.legacy_items):
             path, kind = str(item["path"]), str(item["class"])
-            assert_removable(path, kind)
+            assert_removable(path, kind, [p for p in self.temp_probe_paths if self.probe[p]["kind"] == "regular"])
             if kind == "root_tool_dropbear":
                 code, out, _err = self.run_remote_rc(ROOT_TOOL_DROPBEAR_REMOVE, timeout=30)
                 if code == 0 and out.strip() == "removed":
@@ -3315,8 +3354,12 @@ class Installer:
                     info(f"kept {path}: SSH doesn't run the installed Dropbear yet")
                 continue
             cmd = f"rm -rf {remote_quote(path)}" if kind in ("root_tool_stage", "old_backup") or INCOMPLETE_HANDOFF_RE.match(path) else f"rm -f {remote_quote(path)}"
+            if path in self.temp_probe_paths:
+                cmd = clear_temp_command(path)
             code, _out, err = self.run_remote_rc(cmd, timeout=120)
             if code != 0:
+                if path in self.temp_probe_paths:
+                    raise RuntimeError(f"could not remove {path} ({err.strip()}); nothing was installed")
                 info(f"warning: could not remove {path}: {err.strip()}")
                 continue
             kv(f"removed_legacy class={kind} bytes={item['bytes']} files={item['files']} path={path}")
@@ -4202,15 +4245,24 @@ class Installer:
         """Remove every <dest>.codex-new this run wrote; return those that failed."""
         failed = []
         for path in self.new_copies:
-            code, _out, _err = self.run_remote_rc(f"rm -f {remote_quote(path)}", timeout=30)
+            code, _out, _err = self.run_remote_rc(clear_temp_command(path), timeout=30)
             if code != 0:
                 failed.append(path)
         self.new_copies = []
         return failed
 
+    def write_temp(self, new: str, command: str, timeout: int) -> tuple[int, str, str]:
+        """Run `command`, which writes <dest>.codex-new, once that name is clear."""
+        code, out, err = self.run_remote_rc(f"{clear_temp_command(new)} && {command}", timeout=timeout)
+        if code == TEMP_NAME_TAKEN:
+            self.new_copies.remove(new)  # not this run's, so the rollback leaves it alone too
+            raise InstallFailure(f"could not write {new}: {err.strip()}")
+        return code, out, err
+
     def link_new_copy(self, cand: Candidate, new: str) -> bool:
         """Hard-link an identical (or equivalent) file already on the hub as <dest>.codex-new."""
-        code, out, err = self.run_remote_rc(
+        code, out, err = self.write_temp(
+            new,
             f"ln {remote_quote(cand.link_source)} {remote_quote(new)} && "
             f"chmod {remote_quote(cand.mode)} {remote_quote(new)} && "
             f"md5sum {remote_quote(new)}",
@@ -4246,7 +4298,7 @@ class Installer:
                 f"chmod {remote_quote(cand.mode)} {remote_quote(new)} && "
                 f"md5sum {remote_quote(new)}"
             )
-            code, out, err = self.run_remote_rc(cmd, timeout=180)
+            code, out, err = self.write_temp(new, cmd, timeout=180)
             lines = out.strip().splitlines()
             match = MD5_LINE_RE.match(lines[-1]) if code == 0 and lines else None
             if not match or match.group(1) != cand.md5:
@@ -4304,7 +4356,7 @@ class Installer:
             f"chmod {remote_quote(cand.mode)} {remote_quote(new)} && "
             f"md5sum {remote_quote(new)}"
         )
-        code, out, err = self.run_remote_rc(cmd, timeout=180)
+        code, out, err = self.write_temp(new, cmd, timeout=180)
         lines = out.strip().splitlines()
         match = MD5_LINE_RE.match(lines[-1]) if code == 0 and lines else None
         if not match or match.group(1) != cand.md5:
@@ -4546,24 +4598,25 @@ class Installer:
         dest, rb, mode, md5 = (str(item[key]) for key in ("dest", "rb", "mode", "md5"))
         tmp = dest + RESTORE_SUFFIX
         q = remote_quote
+        clear = clear_temp_command(tmp)
         write = f"cp {q(rb)} {q(tmp)} && chmod {q(mode)} {q(tmp)} && mv -f {q(tmp)} {q(dest)}"
-        code, out, err = self.run_remote_rc(f"rm -f {q(tmp)}; {write}", timeout=180)
+        code, out, err = self.run_remote_rc(f"{clear} && {write}", timeout=180)
         if code == 0:
             return ""
         reason = (err or out).strip() or "restore failed"
-        self.run_remote_rc(f"rm -f {q(tmp)}", timeout=30)
+        self.run_remote_rc(clear, timeout=30)
         if NO_SPACE_TEXT not in reason:
             return reason
         info(f"{dest}: no room to write the original beside the new copy; removing the new copy first")
         free_first = (
-            f"set -- $(md5sum {q(rb)}); [ \"$1\" = {q(md5)} ] && rm -f {q(tmp)} {q(dest)} && {write}"
+            f"{clear} && set -- $(md5sum {q(rb)}); [ \"$1\" = {q(md5)} ] && rm -f {q(tmp)} {q(dest)} && {write}"
         )
         for attempt in range(RESTORE_ATTEMPTS):
             code, out, err = self.run_remote_rc(free_first, timeout=180)
             if code == 0:
                 return ""
             reason = (err or out).strip() or "the rollback copy did not match its recorded MD5"
-            self.run_remote_rc(f"rm -f {q(tmp)}", timeout=30)
+            self.run_remote_rc(clear, timeout=30)
             if NO_SPACE_TEXT not in reason or attempt == RESTORE_ATTEMPTS - 1:
                 break
             time.sleep(FLASH_SETTLE_SECONDS)
