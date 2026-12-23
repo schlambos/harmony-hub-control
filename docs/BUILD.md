@@ -149,8 +149,8 @@ publishes no checksum, this is the tarball as downloaded on 2026-11-07) and
 unpack it in `build/tmp/`. One script holds the recipe:
 
 ```sh
-OFFICIAL_ZIG=/path/to/zig sh tools/plugins/build_androidtv_plugin.sh \
-  build/tmp/bearssl-0.6 build/output/com.melodious.androidtv.mpk
+OFFICIAL_ZIG=/path/to/zig sh tools/plugins/build_plugin.sh com.melodious.androidtv \
+  payload/source/androidtv_worker.c --bearssl build/output/com.melodious.androidtv.mpk
 ```
 
 The output stays outside `payload/`. The plugin repository validates and publishes

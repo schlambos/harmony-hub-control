@@ -60,9 +60,9 @@ if [ "$REBUILD" = "--rebuild" ] || [ ! -f "$HERE/build/com.melodious.webos.mpk" 
         --bearssl "$HERE/build/com.melodious.webos.mpk")
 fi
 if [ "$REBUILD" = "--rebuild" ] || [ ! -f "$HERE/build/com.melodious.androidtv.mpk" ]; then
-    (cd "$REPO" && OFFICIAL_ZIG="$CONV_ZIG" \
-        sh tools/plugins/build_androidtv_plugin.sh "${BEARSSL:-$CONV_BEARSSL}" \
-        "$HERE/build/com.melodious.androidtv.mpk")
+    (cd "$REPO" && OFFICIAL_ZIG="$CONV_ZIG" BEARSSL_DIR="${BEARSSL:-$CONV_BEARSSL}" \
+        sh tools/plugins/build_plugin.sh com.melodious.androidtv payload/source/androidtv_worker.c \
+        --bearssl "$HERE/build/com.melodious.androidtv.mpk")
 fi
 cp "$REPO/tools/webos/fake_webos_tv.py" "$HERE/build/fake_webos_tv.py"
 file "$HERE/build/codex_webui.mips" | grep -q "ELF 32-bit MSB.*MIPS" || {
