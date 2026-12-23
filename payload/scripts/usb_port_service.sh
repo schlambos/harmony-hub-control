@@ -61,6 +61,8 @@ DONGLE_PACK_RAM_ROOT=${USBPORT_DONGLE_PACK_RAM_ROOT:-/var/volatile/k6-dongle-pac
 # Removable media can change under us between verifying and loading, so a set found on USB
 # is copied here and loaded from RAM: the bytes insmod gets are the bytes that verified.
 DONGLE_RAM_ROOT=${USBPORT_RAM_ROOT:-/var/volatile/k6-dongle}
+# Loads share the mount points above, so they take turns.
+DONGLE_LOCK=${USBPORT_DONGLE_LOCK:-/var/volatile/k6-dongle.lock}
 link_target() { readlink "$1" 2>/dev/null; }
 
 # losetup is one BusyBox applet away in the slim root: find a free device, attach
@@ -289,7 +291,8 @@ dongle_cleanup() {
     PACK_MOUNTED=0
     PACK_LOOP=
   fi
-  [ "$WE_MOUNTED_STORE" = 1 ] && umount "$STORE" 2>/dev/null || true
+  # -l: a staging script running right now has its own copy of the pack mount, and that keeps mtd5 busy.
+  [ "$WE_MOUNTED_STORE" = 1 ] && umount -l "$STORE" 2>/dev/null || true
   WE_MOUNTED_STORE=0
 }
 
@@ -327,11 +330,13 @@ find_set() {
 
 # dongle_dir: set DONGLE_SRC to the verified directory to load from and succeed: the pack
 # mounted read-only by loop when this build has one, else the extracted set (RAM-backed when
-# it came off USB). Call dongle_cleanup when done.
+# it came off USB). Call dongle_cleanup when done, both in a block that has DONGLE_LOCK open as fd 9:
+# leaving that block lets the next load in.
 SET_KIND=
 SET_SRC=
 DONGLE_SRC=
 dongle_dir() {
+  flock 9
   DONGLE_SRC=
   if pack_dir; then
     DONGLE_SRC=$DONGLE_PACK_MNT
@@ -437,7 +442,7 @@ load_group() {
     insmod "$_dir/$_m" >> "$LOG" 2>&1 && log "loaded $_m" || log "load failed: $_m"
   done < "$_dir/load.list"
   dongle_cleanup
-}
+} 9> "$DONGLE_LOCK"
 
 storage_mount() { # strictly optional sink: logs/backups/crash records; never executed from
   load_group storage || return 1
@@ -723,6 +728,6 @@ case "${1:-status}" in
             dongle_cleanup
           else
             echo "dongle set: none verified"
-          fi ;;
+          fi 9> "$DONGLE_LOCK" ;;
   *) echo "usage: $0 ensure-host|load eth|storage|wifi|wifi-promote|wifi-fallback|wifi-watchdog|wifi-status|ble|role|status" >&2; exit 2 ;;
 esac
