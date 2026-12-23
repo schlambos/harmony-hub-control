@@ -914,6 +914,14 @@ class StageGplSourcesTest(unittest.TestCase):
         pins, _build = stage_gpl_sources.collect_pins()
         self.assertEqual(stage_gpl_sources.cross_checks(pins), [])
 
+    def test_linux_firmware_licences_are_under_licenses(self):
+        import stage_gpl_sources
+        _pins, build_text = stage_gpl_sources.collect_pins()
+        urls = {f["name"]: f["url"] for f in stage_gpl_sources.firmware_licences(build_text)}
+        for name in ("LICENCE.mediatek", "LICENCE.rtlwifi_firmware.txt"):
+            with self.subTest(name):
+                self.assertIn(f"/LICENSES/{name}?", urls[name])
+
     def test_hub_zip_archive_paths(self):
         plain = release.hub_zip_archive_paths(kernel6=False)
         self.assertIn("third_party/linux-2.6.31-harmony", plain)
