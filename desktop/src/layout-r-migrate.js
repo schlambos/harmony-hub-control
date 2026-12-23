@@ -48,6 +48,8 @@ const TIMEOUTS = {
   bootMs: 300000,
   rebootMs: 10000, // recovery goes away a second after it accepts a restart
   pollMs: 2000,
+  storeBusyMs: 120000, // 3.0 has the store mounted read-only while it loads its USB dongle drivers, about 35 s after a start
+  storePollMs: 5000,
 };
 
 // The unpacked hub zip is what gets built and flashed, so it must be the zip that
@@ -773,7 +775,14 @@ class Migration {
       await this.upload("k6-stage", tools.get("k6-stage"), "700");
       await this.upload("stage-recovery-key.sh", fs.readFileSync(path.join(hubDir, HUB_TOOLS, "stage-recovery-key.sh")));
       await this.upload("owner.pub", this.publicKey);
-      await this.ssh(`${RAM_DIR}/k6-stage ${RAM_DIR}/stage-recovery-key.sh ${RAM_DIR}/owner.pub`);
+      for (const until = Date.now() + this.t.storeBusyMs; ; await sleep(this.t.storePollMs)) {
+        try {
+          await this.ssh(`${RAM_DIR}/k6-stage ${RAM_DIR}/stage-recovery-key.sh ${RAM_DIR}/owner.pub`);
+          break;
+        } catch (err) { // only these two pass on their own
+          if (Date.now() >= until || !/the store mount is not writable|another staging operation is running/.test(err.message)) throw err;
+        }
+      }
       await this.ssh(`rm -rf ${RAM_DIR}`);
     } catch (err) {
       throw new MigrateError("recovery-key", `The hub works. One step is left: saving your SSH key for recovery. ${err.message}`);

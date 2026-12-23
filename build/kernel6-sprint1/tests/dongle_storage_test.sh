@@ -12,7 +12,8 @@
 #   - the low-space refusal on mtd4 (1,536 KiB floor) and mtd5;
 #   - an interrupted or corrupt staging never affects the previous set;
 #   - the loader loads the bytes it verified (a USB set is copied to RAM and re-verified);
-#   - a load that fails leaves neither mtd5 mounted nor a loop device attached;
+#   - a load that fails leaves neither mtd5 mounted nor a loop device attached, and neither
+#     do two that run at once;
 #   - a missing set is not a boot failure.
 set -u
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -371,17 +372,22 @@ mkdir -p "$T/mtd5/kernel6/packs/$PACKID"
 cp "$T/dongle.sqfs" "$T/mtd5/kernel6/packs/$PACKID/dongle.sqfs"
 echo "$PACKID" > "$T/pack-id"
 
-load() ( # $1 = group, $2 = the set the pack holds, $3 = the step that fails ("" = none)
-	rm -rf "$T/held" "$T/load.log"
+reset() {
+	rm -rf "$T/held" "$T/load.log" "$T"/at.*
 	mkdir "$T/held"
-	set_dir=$2 fails=$3
-	USBPORT_PATH=$PATH USBPORT_LOG=$T/load.log USBPORT_STORE=$T/held/store
-	USBPORT_DONGLE_PACK_ID_FILE=$T/pack-id USBPORT_DONGLE_PACK_MNT=$T/held/pack
+}
+inside=: after=: # run while mtd5 is mounted, and once load_group has returned
+start_load() ( # $1 = group, $2 = the set the pack holds, $3 = the step that fails ("" = none), or staging
+	group=$1 set_dir=$2 fails=$3
+	USBPORT_PATH=$PATH USBPORT_LOG=$T/load.log USBPORT_STORE=$T/held/store USBPORT_DONGLE_LOCK=$T/lock
+	USBPORT_DONGLE_PACK_ID_FILE=$T/pack-id USBPORT_DONGLE_PACK_MNT=$T/held/pack-$group
 	USBPORT_DONGLE_PACK_DATA_ROOT=$T/none USBPORT_DONGLE_PACK_USB_ROOT=$T/none
 	USBPORT_DONGLE_ID_FILE=$T/none
 	. "$T/svc.sh"
+	# macOS has no flock. This takes the same lock on the same open file.
+	command -v flock > /dev/null || flock() { python3 -c "import fcntl; fcntl.flock($1, fcntl.LOCK_EX)"; }
 	is_k6() { :; }
-	ensure_host() { [ "$fails" != host ]; }
+	ensure_host() { $inside; [ "$fails" != host ]; }
 	install_firmware() { :; } # writes to the host's /lib/firmware
 	loaded() { return 1; }
 	insmod() { :; }
@@ -392,19 +398,25 @@ load() ( # $1 = group, $2 = the set the pack holds, $3 = the step that fails (""
 			squashfs) cp -R "$set_dir/." "$6" ;;
 		esac
 	}
-	umount() { # mtd5 is busy while a loop device still reads the pack on it
-		[ "$1" != "$STORE" ] || [ ! -e "$T/held/loop0" ] || return 1
+	umount() { # without -l, mtd5 is busy while a loop device still reads the pack on it
+		if [ "$1" = -l ]; then shift
+		elif [ "$1" = "$STORE" ] && ls "$T"/held/loop-* > /dev/null 2>&1; then return 1
+		fi
 		rm -rf "$1"
 	}
 	losetup() {
 		case "$1" in
-			-f) echo "$T/held/loop0" ;;
-			-d) rm -f "$2" ;;
+			-f) echo "$T/held/loop-$group" ;;
+			-d) [ "$fails" = staging ] || rm -f "$2" ;; # a running staging script's copy of the pack mount keeps it
 			*) [ "$fails" != losetup ] && : > "$1" ;;
 		esac
 	}
 	load_group "$1"
+	rc=$?
+	$after
+	return $rc
 )
+load() { reset; start_load "$@"; }
 released() { [ -z "$(find "$T/held" -type f)" ]; }
 fails_clean() { # $1..$3 as load, $4 = what went wrong
 	load "$1" "$2" "$3"
@@ -428,6 +440,47 @@ check $? "a load that works leaves nothing mounted or attached"
 mods=$(sed -n 's/.* usb-port: loaded //p' "$T/load.log" | tr '\n' ' ')
 [ "$mods" = "btrtl.ko btusb.ko " ]
 check $? "ble loads btusb after its dependency, from build.sh's own manifest (got: $mods)"
+
+load ble "$SRC" staging && [ ! -e "$T/held/store" ]
+check $? "a load gives mtd5 back even while a staging script has a copy of its mounts"
+
+# --- two features that load at once ---------------------------------------------
+# At boot each feature loads in a process of its own. Here the second one starts while the first has
+# mtd5 mounted, and the first is still running when the second ends.
+mark() { : > "$T/at.$1"; }
+wait_for() { # $1 = mark, $2 = how long at most, in tenths of a second
+	n=0
+	until [ -e "$T/at.$1" ]; do
+		[ "$n" -lt "$2" ] || return 1
+		sleep 0.1
+		n=$((n + 1))
+	done
+}
+first_inside() { mark first; wait_for second 20 && mark both; } # the second has 2 s to get in as well
+first_after() { mark first-done; wait_for second-done 100 || mark stuck; }
+second_inside() { mark second; wait_for first-done 100; }
+two_loads() { # $1 = the step that fails in the first load ("" = none)
+	reset
+	( inside=first_inside after=first_after; start_load wifi "$SRC" "$1"; echo $? > "$T/at.rc" ) &
+	wait_for first 100
+	( inside=second_inside; start_load ble "$SRC" "" )
+	second=$?
+	mark second-done
+	wait
+	first=$(cat "$T/at.rc")
+}
+one_at_a_time() { [ ! -e "$T/at.both" ] && [ ! -e "$T/at.stuck" ]; }
+
+two_loads ""
+[ "$first$second" = 00 ] && [ "$(grep -c ' usb-port: loaded ' "$T/load.log")" = 3 ]
+check $? "two features at once: both load their drivers"
+one_at_a_time
+check $? "two features at once: the second waits until the first has unmounted, not until it exits"
+released
+check $? "two features at once: nothing stays mounted or attached"
+two_loads host
+[ "$first$second" = 10 ] && one_at_a_time && released
+check $? "two features at once: when the first fails, the second still loads and nothing stays mounted"
 
 [ "$fail" = 0 ] && echo "dongle storage: all checks passed"
 exit "$fail"

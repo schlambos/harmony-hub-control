@@ -299,6 +299,8 @@ class FakeHub {
       [/^(\S+)\/k6-stage \1\/stage-recovery-key\.sh \1\/owner\.pub$/, (m) => {
         this.log.push("recovery key");
         for (const f of ["k6-stage", "stage-recovery-key.sh"]) this.read(`${m[1]}/${f}`);
+        const { error } = this.takeFault("recovery key");
+        if (error) throw new Error(error);
         if (this.keyFails) throw new Error("Recovery key provisioning stopped: cannot mount the store");
         this.store.key = String(this.read(`${m[1]}/owner.pub`));
         return "Recovery authorized_keys provisioned\n";
@@ -1113,6 +1115,33 @@ test("the recovery key is the last step, and only that is left when it fails", a
     good.copy(env.hub.flash);
   }
   assert.ok(!env.hub.log.includes("recovery key"));
+});
+
+test("the recovery key is tried again while 3.0 has the store mounted read-only, and for nothing else", async (t) => {
+  const env = await setupReady(t);
+  const run = (errors, timeouts) => {
+    env.again();
+    env.hub.faults.push(...errors.map((error) => ({ target: "recovery key", error })));
+    return env.run({ timeouts: { storePollMs: 1, ...timeouts } });
+  };
+  const tries = () => env.hub.log.filter((l) => l === "recovery key").length;
+  const stopped = (why) => `Recovery key provisioning stopped: ${why}`;
+
+  const script = fs.readFileSync(new URL("../../build/kernel6-sprint1/tools/stage-recovery-key.sh", import.meta.url), "utf8");
+  for (const why of ["the store mount is not writable", "another staging operation is running"]) {
+    assert.ok(script.includes(`fail "${why}"`), `stage-recovery-key.sh no longer says "${why}"`);
+    await run([stopped(why), stopped(why)]);
+    assertMoved(env, why);
+    assert.equal(tries(), 3, why);
+  }
+
+  for (const error of [stopped(`no OpenSSH public key line in ${RAM}/owner.pub`), stopped("unexpected symlink on the store"), "root@hub: Permission denied (publickey)."]) {
+    await assert.rejects(run([error]), (err) => refusedWith("recovery-key", /One step is left/)(err) && err.message.endsWith(error), error);
+    assert.equal(tries(), 1, error);
+  }
+
+  // One that never becomes writable ends it, with what the hub said.
+  await assert.rejects(run(Array(5000).fill(stopped("the store mount is not writable")), { storeBusyMs: 40 }), refusedWith("recovery-key", /not writable$/));
 });
 
 test("a move continues only with its own release, backup and folder", async (t) => {
