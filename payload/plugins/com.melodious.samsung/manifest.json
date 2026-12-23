@@ -2,7 +2,7 @@
  "id": "com.melodious.samsung",
  "name": "Samsung Tizen TV",
  "publisher": "Melodious",
- "version": "1.0.0",
+ "version": "1.0.1",
  "target": "mips-linux-musleabi",
  "protocol": {
   "major": 1,
