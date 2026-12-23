@@ -32,8 +32,9 @@ int remotes_snapshot(char *out, size_t outlen) {
         if (outlen) out[0] = 0;
         return stub_rf_rc;
     }
-    snprintf(out, outlen, "{\"code\":200,\"data\":{\"Devices\":[{\"DeviceIndex\":\"1\",\"EquadID\":\"16414\",\"RFID\":\"1234\",\"SkinId\":\"0\"},"
-        "{\"DeviceIndex\":\"2\",\"EquadID\":\"16417\",\"RFID\":\"5678\",\"SkinId\":\"112\"}],\"EquadID\":\"16419\",\"RFID\":\"9999\"}}");
+    /* RFIDs as long as real ones: a short one can turn up in the host's own memory figures. */
+    snprintf(out, outlen, "{\"code\":200,\"data\":{\"Devices\":[{\"DeviceIndex\":\"1\",\"EquadID\":\"16414\",\"RFID\":\"1048276153\",\"SkinId\":\"0\"},"
+        "{\"DeviceIndex\":\"2\",\"EquadID\":\"16417\",\"RFID\":\"1173905867\",\"SkinId\":\"112\"}],\"EquadID\":\"16419\",\"RFID\":\"1295481739\"}}");
     return 0;
 }
 void remotes_multi_remote_state(int *enabled, int *active) {
@@ -438,7 +439,7 @@ static void test_route_idle(void) {
     /* Never a credential or an id, and never a radio id. */
     CHECK(!strstr(body, "ACCT-SECRET-123") && !strstr(body, "authToken-secret") && !strstr(body, "person@example.invalid") &&
         !strstr(body, "20261111") && !strstr(body, "13279029") && !strstr(body, "svcs.myharmony.com") &&
-        !strstr(body, "1234") && !strstr(body, "5678") && !strstr(body, "9999"), "the answer exposes a value: %s", body);
+        !strstr(body, "1048276153") && !strstr(body, "1173905867") && !strstr(body, "1295481739"), "the answer exposes a value: %s", body);
     free(body);
     free(hdr);
 
