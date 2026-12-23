@@ -268,10 +268,11 @@ pack_dir() {
   _pid=$(dongle_pack_id) || return 1
   find_pack "$_pid" > /dev/null || { log "no verified dongle pack for this build in any location"; return 1; }
   mkdir -p "$DONGLE_PACK_MNT" 2>/dev/null
-  _loop=$(loop_attach "$PACK_FILE") || { log "losetup could not attach the verified dongle pack"; return 1; }
+  _loop=$(loop_attach "$PACK_FILE") || { log "losetup could not attach the verified dongle pack"; dongle_cleanup; return 1; }
   if ! mount -t squashfs -o ro,nodev,nosuid,noexec "$_loop" "$DONGLE_PACK_MNT" 2>>"$LOG"; then
     log "the verified dongle pack could not be mounted read-only"
     loop_detach "$_loop"
+    dongle_cleanup
     return 1
   fi
   PACK_LOOP=$_loop
@@ -390,11 +391,12 @@ load_group() {
     storage) _want="scsi_mod sd_mod usb_storage fat vfat ext4 jbd2 mbcache nls_base nls_cp437 nls_iso8859_1 crc16" ;;
     wifi)    _want="mt76 mt76_usb mt76x02_lib mt76x02_usb mt76x0_common mt76x0u mt76x2_common mt76x2u rtw88_core rtw88_usb rtw88_8822b rtw88_8822bu" ;;
     ble)     _want="btusb" ;;
-    *) log "unknown group $_group"; return 1 ;;
+    *) log "unknown group $_group"; dongle_cleanup; return 1 ;;
   esac
-  ensure_host || return 1
+  ensure_host || { dongle_cleanup; return 1; }
   if [ "$_group" = ble ] && [ ! -e /sys/class/bluetooth/hci0 ]; then
     log "ble: hci0 not up yet; refusing to load btusb (it must never claim hci0)"
+    dongle_cleanup
     return 1
   fi
   # expand the group to its dependency closure (dongle.dep: "mod.ko: dep.ko ...")
@@ -418,6 +420,7 @@ load_group() {
   _listhash=$(manifest_hash "$_dir" load.list)
   if [ -z "$_listhash" ] || ! verify_member "$_dir" load.list "$_listhash"; then
     log "load.list missing or not in the verified manifest; refusing to load anything"
+    dongle_cleanup
     return 1
   fi
   while read -r _m; do
