@@ -118,8 +118,8 @@ def main():
     for f, want in (('arch', IH_ARCH_MIPS), ('os', IH_OS_LINUX), ('type', IH_TYPE_KERNEL), ('comp', IH_COMP_LZMA)):
         check(1, cand[f] == stock[f] == want, f"{f} {cand[f]} == stock {stock[f]}")
     p, sp = cand['payload'], stock['payload']
-    check(1, p[0] == sp[0] == 0x5d and p[1:5] == sp[1:5],
-          f"LZMA header like stock: props {p[0]:#x}, dict {struct.unpack('<I', p[1:5])[0]}")
+    check(1, sp[0] == 0x5d and p[0] in (0x5d, 0x6d) and p[1:5] == sp[1:5],
+          f"LZMA header: props {p[0]:#x} (stock 0x5d or hub build 0x6d), dict {struct.unpack('<I', p[1:5])[0]} like stock")
     usize = struct.unpack('<Q', p[5:13])[0]
     check(1, usize != 2**64 - 1, f"LZMA uncompressed size in header: {usize} (stock {struct.unpack('<Q', sp[5:13])[0]})")
     raw = lzma.decompress(p, format=lzma.FORMAT_ALONE)

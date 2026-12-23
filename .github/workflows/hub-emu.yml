@@ -18,6 +18,11 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '26'
+      - name: Cache the Official Zig toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/melodious-toolchains
+          key: zig-x86_64-linux-0.16.0-70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
       - run: sh tools/hub-emu/run.sh --pinned
       - run: node tools/hub-emu/hub-update-qa.mjs
       # Start from a clean fixture after the updater deliberately replaces files.
