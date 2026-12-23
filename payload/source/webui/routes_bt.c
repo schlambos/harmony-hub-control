@@ -2197,7 +2197,7 @@ static int run_bt_saved_script(const char *type, const char *bdaddr, const char 
         } else if (strcasecmp(clean, "XGIMI_WAKE") == 0 || strcasecmp(clean, "XGIMIWAKE") == 0) {
             unsigned char mac[6];
             int dwell_ms = arg[0] ? atoi(arg) : XGIMI_WAKE_BURST_MS;
-            if (flush_bt_saved_sequence(type, bdaddr, &seq, &seq_len, &seq_cap, &chunk_keys, gap_ms, &total_keys, out, outlen) != 0) {
+            if (flush_bt_saved_sequence(type, bdaddr, &seq, &seq_len, &seq_cap, &chunk_keys, gap_ms, press_ms, &total_keys, out, outlen) != 0) {
                 free(copy);
                 return -1;
             }
@@ -3570,7 +3570,7 @@ static void bt_webhook_execute(const struct bt_saved_device *dev, const struct b
     if (strcasecmp(key, "xgimiwake") == 0 || (saved_cmd && bt_script_starts_with_wake(saved_cmd->script))) {
         rc = run_bt_saved_script(dev->type, dev->bdaddr,
             saved_cmd ? saved_cmd->script : "XGIMI_WAKE",
-            saved_cmd ? saved_cmd->delay_ms : 35, reply, sizeof(reply));
+            saved_cmd ? saved_cmd->delay_ms : 35, dev->press_ms, reply, sizeof(reply));
     }
 
     else {
