@@ -135,12 +135,15 @@ data class HubDevice(
     /** A Nintendo Switch 2 BLE wake device (Option C; Power Off is a documented no-op). */
     val isSwitch2Wake: Boolean get() = autoDetectedId.startsWith("melodious-switch2-")
 
+    /** A Wake on LAN target (Power Off is a documented no-op). */
+    val isWol: Boolean get() = autoDetectedId.startsWith("melodious-wol-")
+
     /** A saved Bluetooth keyboard target the hub publishes as an IP device (its keys go out over Bluetooth). */
     val isHubBluetooth: Boolean get() = autoDetectedId.startsWith("melodious-bt-")
 
     /** The hub's melodious-ha- tag, or a Home Assistant manufacturer, as the web app decides it (isHaDevice). Not Transport: every IP device has 64. */
     val isHomeAssistant: Boolean
-        get() = !isNetworkTv && !isWebOsTv && !isSwitch2Wake && !isHubBluetooth &&
+        get() = !isNetworkTv && !isWebOsTv && !isSwitch2Wake && !isWol && !isHubBluetooth &&
             (autoDetectedId.startsWith("melodious-ha-") || manufacturer.contains("home assistant", ignoreCase = true))
 
     /**
@@ -148,7 +151,7 @@ data class HubDevice(
      * the engine sends over the network (#324), as the web app's isNetwork decides it.
      */
     val isNetwork: Boolean
-        get() = !isNetworkTv && !isWebOsTv && !isSwitch2Wake && !isHubBluetooth && !isHomeAssistant &&
+        get() = !isNetworkTv && !isWebOsTv && !isSwitch2Wake && !isWol && !isHubBluetooth && !isHomeAssistant &&
             ((transport > 0 && transport and 64 != 0) || commands.any { it.isNetwork })
 }
 
@@ -359,6 +362,8 @@ data class SavedBtDevice(
     val scripts: List<SavedBtScript> = emptyList(),
     /** Published on the hub as an IP device (POST /api/bt-harmony-device). */
     val harmony: Boolean = false,
+    /** How long each key stays down, ms (hub default 5, range 5..500). */
+    val pressMs: Int = 5,
 )
 
 @Serializable

@@ -18,10 +18,12 @@ import {
   activitySnapshot,
   defaultPowerDelay,
   draftButtonsFromMap,
+  hasActivityDeviceReferences,
   holdSupported,
   inputOptions,
   mappingSourceLabel,
   offerSwapRetarget,
+  padButtonsFromMap,
   parseActivityActions,
   preferredDeviceForButtonKey,
   reconcileWizardButtons,
@@ -159,6 +161,24 @@ function focusKey(el, scope) {
     .filter((a) => a.name.startsWith("data-"))
     .map((a) => `[${a.name}="${CSS.escape(a.value)}"]`)
     .join("");
+}
+
+/* Choose a replacement for a device that fills no role, then make the
+   role swap's Move offer for it. */
+function retargetExtraDevice(devices, slices, fromId, fromName, move) {
+  openSheet({
+    label: "Move buttons",
+    render: (content, close) => {
+      content.innerHTML = `<h2 class="sheet-title">Move buttons to</h2><div class="sheet-rows">${devices.filter((d) => d.id !== fromId).map((d) => `<button type="button" class="sheet-row" data-move-to="${escapeHtml(d.id)}">${escapeHtml(d.name)}</button>`).join("")}</div>`;
+      content.addEventListener("click", (event) => {
+        const row = event.target.closest("[data-move-to]");
+        if (!row) return;
+        close();
+        const to = devices.find((d) => d.id === row.dataset.moveTo);
+        offerSwapRetarget(openSheet, escapeHtml, slices, fromId, fromName, to, (swap) => move(to, swap));
+      });
+    },
+  });
 }
 
 export function createWizardView(section) {
@@ -402,6 +422,12 @@ export function createWizardView(section) {
       const name = canonicalKey(key) ?? key;
       if (!next.buttons[name]) next.buttons[name] = mapping;
     }
+    if (!Object.keys(next.buttons).some((k) => /^Number\d$/.test(k))) {
+      const touch = maps.find((m) => /^16417Activity/.test(String(m?.ButtonMapIdentifier ?? "")));
+      for (const [key, mapping] of Object.entries(padButtonsFromMap(touch))) {
+        if (!next.buttons[key]) next.buttons[key] = mapping;
+      }
+    }
     return next;
   }
 
@@ -612,6 +638,7 @@ export function createWizardView(section) {
     const byId = devicesById();
     const roleIds = draft.roles.map((r) => String(r.deviceId));
     const mapped = ALL_KEYS.filter((k) => draft.buttons[k]?.command?.name || draft.buttons[k]?.sequence).length;
+    const extras = editId ? hub.devices().filter((d) => !roleIds.includes(d.id) && !draft.deviceSwaps.some((x) => x.fromId === d.id) && hasActivityDeviceReferences(slicesOf(hub.state.config, editId), d.id)) : [];
     const extraCount = ALL_KEYS.filter((k) => {
       const m = draft.buttons[k];
       return m?.command?.name && !roleIds.includes(String(m.deviceId));
@@ -621,6 +648,7 @@ export function createWizardView(section) {
       : `We filled these in from the devices you picked. Tap any button to change what it does. ${mapped} of ${ALL_KEYS.length} set.`;
     return `${intro("Check the buttons", hint)}
       <button type="button" class="btn btn-text wiz-reset" data-act="undo-buttons"${changedKeys().length ? "" : " disabled"}>Undo my changes</button>
+      ${extras.map((d) => `<div class="m-list">${listRow({ title: `${d.name} · Extra`, subtitle: "Move its buttons to another device", chevron: true, attrs: `data-extra-move="${escapeHtml(d.id)}"` })}</div>`).join("")}
       ${BUTTON_GROUPS.map(([group, keys]) => `${sectionLabel(group)}
         <div class="m-list">${keys.map((key) => {
           const m = draft.buttons[key];
@@ -1327,6 +1355,12 @@ export function createWizardView(section) {
       setSteps(target, (stepsOf(target) ?? []).map((st, j) =>
         j === index && st.kind === "command" ? { ...st, holdMs: steppedHold(st.holdMs, dir) } : st));
       refocusStepper("data-step-hold", target, index, dir);
+      return;
+    }
+    const extraMove = event.target.closest("[data-extra-move]");
+    if (extraMove) {
+      const fromId = extraMove.dataset.extraMove;
+      retargetExtraDevice(hub.devices(), slicesOf(hub.state.config, editId), fromId, hub.deviceName(fromId), (to) => { draft.deviceSwaps.push({ fromId, toId: to.id }); changed(); });
       return;
     }
     const key = event.target.closest("[data-key]");

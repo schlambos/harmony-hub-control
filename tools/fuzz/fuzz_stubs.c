@@ -27,11 +27,11 @@
 #define FUZZ_WEAK __attribute__((weak))
 
 /* assets.h */
-FUZZ_WEAK void render_harmony_shell(int fd) { (void)fd; }
-FUZZ_WEAK void send_harmony_shell_css(int fd) { (void)fd; }
-FUZZ_WEAK void send_harmony_shell_js(int fd) { (void)fd; }
-FUZZ_WEAK void send_activity_ui_css(int fd) { (void)fd; }
-FUZZ_WEAK void send_activity_ui_js(int fd) { (void)fd; }
+FUZZ_WEAK void render_harmony_shell(int fd, const struct request *req) { (void)fd; (void)req; }
+FUZZ_WEAK void send_harmony_shell_css(int fd, const struct request *req) { (void)fd; (void)req; }
+FUZZ_WEAK void send_harmony_shell_js(int fd, const struct request *req) { (void)fd; (void)req; }
+FUZZ_WEAK void send_activity_ui_css(int fd, const struct request *req) { (void)fd; (void)req; }
+FUZZ_WEAK void send_activity_ui_js(int fd, const struct request *req) { (void)fd; (void)req; }
 FUZZ_WEAK void write_remote_skin_jpg_b64(FILE *f) { (void)f; }
 
 /* html_legacy.h */
@@ -65,8 +65,8 @@ FUZZ_WEAK int spawn_detached(const char *cmd) { (void)cmd; return -1; }
 FUZZ_WEAK int run_hal_json(const char *cmd_name, const char *params_json, int timeout, char *out, size_t outlen) {
     (void)cmd_name; (void)params_json; (void)timeout; if (out && outlen) out[0] = 0; return -1;
 }
-FUZZ_WEAK int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, const char *sequence, int timeout, int gap_ms, char *out, size_t outlen) {
-    (void)cmd_name; (void)params_json; (void)sequence; (void)timeout; (void)gap_ms;
+FUZZ_WEAK int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, const char *sequence, int timeout, int gap_ms, int press_ms, char *out, size_t outlen) {
+    (void)cmd_name; (void)params_json; (void)sequence; (void)timeout; (void)gap_ms; (void)press_ms;
     if (out && outlen) out[0] = 0; return -1;
 }
 FUZZ_WEAK int hub_ltcp_once(const char *cmd, const char *data, int timeout,
@@ -220,7 +220,7 @@ FUZZ_WEAK int bt_native_code(const char *r) { (void)r; return 0; }
 FUZZ_WEAK int bt_native_reply_ok(const char *r) { (void)r; return 0; }
 
 FUZZ_WEAK const struct builtin_protocol BUILTIN_PROTOCOLS[BUILTIN_PROTOCOL_COUNT] = {
-    {0, "", ""}, {0, "", ""}, {0, "", ""}, {0, "", ""}, {0, "", ""}, {0, "", ""}
+    {0, "", ""}, {0, "", ""}, {0, "", ""}, {0, "", ""}, {0, "", ""}, {0, "", ""}, {0, "", ""}
 };
 FUZZ_WEAK char *protocol_list_cache = NULL;
 FUZZ_WEAK void scan_command_array(const char *a, const char *ae, int *c, long *m) { (void)a; (void)ae; if (c) *c = 0; if (m) *m = 0; }

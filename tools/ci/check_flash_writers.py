@@ -156,6 +156,11 @@ FLASH_WRITERS: dict[str, tuple[str, str, str]] = {
         "installers write it whole",
         "write fails -> the install is refused",
     ),
+    "/data/codex/remote_models.conf": (
+        "one 15-byte line per radio slot (RF_SLOTS, 6)",
+        "webui routes_remotes.c save_remote_model writes it whole; a new line past RF_SLOTS replaces the oldest whose remote isn't paired any more, or is refused when the radio's list can't show that",
+        "write fails -> the request is answered with an error; the old file stays",
+    ),
     "/data/codex/bthid_target": (
         "one device id",
         "webui routes_bt.c writes it whole",

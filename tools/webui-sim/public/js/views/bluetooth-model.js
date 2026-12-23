@@ -13,6 +13,7 @@
      safe_bt_script_text -> isValidScript      (1..2047, printable + \n \r \t)
      timeout clamp 1..20 (default 2)  -> clampScanTimeout
      gapMs clamp 15..5000 (default 35) -> clampGapMs
+     pressMs clamp 5..500 (default 5) -> clampPressMs
 
    Response shaping is honest about the two backends this shell runs against:
    the real hub (codex_webui) answers /api/bt-call with `responseRaw`, while
@@ -134,6 +135,16 @@ export function clampGapMs(value) {
   return n;
 }
 
+/** Key press duration ms: how long each key stays down. The hub defaults an
+    absent value to 5 and clamps to 5..500 at load and at save. */
+export function clampPressMs(value) {
+  const n = parseInt(value, 10);
+  if (!Number.isFinite(n)) return 5;
+  if (n < 5) return 5;
+  if (n > 500) return 500;
+  return n;
+}
+
 /* -- Response parsing ---------------------------------------------------- */
 
 /** GET /export/bluetooth -> normalized saved device inventory.
@@ -158,6 +169,7 @@ export function parseBtInventory(jsonText) {
       harmonyType: isAllowedBtHarmonyType(d?.harmonyType)
         ? String(d.harmonyType)
         : (String(d?.type ?? "") === "btkeyboard-xgimi" ? "Projector" : "Home Appliance"),
+      pressMs: clampPressMs(d?.pressMs),
       commands: (Array.isArray(d?.commands) ? d.commands : [])
         .filter((c) => c?.retained !== true)
         .map((c) => ({

@@ -649,11 +649,28 @@ check("dropping a command only its own screen uses is allowed, and the screen fo
     fewerMap["ButtonMapId-"] == lampMap["ButtonMapId-"], fewer.error or encodeJson(fewerMap))
 
 local managedEdit = screen({ deviceId = lampId, hardKeys = { Menu = { command = "PowerOn" } } })
+local managedEditedMap = screenOf(lampId)
+local managedEditedMenu = managedEditedMap and hardButton(managedEditedMap, "Menu")
+check("a managed device's hard-key edit saves and round-trips",
+  managedEdit.ok and managedEdit.keysEdited and managedEditedMenu and
+    managedEditedMenu.ButtonAction.CommandName == "PowerOn" and
+    managedEditedMap.MelodiousDeviceKeyOverrides and
+    managedEditedMap.MelodiousDeviceKeyOverrides.Menu == "PowerOn",
+  managedEdit.error or encodeJson(managedEdit))
+local managedPush = ha({ lamp({ "PowerOn", "PowerOff", "BrightnessUp" }) })
+local managedPushedMap = screenOf(lampId)
+local managedPushedMenu = managedPushedMap and hardButton(managedPushedMap, "Menu")
+check("a managed device's key choice survives a Home Assistant push",
+  managedPush.ok and managedPushedMenu and managedPushedMenu.ButtonAction.CommandName == "PowerOn",
+  managedPush.error or encodeJson(managedPushedMap))
 local managedReset = screen({ deviceId = lampId, resetKeys = true })
-check("the local key editor refuses managed-device edits and resets", not managedEdit.ok and not managedReset.ok)
+local managedResetMap = screenOf(lampId)
+check("a managed device's keys reset to default",
+  managedReset.ok and managedReset.keysEdited and managedResetMap and
+    not managedResetMap.MelodiousDeviceKeyOverrides and not hardButton(managedResetMap, "Menu"),
+  managedReset.error or encodeJson(managedReset))
 
--- A saved/imported override must also survive a managed writer rebuild, even
--- though the managed device cannot be edited through CommitDeviceScreen.
+-- A saved/imported override must also survive a managed writer rebuild.
 local managedMaps = stored("MapList")
 for _, candidate in ipairs(managedMaps.ButtonMaps) do
   if candidate.ButtonMapIdentifier == "16417Device" .. lampId then

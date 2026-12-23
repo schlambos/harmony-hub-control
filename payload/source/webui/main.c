@@ -69,7 +69,7 @@ static volatile sig_atomic_t webui_children;
 static void handle_client(int client) {
     struct request req;
     struct timeval tv;
-    int switch2_loopback, webos_loopback, bt_loopback;
+    int switch2_loopback, webos_loopback, bt_loopback, wol_loopback;
     /* A client that sends nothing, or stops reading, holds this child for at
        most the socket timeouts (and, in a request child, the read deadline
        armed by main) instead of forever. */
@@ -99,15 +99,17 @@ static void handle_client(int client) {
     }
     if (request_deadline_armed) alarm((unsigned int)request_deadline_seconds(&req));
     /* Local Harmony engine (ipmanager.lua on 127.0.0.1) posts Switch 2 wake,
-       LG webOS and hub Bluetooth keyboard commands without Web UI Basic Auth
-       headers. */
+       LG webOS, Wake-on-LAN and hub Bluetooth keyboard commands without Web UI
+       Basic Auth headers. */
     switch2_loopback = (strcmp(req.method, "POST") == 0 &&
         strcmp(req.path, "/api/switch2/cmd") == 0 && peer_is_loopback(client));
     webos_loopback = (strcmp(req.method, "POST") == 0 &&
         strcmp(req.path, "/api/webos/cmd") == 0 && peer_is_loopback(client));
     bt_loopback = (strcmp(req.method, "POST") == 0 &&
         strcmp(req.path, "/api/bt-webhook") == 0 && peer_is_loopback(client));
-    if (!switch2_loopback && !webos_loopback && !bt_loopback && !webui_auth_ok(&req)) {
+    wol_loopback = (strcmp(req.method, "POST") == 0 &&
+        strcmp(req.path, "/api/wol/cmd") == 0 && peer_is_loopback(client));
+    if (!switch2_loopback && !webos_loopback && !bt_loopback && !wol_loopback && !webui_auth_ok(&req)) {
         send_auth_required(client);
         free_request(&req);
         return;
@@ -131,15 +133,15 @@ static void handle_client(int client) {
         return;
     }
     if (strcmp(req.method, "GET") == 0 && (strcmp(req.path, "/") == 0 || strcmp(req.path, "/index.html") == 0)) {
-        render_harmony_shell(client);
+        render_harmony_shell(client, &req);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/assets/harmony-shell.css") == 0) {
-        send_harmony_shell_css(client);
+        send_harmony_shell_css(client, &req);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/assets/harmony-shell.js") == 0) {
-        send_harmony_shell_js(client);
+        send_harmony_shell_js(client, &req);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/assets/activity-ui.css") == 0) {
-        send_activity_ui_css(client);
+        send_activity_ui_css(client, &req);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/assets/activity-ui.js") == 0) {
-        send_activity_ui_js(client);
+        send_activity_ui_js(client, &req);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/activity-config") == 0) {
         render_activity_config_json(client);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/pairing") == 0) {
@@ -222,6 +224,12 @@ static void handle_client(int client) {
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/switch2/cmd") == 0) {
         if (switch2_loopback || request_same_origin_json(&req)) render_switch2_cmd_json(client, &req);
         else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/wol/devices") == 0) {
+        if (request_same_origin_json(&req)) render_wol_devices_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/wol/cmd") == 0) {
+        if (wol_loopback || request_same_origin_json(&req)) render_wol_cmd_json(client, &req);
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/webos/devices") == 0) {
         if (request_same_origin_json(&req)) render_webos_devices_json(client, &req);
         else send_cross_site_refused(client);
@@ -289,6 +297,9 @@ static void handle_client(int client) {
         render_remote_diag_json(client, &req);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/remotes/diagnostics") == 0) {
         if (request_same_origin_json(&req)) render_remote_diag_set_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/remote-model") == 0) {
+        if (request_same_origin_json(&req)) render_remote_model_set_json(client, &req);
         else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/remote-pair") == 0) {
         render_remote_pair_json(client, &req);

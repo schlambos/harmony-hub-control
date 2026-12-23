@@ -316,7 +316,9 @@ build_one() {
         "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$_pdr" \
           -ffunction-sections -fdata-sections -Wl,--gc-sections \
           -Ibearssl-$BEARSSL_VERSION/inc -Ibearssl-$BEARSSL_VERSION/src \
+          -I"$REPO_ROOT/payload/source/webui" \
           -o "$REPO_ROOT/payload/bin/$_name" "$REPO_ROOT/payload/source/$_name.c" \
+          "$REPO_ROOT/payload/source/webui/wol.c" \
           $(find "bearssl-$BEARSSL_VERSION/src" -name '*.c' | LC_ALL=C sort)
       )
       ;;
@@ -511,6 +513,11 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
         add_build codex_webui
         add_build codex_hbus
         ;;
+      payload/source/webui/wol.c|payload/source/webui/wol.h)
+        add_build codex_webui
+        add_build codex_androidtv
+        add_build codex_webos
+        ;;
       payload/source/codex_webui.c|payload/source/webui/*|payload/source/harmony_shell_assets.h|payload/source/activity_ui_assets.h|payload/source/remote_skin_jpg.h)
         add_build codex_webui
         ;;
@@ -520,7 +527,7 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
       payload/source/codex_hbus.c) add_build codex_hbus ;;
       payload/source/codex_dhcpd.c) add_build codex_dhcpd ;;
       payload/source/codex_portal.c) add_build codex_portal ;;
-      payload/source/codex_usbeth.c) add_build codex_usbeth ;;
+      payload/source/codex_usbeth.c|payload/source/hal_remotes_edits.h) add_build codex_usbeth ;;
       payload/source/codex_flash_free.c) add_build codex_flash_free ;;
       payload/source/codex_androidtv.c) add_build codex_androidtv ;;
       payload/source/codex_webos.c) add_build codex_webos ;;

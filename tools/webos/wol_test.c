@@ -165,6 +165,7 @@ static void fake_freeifaddrs(struct ifaddrs *a) {
 #define getifaddrs fake_getifaddrs
 #define freeifaddrs fake_freeifaddrs
 #define main webos_daemon_main
+#include "../../payload/source/webui/wol.c"
 #include "../../payload/source/codex_webos.c"
 #undef main
 #undef socket

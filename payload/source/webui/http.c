@@ -294,14 +294,25 @@ int peer_is_loopback(int fd) {
 
 void send_embedded_asset(
     int fd,
+    const struct request *req,
     const unsigned char *data,
     unsigned int len,
     const char *content_type
 ) {
-    char hdr[320];
+    char hdr[384];
+    if (!req->accepts_gzip) {
+        /* The assets are stored gzip-9 only: a request that does not ask for
+           gzip is refused, never handed bytes it would misread. */
+        static const char refused[] =
+            "HTTP/1.1 406 Not Acceptable\r\nContent-Type: text/plain\r\nVary: Accept-Encoding\r\n"
+            "Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+            "This hub serves its web interface gzip-encoded; ask for it with Accept-Encoding: gzip.\n";
+        send_all(fd, refused, sizeof(refused) - 1);
+        return;
+    }
     snprintf(hdr, sizeof(hdr),
-        "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %u\r\n"
-        "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Encoding: gzip\r\nVary: Accept-Encoding\r\n"
+        "Content-Length: %u\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         content_type, len);
     send_all(fd, hdr, strlen(hdr));
     send_all(fd, (const char *)data, (size_t)len);
@@ -419,6 +430,30 @@ void send_cross_site_refused(int fd) {
     fclose(f);
 }
 
+/* True when an Accept-Encoding value lists gzip with a non-zero q. A request
+   that does not ask for gzip gets no gzip bytes. */
+static int accept_encoding_has_gzip(const char *v, const char *end) {
+    while (v < end) {
+        const char *tok, *param;
+        while (v < end && (*v == ' ' || *v == '\t' || *v == ',')) v++;
+        tok = v;
+        while (v < end && *v != ',' && *v != ';' && *v != ' ' && *v != '\t') v++;
+        if (v - tok != 4 || strncasecmp(tok, "gzip", 4) != 0) {
+            while (v < end && *v != ',') v++;
+            continue;
+        }
+        for (param = v; param < end && *param != ','; param++) {
+            if (*param == ';' && end - param >= 4 && (param[1] == 'q' || param[1] == 'Q') && param[2] == '=') {
+                char *num_end;
+                double q = strtod(param + 3, &num_end);
+                if (num_end > param + 3 && num_end <= end && q <= 0.0) return 0;
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
 /* Parse a NUL-terminated HTTP request header buffer buf (length n) into req.
    Returns 1 when no complete header block ("\r\n\r\n") is present yet, 0 when
    parsed (setting *header_len_out and *content_length_out when non-NULL), -1
@@ -485,6 +520,8 @@ int parse_http_request(
             request_header_copy(req->origin, sizeof(req->origin), p + 7, e);
         } else if (strncasecmp(p, "Host:", 5) == 0) {
             request_header_copy(req->host, sizeof(req->host), p + 5, e);
+        } else if (strncasecmp(p, "Accept-Encoding:", 16) == 0) {
+            if (accept_encoding_has_gzip(p + 16, e)) req->accepts_gzip = 1;
         }
         p = e + 2;
     }

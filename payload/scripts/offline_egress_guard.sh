@@ -24,6 +24,9 @@ LOG_MAX_BYTES=${GUARD_LOG_MAX_BYTES:-32768}
 # wifi_link_watchdog's state ("answered misses due", due in seconds of uptime).
 LINK_STATE=${GUARD_LINK_STATE:-/var/run/codex-wifi-link}
 UPTIME=${GUARD_UPTIME:-/proc/uptime}
+# network_supervision state: "due dhcp_last supp_last" (uptime seconds).
+NETWATCH_STATE=${GUARD_NETWATCH_STATE:-/var/run/codex-network-watch}
+UDHCPC_PID=${GUARD_UDHCPC_PID:-/var/run/udhcpc.ath0.pid}
 # The resolvers the hub asks, and the host routes kept for them (see
 # ensure_dns_routes). DNS_MAX is the libc resolver's MAXNS.
 RESOLV=${GUARD_RESOLV:-/etc/resolv.conf}
@@ -370,6 +373,46 @@ wifi_link_watchdog() {
   echo "$answered $misses $due" > "$LINK_STATE"
 }
 
+# wpa_supplicant and the Wi-Fi DHCP client start once at boot, supervised
+# by nobody, so a dead one leaves the hub down until a power cycle. Every
+# 30 s, while Wi-Fi carries local traffic, this restarts a gone DHCP
+# client and an unanswering supplicant, each with its boot command (at
+# most once per 300 s / 600 s). Wired interfaces are left to
+# usb_eth_service.sh, which runs its own DHCP client.
+network_supervision() {
+  if [ "$LAN" != ath0 ] || [ -f "$USBETH_WIFI_OFF" ] || [ ! -d "$SYS/class/net/ath0" ]; then
+    rm -f "$NETWATCH_STATE"; return 0
+  fi
+  now=$(sed -n '1s/[. ].*//p' "$UPTIME" 2>/dev/null)
+  case "$now" in *[!0-9]*|"") return 0 ;; esac
+  set -- $(sed -n '1p' "$NETWATCH_STATE" 2>/dev/null)
+  due=${1:-0} dhcp_last=${2:-0} supp_last=${3:-0}
+  case "$due$dhcp_last$supp_last" in *[!0-9]*) due=0 dhcp_last=0 supp_last=0 ;; esac
+  [ "$now" -ge "$due" ] || return 0
+  due=$((now + 30))
+  _state=$(wpa_cli -i ath0 status 2>/dev/null | sed -n 's/^wpa_state=//p')
+  if [ -z "$_state" ]; then
+    if [ "$supp_last" = 0 ] || [ $((now - supp_last)) -ge 600 ]; then
+      wpa_supplicant -s -iath0 -c /etc/wpa_supplicant.conf >/dev/null 2>&1 &
+      supp_last=$now
+      rotate_log
+      echo "$(date) codex offline egress guard restarted wpa_supplicant (at most one restart per 600 seconds)" >> "$LOG"
+    fi
+  elif [ "$_state" = COMPLETED ]; then
+    _pid=$(sed -n '1p' "$UDHCPC_PID" 2>/dev/null)
+    case "$_pid" in *[!0-9]*|"") _pid="" ;; esac
+    if [ -z "$(ifconfig ath0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')" ] &&
+      { [ -z "$_pid" ] || ! kill -0 "$_pid" 2>/dev/null; } &&
+      { [ "$dhcp_last" = 0 ] || [ $((now - dhcp_last)) -ge 300 ]; }; then
+      udhcpc -R -p "$UDHCPC_PID" -i ath0 -H HarmonyHub -s /usr/share/udhcpc/default.script -bS -t5 -T2 -A20 >/dev/null 2>&1 &
+      dhcp_last=$now
+      rotate_log
+      echo "$(date) codex offline egress guard restarted the Wi-Fi DHCP client (at most one restart per 300 seconds)" >> "$LOG"
+    fi
+  fi
+  echo "$due $dhcp_last $supp_last" > "$NETWATCH_STATE"
+}
+
 enforce_once() {
   wifi_watchdog
   LAN=$(lan_dev)
@@ -402,6 +445,7 @@ enforce_once() {
 if [ "$1" = "tick" ]; then
   enforce_once
   wifi_link_watchdog
+  network_supervision
   exit 0
 fi
 
@@ -441,6 +485,7 @@ while true; do
   fi
   enforce_once
   wifi_link_watchdog
+  network_supervision
   # This loop is the only thing on the hub that keeps running forever, so it
   # is what bounds the log a daemon writing through its inherited stdout can
   # grow: one size check a minute, not one per 2 s tick.

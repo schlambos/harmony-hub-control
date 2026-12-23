@@ -108,9 +108,23 @@ class BluetoothSetupModelTest {
                 "name" to "Living room TV",
                 "type" to "btkeyboard",
                 "bdaddr" to "AA:BB:CC:DD:EE:FF",
+                "pressMs" to "5",
             ),
             BluetoothSetup.saveDeviceFields(" Living room TV ", "btkeyboard", " aa:bb:cc:dd:ee:ff "),
         )
+        assertEquals(
+            mapOf(
+                "name" to "Projector",
+                "type" to "btkeyboard",
+                "bdaddr" to "AA:BB:CC:DD:EE:FF",
+                "pressMs" to "500",
+                "deviceId" to "bt_1",
+            ),
+            BluetoothSetup.saveDeviceFields("Projector", "btkeyboard", "AA:BB:CC:DD:EE:FF", pressMs = 9999, deviceId = "bt_1"),
+        )
+        assertEquals(5, BluetoothSetup.clampPressMs(1))
+        assertEquals(120, BluetoothSetup.clampPressMs(120))
+        assertEquals(500, BluetoothSetup.clampPressMs(9999))
         assertEquals(
             mapOf("deviceId" to "bt_1"),
             BluetoothSetup.deleteDeviceFields("bt_1"),

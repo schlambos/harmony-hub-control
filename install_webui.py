@@ -430,7 +430,11 @@ NO_SCREEN_EQUADS = ("16414", "16422", "16423")
 
 def hal_bound_command() -> str:
     """Whether rcS.local bind-mounted the multi-remote copy over /usr/bin/hal at boot."""
-    return f"if grep ' {HAL_PATH} ' /proc/mounts >/dev/null 2>&1; then echo bound; else echo stock; fi"
+    # The two-screen copy mounts there too: its gates say whether it carries multi-remote.
+    return (
+        f"if grep ' {HAL_PATH} ' /proc/mounts >/dev/null 2>&1 && ! grep '^.0' {HAL_GATES} >/dev/null 2>&1; "
+        "then echo bound; else echo stock; fi"
+    )
 
 
 def multi_remote_off_check_command(guard: bool) -> str:
@@ -438,7 +442,8 @@ def multi_remote_off_check_command(guard: bool) -> str:
     # it, nothing blocks a pair between the check and the reboot.
     touch = f"elif ! touch {MULTI_REMOTE_PENDING}; then echo guard-failed; " if guard else ""
     return (
-        f"if ! grep ' {HAL_PATH} ' /proc/mounts >/dev/null 2>&1; then echo inactive; "
+        f"if ! grep ' {HAL_PATH} ' /proc/mounts >/dev/null 2>&1 || grep '^.0' {HAL_GATES} >/dev/null 2>&1; "
+        "then echo inactive; "
         f"{touch}elif ps | grep '[r]f.pairing' >/dev/null 2>&1; then echo pairing; "
         "else /data/codex/bin/codex_hal_ltcp rf.info '{}' 8 2>&1; fi"
     )
@@ -504,8 +509,16 @@ HAL_REMOTES_DEST = "/data/codex/bin/hal_remotes"
 TWO_SCREEN_CONF = "/data/codex/two_screen.conf"
 # Boots in a row that bound the copy and didn't stay up four minutes (rcS.local).
 HAL_REMOTES_TRIES = "/data/codex/hal_remotes.tries"
-# What rcS.local told the copy at this boot: 1 or 0 for two-screen, multi-remote, serial.
+# What rcS.local told the copy at this boot: 1 or 0 for two-screen, multi-remote,
+# serial, and a fourth 1 when USB Ethernet is on.
 HAL_GATES = "/var/run/codex_hal_gates"
+# USB Ethernet needs the copy too: it answers wifi.status for the cable while
+# Wi-Fi is off (issue #705).
+USB_ETH_CONF = "/data/codex/usb_eth.conf"
+# The copy from before it did that. rcS.local still binds it for two-screen.
+HAL_REMOTES_OLD_MD5 = "904560dfaa3dc84a175524c2a80ec240"
+# Free flash the copy needs when only USB Ethernet asks for it: its size plus a margin.
+HAL_REMOTES_FLASH_NEED = 363640 + 128 * 1024
 HAL_REMOTES_PATCH_FILE = PAYLOAD / "helpers" / "hal_remotes_patch.json"
 # --two-screen value -> two_screen.conf. "once" is cleared by rcS.local before
 # it binds the copy, so the next boot of any kind is back on the stock hal;
@@ -579,7 +592,8 @@ def remotes_hal(data: bytes) -> bytes:
             out[offset : offset + len(old)] = old
         data = bytes(out)
         digest = hashlib.md5(data).hexdigest()
-    if digest != HAL_STOCK_MD5:
+    older = digest == HAL_REMOTES_OLD_MD5  # every byte it changed, this build writes too
+    if digest != HAL_STOCK_MD5 and not older:
         raise RuntimeError(
             f"{HAL_PATH} on this hub is not the hal build two-screen supports "
             f"(md5 {digest}, expected {HAL_STOCK_MD5} from firmware 4.15.600). If another "
@@ -587,7 +601,7 @@ def remotes_hal(data: bytes) -> bytes:
         )
     out = bytearray(data)
     for offset, old, new in HAL_REMOTES_PATCH:
-        if old is not None and bytes(out[offset : offset + len(old)]) != old:
+        if old is not None and not older and bytes(out[offset : offset + len(old)]) != old:
             raise RuntimeError(f"{HAL_PATH}: unexpected bytes at {offset:#x}")
         out[offset : offset + len(new)] = new
     if len(out) != len(data) or hashlib.md5(out).hexdigest() != HAL_REMOTES_MD5:
@@ -1349,6 +1363,15 @@ expected_hal_kind() {
       fi
       ;;
   esac
+  # rcS.local binds the same copy for USB Ethernet, and for multi-remote when it
+  # is all that carries it.
+  if [ -f "$R$HAL_REMOTES" ]; then
+    if grep '^ENABLED=1$' "$R$USB_ETH_CONF" >/dev/null 2>&1 ||
+       { [ "$(cat "$R$MULTI_REMOTE_CONF" 2>/dev/null || true)" = "1" ] && [ ! -f "$R$HAL_MULTI" ]; }; then
+      echo "shared-copy"
+      return 0
+    fi
+  fi
   if [ "$(cat "$R$MULTI_REMOTE_CONF" 2>/dev/null || true)" = "1" ] && [ -f "$R$HAL_MULTI" ]; then
     echo "multi-remote"
     return 0
@@ -1362,10 +1385,14 @@ hal_matches_expected() {
   _bound=no
   grep " $HAL_PATH " "$R/proc/mounts" >/dev/null 2>&1 && _bound=yes
   _md5=$(md5sum "$R$HAL_PATH" 2>/dev/null | awk '{ print $1 }')
+  # the restart may have built the copy for USB Ethernet since _want was read
+  case "$_want:$(expected_hal_kind)" in stock:two-screen|stock:shared-copy|multi-remote:two-screen|multi-remote:shared-copy) _want=shared-copy _want_md5= ;; esac
   case "$_want" in
-    two-screen)
+    two-screen|shared-copy)
       _exp=${_want_md5:-$(md5sum "$R$HAL_REMOTES" 2>/dev/null | awk '{ print $1 }')}
-      [ "$_bound" = "yes" ] && [ -n "$_exp" ] && [ "$_md5" = "$_exp" ]
+      # or the copy from before wifi.status, which rcS.local still binds
+      [ "$_bound" = "yes" ] && [ -n "$_exp" ] &&
+        { [ "$_md5" = "$_exp" ] || [ "$_md5" = "904560dfaa3dc84a175524c2a80ec240" ]; }
       ;;
     multi-remote)
       _exp=${_want_md5:-$(md5sum "$R$HAL_MULTI" 2>/dev/null | awk '{ print $1 }')}
@@ -1391,7 +1418,7 @@ check_on() {
   emit_boot_stamp
   _want=$(expected_hal_kind)
   echo "expected_hal=$_want"
-  if [ "$_want" = "two-screen" ]; then
+  if [ "$_want" = "two-screen" ] || [ "$_want" = "shared-copy" ]; then
     check_two_screen_load
   fi
   _marker=absent
@@ -1414,7 +1441,7 @@ check_on() {
 apply_on() {
   [ -d "$R/data/codex" ] || die "Melodious isn't installed on this hub: /data/codex is missing."
   _want=$(expected_hal_kind)
-  if [ "$_want" = "two-screen" ]; then
+  if [ "$_want" = "two-screen" ] || [ "$_want" = "shared-copy" ]; then
     check_two_screen_load
   fi
   trap '' HUP PIPE
@@ -2169,6 +2196,8 @@ def parse_file_status(paths: list[str], raw: str) -> dict[str, dict[str, str]]:
 
 
 class Installer:
+    usb_eth = False  # usb_eth.conf has ENABLED=1; run() reads it
+
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.key_path = Path(args.key_path).expanduser().resolve()
@@ -2783,9 +2812,11 @@ class Installer:
         ):
             candidates.append(Candidate(dest, "644", "config", text=text, condition="if-missing"))
         # Multiple remotes of one model: only when asked, either way.
-        hal_read = self.read_remote_bytes(HAL_PATH) if "on" in (self.args.multi_remote, self.two_screen_wanted()) else b""
+        hal_wanted = self.usb_eth or "on" in (self.args.multi_remote, self.two_screen_wanted())
+        hal_read = self.read_remote_bytes(HAL_PATH) if hal_wanted else b""
         if self.args.multi_remote == "on":
-            if hashlib.md5(hal_read).hexdigest() != HAL_REMOTES_MD5:
+            # Gates mean the two-screen copy is bound, and it carries multi-remote.
+            if not self.running_hal_facts.get("gates") and hashlib.md5(hal_read).hexdigest() != HAL_REMOTES_MD5:
                 candidates.append(Candidate(HAL_MULTI_DEST, "755", "binary", blob=patched_hal(hal_read)))
             # else the two-screen hal runs and carries multi-remote; its own
             # copy can only be built from the stock hal (check_two_screen()).
@@ -2808,6 +2839,15 @@ class Installer:
         elif self.args.two_screen == "off":
             # rcS.local deletes the copy at the next boot.
             candidates.append(Candidate(TWO_SCREEN_CONF, "644", "config", text="0\n"))
+        # USB Ethernet (#705); --two-screen on has built the copy already.
+        if self.usb_eth and self.args.two_screen not in TWO_SCREEN_SETTINGS:
+            try:
+                blob = remotes_hal(hal_read)
+            except RuntimeError as exc:
+                info(f"USB Ethernet is on, but remote sync with Wi-Fi off was not set up: {exc}")
+            else:
+                candidates.append(Candidate(HAL_REMOTES_DEST, "755", "binary", blob=blob))
+                candidates.append(Candidate(HAL_REMOTES_TRIES, "644", "config", text="0\n"))
         # Custom NTP servers: only when asked; an empty file means the defaults.
         if self.args.ntp_servers is not None:
             candidates.append(
@@ -4654,6 +4694,25 @@ class Installer:
             raise RuntimeError(f"couldn't tell which hal runs: {out!r}")
         return digest, facts
 
+    def usb_eth_on(self) -> bool:
+        """USB Ethernet is switched on, read as rcS.local reads it."""
+        code, out, _ = self.run_remote_raw(f"cat {USB_ETH_CONF}", timeout=30)
+        return code == 0 and b"ENABLED=1" in out.splitlines()
+
+    def usb_eth_hal_staged(self) -> bool:
+        """The copy is being written for USB Ethernet, not for --two-screen on."""
+        return self.two_screen_wanted() != "on" and any(c.dest == HAL_REMOTES_DEST for c in self.active_candidates())
+
+    def drop_usb_eth_hal_without_room(self) -> None:
+        """Leave the USB Ethernet copy out rather than block the whole update."""
+        if not self.usb_eth_hal_staged() or self.flash_avail is None or self.flash_avail >= HAL_REMOTES_FLASH_NEED:
+            return
+        self.candidates = [c for c in self.candidates if c.dest != HAL_REMOTES_DEST]
+        info(
+            f"USB Ethernet: remote sync with Wi-Fi off was not set up. It needs {kib(HAL_REMOTES_FLASH_NEED)} "
+            f"of free flash and the hub has {kib(self.flash_avail)}."
+        )
+
     def check_two_screen(self) -> None:
         """--two-screen, or --multi-remote on a hub that runs the two-screen
         hal: record which hal runs (self.running_hal decides the reboot as much
@@ -4662,7 +4721,7 @@ class Installer:
         if not (self.args.two_screen or self.args.multi_remote):
             return
         self.running_hal, self.running_hal_facts = self.probe_running_hal()
-        active = self.running_hal == HAL_REMOTES_MD5
+        active = self.running_hal_facts.get("gates", "")[:1] == "1"
         if self.args.two_screen:
             kv(f"two_screen_active={'yes' if active else 'no'}")
             kv(f"two_screen_gates={self.running_hal_facts.get('gates') or 'none'}")
@@ -4846,7 +4905,8 @@ class Installer:
         files = any(c.dest in (HAL_REMOTES_DEST, TWO_SCREEN_CONF) for c in self.active_candidates())
         if not self.args.two_screen or self.running_hal is None:
             return files
-        return files or (self.running_hal == HAL_REMOTES_MD5) != (self.two_screen_wanted() == "on")
+        running = self.running_hal_facts.get("gates", "")[:1] == "1"
+        return files or running != (self.two_screen_wanted() == "on")
 
     def hal_setting_changed(self) -> bool:
         return self.multi_remote_changed() or self.two_screen_changed()
@@ -4854,6 +4914,8 @@ class Installer:
     def wanted_hal(self) -> str:
         if self.two_screen_wanted() == "on":
             return "two-screen"
+        if self.usb_eth_hal_staged():
+            return "USB Ethernet"
         if self.args.two_screen == "off" and self.running_hal_facts.get("multi") == "1" and not self.args.multi_remote:
             return "multi-remote"
         return "multi-remote" if self.args.multi_remote == "on" else "stock"
@@ -4861,17 +4923,21 @@ class Installer:
     def check_two_screen_loads(self) -> None:
         """Before a reboot into the two-screen hal: the copy must start on this
         hub. If it doesn't, the setting goes back to 0 and the hub stays up."""
-        if self.two_screen_wanted() != "on":
+        two_screen = self.two_screen_wanted() == "on"
+        if not two_screen and not self.usb_eth_hal_staged():
             return
+        key = "two_screen_load_check" if two_screen else "usb_eth_hal_load_check"
         out = self.run_remote(hal_load_check_command(), timeout=60, quiet=True)
         if "Usage:" in out and "rc=1" in out.split():
-            kv("two_screen_load_check=ok")
+            kv(f"{key}=ok")
             return
-        kv("two_screen_load_check=failed")
-        self.run_remote(f"echo 0 > {TWO_SCREEN_CONF}", timeout=30, quiet=True)
+        kv(f"{key}=failed")
+        undo = f"echo 0 > {TWO_SCREEN_CONF}" if two_screen else f"rm -f {HAL_REMOTES_DEST}"
+        self.run_remote(undo, timeout=30, quiet=True)
+        undone = f"{TWO_SCREEN_CONF} was put back to 0" if two_screen else "it was removed"
         raise RuntimeError(
             f"the hub could not start {HAL_REMOTES_DEST} ({' '.join(out.split())[:200]!r}); "
-            f"{TWO_SCREEN_CONF} was put back to 0 and the hub was not restarted"
+            f"{undone} and the hub was not restarted"
         )
 
     def reboot_and_wait(self) -> None:
@@ -4887,13 +4953,13 @@ class Installer:
 
     def verify_two_screen_after_reboot(self) -> None:
         want = self.two_screen_wanted() == "on"
-        digest, facts = self.probe_running_hal()
-        active = digest == HAL_REMOTES_MD5
+        _, facts = self.probe_running_hal()
         gates = facts.get("gates", "")
+        active = gates[:1] == "1"
         kv(f"two_screen_active={'yes' if active else 'no'}")
         kv(f"two_screen_gates={gates or 'none'}")
         serial = "1" if self.args.two_screen.startswith("serial") else "0"
-        if active != want or (want and (gates[:1] != "1" or gates[2:3] != serial)):
+        if active != want or (want and gates[2:3] != serial):
             info(
                 "WARNING: the hub restarted but "
                 + (f"runs the two-screen hal with gates {gates or 'none'}" if active else "does not run the two-screen hal")
@@ -5226,6 +5292,7 @@ class Installer:
         self.resolve_hub_id()
         self.check_two_screen()
         self.check_multi_remote_off()
+        self.usb_eth = self.usb_eth_on()
 
         step("Building candidate inventory")
         self.build_inventory()
@@ -5247,6 +5314,7 @@ class Installer:
         # only then checked RAM, which is how a 32 MB hub stalled mid-upload.
         self.ram_status()
         self.measure_flash()
+        self.drop_usb_eth_hal_without_room()
         self.measure_cache()
         self.scan_root_tool_leftovers()
         self.scan_extender_package()

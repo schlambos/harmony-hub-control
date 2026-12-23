@@ -39,7 +39,7 @@ fi
 
 # Suites whose tests wait on real time and fail now and then on a busy
 # machine. One failed run is tried once more and reported as flaky.
-FLAKY="usb-eth-service usb-eth-cable usb-eth-guard"
+FLAKY=""
 
 # name|command, run from the repository root
 SUITES="
@@ -47,6 +47,7 @@ sim|node --test $SIM_SKIP tools/webui-sim/test/
 desktop|node --test desktop/test/*.test.mjs
 hygiene|node tools/shipped_copy_hygiene.mjs
 shell-smoke|node tools/harmony_shell_smoke.mjs
+webui-assets-gzip|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_assets_gzip tools/webui-assets-gzip-test/test_assets_gzip.c && $LOGS/test_assets_gzip
 payload-inventory|node tools/payload_bin_inventory.mjs --check
 android-jdk|python3 -m unittest discover -s tools/android-jdk-test
 repin-absorb|python3 -m unittest tools/ci/test_repin_absorb.py
@@ -81,6 +82,7 @@ catalog-protocol-fetch|python3 tools/catalog/test_protocol_fetch.py
 hal-remotes|python3 -m unittest discover -s tools/hal_remotes
 send-problem|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_send_problem tools/send-problem-test/test_send_problem.c && $LOGS/test_send_problem
 ir-capture|sh tools/ir-capture-test/run.sh
+catalog-builtin|sh tools/catalog-builtin-test/run.sh
 ir-edit|sh tools/ir-edit-test/run.sh
 pairing-status|sh tools/pairing-status-test/run.sh
 pairing-engine|sh tools/pairing-engine-test/run.sh
@@ -121,7 +123,10 @@ lua-outcome|luajit $LUA/codexactivity-outcome-test.lua
 lua-outcome-e2e|luajit $LUA/codexoutcome-e2e-test.lua
 lua-device-state|luajit $LUA/codexactivity-device-state-test.lua
 lua-ir-output|luajit $LUA/codexactivity-ir-output-test.lua
+lua-double-off|luajit $LUA/codexactivity-double-off-test.lua
 lua-switch2-devices|luajit $LUA/codexactivity-switch2-devices-test.lua
+lua-wol-devices|luajit $LUA/codexactivity-wol-devices-test.lua
+wol-packet|sh tools/wol/wol_test.sh
 lua-webos-devices|luajit $LUA/codexactivity-webos-devices-test.lua
 lua-home-buttons|luajit $LUA/codexactivity-home-buttons-test.lua
 lua-remote-background|luajit $LUA/codexactivity-remote-background-test.lua
@@ -134,6 +139,7 @@ lua-validate|luajit $LUA/codexactivity-validate-test.lua tools/webui-sim/fixture
 lua-guards|luajit $LUA/netservicestarter-guards-test.lua
 lua-cloud-dns|luajit $LUA/netservicestarter-cloud-dns-test.lua
 lua-ultimate-sync|luajit $LUA/netservicestarter-ultimate-test.lua
+lua-skin-refresh|luajit $LUA/netservicestarter-skin-refresh-test.lua
 lua-mode2|luajit $LUA/netservicestarter-mode2-test.lua
 lua-elite-favorites|luajit $LUA/netservicestarter-elite-favorites-test.lua
 lua-restrictions|luajit $LUA/netservicestarter-restrictions-test.lua

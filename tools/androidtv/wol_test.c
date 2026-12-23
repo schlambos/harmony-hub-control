@@ -187,6 +187,7 @@ ssize_t fake_sendto(int fd, const void *buf, size_t len, int flags, const struct
 #define sendto fake_sendto
 #define getifaddrs fake_getifaddrs
 #define freeifaddrs fake_freeifaddrs
+#include "../../payload/source/webui/wol.c"
 #include "../../payload/source/codex_androidtv.c"
 #undef main
 #undef socket
@@ -532,6 +533,7 @@ static void test_socket_fails(void) {
 	send_wol(MAC);
 	CHECK(nsent == 0, "%d sends without a socket", nsent);
 	CHECK(ifaddrs_lists_live == 0, "interface list not freed");
+	CHECK(strstr(log_text(), "failed: ") != NULL, "no failure logged: %s", log_text());
 }
 
 /* With a dozen interfaces the log line is cut short, but every subnet still

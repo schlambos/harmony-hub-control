@@ -851,6 +851,253 @@ class WifiLinkWatchdog(GuardHub):
         self.assertEqual(self.calls("ping"), [])
 
 
+# wpa_cli for NetworkSupervision: "status" reports the wpa_state in
+# FAKE_WPA_STATE, and fails outright (no reply, as from a dead supplicant's
+# missing control interface) while FAKE_SUPP_DEAD exists.
+FAKE_WPA_SUPERVISION = """#!/bin/sh
+echo "wpa_cli $*" >> "$FAKE_LOG"
+[ -f "$FAKE_SUPP_DEAD" ] && exit 1
+case " $* " in
+  *" status "*) echo "bssid=00:11:22:33:44:55"; echo "wpa_state=$(cat "$FAKE_WPA_STATE")" ;;
+  *) echo OK ;;
+esac
+exit 0
+"""
+
+# udhcpc for NetworkSupervision: logs the start, takes the lease (ath0's
+# address appears in FAKE_WIFI_IP, as its default.script would configure)
+# and stays alive as the client, its pid in the pid file being watched.
+FAKE_UDHCPC_CLIENT = """#!/bin/sh
+echo "192.168.1.50" > "$FAKE_WIFI_IP"
+echo $$ > "$FAKE_UDHCPC_PID"
+echo "udhcpc $*" >> "$FAKE_LOG"
+exec sleep 300
+"""
+
+# wpa_supplicant for NetworkSupervision: logs the start and answers
+# wpa_cli again (its control interface is back and association completes).
+FAKE_WPA_SUPPLICANT = """#!/bin/sh
+rm -f "$FAKE_SUPP_DEAD"
+echo COMPLETED > "$FAKE_WPA_STATE"
+echo $$ > "$FAKE_SUPP_PID"
+echo "wpa_supplicant $*" >> "$FAKE_LOG"
+exec sleep 300
+"""
+
+
+class NetworkSupervision(GuardHub):
+    """wpa_supplicant and udhcpc.ath0 start once at boot and are supervised
+    by nobody: a dead DHCP client leaves the hub associated with no address
+    until a power cycle. The guard checks every 30 s while Wi-Fi carries
+    local traffic and restarts each the way boot starts it, rate-limited
+    (one DHCP client restart per 300 s, one supplicant restart per 600 s).
+    A wired hub, whose service runs its own client, is not disturbed."""
+
+    def setUp(self):
+        super().setUp()
+        self.kill_worker()  # no USB Ethernet: Wi-Fi carries local traffic
+        for name, body in (("wpa_cli", FAKE_WPA_SUPERVISION), ("ping", FAKE_PING),
+                           ("udhcpc", FAKE_UDHCPC_CLIENT), ("wpa_supplicant", FAKE_WPA_SUPPLICANT)):
+            p = self.tmp / "bin" / name
+            p.write_text(body)
+            p.chmod(0o755)
+        (self.tmp / "wpa-state").write_text("COMPLETED\n")
+        (self.tmp / "ping-alive").write_text("")
+        # The DHCP client boot started: alive, ath0 holding its lease.
+        self.client = subprocess.Popen(["sleep", "300"])
+        self.addCleanup(self._reap, self.client)
+        (self.tmp / "run/udhcpc.ath0.pid").write_text(f"{self.client.pid}\n")
+        self.addCleanup(self._kill_started)
+        self.uptime = 1000
+
+    @staticmethod
+    def _reap(proc):
+        try:
+            proc.kill()
+        except (ProcessLookupError, OSError):
+            pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.wait(timeout=10)
+
+    def _kill_started(self):
+        # The fake udhcpc/wpa_supplicant the guard started (sleepers whose
+        # pids the fakes recorded).
+        for name in ("run/udhcpc.ath0.pid", "supp.pid"):
+            f = self.tmp / name
+            if f.exists():
+                try:
+                    os.kill(int(f.read_text().strip()), 9)
+                except (ValueError, ProcessLookupError, OSError):
+                    pass
+
+    def tick(self, seconds=30):
+        """One pass of the monitor loop, `seconds` after the last one."""
+        self.uptime += seconds
+        (self.tmp / "uptime").write_text(f"{self.uptime}.42 1234.56\n")
+        e = dict(self.env, GUARD_PATH=self.env["USBETH_PATH"], GUARD_BLOCKER=self.env["USBETH_BLOCKER"],
+                 GUARD_GATEWAY_STATE=str(self.tmp / "run/gateway"), GUARD_PID_FILE=str(self.tmp / "run/guard.pid"),
+                 GUARD_LAN_DEV_FILE=str(self.tmp / "run/codex-lan-dev"), GUARD_SYS=self.env["USBETH_SYS"],
+                 GUARD_LOG=str(self.tmp / "guard.log"),
+                 GUARD_USBETH_WIFI_OFF=str(self.tmp / "run/codex-usb-eth-wifi-off"),
+                 GUARD_USBETH_PID=str(self.tmp / "run/codex-usb-eth-worker.pid"),
+                 GUARD_USBETH_SERVICE=str(self.tmp / "no-usb_eth_service.sh"),
+                 GUARD_LINK_STATE=str(self.tmp / "run/wifi-link"), GUARD_UPTIME=str(self.tmp / "uptime"),
+                 GUARD_NETWATCH_STATE=str(self.tmp / "run/network-watch"),
+                 GUARD_UDHCPC_PID=str(self.tmp / "run/udhcpc.ath0.pid"),
+                 FAKE_WPA_STATE=str(self.tmp / "wpa-state"), FAKE_PING_ALIVE=str(self.tmp / "ping-alive"),
+                 FAKE_SUPP_DEAD=str(self.tmp / "supp-dead"), FAKE_SUPP_PID=str(self.tmp / "supp.pid"),
+                 FAKE_UDHCPC_PID=str(self.tmp / "run/udhcpc.ath0.pid"))
+        r = subprocess.run(SHELL + [str(GUARD), "tick"], env=e, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def calls(self, prefix):
+        log = self.tmp / "calls.log"
+        return [l for l in (log.read_text().splitlines() if log.exists() else []) if l.startswith(prefix)]
+
+    def dhcp_starts(self):
+        return self.calls("udhcpc ")
+
+    def supplicant_starts(self):
+        return self.calls("wpa_supplicant ")
+
+    def guard_log(self):
+        log = self.tmp / "guard.log"
+        return log.read_text() if log.exists() else ""
+
+    def wait_calls(self, prefix, count, seconds=5.0):
+        # A restarted daemon runs in the background: wait for its start to
+        # be logged before counting starts.
+        import time
+        end = time.time() + seconds
+        while time.time() < end:
+            if len(self.calls(prefix)) >= count:
+                return True
+            time.sleep(0.05)
+        return False
+
+    def kill_dhcp_client(self):
+        # The client dies and its deconfig clears the address; the stale
+        # pid file stays behind, as on the hub.
+        pid = int((self.tmp / "run/udhcpc.ath0.pid").read_text().strip())
+        try:
+            os.kill(pid, 9)
+        except (ProcessLookupError, OSError):
+            pass
+        if pid == self.client.pid:
+            self.client.wait(timeout=10)
+        (self.tmp / "wifi-ip").write_text("")
+
+    def live_worker(self):
+        live = subprocess.Popen(["sleep", "300"])
+        self.addCleanup(self._reap, live)
+        (self.tmp / "run/codex-usb-eth-worker.pid").write_text(f"{live.pid}\n")
+        return live
+
+    def test_a_killed_dhcp_client_is_restarted_and_the_address_returns(self):
+        self.tick()
+        self.assertEqual(self.dhcp_starts(), [])
+        self.kill_dhcp_client()
+        self.tick()
+        self.assertTrue(self.wait_calls("udhcpc ", 1), "the restarted client never started")
+        starts = self.dhcp_starts()
+        self.assertEqual(len(starts), 1, starts)
+        self.assertIn("-i ath0", starts[0])
+        self.assertIn("-bS -t5 -T2 -A20", starts[0])
+        self.assertIn("restarted the Wi-Fi DHCP client", self.guard_log())
+        self.assertIn("300 seconds", self.guard_log())
+        # The restarted client took its lease again.
+        self.assertEqual((self.tmp / "wifi-ip").read_text().strip(), "192.168.1.50")
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.dhcp_starts()), 1)
+
+    def test_a_second_kill_inside_300_seconds_waits_for_the_window(self):
+        self.kill_dhcp_client()
+        self.tick()
+        self.assertTrue(self.wait_calls("udhcpc ", 1))
+        self.assertEqual(len(self.dhcp_starts()), 1)
+        self.kill_dhcp_client()
+        for _ in range(9):  # 270 s of checks inside the window
+            self.tick()
+        self.assertEqual(len(self.dhcp_starts()), 1)
+        self.tick()  # 300 s after the restart: restarted again
+        self.assertTrue(self.wait_calls("udhcpc ", 2))
+        self.assertEqual(len(self.dhcp_starts()), 2)
+
+    def test_a_live_client_without_an_address_is_left_to_retry(self):
+        # The client is alive and retrying on its own (a slow server):
+        # restarting it would gain nothing.
+        (self.tmp / "wifi-ip").write_text("")
+        for _ in range(4):
+            self.tick()
+        self.assertEqual(self.dhcp_starts(), [])
+
+    def test_no_dhcp_restart_while_not_associated(self):
+        (self.tmp / "wpa-state").write_text("SCANNING\n")
+        self.kill_dhcp_client()
+        for _ in range(4):
+            self.tick()
+        self.assertEqual(self.dhcp_starts(), [])
+        self.assertEqual(self.supplicant_starts(), [])
+
+    def test_a_dead_supplicant_is_restarted_at_most_once_per_600_seconds(self):
+        (self.tmp / "supp-dead").write_text("")
+        self.tick()
+        self.assertTrue(self.wait_calls("wpa_supplicant ", 1), "the supplicant was never restarted")
+        starts = self.supplicant_starts()
+        self.assertEqual(len(starts), 1, starts)
+        self.assertIn("-s -iath0 -c /etc/wpa_supplicant.conf", starts[0])
+        self.assertIn("restarted wpa_supplicant", self.guard_log())
+        self.assertIn("600 seconds", self.guard_log())
+        # It dies again at once: inside 600 s the guard does not restart it.
+        (self.tmp / "supp-dead").write_text("")
+        for _ in range(19):  # 570 s of checks inside the window
+            self.tick()
+        self.assertEqual(len(self.supplicant_starts()), 1)
+        self.tick()  # 600 s after the restart: restarted again
+        self.assertTrue(self.wait_calls("wpa_supplicant ", 2))
+        self.assertEqual(len(self.supplicant_starts()), 2)
+
+    def test_a_healthy_night_restarts_nothing_and_logs_nothing(self):
+        for _ in range(120):  # an hour of 30 s checks, all healthy
+            self.tick()
+        self.assertEqual(self.dhcp_starts(), [])
+        self.assertEqual(self.supplicant_starts(), [])
+        self.assertNotIn("DHCP client", self.guard_log())
+        self.assertNotIn("wpa_supplicant", self.guard_log())
+        # The checks did run: wpa_cli status was asked every 30 s.
+        self.assertGreaterEqual(len(self.calls("wpa_cli -i ath0 status")), 100)
+
+    def test_a_wired_hub_is_not_disturbed(self):
+        # USB Ethernet carries local traffic; its service runs its own
+        # DHCP client, so a dead Wi-Fi client and supplicant are not
+        # this guard's to restart.
+        self.live_worker()
+        self.plug_adapter()
+        r = self.routes()
+        r.append({"net": "192.168.1.0", "mask": "255.255.255.0", "gw": "0.0.0.0", "dev": "eth2", "metric": "0"})
+        (self.tmp / "routes.json").write_text(json.dumps(r))
+        (self.tmp / "run/codex-lan-dev").write_text("eth2\n")
+        self.kill_dhcp_client()
+        (self.tmp / "supp-dead").write_text("")
+        for _ in range(4):
+            self.tick()
+        self.assertEqual(self.dhcp_starts(), [])
+        self.assertEqual(self.supplicant_starts(), [])
+
+    def test_wifi_off_for_usb_ethernet_is_not_disturbed(self):
+        self.live_worker()
+        (self.tmp / "run/codex-usb-eth-wifi-off").write_text("")
+        self.kill_dhcp_client()
+        (self.tmp / "supp-dead").write_text("")
+        for _ in range(4):
+            self.tick()
+        self.assertEqual(self.dhcp_starts(), [])
+        self.assertEqual(self.supplicant_starts(), [])
+
+
 class GuardAndService(unittest.TestCase):
     """The egress guard and the real usb_eth_service.sh together, in
     test_service.py's sandbox: the worker dies while the cable carries local
@@ -955,6 +1202,7 @@ class GuardAndService(unittest.TestCase):
         self.assertTrue(self.wait(lambda: not lan.exists()), "codex-lan-dev still names the cable")
         self.assertTrue(self.wait(lambda: not wifi_off.exists()), "Wi-Fi stayed off")
         self.assertTrue(self.wait(lambda: multicast("ath0") and not multicast("eth2")), "multicast stayed on the cable")
+        self.assertTrue(self.wait(lambda: (sb.dir / "guard.log").exists() and "restored local traffic on Wi-Fi" in (sb.dir / "guard.log").read_text()), "recover never finished")
         calls = sb.calls()
         self.assertIn("wpa_cli -i ath0 reconnect", calls)
         self.assertIn("net-remove eth2 ath0", calls)

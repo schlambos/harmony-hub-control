@@ -223,8 +223,16 @@ function halReply(reply) {
   }
 }
 
-/** rf.info -> { hub, remotes: [{ slot, equadId, rfid, skinId, name, short, role }] }, or null. */
-export function parseRfInfo(reply) {
+/** The skin that says which model a remote is: the one picked for it, else the one its radio record holds. */
+export function modelSkin(remote) {
+  return remote?.override || remote?.skinId || "";
+}
+
+/**
+ * rf.info -> { hub, remotes: [{ slot, equadId, rfid, skinId, override, name, short, role }] }, or null.
+ * `overrides` is /api/remotes' modelOverrides: the skin picked for a remote, by its rfid.
+ */
+export function parseRfInfo(reply, overrides) {
   const json = halReply(reply);
   if (!json || Number(json.code) !== 200 || !json.data || typeof json.data !== "object") return null;
   const devices = Array.isArray(json.data.Devices) ? json.data.Devices : [];
@@ -234,9 +242,10 @@ export function parseRfInfo(reply) {
       equadId: String(d?.EquadID ?? ""),
       rfid: String(d?.RFID ?? ""),
       skinId: String(d?.SkinId ?? ""),
+      override: String(overrides?.[d?.RFID] ?? ""),
     }))
     .filter((r) => r.slot > 0 && r.equadId && r.equadId !== "0")
-    .map((r) => ({ ...r, ...remoteKind(r.equadId, r.skinId) }))
+    .map((r) => ({ ...r, ...remoteKind(r.equadId, modelSkin(r)) }))
     .sort((a, b) => a.slot - b.slot);
   return {
     hub: { equadId: String(json.data.EquadID ?? ""), rfid: String(json.data.RFID ?? "") },
@@ -383,10 +392,10 @@ export function remoteModels(remotes) {
     const model = byModel.get(r.equadId);
     if (model) {
       model.slots.push(r.slot);
-      model.skinIds.push(r.skinId);
+      model.skinIds.push(modelSkin(r));
       // Two screen remotes of different skins (a Touch and a 950) are one model here.
       if (model.name !== r.name) Object.assign(model, KINDS[r.equadId] ?? {});
-    } else byModel.set(r.equadId, { ...r, slots: [r.slot], skinIds: [r.skinId] });
+    } else byModel.set(r.equadId, { ...r, slots: [r.slot], skinIds: [modelSkin(r)] });
   }
   return [...byModel.values()];
 }
@@ -402,9 +411,9 @@ export function remoteModels(remotes) {
  *   "timeout"   nothing joined in the window
  *   "unknown"   the table couldn't be read afterwards
  */
-export function pairOutcome({ before, after, pair } = {}) {
-  const was = parseRfInfo(before);
-  const now = parseRfInfo(after);
+export function pairOutcome({ before, after, pair, overrides } = {}) {
+  const was = parseRfInfo(before, overrides);
+  const now = parseRfInfo(after, overrides);
   const reported = halReply(pair);
   // A remote that pairs into the slot it already had gets code 200 with no
   // data (seen on hardware 2026-10-31); a window nobody used gets 500.

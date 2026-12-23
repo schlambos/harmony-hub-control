@@ -225,10 +225,34 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "sync-device-check") == 0) {
         char msg[512];
         int rc = upsert_bt_device("bt_1730000000_42", "Work Laptop", "btkeyboard",
-            "AA:BB:CC:DD:EE:FF", msg, sizeof(msg));
+            "AA:BB:CC:DD:EE:FF", 5, msg, sizeof(msg));
         load_bt_inventory(&inv);
         printf("sync rc=%d count=%d message=%s\n", rc,
             inv.device_count > 0 ? inv.devices[0].command_count : 0, msg);
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "press-check") == 0) {
+        char msg[512];
+        int i, rc;
+        load_bt_inventory(&inv);
+        for (i = 0; i < inv.device_count; i++) {
+            printf("loaded %s press=%d\n", inv.devices[i].id, inv.devices[i].press_ms);
+        }
+        rc = upsert_bt_device("bt_press_1", "Projector", "btkeyboard",
+            "AA:BB:CC:DD:EE:01", 9999, msg, sizeof(msg));
+        load_bt_inventory(&inv);
+        printf("clamp rc=%d press=%d\n", rc,
+            inv.device_count > 0 ? inv.devices[0].press_ms : -1);
+        rc = upsert_bt_device("bt_press_1", "Projector", "btkeyboard",
+            "AA:BB:CC:DD:EE:01", -1, msg, sizeof(msg));
+        load_bt_inventory(&inv);
+        printf("keep rc=%d press=%d\n", rc,
+            inv.device_count > 0 ? inv.devices[0].press_ms : -1);
+        rc = upsert_bt_device("bt_press_2", "Old device", "btkeyboard",
+            "AA:BB:CC:DD:EE:02", 3, msg, sizeof(msg));
+        load_bt_inventory(&inv);
+        printf("floor rc=%d press=%d\n", rc,
+            inv.device_count > 1 ? inv.devices[1].press_ms : -1);
         return 0;
     }
     if (argc > 1 && strcmp(argv[1], "current-set") == 0) {

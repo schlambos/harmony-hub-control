@@ -825,7 +825,7 @@ static char *ltcp_trim_in_place(char *s) {
  * done). */
 static int ltcp_sequence_line(struct hub_ltcp_conn *shared, const char *cmd, const char *data,
                          int timeout, char *line, char *last, size_t last_len,
-                         int *sent, int *parts, long long deadline_ms) {
+                         int *sent, int *parts, int press_ms, long long deadline_ms) {
     char *hex = ltcp_trim_in_place(line);
     char *part, *save = NULL;
     int rc = HUB_LTCP_OK;
@@ -847,7 +847,7 @@ static int ltcp_sequence_line(struct hub_ltcp_conn *shared, const char *cmd, con
             if (rc != HUB_LTCP_OK) break;
             if (sent) (*sent)++;
             (*parts)++;
-            if (save && *save) usleep(5000);
+            if (save && *save) usleep((useconds_t)press_ms * 1000);
         }
         part = strtok_r(NULL, "|", &save);
     }
@@ -855,7 +855,7 @@ static int ltcp_sequence_line(struct hub_ltcp_conn *shared, const char *cmd, con
 }
 
 int hub_ltcp_sequence(const char *cmd, const char *data, int timeout,
-                      const char *text, int gap_ms, char *last, size_t last_len,
+                      const char *text, int gap_ms, int press_ms, char *last, size_t last_len,
                       int *sent, int one_connection, long long deadline_ms) {
     struct hub_ltcp_conn shared;
     struct hub_ltcp_conn *conn = NULL;
@@ -867,6 +867,8 @@ int hub_ltcp_sequence(const char *cmd, const char *data, int timeout,
     if (last && last_len) last[0] = 0;
     if (gap_ms < 5) gap_ms = 5;
     if (gap_ms > 5000) gap_ms = 5000;
+    if (press_ms < 5) press_ms = 5;
+    if (press_ms > 500) press_ms = 500;
     if (!text) return HUB_LTCP_OK;
 
     if (one_connection) {
@@ -888,7 +890,7 @@ int hub_ltcp_sequence(const char *cmd, const char *data, int timeout,
         p += n;
         if (*p == '\n') p++;
         rc = ltcp_sequence_line(conn, cmd, data, timeout, line, last, last_len,
-                           sent, &parts, deadline_ms);
+                           sent, &parts, press_ms, deadline_ms);
         if (rc != HUB_LTCP_OK) break;
         if (parts <= 0) continue;
         usleep((useconds_t)gap_ms * 1000);

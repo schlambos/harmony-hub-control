@@ -87,6 +87,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -2472,12 +2474,19 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
     // Bluetooth keyboard, hub LED, SSH recovery
     // ========================================================================
 
+    // One bt-text post at a time, in the order the edits were made: the hub
+    // types the FIFO in pipe order, so a correction post that overtook the
+    // text it corrects would land inside that text instead of after it.
+    private val btTextMutex = Mutex()
+
     fun sendBluetoothKeyboardText(text: String) {
         if (text.isEmpty()) return
         val endpoint = _uiState.value.activeEndpoint ?: return
         viewModelScope.launch {
-            runCatching { restClient.sendBtText(endpoint, text) }
-                .onFailure { showMessage("Couldn't type text — ${friendlyError(it)}", isError = true) }
+            btTextMutex.withLock {
+                runCatching { restClient.sendBtText(endpoint, text) }
+                    .onFailure { showMessage("Couldn't type text — ${friendlyError(it)}", isError = true) }
+            }
         }
     }
 
@@ -2646,7 +2655,7 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun saveBtDevice(name: String, profileType: String, address: String) {
+    fun saveBtDevice(name: String, profileType: String, address: String, pressMs: Int = 5) {
         val endpoint = _uiState.value.activeEndpoint ?: return
         if (!BluetoothSetup.isValidLabel(name)) {
             showMessage("Device name is required (no quotes, backslashes or control characters)", isError = true)
@@ -2661,7 +2670,16 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
         launchBt("Couldn't save the device") {
-            val msg = restClient.saveBtDevice(endpoint, name.trim(), profileType, address)
+            val msg = restClient.saveBtDevice(endpoint, name.trim(), profileType, address, pressMs)
+            _uiState.update { it.copy(btStatusMessage = msg) }
+            refreshHubDetails()
+        }
+    }
+
+    fun saveBtDevicePress(device: app.melodious.protocol.model.SavedBtDevice, pressMs: Int) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        launchBt("Couldn't save the press duration") {
+            val msg = restClient.updateBtDevicePress(endpoint, device, pressMs)
             _uiState.update { it.copy(btStatusMessage = msg) }
             refreshHubDetails()
         }

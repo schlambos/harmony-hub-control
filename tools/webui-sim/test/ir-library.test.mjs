@@ -17,7 +17,7 @@ import {
   LIBRARY_SOURCES,
   KNOWN_DEAD_PACKAGE_INDEXES,
 } from "../public/js/ir-library.js";
-import { LIMITS } from "../public/js/views/ir-model.js";
+import { LIMITS, prontoToHarmonyRaw } from "../public/js/views/ir-model.js";
 
 describe("detectFormat", () => {
   it("detects flipper by header and extension", () => {
@@ -36,6 +36,45 @@ describe("detectFormat", () => {
       detectFormat("0000 006D 0022 0002 0157 00AC 0015 0015 0015 0015 0015 0015 0015 0015 0015 0015 0015 0015 0015 0015 0015 0015"),
       "pronto",
     );
+  });
+});
+
+const ARCHIVE_PRONTO = "0000 006D 0022 0002 0157 00AC 0015 0015 0015 0015 0015 0015 0015 0015 0015 0015 0015 0015 0015 0015 0015 0015";
+const archiveFile = (count) => JSON.stringify({
+  manufacturer: "Marantz",
+  model: "AV7706",
+  deviceType: "AVReceiver",
+  timing: { frequency: 38000 },
+  commands: Array.from({ length: count }, (_, i) => ({
+    name: `Function${i + 1}`,
+    protocol: "NEC1",
+    keycode: `G:NEC1:(0x${i + 1})`,
+    pronto: ARCHIVE_PRONTO,
+  })),
+}, null, 2);
+
+describe("archive JSON device file", () => {
+  it("is detected as json, not pronto", () => {
+    assert.equal(detectFormat(archiveFile(3), "AV7706.json"), "json");
+    assert.equal(detectFormat(archiveFile(3)), "json");
+  });
+
+  it("imports every command with its name and converted code", () => {
+    const parsed = parseLibraryText(archiveFile(159), { filename: "AV7706.json" });
+    assert.equal(parsed.format, "json");
+    assert.equal(parsed.rows.length, 159);
+    assert.equal(parsed.supported, 159);
+    assert.equal(parsed.skipped, 0);
+    assert.deepEqual(parsed.rows.map((r) => r.name), Array.from({ length: 159 }, (_, i) => `Function${i + 1}`));
+    const raw = prontoToHarmonyRaw(ARCHIVE_PRONTO);
+    assert.ok(raw);
+    assert.ok(parsed.rows.every((r) => r.mode === "raw" && r.code === raw));
+  });
+
+  it("reports a command without Pronto as skipped, keeping its name", () => {
+    const text = JSON.stringify({ commands: [{ name: "PowerOn", pronto: ARCHIVE_PRONTO }, { name: "RfKey", keycode: "x" }] });
+    const parsed = parseLibraryText(text);
+    assert.deepEqual(parsed.rows.map((r) => [r.name, r.supported]), [["PowerOn", true], ["RfKey", false]]);
   });
 });
 

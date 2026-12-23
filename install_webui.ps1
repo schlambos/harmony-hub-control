@@ -477,6 +477,11 @@ $HalRemotesDest = "/data/codex/bin/hal_remotes"
 $TwoScreenConf = "/data/codex/two_screen.conf"
 $HalRemotesTries = "/data/codex/hal_remotes.tries"
 $HalGates = "/var/run/codex_hal_gates"
+# USB Ethernet needs the copy too (issue #705). Same values as install_webui.py.
+$UsbEthConf = "/data/codex/usb_eth.conf"
+$HalRemotesOldMd5 = "904560dfaa3dc84a175524c2a80ec240"
+$HalRemotesFlashNeed = 363640 + 128 * 1024
+$script:UsbEth = $false
 $HalRemotesPatchFile = "helpers/hal_remotes_patch.json"
 # Custom NTP servers the hub's clock sync asks instead of the default public
 # ones, one per line (netservicestarter.lua; System -> Custom NTP server in the
@@ -1074,6 +1079,15 @@ expected_hal_kind() {
       fi
       ;;
   esac
+  # rcS.local binds the same copy for USB Ethernet, and for multi-remote when it
+  # is all that carries it.
+  if [ -f "$R$HAL_REMOTES" ]; then
+    if grep '^ENABLED=1$' "$R$USB_ETH_CONF" >/dev/null 2>&1 ||
+       { [ "$(cat "$R$MULTI_REMOTE_CONF" 2>/dev/null || true)" = "1" ] && [ ! -f "$R$HAL_MULTI" ]; }; then
+      echo "shared-copy"
+      return 0
+    fi
+  fi
   if [ "$(cat "$R$MULTI_REMOTE_CONF" 2>/dev/null || true)" = "1" ] && [ -f "$R$HAL_MULTI" ]; then
     echo "multi-remote"
     return 0
@@ -1087,10 +1101,14 @@ hal_matches_expected() {
   _bound=no
   grep " $HAL_PATH " "$R/proc/mounts" >/dev/null 2>&1 && _bound=yes
   _md5=$(md5sum "$R$HAL_PATH" 2>/dev/null | awk '{ print $1 }')
+  # the restart may have built the copy for USB Ethernet since _want was read
+  case "$_want:$(expected_hal_kind)" in stock:two-screen|stock:shared-copy|multi-remote:two-screen|multi-remote:shared-copy) _want=shared-copy _want_md5= ;; esac
   case "$_want" in
-    two-screen)
+    two-screen|shared-copy)
       _exp=${_want_md5:-$(md5sum "$R$HAL_REMOTES" 2>/dev/null | awk '{ print $1 }')}
-      [ "$_bound" = "yes" ] && [ -n "$_exp" ] && [ "$_md5" = "$_exp" ]
+      # or the copy from before wifi.status, which rcS.local still binds
+      [ "$_bound" = "yes" ] && [ -n "$_exp" ] &&
+        { [ "$_md5" = "$_exp" ] || [ "$_md5" = "904560dfaa3dc84a175524c2a80ec240" ]; }
       ;;
     multi-remote)
       _exp=${_want_md5:-$(md5sum "$R$HAL_MULTI" 2>/dev/null | awk '{ print $1 }')}
@@ -1116,7 +1134,7 @@ check_on() {
   emit_boot_stamp
   _want=$(expected_hal_kind)
   echo "expected_hal=$_want"
-  if [ "$_want" = "two-screen" ]; then
+  if [ "$_want" = "two-screen" ] || [ "$_want" = "shared-copy" ]; then
     check_two_screen_load
   fi
   _marker=absent
@@ -1139,7 +1157,7 @@ check_on() {
 apply_on() {
   [ -d "$R/data/codex" ] || die "Melodious isn't installed on this hub: /data/codex is missing."
   _want=$(expected_hal_kind)
-  if [ "$_want" = "two-screen" ]; then
+  if [ "$_want" = "two-screen" ] || [ "$_want" = "shared-copy" ]; then
     check_two_screen_load
   fi
   trap '' HUP PIPE
@@ -1663,14 +1681,15 @@ function Get-RemotesHal([byte[]]$Data) {
         $Data = $undone
         $digest = Get-BytesMd5 $Data
     }
-    if ($digest -ne $patch.stock_md5) {
+    $older = ($digest -eq $HalRemotesOldMd5)  # every byte it changed, this build writes too
+    if ($digest -ne $patch.stock_md5 -and -not $older) {
         throw "$HalPath on this hub is not the hal build two-screen supports (md5 $digest, expected $($patch.stock_md5) from firmware 4.15.600). If another copy of hal is bound over it, restart the hub into the stock hal first."
     }
     $out = [byte[]]$Data.Clone()
     foreach ($edit in $patch.edits) {
         $offset = [Convert]::ToInt32($edit.offset.Substring(2), 16)
         $new = ConvertFrom-Hex $edit.patched
-        if ($null -ne $edit.PSObject.Properties["stock"]) {
+        if ($null -ne $edit.PSObject.Properties["stock"] -and -not $older) {
             $old = ConvertFrom-Hex $edit.stock
             for ($i = 0; $i -lt $old.Length; $i++) {
                 if ($out[$offset + $i] -ne $old[$i]) { throw ("{0}: unexpected bytes at 0x{1:x}" -f $HalPath, $offset) }
@@ -1952,7 +1971,8 @@ function Test-MqttExplicit() {
 # nothing blocks a pair between the check and the reboot.
 function Get-MultiRemoteOffCheckCommand([bool]$Guard) {
     $touch = if ($Guard) { "elif ! touch $MultiRemotePending; then echo guard-failed; " } else { "" }
-    return "if ! grep ' $HalPath ' /proc/mounts >/dev/null 2>&1; then echo inactive; " +
+    return "if ! grep ' $HalPath ' /proc/mounts >/dev/null 2>&1 || grep '^.0' $HalGates >/dev/null 2>&1; " +
+        "then echo inactive; " +
         "${touch}elif ps | grep '[r]f.pairing' >/dev/null 2>&1; then echo pairing; " +
         "else /data/codex/bin/codex_hal_ltcp rf.info '{}' 8 2>&1; fi"
 }
@@ -1978,7 +1998,8 @@ function Get-RfDuplicateModels([string]$Reply) {
 }
 
 function Get-HalBoundCommand() {
-    return "if grep ' $HalPath ' /proc/mounts >/dev/null 2>&1; then echo bound; else echo stock; fi"
+    # The two-screen copy mounts there too: its gates say whether it carries multi-remote.
+    return "if grep ' $HalPath ' /proc/mounts >/dev/null 2>&1 && ! grep '^.0' /var/run/codex_hal_gates >/dev/null 2>&1; then echo bound; else echo stock; fi"
 }
 
 function Test-HalBound() {
@@ -2024,6 +2045,25 @@ function Get-RunningHal() {
     return @{ Digest = $digest; Facts = $facts }
 }
 
+# USB Ethernet is switched on, read as rcS.local reads it.
+function Get-UsbEthOn() {
+    $r = Invoke-RemoteRc "cat $UsbEthConf 2>/dev/null" $null 30000
+    return ($r.Code -eq 0 -and (@($r.Out -split "`r?`n") -ccontains "ENABLED=1"))
+}
+
+# The copy is being written for USB Ethernet, not for -TwoScreen on.
+function Test-UsbEthHalStaged() {
+    if ((Get-TwoScreenWanted) -eq "on") { return $false }
+    return [bool](Get-ActiveCandidates | Where-Object { $_.Dest -ceq $HalRemotesDest })
+}
+
+# Leave the USB Ethernet copy out rather than block the whole update.
+function Remove-UsbEthHalWithoutRoom() {
+    if (-not (Test-UsbEthHalStaged) -or $null -eq $script:FlashAvail -or $script:FlashAvail -ge $HalRemotesFlashNeed) { return }
+    foreach ($cand in @($Candidates | Where-Object { $_.Dest -ceq $HalRemotesDest })) { $Candidates.Remove($cand) }
+    Info "USB Ethernet: remote sync with Wi-Fi off was not set up. It needs $([int]($HalRemotesFlashNeed / 1024)) KB of free flash and the hub has $([int]($script:FlashAvail / 1024)) KB."
+}
+
 # -TwoScreen, or -MultiRemote on a hub that runs the two-screen hal: record
 # which hal runs ($script:RunningHal decides the reboot as much as the files
 # do), and refuse the two cases that would leave multi-remote switched on with
@@ -2033,8 +2073,7 @@ function Test-TwoScreen() {
     $probe = Get-RunningHal
     $script:RunningHal = $probe.Digest
     $script:RunningHalFacts = $probe.Facts
-    $remotesPatch = Get-HalRemotesPatchDoc
-    $active = ($script:RunningHal -ceq [string]$remotesPatch.patched_md5)
+    $active = ([string]$script:RunningHalFacts["gates"]).StartsWith("1")
     if ($TwoScreen) {
         KV ("two_screen_active=" + $(if ($active) { "yes" } else { "no" }))
         $gates = if ($script:RunningHalFacts["gates"]) { $script:RunningHalFacts["gates"] } else { "none" }
@@ -2159,12 +2198,15 @@ function Build-Inventory() {
     Add-Candidate (New-Candidate "/pkg/codexactivity/manifest.json" "644" "config" -Text ('{"plugin":"codexactivity"}' + "`n") -Condition "if-missing")
     Add-Candidate (New-Candidate "/pkg/codexmqtt/manifest.json" "644" "config" -Text ('{"plugin":"codexmqtt"}' + "`n") -Condition "if-missing")
     # Multiple remotes of one model: only when asked, either way.
-    $halRead = if ($MultiRemote -eq "on" -or (Get-TwoScreenWanted) -eq "on") { Get-RemoteBytes $HalPath } else { [byte[]]@() }
+    $halRead = if ($MultiRemote -eq "on" -or (Get-TwoScreenWanted) -eq "on") { Get-RemoteBytes $HalPath } elseif ($script:UsbEth) { Get-RemoteBytes $HalPath } else { [byte[]]@() }
     if ($MultiRemote -eq "on") {
         $remotesPatch = Get-HalRemotesPatchDoc
         if ((Get-BytesMd5 $halRead) -cne [string]$remotesPatch.patched_md5) {
-            $hal = Get-PatchedHal $halRead
-            Add-Candidate (New-Candidate $HalMultiDest "755" "binary" -Blob $hal)
+            # Gates mean the two-screen copy is bound, and it carries multi-remote.
+            if (-not $script:RunningHalFacts["gates"]) {
+                $hal = Get-PatchedHal $halRead
+                Add-Candidate (New-Candidate $HalMultiDest "755" "binary" -Blob $hal)
+            }
         }
         # else the two-screen hal runs and carries multi-remote; its own copy
         # can only be built from the stock hal (Test-TwoScreen).
@@ -2188,6 +2230,19 @@ function Build-Inventory() {
     } elseif ($TwoScreen -eq "off") {
         # rcS.local deletes the copy at the next boot.
         Add-Candidate (New-Candidate $TwoScreenConf "644" "config" -Text "0`n")
+    }
+    # USB Ethernet (#705); -TwoScreen on has built the copy already.
+    if ($script:UsbEth -and -not ($TwoScreen -and $TwoScreenSettings.Contains($TwoScreen))) {
+        try {
+            $ethHal = Get-RemotesHal $halRead
+        } catch {
+            $ethHal = $null
+            Info "USB Ethernet is on, but remote sync with Wi-Fi off was not set up: $($_.Exception.Message)"
+        }
+        if ($null -ne $ethHal) {
+            Add-Candidate (New-Candidate $HalRemotesDest "755" "binary" -Blob $ethHal)
+            Add-Candidate (New-Candidate $HalRemotesTries "644" "config" -Text "0`n")
+        }
     }
     # Custom NTP servers: only when asked; an empty file means the defaults.
     if ($null -ne $script:NtpServers) {
@@ -4268,8 +4323,7 @@ function Test-MultiRemoteChanged() {
 function Test-TwoScreenChanged() {
     $files = [bool](Get-ActiveCandidates | Where-Object { @($HalRemotesDest, $TwoScreenConf) -contains $_.Dest })
     if (-not $TwoScreen -or $null -eq $script:RunningHal) { return $files }
-    $remotesPatch = Get-HalRemotesPatchDoc
-    $active = ($script:RunningHal -ceq [string]$remotesPatch.patched_md5)
+    $active = ([string]$script:RunningHalFacts["gates"]).StartsWith("1")
     return ($files -or ($active -ne ((Get-TwoScreenWanted) -eq "on")))
 }
 
@@ -4279,6 +4333,7 @@ function Test-HalSettingChanged() {
 
 function Get-WantedHal() {
     if ((Get-TwoScreenWanted) -eq "on") { return "two-screen" }
+    if (Test-UsbEthHalStaged) { return "USB Ethernet" }
     if ($TwoScreen -eq "off" -and $script:RunningHalFacts["multi"] -eq "1" -and -not $MultiRemote) { return "multi-remote" }
     if ($MultiRemote -eq "on") { return "multi-remote" } else { return "stock" }
 }
@@ -4286,33 +4341,39 @@ function Get-WantedHal() {
 # Before a reboot into the two-screen hal: the copy must start on this hub.
 # If it doesn't, the setting goes back to 0 and the hub stays up.
 function Test-TwoScreenLoads() {
-    if ((Get-TwoScreenWanted) -ne "on") { return }
+    $twoScreenOn = ((Get-TwoScreenWanted) -eq "on")
+    if (-not $twoScreenOn -and -not (Test-UsbEthHalStaged)) { return }
     $out = Invoke-Remote (Get-HalLoadCheckCommand) $null 60000
     $tokens = @($out -split "\s+" | Where-Object { $_ })
     if ($out.Contains("Usage:") -and ($tokens -ccontains "rc=1")) {
-        KV "two_screen_load_check=ok"
+        if ($twoScreenOn) { KV "two_screen_load_check=ok" } else { KV "usb_eth_hal_load_check=ok" }
         return
     }
-    KV "two_screen_load_check=failed"
-    Invoke-Remote "echo 0 > $TwoScreenConf" $null 30000 | Out-Null
+    if ($twoScreenOn) {
+        KV "two_screen_load_check=failed"
+        Invoke-Remote "echo 0 > $TwoScreenConf" $null 30000 | Out-Null
+        $undone = "$TwoScreenConf was put back to 0"
+    } else {
+        KV "usb_eth_hal_load_check=failed"
+        Invoke-Remote "rm -f $HalRemotesDest" $null 30000 | Out-Null
+        $undone = "it was removed"
+    }
     $snippet = ($tokens -join " ")
     if ($snippet.Length -gt 200) { $snippet = $snippet.Substring(0, 200) }
-    throw "the hub could not start $HalRemotesDest ('$snippet'); $TwoScreenConf was put back to 0 and the hub was not restarted"
+    throw "the hub could not start $HalRemotesDest ('$snippet'); $undone and the hub was not restarted"
 }
 
 function Test-TwoScreenAfterReboot() {
     $want = ((Get-TwoScreenWanted) -eq "on")
     $probe = Get-RunningHal
-    $remotesPatch = Get-HalRemotesPatchDoc
-    $active = ($probe.Digest -ceq [string]$remotesPatch.patched_md5)
     $gates = if ($probe.Facts["gates"]) { [string]$probe.Facts["gates"] } else { "" }
+    $active = $gates.StartsWith("1")
     $gatesLabel = if ($gates) { $gates } else { "none" }
     KV ("two_screen_active=" + $(if ($active) { "yes" } else { "no" }))
     KV "two_screen_gates=$gatesLabel"
     $serial = if ($TwoScreen.StartsWith("serial")) { "1" } else { "0" }
-    $g0 = if ($gates.Length -ge 1) { $gates.Substring(0, 1) } else { "" }
     $g2 = if ($gates.Length -ge 3) { $gates.Substring(2, 1) } else { "" }
-    if (($active -ne $want) -or ($want -and ($g0 -ne "1" -or $g2 -ne $serial))) {
+    if (($active -ne $want) -or ($want -and $g2 -ne $serial)) {
         $detail = if ($active) { "runs the two-screen hal with gates $gatesLabel" } else { "does not run the two-screen hal" }
         Info "WARNING: the hub restarted but $detail; see /var/volatile/codex-init.log on the hub"
     }
@@ -4733,6 +4794,7 @@ Step "Resolving hub id"
 Resolve-HubIdentity
 Test-TwoScreen
 Test-MultiRemoteOff
+$script:UsbEth = Get-UsbEthOn
 
 Step "Building candidate inventory"
 Build-Inventory
@@ -4762,6 +4824,7 @@ Set-DropbearLink
 # which is how a 32 MB hub stalled mid-upload.
 Get-RamStatus
 Measure-Flash
+Remove-UsbEthHalWithoutRoom
 Measure-Cache
 Get-RootToolLeftovers
 Get-ExtenderPackage

@@ -751,8 +751,7 @@ Editing, resetting and removing the screen are separate operations.
 called, which icon the remote draws for it, where it sits, and whether it is
 on the screen at all. The hub rebuilds the screen from the device's commands
 and applies the edits, so they survive the next rebuild and every Home
-Assistant push. A managed device's rows can be edited; only its hard keys
-cannot.
+Assistant push. A managed device's rows and hard keys can be edited.
 
 ```json
 {"deviceId": "40000001", "rows": [
@@ -1064,9 +1063,10 @@ either `keycode` or `raw`, and optionally `protocols`: `IrProtocol`
 records bundled with the set. Bundled records are validated and appended
 to the hub's ProtocolList before the rows are stored (append-only: an
 existing `Id-` is never replaced; ProtocolList is backed up first). The
-hub's six built-in protocols (Toshiba 32 Bit, Sony 15 Bit, Sony 20 Bit,
-Saitek 11 Bit, MemorexO1 32 Bit, Samsung 16 and 20 Bit) are written to
-ProtocolList automatically when a row names one, so imports also work on
+hub's seven built-in protocols (Toshiba 32 Bit, Sony 15 Bit, Sony 20 Bit,
+Cambridge 32 Bit Dual, Saitek 11 Bit, MemorexO1 32 Bit, Samsung 16 and
+20 Bit) are written to ProtocolList automatically when a row names one,
+so imports also work on
 a blank hub. Each KeyCode is stored with the protocol named in its
 `G:<name>:` prefix, looked up in the hub's ProtocolList; a KeyCode for a
 protocol the hub still lacks is refused, and the `message` names that
@@ -2506,7 +2506,7 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/version"
              "device-screen","device-settings","favorites","ha-devices","ha-devices-v2",
              "ha-state","home-control-devices","irdb-import","remote-background","remote-pair","remote-images"],
  "catalogProtocols":{"bundled":true,"builtin":["Toshiba 32 Bit","Sony 15 Bit","Sony 20 Bit",
-             "Saitek 11 Bit","MemorexO1 32 Bit","Samsung 16 and 20 Bit"]}}
+             "Cambridge 32 Bit Dual","Saitek 11 Bit","MemorexO1 32 Bit","Samsung 16 and 20 Bit"]}}
 ```
 
 - `version` is the release the hub software belongs to (`MELODIOUS_VERSION`).

@@ -26,7 +26,7 @@ EXPECTED_KERNEL = "2.6.31-g89d565c"
 
 # Firmware 4.15.600 hal MD5 identities (from payload/scripts/rcS.local & docs)
 HAL_STOCK_MD5 = "a3fdd823440c43f36e235fe51c45f008"
-HAL_TWO_SCREEN_MD5 = "904560dfaa3dc84a175524c2a80ec240"
+HAL_TWO_SCREEN_MD5 = "a9105d66f3e7c683ce670541629b831c"
 HAL_MULTI_REMOTE_MD5 = "cafdd7930309c7d74a6a41a87642f0c1"
 
 
@@ -287,7 +287,7 @@ def check_hal_identity(ctx: CheckContext) -> CheckResult:
         not caps.two_screen_enabled
         and caps.hal_bind_mounted
         and caps.hal_running_md5 == HAL_TWO_SCREEN_MD5
-        and len(caps.hal_gates) == 3
+        and len(caps.hal_gates) in (3, 4)
         and caps.hal_gates.startswith("1")
     )
 
@@ -295,8 +295,14 @@ def check_hal_identity(ctx: CheckContext) -> CheckResult:
     warnings: list[str] = []
     mode_desc = "stock"
 
-    if caps.two_screen_enabled or once_boot_active:
+    # rcS.local binds the same copy for USB Ethernet, with a fourth gate.
+    eth_bit = "1" if caps.usb_eth_conf_enabled and caps.firmware_version == EXPECTED_FIRMWARE else ""
+
+    if caps.two_screen_enabled or once_boot_active or eth_bit:
+        two_bit = "1" if caps.two_screen_enabled or once_boot_active else "0"
         mode_desc = "two-screen (one-boot 'once')" if once_boot_active else f"two-screen ({caps.two_screen_conf})"
+        if two_bit == "0":
+            mode_desc = "USB Ethernet"
         if caps.hal_running_md5 != HAL_TWO_SCREEN_MD5:
             issues.append(
                 f"{mode_desc} requested, but /usr/bin/hal MD5 is {caps.hal_running_md5} "
@@ -306,10 +312,10 @@ def check_hal_identity(ctx: CheckContext) -> CheckResult:
             issues.append(f"{mode_desc} expected /usr/bin/hal to be bind-mounted in /proc/mounts")
         expected_multi_bit = "1" if caps.multi_remote_enabled else "0"
         if once_boot_active:
-            expected_gates_set = {f"1{expected_multi_bit}0", f"1{expected_multi_bit}1"}
+            expected_gates_set = {f"1{expected_multi_bit}0{eth_bit}", f"1{expected_multi_bit}1{eth_bit}"}
         else:
             expected_serial_bit = "1" if caps.two_screen_conf.startswith("serial") else "0"
-            expected_gates_set = {f"1{expected_multi_bit}{expected_serial_bit}"}
+            expected_gates_set = {f"{two_bit}{expected_multi_bit}{expected_serial_bit}{eth_bit}"}
         if caps.hal_gates not in expected_gates_set:
             issues.append(
                 f"/var/run/codex_hal_gates is {caps.hal_gates!r} "

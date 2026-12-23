@@ -678,12 +678,15 @@ echo "  > ACL AA:BB:CC:DD:EE:FF handle 1 state 1 lm SLAVE AUTH ENCRYPT"
         write_exec(fake_hal, """#!/usr/bin/env python3
 import os, sys, time
 seq = ""
+press = "none"
 for arg in sys.argv[1:]:
     if arg.startswith("--seq-file="):
         with open(arg.split("=", 1)[1], "r") as f:
             seq = f.read().strip().replace("\\n", ";")
+    if arg.startswith("--press-ms="):
+        press = arg.split("=", 1)[1]
 with open(%r, "a") as log:
-    log.write(f"{time.monotonic():.6f} KEY {seq}\\n")
+    log.write(f"{time.monotonic():.6f} KEY {seq} press={press}\\n")
 print('{"id":1,"code":200}')
 """ % event_log)
         fifo_stop = threading.Event()
@@ -789,6 +792,8 @@ print('{"id":1,"code":200}')
                   "step 3 serialized Script 2 Tab+Enter after Script 1 finished: %r" % (parsed[3],))
             check(parsed[4][1] == "KEY" and "A10100003E0000000000" in parsed[4][2],
                   "step 4 serialized Script 3 over-long F5: %r" % (parsed[4],))
+            check(all(e[2].endswith("press=5") for e in parsed if e[1] == "KEY"),
+                  "a device without pressMs must send at the 5 ms default: %r" % (parsed,))
 
             # Reviewer finding 1: stable script identity (savedid<id>) survives rename
             # and routes webhook execution to the renamed script.
@@ -978,6 +983,8 @@ print('{"id":1,"code":200}')
                     check("HTTP/1.1 200 OK" in status and '"ok":true' in body and
                           '"nativeCode":200' in body,
                           "a report must go out when hal says the HID link is up: %r %r" % (status, body))
+                    check("pressMs=5" in body,
+                          "a target with no saved pressMs must report the 5 ms default: %r" % body)
                     check(stub.accepted == 1 and
                           [cmd for cmd, _ in stub.cmd_bodies()] ==
                           ["bthid.status", "bthid.report", "bthid.status", "bthid.report"],
@@ -1013,6 +1020,72 @@ print('{"id":1,"code":200}')
                           status_reqs[1].get("data") == {"type": "btkeyboard"},
                           "the gate must send no report when hal reports the link down: %r" %
                           (stub.cmd_bodies(),))
+            # --- pressMs: saved record, clamps, and send-path threading ---
+            with open(bt_store, "w") as f:
+                json.dump({
+                    "version": 1,
+                    "devices": [
+                        {"id": "bt_press_1", "name": "Projector", "type": "btkeyboard",
+                         "bdaddr": "AA:BB:CC:DD:EE:01", "pressMs": 120, "commands": []},
+                        {"id": "bt_press_2", "name": "Old device", "type": "btkeyboard",
+                         "bdaddr": "AA:BB:CC:DD:EE:02", "commands": []},
+                        {"id": "bt_press_3", "name": "Wild device", "type": "btkeyboard",
+                         "bdaddr": "AA:BB:CC:DD:EE:03", "pressMs": 9999, "commands": []},
+                    ],
+                }, f)
+            press_out = subprocess.run([exe, "press-check"], capture_output=True, text=True,
+                                       check=True, env=env).stdout.splitlines()
+            check("loaded bt_press_1 press=120" in press_out and
+                  "loaded bt_press_2 press=5" in press_out and
+                  "loaded bt_press_3 press=500" in press_out,
+                  "pressMs load: 120 kept, absent defaults to 5, 9999 clamps to 500: %r" % press_out)
+            check("clamp rc=0 press=500" in press_out and
+                  "keep rc=0 press=500" in press_out and
+                  "floor rc=0 press=5" in press_out,
+                  "pressMs save: 9999 clamps to 500, absent field keeps the saved value, 3 floors to 5: %r" % press_out)
+            with open(bt_store) as f:
+                press_store = f.read()
+            check('"pressMs":500' in press_store and '"pressMs":5' in press_store,
+                  "the saved store must carry pressMs next to each device: %r" % press_store[:200])
+
+            # A saved command on a pressMs device reaches the hal helper with
+            # that duration (the in-process client has no hal here, so the
+            # helper fallback carries it, as on a hub whose hal is down).
+            with open(bt_store, "w") as f:
+                json.dump({
+                    "version": 1,
+                    "devices": [{
+                        "id": "bt_1730000000_42",
+                        "name": "Work Laptop",
+                        "type": "btkeyboard",
+                        "bdaddr": "AA:BB:CC:DD:EE:FF",
+                        "harmony": True,
+                        "pressMs": 120,
+                        "commands": [{"name": "Enter", "delayMs": 20, "script": "KEY enter"}],
+                    }],
+                }, f)
+            if os.path.exists(event_log):
+                os.unlink(event_log)
+            run_out = subprocess.run([exe, "run-saved", "bt_1730000000_42", "Enter"],
+                                     capture_output=True, text=True, check=True, env=env).stdout
+            check(run_out.startswith("rc 0"), "saved command on a pressMs device must send: %r" % run_out)
+            run_events = read_events(event_log)
+            check(len(run_events) == 1 and run_events[0].endswith("press=120"),
+                  "the device's pressMs must reach the hal helper: %r" % run_events)
+
+            # The Bluetooth-page report resolves the saved device by address.
+            stub = hal.FaithfulHalServer(status_connected=True)
+            stub.start()
+            stub.ready.wait(2)
+            try:
+                res = subprocess.run([exe, "bt-report", report_body], capture_output=True,
+                                     text=True, check=True, env=env).stdout.splitlines()
+            finally:
+                stub.stop()
+            body = " ".join(l for l in res if l.startswith("bt-report-body "))
+            check("pressMs=120" in body,
+                  "a Bluetooth-page report must use the saved device's pressMs: %r" % body)
+
             check_reconnect_queue(cc, work, fake_bin)
         finally:
             fifo_stop.set()

@@ -24,3 +24,4 @@ payload/source/webui/routes_tv_lan.c
 payload/source/webui/semjson.c
 payload/source/webui/sysconfig.c
 payload/source/webui/sysread.c
+payload/source/webui/wol.c

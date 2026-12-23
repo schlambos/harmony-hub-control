@@ -839,6 +839,44 @@ seedTiles()
 answer = change("900")
 check("hook: with nothing running the tile still runs when only one list has it", #pressed == 1 and #tuned == 0)
 
+-- #748: a dual-transport (Transport 65) device keeps its IP command under
+-- "64" .. name, and a Roku-role activity's tuner is the Roku.
+local dual = device("777", { "PowerOn" })
+dual.commands["64directionleft"] = { name = "64directionleft" }
+dual.isIpIRSupported = true
+account = watching(true)
+account.devices["777"] = dual
+setAccount(account)
+seedTiles({ CD_555 = { id = "rec-555", services = { ["{svc}"] = { dialPositions = {
+  { number = "3", name = "News", station = "s2" },
+  { number = "905", name = "Left", station = "a5", action = { deviceId = "777", command = "DirectionLeft" } },
+} } } } })
+answer = change("905")
+check("hook: a dual-transport device's IP command runs", #pressed == 1 and
+  pressed[1].action.command == "DirectionLeft" and #tuned == 0, encodeJson(pressed))
+dual.isIpIRSupported = false
+answer = change("905")
+check("hook: the IP command of a device that is not dual-transport is still not loaded", answer == "tuned" and #pressed == 0)
+
+account = watching(true)
+account.activities["100"].roles = { ControlsRokuActivityRole = "555" }
+setAccount(account)
+seedTiles({
+  CD_555 = { id = "rec-555", services = { ["{svc}"] = { dialPositions = {
+    { number = "3", name = "News", station = "s2" },
+    { number = "901", name = "Garage", station = "a1", action = { deviceId = "777", command = "Input 2" } },
+  } } } },
+  CD_666 = { id = "rec-666", services = { ["{svc}"] = { dialPositions = {
+    { number = "901", name = "Plain on another box", station = "b1" },
+  } } } },
+})
+answer = change("901")
+check("hook: a Roku-role activity's tile survives a plain channel of that number on another list", #pressed == 1 and
+  pressed[1].action.command == "Input 2" and #tuned == 0, encodeJson(pressed))
+answer = change("3")
+check("hook: a Roku-role activity still tunes its plain channel", answer == "tuned" and #tuned == 1 and
+  tuned[1].channel == "3" and #pressed == 0)
+
 tuned, pressed = {}, {}
 answer = handler.processChangeChannel("harmony.engine?changeChannel", "changechannel", { group = "1" })
 check("hook: a request with no channel goes straight to the engine", answer == "tuned" and #pressed == 0)
