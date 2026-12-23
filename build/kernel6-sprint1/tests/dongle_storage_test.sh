@@ -14,6 +14,7 @@
 #   - the loader loads the bytes it verified (a USB set is copied to RAM and re-verified);
 #   - a load that fails leaves neither mtd5 mounted nor a loop device attached, and neither
 #     do two that run at once;
+#   - firmware is written to /lib/firmware once, not on every load;
 #   - a missing set is not a boot failure.
 set -u
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -481,6 +482,53 @@ check $? "two features at once: nothing stays mounted or attached"
 two_loads host
 [ "$first$second" = 10 ] && one_at_a_time && released
 check $? "two features at once: when the first fails, the second still loads and nothing stays mounted"
+
+# --- firmware is written to /lib/firmware once ----------------------------------
+# Drive the real install_firmware with /lib/firmware moved to $FW. regulatory.db is the only blob
+# that goes straight into that folder, not into one below it.
+FW=$T/firmware
+cp -R "$SRC" "$T/fwset"
+printf 'fake regdb\n' > "$T/fwset/fw/regulatory.db"
+printf 'fake rtl8761bu firmware\n' > "$T/fwset/fw/rtl8761bu_fw.bin"
+package "$T/fwset"
+sed "s|/lib/firmware|$FW|g" "$T/svc.sh" > "$T/fwsvc.sh"
+install_fw() ( # $T/written lists every file it copied
+	: > "$T/written"
+	USBPORT_PATH=$PATH USBPORT_LOG=$T/fw.log
+	. "$T/fwsvc.sh"
+	cp() { echo "$2" >> "$T/written"; command cp "$@"; }
+	install_firmware "$T/fwset"
+)
+installed() { [ -f "$FW/$2" ] && cmp -s "$T/fwset/fw/$1" "$FW/$2"; } # $1 = blob, $2 = where it goes
+wrote_nothing() { [ ! -s "$T/written" ]; }
+old_folder() { # what older versions left behind
+	rm -rf "$FW/regulatory.db"
+	mkdir -p "$FW/regulatory.db"
+	cp "$T/fwset/fw/regulatory.db" "$FW/regulatory.db/regulatory.db"
+}
+
+install_fw
+installed regulatory.db regulatory.db
+check $? "regulatory.db is installed as a file, not as a folder with the file in it"
+installed mt7610u.bin mediatek/mt7610u.bin && installed rtl8761bu_fw.bin rtl_bt/rtl8761bu_fw.bin
+check $? "firmware that goes into a folder of its own still gets that folder"
+install_fw
+wrote_nothing
+check $? "a second load writes no firmware again (wrote: $(tr '\n' ' ' < "$T/written"))"
+
+old_folder
+install_fw
+installed regulatory.db regulatory.db
+check $? "the folder that older versions made is replaced by the file"
+install_fw
+wrote_nothing
+check $? "after that, the next load writes nothing (wrote: $(tr '\n' ' ' < "$T/written"))"
+
+old_folder
+echo keep > "$FW/regulatory.db/other"
+install_fw
+[ "$(cat "$FW/regulatory.db/other")" = keep ] && wrote_nothing
+check $? "that folder stays if anything else is in it, and nothing is written into it"
 
 [ "$fail" = 0 ] && echo "dongle storage: all checks passed"
 exit "$fail"

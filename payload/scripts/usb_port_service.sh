@@ -374,7 +374,12 @@ install_firmware() { # $1 = verified dongle dir: approved blobs (flat fw/), one-
     [ -n "$_want" ] || { log "firmware $_src is not in the verified manifest; not installing"; continue; }
     verify_member "$1" "$_src" "$_want" || { log "firmware $_src does not match the manifest; not installing"; continue; }
     if [ ! -f "/lib/firmware/$_dst" ]; then
-      mkdir -p "/lib/firmware/${_dst%/*}" 2>/dev/null
+      # Older versions made regulatory.db a folder and put the file inside it.
+      if [ -d "/lib/firmware/$_dst" ]; then
+        rm -f "/lib/firmware/$_dst/$_dst"
+        rmdir "/lib/firmware/$_dst" 2>>"$LOG" || continue
+      fi
+      mkdir -p "$(dirname "/lib/firmware/$_dst")" 2>/dev/null
       cp "$1/$_src" "/lib/firmware/$_dst" 2>>"$LOG" && log "firmware installed: $_dst"
     fi
   done
