@@ -125,8 +125,8 @@ def firmware_licences(build_text: str) -> list[dict]:
     fwbase, fwcommit = val("FWBASE"), val("FWCOMMIT")
     regbase, regcommit = val("REGDBBASE"), val("REGDBCOMMIT")
     return [
-        {"name": "LICENCE.mediatek", "url": f"{fwbase}/LICENCE.mediatek?h={fwcommit}"},
-        {"name": "LICENCE.rtlwifi_firmware.txt", "url": f"{fwbase}/LICENCE.rtlwifi_firmware.txt?h={fwcommit}"},
+        {"name": "LICENCE.mediatek", "url": f"{fwbase}/LICENSES/LICENCE.mediatek?h={fwcommit}"},
+        {"name": "LICENCE.rtlwifi_firmware.txt", "url": f"{fwbase}/LICENSES/LICENCE.rtlwifi_firmware.txt?h={fwcommit}"},
         {"name": "LICENSE.wireless-regdb", "url": f"{regbase}/LICENSE?h={regcommit}"},
     ]
 
