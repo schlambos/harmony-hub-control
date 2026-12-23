@@ -44,7 +44,7 @@ import { controllerTypeLabel, isSwitch2Device, switch2ConfigOf, switch2DeviceSet
 import { openSwitch2Sheet } from "./switch2-sheet.js";
 import { isWolDevice, wolConfigOf, wolDeviceSet, wolIdOf } from "./wol-model.js";
 import { openWolSheet } from "./wol-sheet.js";
-import { isWebOsDevice, webOsAppsFromTv, webOsConfigOf, webOsDeviceSet, webOsIdOf, webOsInputsFromTv, webOsStatusText } from "./webos-model.js";
+import { isWebOsDevice, webOsAppsFromTv, webOsConfigOf, webOsDeviceSet, webOsIdOf, webOsInputsFromTv, webOsSoundOutputsFromTv, webOsStatusText } from "./webos-model.js";
 import { openWebOsSheet } from "./webos-sheet.js";
 import { tvInputsHint } from "./androidtv-inputs-model.js";
 import { hubBtIdOf, isHubBtEntry } from "./bluetooth-model.js";
@@ -664,6 +664,7 @@ export function createDevicesView(section) {
       const cfg = webOsConfigOf(d);
       const inputs = webOsInputsFromTv(tv);
       const apps = webOsAppsFromTv(tv);
+      const soundOutputs = webOsSoundOutputsFromTv(tv);
       const config = await getConfig();
       await saveWebOsDevices(webOsDeviceSet(config, {
         add: {
@@ -674,10 +675,11 @@ export function createDevicesView(section) {
           paired: Boolean(tv?.paired ?? cfg.paired),
           ...(inputs.length ? { inputs } : {}),
           ...(apps.length ? { apps } : {}),
+          ...(soundOutputs.length ? { soundOutputs } : {}),
         },
       }));
       await hub.refreshConfig();
-      snackbar(`Updated ${d.name} (${inputs.length} HDMI input${inputs.length === 1 ? "" : "s"}, ${apps.length} app${apps.length === 1 ? "" : "s"})`);
+      snackbar(`Updated ${d.name} (${inputs.length} HDMI input${inputs.length === 1 ? "" : "s"}, ${apps.length} app${apps.length === 1 ? "" : "s"}, ${soundOutputs.length} sound output${soundOutputs.length === 1 ? "" : "s"})`);
     } catch (error) {
       snackbar(error.message || "Could not refresh inputs and apps.", { error: true });
     } finally {

@@ -23,6 +23,7 @@ import {
   webOsIdOf,
   webOsInputsFromTv,
   webOsPairStateText,
+  webOsSoundOutputsFromTv,
   webOsSpecs,
 } from "./webos-model.js";
 
@@ -35,6 +36,7 @@ export function openWebOsSheet({ device = null, onDone } = {}) {
   let paired = Boolean(existing?.paired);
   let discoveredInputs = null;
   let discoveredApps = null;
+  let discoveredSoundOutputs = null;
   let busy = false;
   let pairing = false;
   let pollTimer = 0;
@@ -64,7 +66,7 @@ export function openWebOsSheet({ device = null, onDone } = {}) {
     render: (content, close) => {
       content.innerHTML = `<form class="m-form" novalidate>
           <h2 class="sheet-title">${editing ? "Edit LG webOS TV" : "LG webOS TV (native LAN)"}</h2>
-          <p class="sheet-text">Controls an LG webOS TV directly over your LAN without Home Assistant. Power Off, volume, mute, HDMI inputs, apps, media transport and navigation keys run over webOS SSAP; Power On uses Wake-on-LAN when a MAC address is configured.</p>
+          <p class="sheet-text">Controls an LG webOS TV directly over your LAN without Home Assistant. Power Off, volume, mute, HDMI inputs, apps, sound output, media transport and navigation keys run over webOS SSAP; Power On uses Wake-on-LAN when a MAC address is configured.</p>
           <p class="list-note">Experimental. Known to have problems on some newer LG TVs (2024 models), such as disconnects and standby being misread. If it doesn't behave, use Home Assistant's LG integration or IR instead.</p>
           ${textField({
             id: ids.name,
@@ -122,11 +124,14 @@ export function openWebOsSheet({ device = null, onDone } = {}) {
         if (!tv) return;
         const inputs = webOsInputsFromTv(tv);
         const apps = webOsAppsFromTv(tv);
+        const soundOutputs = webOsSoundOutputsFromTv(tv);
         if (inputs.length) discoveredInputs = inputs;
         if (apps.length) discoveredApps = apps;
+        if (soundOutputs.length) discoveredSoundOutputs = soundOutputs;
         const parts = [];
         if (inputs.length) parts.push(`${inputs.length} HDMI input${inputs.length === 1 ? "" : "s"}`);
         if (apps.length) parts.push(`${apps.length} app${apps.length === 1 ? "" : "s"}`);
+        if (soundOutputs.length) parts.push(`${soundOutputs.length} sound output${soundOutputs.length === 1 ? "" : "s"}`);
         meta.textContent = parts.length ? `Discovered from TV: ${parts.join(", ")}.` : "";
       };
 
@@ -263,6 +268,7 @@ export function openWebOsSheet({ device = null, onDone } = {}) {
               paired,
               ...(discoveredInputs ? { inputs: discoveredInputs } : {}),
               ...(discoveredApps ? { apps: discoveredApps } : {}),
+              ...(discoveredSoundOutputs ? { soundOutputs: discoveredSoundOutputs } : {}),
             },
           });
           await saveWebOsDevices(payload);
