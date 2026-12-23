@@ -112,6 +112,12 @@ function runPython(code, pythonPath, args, input) {
   });
 }
 
+/** What a backup's manifest says, and how the journal refers to that backup. */
+function readManifest(dir) {
+  const manifest = fs.readFileSync(path.join(dir, "manifest.json"));
+  return { ...JSON.parse(manifest), dir, folder: path.basename(dir), manifestSha256: sha256(manifest) };
+}
+
 function readPublicKey(file) {
   let text = "";
   try {
@@ -180,7 +186,7 @@ async function checkRelease(dir, pythonPath) {
 }
 
 /** Recovery's HTTP API (recovery-api.c). fetch gives up after 300 s, and a flash write can take longer. */
-function createRecovery({ host, port, timeouts: t }) {
+function createRecovery({ host, port, timeouts: t, inLayoutR }) {
   function request(method, target, file = null) {
     return new Promise((resolve, reject) => {
       const headers = { Connection: "close" };
@@ -245,6 +251,7 @@ function createRecovery({ host, port, timeouts: t }) {
         return reply.json;
       }
       if (reply && reply.status !== 200 && reply.status !== 409) throw unexpected(target, reply);
+      if (!reply && await inLayoutR()) throw new MigrateError("layout-r", "The hub has started 3.0."); // run() goes on from there
       if (Date.now() - start > (reply ? t.busyMs : t.bootMs)) {
         throw reply
           ? busy()
@@ -287,7 +294,7 @@ class Migration {
     this.t = { ...TIMEOUTS, ...timeouts };
     this.transport = backup.createBinarySsh(target); // also refuses a bad host, port or key
     this.ssh = hubUpdate.createSsh(target);
-    this.recovery = createRecovery({ host: recoveryHost, port: recoveryPort, timeouts: this.t });
+    this.recovery = createRecovery({ host: recoveryHost, port: recoveryPort, timeouts: this.t, inLayoutR: () => this.inLayoutR() });
     Object.assign(this, { host, keyPath, releaseDir, backupBaseDir, pythonPath, userPublicKeyPath, onStep, networkInterfaces });
     const chosen = migrationDir && path.resolve(migrationDir); // the backup folder will do too
     this.dir = chosen && !chosen.endsWith(journals.SUFFIX) ? journals.migrationDirFor(chosen) : chosen;
@@ -343,6 +350,13 @@ class Migration {
     throw new MigrateError("layout", "This hub's flash layout isn't one Melodious can move.");
   }
 
+  /** Asked while recovery is silent: once stage-2 is written, a hub that loses power starts 3.0 instead. */
+  async inLayoutR() {
+    if (!this.journal || this.status("stage2") === "pending") return false;
+    const { labels, mfg } = await this.readSystem().catch(() => ({}));
+    return labels === LAYOUT_R_LABELS && mfg === this.journal.hub.mtd6Sha256;
+  }
+
   async waitForHub(ms) {
     for (const until = Date.now() + ms; ; await sleep(this.t.pollMs)) {
       const live = await this.probe();
@@ -392,8 +406,34 @@ class Migration {
     if (res.knownHashes.mtd0.status !== "known" || res.knownHashes.mtd3.status !== "known-4.15.600") {
       throw new MigrateError("firmware", "This hub's firmware isn't 4.15.600.");
     }
-    const manifest = fs.readFileSync(path.join(dir, "manifest.json"));
-    return { dir, partitions: JSON.parse(manifest).partitions, folder: path.basename(dir), manifestSha256: sha256(manifest) };
+    return readManifest(dir);
+  }
+
+  /**
+   * The backup a move with a lost journal takes its settings from: one newer than `original` if they changed before
+   * Step 1. 3.0 has a record of it. Anywhere else the user has to say, because a guess could bring back old settings.
+   */
+  async findDataBackup(original, live) {
+    // Beside `original`, and where a new one goes: the user can have named a folder somewhere else.
+    const newer = [path.dirname(original.dir), this.backupBaseDir].flatMap((base) =>
+      (fs.existsSync(base) ? fs.readdirSync(base) : []).flatMap((name) => {
+        try {
+          const b = readManifest(path.join(base, name));
+          return b.captureVerified && b.createdAt > original.createdAt && b.partitions[6].localSha256 === live.mfg ? [b] : [];
+        } catch {
+          return []; // not a backup
+        }
+      }));
+    if (live.state === "layout-r") {
+      const record = await this.ssh(`cat ${RECORD} 2>/dev/null || true`);
+      const source = [original, ...newer].find((b) => record.includes(b.partitions[4].localSha256));
+      if (!source) throw new MigrateError("not-confirmed", "This hub runs 3.0, but the backup it was moved with isn't here.");
+      return source;
+    }
+    if (!newer.length) return original;
+    const newest = newer.reduce((a, b) => (b.createdAt > a.createdAt ? b : a));
+    throw new MigrateError("choose-folder", "There is more than one backup of this hub, and the record of which one this move uses is lost. " +
+      `Choose the newest to keep your latest settings: ${newest.dir}`);
   }
 
   /** Back the hub up into a new folder. A write on the hub meanwhile spoils a backup, so try three times. */
@@ -410,13 +450,14 @@ class Migration {
   }
 
   /** Lock `dir` and load its journal. A lost one starts again from the backup, and the hub fills in the rest. */
-  openRun(dir, live, isNew = false) {
+  async openRun(dir, live, isNew = false) {
     const original = this.openBackup(journals.backupDirOf(dir));
     const { release } = this;
     const saved = ({ folder, manifestSha256 }) => ({ folder, manifestSha256 });
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.unlock = journals.lockJournal(dir);
     let journal = isNew ? null : journals.readJournal(dir);
+    const lost = !isNew && !journal;
     if (!journal) {
       const mfg = fs.readFileSync(path.join(original.dir, "mtd6.bin"));
       journal = journals.newJournal({
@@ -427,7 +468,7 @@ class Migration {
         release: { version: release.version, commit: release.commit, assets: release.assets },
         images: {},
       });
-      if (!isNew) journal.steps["stage-recovery"].status = "started"; // it may have run
+      if (!isNew) for (const step of ["stage-recovery", "stage2"]) journal.steps[step].status = "started"; // they may have run
     }
     this.dir = dir;
     this.journal = journal;
@@ -441,6 +482,8 @@ class Migration {
     if (Object.entries(journal.release.assets).some(([name, { sha256: hash }]) => release.assets[name]?.sha256 !== hash)) {
       throw new MigrateError("other-release", `This move was started with Melodious ${journal.release.version}. Continue it with that release's files.`);
     }
+    // If this stops, no journal has been saved yet, so the next run asks again.
+    if (lost) journal.dataBackup = saved(await this.findDataBackup(original, live));
     const { dataBackup } = journal;
     this.data = dataBackup.folder === original.folder ? original : this.openBackup(path.join(path.dirname(dir), dataBackup.folder));
     if (original.manifestSha256 !== journal.originalBackup.manifestSha256 || this.data.manifestSha256 !== dataBackup.manifestSha256) {
@@ -546,7 +589,7 @@ class Migration {
 
   async fromStock(live) {
     await this.checkStock();
-    if (!this.journal) this.openRun(journals.migrationDirFor(await this.capture()), live, true);
+    if (!this.journal) await this.openRun(journals.migrationDirFor(await this.capture()), live, true);
     try {
       if (await this.writer() === "running") await this.waitForWriter(); // from a run that lost the link
       await this.ssh(`rm -rf ${RAM_DIR} && mkdir ${RAM_DIR} && chmod 700 ${RAM_DIR}`);
@@ -754,10 +797,10 @@ class Migration {
       if (found.length > 1 || (!found.length && live.state === "recovery")) {
         throw new MigrateError("choose-folder", "This hub's move was started already. Choose the backup folder it was started with.");
       }
-      if (found.length) this.openRun(found[0], live);
+      if (found.length) await this.openRun(found[0], live);
       if (!this.journal || this.status("recovery-key") !== "done") {
         if (live.state === "stock") await this.fromStock(live);
-        if (live.state !== "layout-r") await this.fromRecovery();
+        if (live.state !== "layout-r") await this.fromRecovery().catch((err) => { if (err.code !== "layout-r") throw err; });
         await this.finish();
       }
       return { backupDir: journals.backupDirOf(this.dir), migrationDir: this.dir };
