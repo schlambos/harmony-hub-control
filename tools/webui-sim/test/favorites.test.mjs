@@ -240,6 +240,30 @@ describe("simulator favorites", () => {
     assert.deepEqual(await list(box), edited);
   });
 
+  it("doesn't give a new device the number, and with it the list, of a deleted one (#784)", async () => {
+    const add = async (name) => {
+      await fetch(`${BASE}/ir/new-device`, { method: "POST", body: new URLSearchParams({
+        name, manufacturer: "Acme", model: "X1", type: "Media Player" }) });
+      const { deviceList } = await getJson("/api/activity-config");
+      return String(deviceList.DevicesWithFeatures.find((e) => e.Device.Name === name).Device["Id-"]);
+    };
+    const remove = async (deviceId) => (await fetch(`${BASE}/ir/delete-device`, {
+      method: "POST", body: new URLSearchParams({ deviceId }) })).status;
+    const save = async (deviceId, name) => (await post("/api/favorites", { deviceId, positions: [{ number: "702", name }] })).json();
+
+    const box = await add("Cable box");
+    assert.equal(await remove(box), 200);
+    assert.equal(await add("Second box"), box, "a number that has no list is free again");
+
+    assert.equal((await save(box, "News")).ok, true);
+    assert.equal(await remove(box), 200);
+    const next = await add("Third box");
+    assert.equal(Number(next), Number(box) + 1);
+    const editor = await list(next);
+    assert.deepEqual([editor.exists, editor.canCreate, editor.count, editor.positions], [false, true, 0, undefined]);
+    assert.deepEqual((await save(next, "Kids")).positions.map((p) => p.name), ["Kids"]);
+  });
+
   it("answers 400 for a malformed request and 422 for one the hub refuses", async () => {
     const before = await list();
     const bad = async (body, status, pattern) => {

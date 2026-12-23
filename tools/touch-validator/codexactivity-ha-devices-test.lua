@@ -285,6 +285,8 @@ io.open = function(path, mode)
     text = hub.files.DeviceList and hub.files.DeviceList.text
   elseif path == "/data/codex/cloud_blocker.conf" then
     text = hub.blocker
+  elseif hub.openList and path:find("^/data/resources/CD_") then
+    return hub.openList(path)
   else
     return realOpen(path, mode)
   end
@@ -1212,6 +1214,96 @@ do
   -- Stop the worker coroutine cleanly.
   plugin:exit()
   coroutine.resume(workerCo)
+end
+
+-- #784: a deleted device leaves its channel list (CD_<number>) on the hub, so
+-- a new device must not get that number, nor one the hub can't check.
+do
+  local ENOENT, EIO, EMFILE = 2, 5, 24
+  local lists, lookups, stuck, folder
+  -- lists: number -> its text, or the error its file gives when opened.
+  -- stuck: the error every lookup gives. folder: what lists the files' names.
+  local function freshHub(left)
+    resetHub(seedState())
+    lists, lookups, stuck, folder = left or {}, 0, nil, nil
+    hub.openList = function(path)
+      lookups = lookups + 1
+      if lookups > 1000 then error("still looking for a number") end
+      local list = stuck or lists[path:match("CD_(%d+)%.json$")] or ENOENT
+      if type(list) == "number" then return nil, path .. ": error " .. list, list end
+      return { read = function() return list end, close = noop }
+    end
+  end
+  package.loaded["lfs"] = { dir = function(path)
+    if not folder then error("cannot open " .. path .. ": Too many open files") end
+    local i = 0
+    return function() i = i + 1 return folder[i] end
+  end }
+  local function send(op, set)
+    requestCounter = requestCounter + 1
+    return processRequest(encodeJson({ id = "r" .. requestCounter, op = op, set = set }))
+  end
+  local function newest()
+    local list = stored("DeviceList").DevicesWithFeatures
+    return list[#list]
+  end
+  local families = {
+    { "Home Assistant", "CommitHaDevices", { webhook = WEBHOOK, devices = { lamp() } } },
+    { "network", "CommitWolDevices", { devices = { { entity = "wol1a2b3c4d", name = "PC", mac = "aa:bb:cc:11:22:33" } } } },
+    { "Bluetooth", "CommitBtDevices", { devices = { { entity = "bt_1730000000_42", name = "Box",
+      commands = { { name = "Home", value = "tvhome" } } } } } },
+  }
+  for _, family in ipairs(families) do
+    local label, op, set = family[1], family[2], family[3]
+    freshHub()
+    local r = send(op, set)
+    local free = r.ok and tonumber(r.devices[1].deviceId)
+    check(label .. ": with no list left behind the number is the next one, after the protocol's",
+      free == 39000007 and newest().Commands[1]["Id-"] == 39000008, encodeJson(r))
+
+    freshHub({ ["39000007"] = "a deleted box's list", ["39000008"] = "another's" })
+    r = send(op, set)
+    local entry = newest()
+    check(label .. ": a new device passes over numbers whose list is still there",
+      r.ok and r.devices[1].deviceId == "39000009" and entry.Device["Id-"] == 39000009 and
+        entry.Device.ContentProfileKey == 39000009 and entry.Commands[1]["Id-"] == 39000010, encodeJson(r))
+    check(label .. ": the lists stay, and nothing is written but the device's own records",
+      lists["39000007"] == "a deleted box's list" and lists["39000008"] == "another's" and
+        table.concat(hub.saves, ","):find("CD_", 1, true) == nil, table.concat(hub.saves, ","))
+
+    freshHub({ ["39000007"] = EIO })
+    folder = { ".", "..", "DeviceList.json", "CD_39000007.json" }
+    r = send(op, set)
+    check(label .. ": a list that is there but won't open keeps its number too",
+      r.ok and r.devices[1].deviceId == "39000008", encodeJson(r))
+
+    freshHub()
+    stuck, folder = EMFILE, { ".", "..", "DeviceList.json" }
+    r = send(op, set)
+    check(label .. ": when no file opens, a number with no list in the folder is still the next one",
+      r.ok and r.devices[1].deviceId == "39000007" and lookups == 1, encodeJson(r))
+
+    freshHub()
+    stuck = EMFILE
+    local before = hub.files.DeviceList.text
+    r = send(op, set)
+    check(label .. ": while the hub can't check any number the device isn't added",
+      r.ok == false and type(r.error) == "string" and #hub.saves == 0 and #hub.messages == 0 and
+        hub.published == 0 and hub.files.DeviceList.text == before and lookups < 10, encodeJson(r))
+    stuck = nil
+    r = send(op, set)
+    check(label .. ": and it is once the hub can", r.ok and r.devices[1].deviceId == "39000007", encodeJson(r))
+  end
+
+  -- A device the hub already has keeps its number, whatever the lookup says.
+  freshHub()
+  local first = commit({ webhook = WEBHOOK, devices = { lamp() } })
+  stuck, lookups = EMFILE, 0
+  local kept = commit({ webhook = WEBHOOK, devices = { lamp({ name = "Kitchen lamp" }) } })
+  check("an existing device is updated under its number, with no lookup",
+    kept.ok and kept.updated[1] == "Kitchen lamp" and
+      kept.devices[1].deviceId == first.devices[1].deviceId and lookups == 0, encodeJson(kept))
+  package.loaded["lfs"] = nil
 end
 
 print(string.format("%d/%d checks passed", count - failures, count))

@@ -150,11 +150,13 @@ local function resetHub(state)
     published = 0,
     deleted = {},
     failSave = nil,
+    lostSave = nil, -- a name whose next write is refused; the stock store still answers true
     cutSave = nil, -- a name whose next write is cut short; the stock store still answers true
     onSave = nil, -- called with the name before each write: another writer getting in between
     afterSave = nil, -- the same after it, before the plugin reads the record back
     stuck = nil, -- a name whose file can't be deleted
     onGet = nil, -- called with the name before each read; true fails it
+    onOpen = nil, -- the same for the plugin's own look at a file; "open" or "read" fails that step
     saves = {}, -- every name written, in order
   }
   for name, value in pairs(state) do
@@ -212,6 +214,11 @@ package.preload["tasks.harmonywebservices.core.resourcemanager"] = function()
         hub.failSave = nil -- one failed write; the restore after it succeeds
         return nil, "disk full"
       end
+      if hub.lostSave == name then
+        hub.lostSave = nil
+        hub.files[name].etag, hub.files[name].hetag = etag, hetag -- only its index entry is written
+        return true
+      end
       if contentType == "image/png" then
         hub.files[name] = { bytes = value, etag = etag, hetag = hetag, image = true }
       else
@@ -263,6 +270,9 @@ io.open = function(path, mode)
     end
     text = encodeJson(index)
   elseif path:find("^/data/resources/") then
+    local broken = hub.onOpen and hub.onOpen(path:match("([^/]+)%.json$"))
+    if broken == "open" then return nil, path .. ": Too many open files", 24 end
+    if broken == "read" then return { read = function() return nil, "Input/output error", 5 end, close = noop } end
     local file = hub.files[path:match("([^/]+)%.json$") or ""]
     if not file or file.gone or file.image then return nil, path .. ": No such file or directory", 2 end
     if file.locked then return nil, path .. ": Input/output error", 5 end
@@ -1512,7 +1522,188 @@ do
   check("undo: the next save finishes that one", r.ok == true and agrees(BOX, 1) and records("^CD_") == 1 and
     deviceIn(BOX).DeviceProfileUri == address(BOX), encodeJson(r))
 
-  -- An older DeviceList put back, or the box added again under its number.
+  -- The undo looks at DeviceList first: codex_webui may have added a device to
+  -- it since. A look that fails, once or every time, says nothing about it.
+  local function undoneOver(leave, how, always)
+    seedLocal()
+    local before, left = hub.files.DeviceList.text, nil
+    hub.afterSave = function(name)
+      if name ~= "DeviceList" then return end
+      hub.afterSave = nil
+      left = leave(hub.files.DeviceList.text)
+      hub.files.DeviceList.text = left
+      hub.onOpen = function(opened)
+        if opened ~= "DeviceList" then return nil end
+        if not always then hub.onOpen = nil end
+        return how
+      end
+    end
+    local reply = commit(BOX, FIRST)
+    hub.onOpen = nil
+    return reply, before, left
+  end
+  local function withSoundbar(text)
+    local list = decodeJson(text)
+    table.insert(list.DevicesWithFeatures, localDevice("90000007", "Soundbar"))
+    return encodeJson(list)
+  end
+  local function nothing() return "" end
+  for _, how in ipairs({ "open", "read" }) do
+    local before, left
+    for _, always in ipairs({ false, true }) do
+      local where = "undo, " .. (always and "every " or "one ") .. how .. " of DeviceList failing: "
+      r, before, left = undoneOver(withSoundbar, how, always)
+      check(where .. "a newer list stays, and the save says it isn't undone", r.ok == false and
+        r.rolledBack == false and hub.files.DeviceList.text == left and records("^CD_") == 0 and
+        not held("ContentUser") and hub.published == 0, encodeJson(r))
+      r = commit(BOX, FIRST)
+      check(where .. "the next save works on the newer list", r.ok == true and agrees(BOX, 2) and
+        deviceIn("90000007") ~= nil and deviceIn(BOX).DeviceProfileUri == address(BOX), encodeJson(r))
+    end
+    r, before = undoneOver(nothing, how, false)
+    check("undo, one " .. how .. " of DeviceList failing: an empty file, left by this save's own write, is put right",
+      r.ok == false and r.rolledBack == true and hub.files.DeviceList.text == before and
+      records("^CD_") == 0 and not held("ContentUser"), encodeJson(r))
+    r = undoneOver(nothing, how, true)
+    check("undo, every " .. how .. " of DeviceList failing: an empty file can't be told from a newer list and is left",
+      r.ok == false and r.rolledBack == false and hub.files.DeviceList.text == "", encodeJson(r))
+  end
+
+  -- The undo's own writes fail as well: refused, refused while the stock store
+  -- answers that it saved, or cut short. The user record was there before,
+  -- with another device's preferences in it.
+  local ONE = { { number = "1", name = "One", logo = useLogo(1) } }
+  local function sameUser(text, without)
+    local readable, user = pcall(fileJson, "ContentUser")
+    if not readable then return false end
+    if without then user.preferences[without] = nil end
+    return encodeJson(user) == encodeJson(decodeJson(text))
+  end
+  local function finishes(id)
+    local shown = call("Favorites", { deviceId = id })
+    local position = (shown.positions or { {} })[1]
+    local reply = commit(id, { { number = "1", name = "One", station = position.station, image = position.image } }, shown.etag)
+    return reply.ok == true and position.stored == true and agrees(id, 1) and records("^CD_") == 1 and
+      records("^ci_") == 3 and hub.published == 1, encodeJson({ shown, reply })
+  end
+  for _, how in ipairs({ "failSave", "lostSave", "cutSave" }) do
+    for _, always in ipairs({ false, true }) do
+      seedLocal({ ContentUser = OTHER_USER })
+      hub.staged[logoFile(1)] = png(54, 54)
+      local devicesBefore, userBefore = hub.files.DeviceList.text, hub.files.ContentUser.text
+      hub.failSave = "DeviceList"
+      hub.onSave = function(name)
+        if name == "ContentUser" and wrote("DeviceList") then
+          hub[how] = name
+          if not always then hub.onSave = nil end
+        end
+      end
+      r = commit(BOX, ONE)
+      hub.onSave = nil
+      local where = "undo: the old user record's restore, " .. how .. (always and " every time" or " once")
+      if not always then
+        check(where .. ": tried again, and the hub is as it was", r.ok == false and r.rolledBack == true and
+          sameUser(userBefore) and hub.files.DeviceList.text == devicesBefore and records("^CD_") == 0 and
+          records("^ci_") == 2 and hub.published == 0, encodeJson(r))
+        hub.staged[logoFile(1)] = png(54, 54)
+        r = commit(BOX, ONE)
+        check(where .. ": the same save then works", r.ok == true and agrees(BOX, 1) and
+          sameUser(userBefore, BOX), encodeJson(r))
+      else
+        check(where .. ": says so, and the list and logo stay", r.ok == false and r.rolledBack == false and
+          records("^CD_") == 1 and records("^ci_") == 3 and hub.files.DeviceList.text == devicesBefore and
+          hub.published == 0, encodeJson(r))
+        if how == "cutSave" then
+          -- The stock store writes in place: this record is damaged now.
+          local writes = #hub.saves
+          r = commit(BOX, FIRST)
+          check(where .. ": the next save is refused, with the reason", r.ok == false and #hub.saves == writes and
+            type(r.error) == "string" and r.error:find("couldn't read", 1, true) ~= nil, encodeJson(r))
+        else
+          check(where .. ": the other device's preferences are intact", sameUser(userBefore, BOX),
+            hub.files.ContentUser.text)
+          local done, detail = finishes(BOX)
+          check(where .. ": the next save finishes it", done and deviceIn(BOX).DeviceProfileUri == address(BOX), detail)
+        end
+      end
+    end
+  end
+
+  -- Refused from the save itself on, the user record never changed.
+  for _, how in ipairs({ "failSave", "lostSave" }) do
+    seedLocal({ ContentUser = OTHER_USER })
+    hub.staged[logoFile(1)] = png(54, 54)
+    local userBefore, userEtag = hub.files.ContentUser.text, hub.files.ContentUser.etag
+    hub.onSave = function(name) if name == "ContentUser" then hub[how] = name end end
+    r = commit(BOX, ONE)
+    hub.onSave = nil
+    check("undo: a user record that was never changed, " .. how .. ": the hub is as it was", r.ok == false and
+      r.rolledBack == true and hub.files.ContentUser.text == userBefore and hub.files.ContentUser.etag == userEtag and
+      records("^CD_") == 0 and records("^ci_") == 2 and not wrote("DeviceList"), encodeJson(r))
+  end
+
+  -- `name` is saved but can't be read back, and then `undo` can't be put back.
+  local function neitherWay(name, undo, how)
+    hub.staged[logoFile(1)] = png(54, 54)
+    hub.afterSave = function(saved)
+      if saved ~= name then return end
+      hub.afterSave = nil
+      hub.onGet = function(read) if read == name then hub.onGet = nil return true end end
+      hub.onSave = function(saving) if saving == undo then hub[how] = saving end end
+    end
+  end
+  for _, how in ipairs({ "failSave", "lostSave" }) do
+    seedLocal({ ContentUser = OTHER_USER })
+    local userBefore = hub.files.ContentUser.text
+    neitherWay("ContentUser", "ContentUser", how)
+    r = commit(TV, ONE)
+    hub.onSave = nil
+    check("undo: a box from Logitech whose user record stays, " .. how .. ": so do its list and logo", r.ok == false and
+      r.rolledBack == false and agrees(TV, 1) and records("^ci_") == 3 and sameUser(userBefore, TV) and
+      not wrote("DeviceList") and hub.published == 0, encodeJson(r))
+    local done, detail = finishes(TV)
+    check("undo: a box from Logitech whose user record stays, " .. how .. ": the next save finishes it", done, detail)
+  end
+
+  -- A first list that can't be taken back.
+  seedLocal()
+  hub.staged[logoFile(1)] = png(54, 54)
+  hub.failSave, hub.stuck = "DeviceList", "CD_" .. BOX
+  r = commit(BOX, ONE)
+  hub.stuck = nil
+  check("undo: a first list that can't be removed keeps its logo", r.ok == false and r.rolledBack == false and
+    records("^CD_") == 1 and records("^ci_") == 3 and not held("ContentUser") and hub.published == 0, encodeJson(r))
+  r = commit(BOX, FIRST)
+  check("undo: a first list that can't be removed: the next save works", r.ok == true and r.count == 2 and
+    deviceIn(BOX).DeviceProfileUri == address(BOX), encodeJson(r))
+
+  -- A list that was there before and can't be put back.
+  for _, how in ipairs({ "failSave", "lostSave", "cutSave" }) do
+    for _, name in ipairs({ "CD_555", "ContentUser" }) do
+      seed()
+      local userBefore = hub.files.ContentUser.text
+      neitherWay(name, "CD_555", how)
+      r = commit("555", { ONE[1], { number = "2", name = "Kids", station = "s1", image = "cccc-02.png" } })
+      hub.onSave = nil
+      local where = "undo: an old list's restore, " .. how .. " after " .. name
+      check(where .. ": says so, and the new logo stays with it", r.ok == false and r.rolledBack == false and
+        records("^ci_") == 3 and sameUser(userBefore) and hub.published == 0, encodeJson(r))
+      if how == "cutSave" then
+        check(where .. ": the next save is refused, with the reason", commit("555", FIRST).ok == false and
+          (call("Favorites", { deviceId = "555" }).reason or ""):find("couldn't read", 1, true) ~= nil)
+      else
+        local kept = true
+        for _, position in ipairs(fileJson("CD_555").services["{svc}"].dialPositions) do
+          kept = kept and (position.image == nil or stored("ci_" .. position.image:gsub("%.png$", "")))
+        end
+        r = commit("555", { { number = "2", name = "Kids", station = "s1" } }, call("Favorites", { deviceId = "555" }).etag)
+        check(where .. ": every logo it names is there, and the next save works", kept and r.ok == true and
+          r.count == 1, encodeJson(r))
+      end
+    end
+  end
+
+  -- An older DeviceList put back, as when a save is cut off before writing it.
   seedLocal()
   local older = hub.files.DeviceList.text
   commit(BOX, FIRST)

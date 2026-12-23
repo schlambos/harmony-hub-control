@@ -3458,7 +3458,8 @@ function createIrDevice({ name, manufacturer, model, type }) {
   if (![name, manufacturer, model, type].every(safeLabel)) {
     return { ok: false, msg: "Device fields cannot be empty or contain control characters." };
   }
-  const id = nextId(devicesWithFeatures().map((e) => e?.Device?.["Id-"]), 90000000);
+  let id = nextId(devicesWithFeatures().map((e) => e?.Device?.["Id-"]), 90000000);
+  while (simContent.has(`CD_${id}`)) id += 1; // a deleted device's list is still there
   const typeId = deviceTypeId(type);
   deviceEntries().push({
     Device: {

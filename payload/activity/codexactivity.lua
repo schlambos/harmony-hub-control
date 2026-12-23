@@ -4597,9 +4597,10 @@ end
       return nil, "the devices changed on the hub; reload and try again", true
     end
     return nil, problem, saveDeviceListText(oldText, old.resource, old.etag, old.hetag, function()
-      -- Only over what was written here, whole or cut short, or not at all.
-      local now = readFile(DEVICE_LIST_FILE) or ""
-      return now == oldText or now == string.sub(text, 1, #now)
+      -- Only over what was written here, whole or cut short, or not at all. A
+      -- file that can't be read, twice, may hold another client's changes.
+      local now = readFile(DEVICE_LIST_FILE) or readFile(DEVICE_LIST_FILE)
+      return now ~= nil and (now == oldText or now == string.sub(text, 1, #now))
     end) == true
   end
 
@@ -4995,14 +4996,18 @@ end
     end
 
     local previous = snapshot and favoritesJson(snapshot.resource)
+    -- The stock store answers true whatever it wrote, so a record is back only
+    -- once it reads as it was.
+    local function putBack(name, old, text)
+      resources.saveResource("application/json", old.etag, text, name, nil, old.hetag)
+      local now = resourceSnapshot(name)
+      return now ~= nil and now.etag == old.etag and sameValue(json.decode(text), now.resource)
+    end
     local function restoreContent()
       if not snapshot then
         return remoteImages.dropRecord(resourceName)
       end
-      local ok = resources.saveResource(
-        "application/json", snapshot.etag, previous, resourceName, nil, snapshot.hetag
-      )
-      return ok and true or false
+      return putBack(resourceName, snapshot, previous)
     end
     -- Saved CD entries are the editor's overrides, then the dialPositions
     -- the remote wasn't showing. App services are different: the remote keeps
@@ -5046,7 +5051,8 @@ end
     local ok, saveError = saveFavoritesResource(resourceName, content, etag, localHetag())
     if not ok then
       local restored = restoreContent()
-      dropNewLogos()
+      -- A list that stays may name the new logos.
+      if restored then dropNewLogos() end
       return {ok = false, localOnly = true, rolledBack = restored, error = saveError}
     end
 
@@ -5092,17 +5098,16 @@ end
         ok, saveError, restored = remoteImages.saveProfileAddress(deviceId, profile, unsaved)
       end
       if not ok then
-        if newUser and not remoteImages.dropRecord("ContentUser") then
+        -- An old user record that doesn't read as it was is put back once more.
+        if newUser and not remoteImages.dropRecord("ContentUser") or not newUser and
+            not putBack("ContentUser", contentUser, previousUser) and
+            not putBack("ContentUser", contentUser, previousUser) then
           -- It stays, so the list and logos it names stay with it.
           return {ok = false, localOnly = true, rolledBack = false, error = saveError}
-        elseif not newUser then
-          resources.saveResource(
-            "application/json", contentUser.etag, previousUser, "ContentUser", nil, contentUser.hetag
-          )
         end
-        restored = restoreContent() and restored
-        dropNewLogos()
-        return {ok = false, localOnly = true, rolledBack = restored, error = saveError}
+        local listRestored = restoreContent()
+        if listRestored then dropNewLogos() end
+        return {ok = false, localOnly = true, rolledBack = listRestored and restored, error = saveError}
       end
     end
 
@@ -6846,8 +6851,29 @@ local function commitHaDevices(request, family)
       end
     else
       -- One counter for devices, commands and the protocol keeps every new
-      -- ID above all existing ones.
-      deviceId = tostring(nextId())
+      -- ID above all existing ones. A deleted device leaves its channel list
+      -- behind, so a number that still has one is passed over.
+      local taken
+      repeat
+        deviceId = tostring(nextId())
+        local name = "CD_" .. deviceId .. ".json"
+        local list, _, code = io.open("/data/resources/" .. name, "rb")
+        taken = list ~= nil
+        if list then
+          list:close()
+        elseif code ~= 2 then -- not ENOENT: it may be there, so look for its name
+          local looked, problem = pcall(function()
+            for entry in require("lfs").dir("/data/resources") do taken = taken or entry == name end
+          end)
+          if not looked then
+            return {
+              ok = false,
+              localOnly = true,
+              error = "could not check which device numbers are free: " .. tostring(problem)
+            }
+          end
+        end
+      until not taken
     end
     local oldEntity = old and haEntityOf(old) or nil
     local before = old and copyValue(old) or nil
