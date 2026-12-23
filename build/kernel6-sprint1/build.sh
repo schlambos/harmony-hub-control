@@ -392,7 +392,8 @@ fetch_firmware() {  # $1 dongle set dir: approved firmware, flat under fw/ (stay
 
 package_dongle() {  # $1 dongle set dir: SHA256SUMS over every file, tar named by its hash
     local dir="$1" id
-    (cd "$dir" && find . -type f ! -name SHA256SUMS | LC_ALL=C sort | tr '\n' '\0' |
+    # No ./ in front of the names: usb_port_service.sh looks each file up as load.list has it.
+    (cd "$dir" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | LC_ALL=C sort | tr '\n' '\0' |
         xargs -0 sha256sum > SHA256SUMS)
     id="$(sha256sum "$dir/SHA256SUMS" | cut -d ' ' -f1)"
     tar -C "$dir" --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" --sort=name \
@@ -1140,6 +1141,6 @@ case "${1:-all}" in
     supplicant) build_supplicant ;;
     qemu-ap) build_supplicant ap ;;
     layout-r) build_supplicant; build_hub; build_loader; build_recovery; build_mtdflash; package_staging_tools; build_malta; build_malta norescue; build_malta_loader; build_malta_recovery; build_busybox ;;
-    all) build_supplicant; build_hub; build_loader; build_recovery; build_malta; build_malta norescue; build_malta_loader; build_malta_recovery; build_busybox; build_mtdflash ;;
+    all) build_supplicant; build_hub; build_loader; build_recovery; build_malta; build_malta norescue; build_malta_loader; build_malta_recovery; build_busybox; build_mtdflash; package_staging_tools ;;
     *) echo "usage: $0 hub|loader|trampoline|recovery|malta|malta-loader|malta-recovery|malta-cut|malta-norescue|busybox|mtdflash|stage-recovery|slim-root|supplicant|qemu-ap|layout-r|all" >&2; exit 1 ;;
 esac

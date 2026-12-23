@@ -12,12 +12,14 @@
 #   - the low-space refusal on mtd4 (1,536 KiB floor) and mtd5;
 #   - an interrupted or corrupt staging never affects the previous set;
 #   - the loader loads the bytes it verified (a USB set is copied to RAM and re-verified);
+#   - a load that fails leaves neither mtd5 mounted nor a loop device attached;
 #   - a missing set is not a boot failure.
 set -u
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 STAGE="$HERE/../tools/stage-dongle-set.sh"
 STAGEPACK="$HERE/../tools/stage-pack.sh"
 SVC="$HERE/../../../payload/scripts/usb_port_service.sh"
+BUILD="$HERE/../build.sh"
 T=$(mktemp -d "${TMPDIR:-/tmp}/k6-dongle.XXXXXX")
 trap 'rm -rf "$T"' EXIT HUP INT TERM
 fail=0
@@ -25,7 +27,7 @@ ok() { echo "ok   - $1"; }
 bad() { echo "FAIL - $1"; fail=1; }
 check() { if [ "$1" = 0 ]; then ok "$2"; else bad "$2"; fi; }
 
-for f in "$STAGE" "$STAGEPACK" "$SVC"; do
+for f in "$STAGE" "$STAGEPACK" "$SVC" "$BUILD"; do
 	[ -f "$f" ] || { echo "FAIL - missing $f"; exit 1; }
 done
 sh -n "$STAGE"; check $? "stage-dongle-set.sh parses"
@@ -49,7 +51,16 @@ export BUSYBOX="$T/bb"
 
 # --- a synthetic dongle set ----------------------------------------------------
 # Real enough to exercise every check: modules, the load.list and dongle.dep the loader
-# consumes, and a firmware blob.
+# consumes, and a firmware blob. The manifest comes from build.sh's own package_dongle, so it
+# is the one a release carries. Only tar is stubbed: the options are GNU tar's, and no check
+# here reads the archive.
+{
+	echo 'tar() { :; }'
+	echo 'OUT_DIR=$T TAG=k6s2 SOURCE_DATE_EPOCH=0'
+	sed -n '/^package_dongle()/,/^}/p' "$BUILD"
+} > "$T/package.sh"
+package() { ( . "$T/package.sh"; package_dongle "$1" ) > /dev/null; }
+
 make_set() { # $1 = label; the set always ends up in $T/<its own manifest hash>
 	_d=$T/$1
 	mkdir -p "$_d/fw"
@@ -59,8 +70,7 @@ make_set() { # $1 = label; the set always ends up in $T/<its own manifest hash>
 	printf 'fake firmware\n'     > "$_d/fw/mt7610u.bin"
 	printf 'btrtl.ko\nbtusb.ko\nmt76.ko\n' > "$_d/load.list"
 	printf 'btrtl.ko: \nbtusb.ko: btrtl.ko\nmt76.ko: \n' > "$_d/dongle.dep"
-	(cd "$_d" && find . -type f ! -name SHA256SUMS | LC_ALL=C sort |
-		xargs sha256sum | sed 's| \./| |' > SHA256SUMS)
+	package "$_d"
 	_id=$(sha256sum "$_d/SHA256SUMS" | cut -d ' ' -f1)
 	mv "$_d" "$T/$_id"
 	echo "$_id" > "$T/$1.id"
@@ -70,6 +80,9 @@ make_set src
 ID=$(cat "$T/src.id")
 SRC="$T/$ID"
 echo "synthetic dongle set id: $ID"
+names=$(sed 's/^[0-9a-f]*  //' "$SRC/SHA256SUMS" | tr '\n' ' ')
+[ "$names" = "btrtl.ko btusb.ko dongle.dep fw/mt7610u.bin load.list mt76.ko " ]
+check $? "build.sh's manifest names every file the way the loader looks it up (got: $names)"
 
 # --- the staging tool: argument handling ---------------------------------------
 section() { :; }
@@ -137,8 +150,7 @@ check $? "a symlinked member is refused"
 mkdir -p "$T/nolist"
 cp -R "$SRC/." "$T/nolist/tmp/"
 rm -f "$T/nolist/tmp/dongle.dep"
-(cd "$T/nolist/tmp" && find . -type f ! -name SHA256SUMS | LC_ALL=C sort |
-	xargs sha256sum | sed 's| \./| |' > SHA256SUMS)
+package "$T/nolist/tmp"
 nid=$(sha256sum "$T/nolist/tmp/SHA256SUMS" | cut -d ' ' -f1)
 mv "$T/nolist/tmp" "$T/nolist/$nid"
 out=$(BUSYBOX="$T/bb" sh "$STAGE" --target usb --expect "$nid" "$T/nolist/$nid" 2>&1)
@@ -350,6 +362,72 @@ cp "$T/foreign.sqfs" "$T/pdata/$PACKID/dongle.sqfs"
 out=$(run_pack "$PACKID")
 [ -z "$(echo "$out" | grep -E '^(data|usb|cache) ')" ]
 check $? "a pack whose SHA-256 is not this build's is refused even at the expected path"
+
+# --- a load that fails must give mtd5 back -------------------------------------
+# Drive the real load_group with the pack on a stand-in mtd5. Mounted filesystems and the loop
+# device are files under $T/held, so a file still there afterwards was left mounted or attached.
+sed -e '/^case "\${1:-status}" in/,$d' -e "s|/sys/class/bluetooth|$T/bluetooth|" "$SVC" > "$T/svc.sh"
+mkdir -p "$T/mtd5/kernel6/packs/$PACKID"
+cp "$T/dongle.sqfs" "$T/mtd5/kernel6/packs/$PACKID/dongle.sqfs"
+echo "$PACKID" > "$T/pack-id"
+
+load() ( # $1 = group, $2 = the set the pack holds, $3 = the step that fails ("" = none)
+	rm -rf "$T/held" "$T/load.log"
+	mkdir "$T/held"
+	set_dir=$2 fails=$3
+	USBPORT_PATH=$PATH USBPORT_LOG=$T/load.log USBPORT_STORE=$T/held/store
+	USBPORT_DONGLE_PACK_ID_FILE=$T/pack-id USBPORT_DONGLE_PACK_MNT=$T/held/pack
+	USBPORT_DONGLE_PACK_DATA_ROOT=$T/none USBPORT_DONGLE_PACK_USB_ROOT=$T/none
+	USBPORT_DONGLE_ID_FILE=$T/none
+	. "$T/svc.sh"
+	is_k6() { :; }
+	ensure_host() { [ "$fails" != host ]; }
+	install_firmware() { :; } # writes to the host's /lib/firmware
+	loaded() { return 1; }
+	insmod() { :; }
+	mount() { # -t TYPE -o OPTIONS DEVICE DIR
+		[ "$fails" != "$2" ] || return 1
+		case "$2" in
+			jffs2) cp -R "$T/mtd5/." "$6" ;;
+			squashfs) cp -R "$set_dir/." "$6" ;;
+		esac
+	}
+	umount() { # mtd5 is busy while a loop device still reads the pack on it
+		[ "$1" != "$STORE" ] || [ ! -e "$T/held/loop0" ] || return 1
+		rm -rf "$1"
+	}
+	losetup() {
+		case "$1" in
+			-f) echo "$T/held/loop0" ;;
+			-d) rm -f "$2" ;;
+			*) [ "$fails" != losetup ] && : > "$1" ;;
+		esac
+	}
+	load_group "$1"
+)
+released() { [ -z "$(find "$T/held" -type f)" ]; }
+fails_clean() { # $1..$3 as load, $4 = what went wrong
+	load "$1" "$2" "$3"
+	[ $? -ne 0 ] && released
+	check $? "$4: the load fails and leaves nothing mounted or attached"
+}
+
+cp -R "$SRC" "$T/noload"
+rm -f "$T/noload/load.list"
+package "$T/noload"
+fails_clean ble "$SRC" "" "no hci0 for ble"
+mkdir -p "$T/bluetooth/hci0"
+fails_clean ble "$SRC" losetup "losetup cannot attach the pack"
+fails_clean ble "$SRC" squashfs "the pack cannot be mounted"
+fails_clean bogus "$SRC" "" "unknown group"
+fails_clean ble "$SRC" host "no host role"
+fails_clean ble "$T/noload" "" "no load.list in the manifest"
+
+load ble "$SRC" "" && released
+check $? "a load that works leaves nothing mounted or attached"
+mods=$(sed -n 's/.* usb-port: loaded //p' "$T/load.log" | tr '\n' ' ')
+[ "$mods" = "btrtl.ko btusb.ko " ]
+check $? "ble loads btusb after its dependency, from build.sh's own manifest (got: $mods)"
 
 [ "$fail" = 0 ] && echo "dongle storage: all checks passed"
 exit "$fail"
