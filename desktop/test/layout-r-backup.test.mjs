@@ -236,9 +236,14 @@ function buildPreflightText({
   ].join("\n") + "\n";
 }
 
+// The wait for the hub's periodic write. It only asks for one file's modification time, so this exact command, with
+// or without a BusyBox in front, is allowed below. Any other use of stat still is not.
+const GATE_COMMAND = /^(?:'[^']+' )?stat -c %Y \/data\/dailydigest\/DailyDigest\.json$/;
+
 function assertReadOnlyCommands(commands) {
   assert.ok(commands.length > 0, "expected at least one recorded remote command");
   for (const cmd of commands) {
+    if (GATE_COMMAND.test(cmd)) continue;
     assert.doesNotMatch(
       cmd,
       /\b(rm|mv|cp|mkdir|rmdir|chmod|chown|dd|mtdflash|mount|umount|reboot|poweroff|halt|realpath|flock|mktemp|readlink|stat|gzip|gunzip|base64|python|wget|curl|nc)\b/,
@@ -296,6 +301,7 @@ function makeFakeTransport(fixture, preflightOpts = {}, hooks = {}) {
         }
         return { stdout: Buffer.from(`${tarHash(alg)}  -\n`, "utf8"), stderr: "@@TAR_EXIT=0@@\n" };
       }
+      if (GATE_COMMAND.test(command) && hooks.onStat) return { stdout: Buffer.from(`${hooks.onStat()}\n`), stderr: "" };
       throw new Error(`Unexpected exec command: ${command}`);
     },
     async streamToFile(command, destPath) {
@@ -562,7 +568,7 @@ test("missing verification capability, changed data, truncation, disconnect, and
       const res = await captureBackup({ transport: t, baseDir: dir, now: new Date("2026-12-21T00:00:00Z") });
       assert.equal(res.captureVerified, false);
       assert.match(res.manifest.partitions[4].reason, /Connection reset/);
-      assert.match(res.manifest.partitions[5].reason, /Skipped after an earlier stream failure/);
+      assert.match(res.manifest.dataBackup.reason, /Skipped after an earlier stream failure/);
       assert.equal(fs.existsSync(path.join(res.backupDir, "SHA256SUMS.txt")), false);
     }
 
@@ -740,6 +746,129 @@ test("persisted mtd4 change after its second remote hash and before /data tar fa
       assert.equal(fs.existsSync(path.join(res.backupDir, "MD5_LOCAL.txt")), false);
       assert.equal(verifyLocalBackup(res.backupDir).verified, false);
     }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("mtd4 and /data are read last and back to back, once the hub's periodic write has landed", async () => {
+  const dir = tmp();
+  try {
+    const devs = STOCK_PARTITIONS.map((p) => p.dev);
+    const mtimes = [1000, 1000, 1120, 1120];
+    const t = makeFakeTransport(makeStockFixture(), {}, { onStat: () => mtimes.shift() });
+    const res = await captureBackup({ transport: t, baseDir: dir, quietGatePollMs: 1 });
+    assertReadOnlyCommands(t.commands);
+    const trio = (dev) => [`sha256sum /dev/${dev}ro`, `cat /dev/${dev}ro`, `sha256sum /dev/${dev}ro`];
+    assert.deepEqual(t.commands.slice(1), [
+      ...["mtd0", "mtd1", "mtd2", "mtd3", "mtd5", "mtd6"].flatMap(trio),
+      ...Array(4).fill("stat -c %Y /data/dailydigest/DailyDigest.json"),
+      ...trio("mtd4"),
+      "tar -cf - -C /data .",
+      '{ tar -cf - -C /data . ; echo "@@TAR_EXIT=$?@@" >&2; } | sha256sum',
+      "sha256sum /dev/mtd4ro",
+    ]);
+    assert.deepEqual(res.manifest.partitions.map((p) => p.dev), devs);
+    assert.equal(res.captureVerified, true);
+    assert.doesNotMatch(res.limitations.join(" "), /DailyDigest/);
+    assert.equal(verifyLocalBackup(res.backupDir).verified, true);
+
+    // A transfer that fails before mtd4 ends the capture there: nothing is waited for.
+    const cut = makeFakeTransport(makeStockFixture(), {}, {
+      onStat: () => 1000,
+      onStreamPart: ({ idx }) => (idx === 3 ? { error: "Connection reset by peer" } : null),
+    });
+    const partial = await captureBackup({ transport: cut, baseDir: dir });
+    assert.equal(cut.commands.at(-1), "cat /dev/mtd3ro");
+    assert.deepEqual(partial.manifest.partitions.map((p) => p.dev), devs);
+    for (const { reason } of [...partial.manifest.partitions.slice(4), partial.manifest.dataBackup]) assert.match(reason, /Skipped after an earlier stream failure/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a periodic write that can't be waited for is noted, and the backup goes ahead", async () => {
+  const dir = tmp();
+  try {
+    let asked = 0;
+    for (const [label, onStat, options, note] of [
+      ["stat fails", () => { throw new BackupError("No such file or directory"); }, {}, /DailyDigest\.json write: No such file or directory/],
+      ["not a time", () => "stat: unknown", {}, /modification time was unreadable/],
+      ["no output", () => "", {}, /modification time was unreadable/],
+      ["never written", () => 1000, { quietGateMs: 20 }, /no write was seen within 0\.02 s/],
+      ["never finished", () => ++asked, { quietGateMs: 20 }, /no write was seen within 0\.02 s/],
+      ["turned off", () => 1000, { quietGateMs: 0 }, null],
+    ]) {
+      const t = makeFakeTransport(makeStockFixture(), {}, { onStat });
+      const res = await captureBackup({ transport: t, baseDir: dir, quietGatePollMs: 1, ...options });
+      assertReadOnlyCommands(t.commands);
+      assert.equal(res.captureVerified, true, label);
+      assert.equal(verifyLocalBackup(res.backupDir).verified, true, label);
+      assert.equal(t.commands.some((c) => GATE_COMMAND.test(c)), Boolean(note), label);
+      if (note) assert.match(res.manifest.limitations.join(" "), note, label);
+      else assert.doesNotMatch(res.manifest.limitations.join(" "), /DailyDigest/, label);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("anything else that changes mtd4 while it is read still spoils the backup, after the wait or without it", async () => {
+  const dir = tmp();
+  try {
+    for (const quietGateMs of [undefined, 0]) {
+      const mtimes = [1000, 1120, 1120];
+      const t = makeFakeTransport(makeStockFixture(), {}, {
+        onStat: () => mtimes.shift(),
+        onHash: ({ idx, count, data }) => { if (idx === 4 && count === 2) data[4096] ^= 1; },
+      });
+      const res = await captureBackup({ transport: t, baseDir: dir, quietGateMs, quietGatePollMs: 1 });
+      assert.equal(mtimes.length, quietGateMs === 0 ? 3 : 0);
+      assert.equal(res.captureVerified, false);
+      assert.equal(res.manifest.partitions[4].changedDuringCapture, true);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A hub that takes as long as a real one did, on a clock of its own (`now`, in seconds), and whose engine rewrites
+ * DailyDigest.json every 120 s of it, first at `write`.
+ */
+function makePeriodicHub(write) {
+  const fixture = makeStockFixture();
+  const hub = { fixture, now: 0, written: 0 };
+  const read = [1.8, 4.3, 4.9, 15.5, 11.6, 11.6, 0.9]; // one hash or transfer of mtd0 to mtd6
+  const t = makeFakeTransport(fixture, {}, { onStat: () => hub.written });
+  const after = (run) => (command, ...rest) => {
+    hub.now += read[/ \/dev\/mtd(\d)/.exec(command)?.[1]] ?? 3;
+    for (; hub.now >= write; write += 120) {
+      hub.written = write;
+      fixture.parts[4].writeUInt32BE(write, 4096);
+      fixture.tar = makeSyntheticTar([{ name: "./dailydigest/DailyDigest.json", body: Buffer.from(`${write}\n`) }]);
+    }
+    return run(command, ...rest);
+  };
+  return Object.assign(hub, { transport: { exec: after(t.exec), streamToFile: after(t.streamToFile) } });
+}
+
+test("a hub that rewrites DailyDigest.json every 120 s is backed up at the first try, with time to spare", async () => {
+  const dir = tmp();
+  try {
+    for (const write of [15, 45, 75, 105]) {
+      const hub = makePeriodicHub(write);
+      const res = await captureBackup({ transport: hub.transport, baseDir: dir, quietGatePollMs: 1 });
+      assert.equal(res.captureVerified, true, `${write}`);
+      assert.equal(verifyLocalBackup(res.backupDir).verified, true, `${write}`);
+      // The migrator needs about 30 s more, to build its images and hash mtd4 again, before the next write.
+      assert.ok(hub.written + 120 - hub.now > 30, `${write}: ${hub.written + 120 - hub.now} s left`);
+    }
+
+    // The same hub without the wait: the write lands while mtd4 is read.
+    const res = await captureBackup({ transport: makePeriodicHub(15).transport, baseDir: dir, quietGateMs: 0 });
+    assert.equal(res.captureVerified, false);
+    assert.equal(res.manifest.partitions[4].changedDuringCapture, true);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
