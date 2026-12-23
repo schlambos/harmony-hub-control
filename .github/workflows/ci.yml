@@ -32,6 +32,11 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends luajit ripgrep unzip wget
           sh tools/ci/install_bun.sh "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Cache the Official Zig toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/melodious-toolchains
+          key: zig-x86_64-linux-0.16.0-70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
       - name: Run the suites
         run: sh tools/ci/run_suites.sh
 
