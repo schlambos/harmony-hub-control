@@ -1023,6 +1023,7 @@ static int create_ir_device_ex(const char *name, const char *manufacturer, const
     char *en = NULL, *em = NULL, *emo = NULL, *et = NULL, *item = NULL;
     long id, max_device_id = 0;
     int dtype;
+    char list[256];
     if (!safe_label(name) || !safe_label(manufacturer) || !safe_label(model) || !safe_label(type)) {
         snprintf(msg, msglen, "Device fields cannot be empty or contain control characters.");
         return -1;
@@ -1030,6 +1031,13 @@ static int create_ir_device_ex(const char *name, const char *manufacturer, const
     scan_ir_resource_stats(NULL, NULL, &max_device_id, NULL);
     id = max_device_id + 1;
     if (id < 90000000) id = 90000000 + (long)(time(NULL) % 9000000);
+    /* A deleted device leaves its channel list behind. Pass over its number;
+       only "no such file" means a number has no list. */
+    for (;; id++) {
+        snprintf(list, sizeof(list), RESOURCES_DIR "/CD_%ld.json", id);
+        if (access(list, F_OK) != 0) break;
+    }
+    if (errno != ENOENT) goto fail;
     dtype = harmony_device_type_id(type);
     en = json_escape_alloc(name);
     em = json_escape_alloc(manufacturer);

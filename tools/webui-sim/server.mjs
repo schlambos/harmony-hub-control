@@ -1263,7 +1263,7 @@ function resetSimFavorites() {
       const deviceId = String(entry?.Device?.["Id-"] ?? "");
       if (!deviceId) continue;
       const key = simContentKey(deviceId);
-      if (simContent.has(`CD_${key}`) || simContent.get("ContentUser")?.preferences?.[key]) {
+      if (simContent.has(`CD_${key}`)) {
         simFavorites.set(deviceId, { etag: `"sim-content-${deviceId}-0"`, contentKey: key });
       }
     }
@@ -1289,7 +1289,7 @@ function simNeededImages() {
     }
   }
   for (const [deviceId, favorites] of simFavorites) {
-    for (const pos of favorites.positions ?? []) {
+    for (const pos of simListPositions(favorites)) {
       const uuid = /^([A-Za-z0-9-]+)\.png$/.exec(pos.image ?? "")?.[1];
       if (uuid) {
         add({ kind: "logo", name: `ci_${uuid}`, deviceId, channel: pos.name,
@@ -1304,19 +1304,57 @@ function simNeededImages() {
    Favorites and CommitFavorites: a device's list is replaced as a whole, an
    uploaded logo gets a fresh name, a kept entry is named by its station. */
 const simFavoriteUuid = () => `00000000-0000-4000-8000-${String(0xf00000 + simFavoriteNext++).padStart(12, "0")}`;
+const simListPositions = (f) => f.positions ?? simShownPositions(f.contentKey, simFavoriteService(f.contentKey));
+
+/* Why a device can't get a first list, or the key and address it goes under,
+   as the hub's favoritesProfile and firstListProblem. A device made on the hub
+   has its own number as its key (the sim's own devices leave it out) and no
+   address until its first list is saved. */
+function simFirstList(deviceId) {
+  const device = findDeviceEntry(deviceId)?.Device;
+  if (!device) return { problem: "that device isn't on this hub" };
+  const key = simContentKey(deviceId);
+  const listOf = (uri) => /\/device\/(\d+)-/.exec(uri ?? "")?.[1];
+  let address = (key !== deviceId && findDeviceEntry(key)?.Device?.DeviceProfileUri) || device.DeviceProfileUri;
+  const unsaved = !address && (device.ContentProfileKey ?? Number(deviceId)) === Number(deviceId);
+  if (unsaved) {
+    if (devicesWithFeatures().some(({ Device: other }) => other !== device &&
+        (String(other?.ContentProfileKey) === key || listOf(other?.DeviceProfileUri) === key))) {
+      return { problem: "another device on this hub uses this device's channel list" };
+    }
+    address = `svcs.melodious.invalid/res/device/${key}-melodious`;
+  }
+  if (!address) return { problem: "this device was made on the hub and has no channel list to add favorites to" };
+  if ((listOf(address) ?? key) !== key) return { problem: "this device's records name two different channel lists" };
+  if (Object.values(simContent.get("ContentUser")?.preferences?.[key] ?? {}).some((service) => service?.stations?.length)) {
+    return { problem: "the hub has favorites for this device but their channel list is missing" };
+  }
+  return { key, address, unsaved };
+}
+
+/* Its first save: the list, the user record that names its stations (a new
+   one on a hub that has none) and the device's address. */
+function simStartList(deviceId, { key, address, unsaved }, positions) {
+  const user = simContent.get("ContentUser") ?? { id: simFavoriteUuid(), preferences: {} };
+  user.preferences ??= {};
+  const serviceId = simFavoriteService(key) ?? Object.keys(user.preferences).sort().map(simFavoriteService).find(Boolean) ??
+    "{00000000-0000-4000-8000-00000000511e}";
+  simContent.set(`CD_${key}`, { id: simFavoriteUuid(), device_profile_uri: address, services: { [serviceId]: { dialPositions: positions } } });
+  for (const id of [key, deviceId]) {
+    ((user.preferences[id] ??= {})[serviceId] ??= {}).stations = positions.map((position) => ({ id: position.station }));
+  }
+  if (positions.length) simContent.set("ContentUser", user);
+  if (unsaved) findDeviceEntry(deviceId).Device.DeviceProfileUri = address;
+  simFavorites.set(deviceId, { etag: `"sim-favorites-${simFavoriteNext++}"`, contentKey: key });
+}
 
 function simFavoritesReply(deviceId) {
   const reply = { ok: true, localOnly: true, deviceId, max: 64, count: 0, actionTiles: true };
   const favorites = simFavorites.get(deviceId);
   if (!favorites) {
-    const device = findDeviceEntry(deviceId)?.Device;
     reply.exists = false;
-    reply.canCreate = Boolean(device && typeof device.DeviceProfileUri === "string" && device.DeviceProfileUri);
-    if (!reply.canCreate) {
-      reply.reason = device
-        ? "this device was made on the hub and has no channel list to add favorites to"
-        : "that device isn't on this hub";
-    }
+    reply.reason = simFirstList(deviceId).problem;
+    reply.canCreate = !reply.reason;
     return reply;
   }
   reply.exists = true;
@@ -1373,13 +1411,13 @@ function handleFavoritesSet(res, params) {
   }
   if (params.positions.length > 64) return refuse(422, "a device can have at most 64 favorites");
   const old = simFavorites.get(deviceId);
+  const first = old ? null : simFirstList(deviceId);
   if (old) {
     if (params.etag != null && params.etag !== old.etag) {
       return refuse(422, "the favorites changed on the hub; reload and try again");
     }
-  } else {
-    const blocked = simFavoritesReply(deviceId).reason;
-    if (blocked) return refuse(422, blocked);
+  } else if (first.problem) {
+    return refuse(422, first.problem);
   }
   const contentKey = old?.contentKey;
   const serviceId = contentKey !== undefined ? simFavoriteService(contentKey) : undefined;
@@ -1458,6 +1496,7 @@ function handleFavoritesSet(res, params) {
       return refuse(422, `${tile.label}: an action tile needs a number no other favorite uses`);
     }
   }
+  if (first?.unsaved && !next.length) return sendJson(res, 200, simFavoritesReply(deviceId));
   for (const { entry, bytes } of newImages) {
     const uuid = simFavoriteUuid();
     simImages.set(`ci_${uuid}`, bytes);
@@ -1466,7 +1505,9 @@ function handleFavoritesSet(res, params) {
   for (const entry of next) {
     if (!entry.station) entry.station = simFavoriteUuid();
   }
-  if (contentKey !== undefined) {
+  if (first) {
+    simStartList(deviceId, first, next);
+  } else if (contentKey !== undefined) {
     const service = content?.services?.[serviceId];
     if (service) {
       if (["RokuApps", "SonosFavorites", "HeosFavorites"].includes(serviceId)) {
@@ -1504,7 +1545,7 @@ function handleFavoritesSet(res, params) {
     simFavorites.set(deviceId, { etag: `"sim-favorites-${simFavoriteNext++}"`, positions: next });
   }
   // Logos this device used and no favorite uses now.
-  const used = new Set([...simFavorites.values()].flatMap((f) => (f.positions ?? []).map((pos) => pos.image)));
+  const used = new Set([...simFavorites.values()].flatMap((f) => simListPositions(f).map((pos) => pos.image)));
   for (const pos of oldPositions) {
     if (pos.image && !used.has(pos.image)) simImages.delete(`ci_${pos.image.replace(/\.png$/, "")}`);
   }
@@ -3417,7 +3458,8 @@ function createIrDevice({ name, manufacturer, model, type }) {
   if (![name, manufacturer, model, type].every(safeLabel)) {
     return { ok: false, msg: "Device fields cannot be empty or contain control characters." };
   }
-  const id = nextId(devicesWithFeatures().map((e) => e?.Device?.["Id-"]), 90000000);
+  let id = nextId(devicesWithFeatures().map((e) => e?.Device?.["Id-"]), 90000000);
+  while (simContent.has(`CD_${id}`)) id += 1; // a deleted device's list is still there
   const typeId = deviceTypeId(type);
   deviceEntries().push({
     Device: {

@@ -4479,27 +4479,129 @@ end
     return type(image) == "string" and string.match(image, "^([%w%-]+)%.png$") or nil
   end
 
+  -- An address for a device made on this hub, which has its own key and none:
+  -- why not, or nil, the address and the DeviceList text it was chosen from.
+  -- The remote asks for a list by address and the hub finds CD_<key> by the
+  -- number in it (netservicestarter.lua localResourceName), so no other
+  -- device's key or address may mean the same list.
+  remoteImages.localProfile = function(key)
+    local text = readFile(DEVICE_LIST_FILE)
+    local decoded, deviceList = pcall(json.decode, text or "")
+    local entry = decoded and deviceEntry(deviceList, key)
+    if not entry or entry.Device.ContentProfileKey ~= tonumber(key) or present(entry.Device.DeviceProfileUri) then
+      return nil
+    end
+    for _, other in ipairs(deviceList.DevicesWithFeatures) do
+      local device = type(other) == "table" and other ~= entry and other.Device
+      if type(device) == "table" and (tostring(device.ContentProfileKey) == key or
+          string.match(tostring(device.DeviceProfileUri), "/device/(%d+)%-") == key) then
+        return "another device on this hub uses this device's channel list"
+      end
+    end
+    return nil, "svcs.melodious.invalid/res/device/" .. key .. "-melodious", text
+  end
+
   -- Why this device can't be given a favorites resource, or nil and the
-  -- profile address the resource names, plus its ContentProfileKey. A
-  -- device made on this hub has none. A device whose key is another device's
-  -- id uses that device's profile and resource.
+  -- profile address the resource names, plus its ContentProfileKey and, for
+  -- an address the device doesn't have yet, localProfile's DeviceList text. A
+  -- device whose key is another device's id uses that device's profile and
+  -- resource.
   local function favoritesProfile(deviceId)
     local key, device = remoteImages.favoriteContentKey(deviceId)
     if not device then
       return "that device isn't on this hub"
     end
     local profile = device.DeviceProfileUri
+    local problem, unsaved
     if key ~= deviceId then
       local owner = remoteImages.favoriteDevice(key)
       local ownerProfile = owner and owner.DeviceProfileUri
       if type(ownerProfile) == "string" and ownerProfile ~= "" then
         profile = ownerProfile
       end
+    elseif not present(profile) then
+      problem, profile, unsaved = remoteImages.localProfile(key)
+      if problem then
+        return problem, nil, key
+      end
     end
     if type(profile) ~= "string" or profile == "" then
       return "this device was made on the hub and has no channel list to add favorites to", nil, key
     end
-    return nil, profile, key
+    if (string.match(profile, "/device/(%d+)%-") or key) ~= key then
+      return "this device's records name two different channel lists", nil, key
+    end
+    return nil, profile, key, unsaved
+  end
+
+  -- True only when the store has no file for this record. A read that fails
+  -- any other way (damaged, not listed, not opened) is not a missing record.
+  remoteImages.recordAbsent = function(name)
+    local file, _, code = io.open("/data/resources/" .. name .. ".json", "rb")
+    if file then
+      file:close()
+    end
+    return not file and code == 2 -- ENOENT
+  end
+
+  -- Take back a record this save made. The stock store keeps its index entry,
+  -- which reads as missing without the file.
+  remoteImages.dropRecord = function(name)
+    pcall(resources.deleteResource, "application/json", name)
+    return remoteImages.recordAbsent(name)
+  end
+
+  -- Why a device without a list isn't a blank setup, or nil: a record that is
+  -- there but can't be read, or stations kept for a list that is missing.
+  remoteImages.firstListProblem = function(contentKey, contentUser)
+    local preferences = contentUser and contentUser.resource.preferences
+    local entry = type(preferences) == "table" and preferences[contentKey] or nil
+    if not remoteImages.recordAbsent("CD_" .. contentKey) or
+        not contentUser and not remoteImages.recordAbsent("ContentUser") or
+        present(preferences) and type(preferences) ~= "table" or
+        present(entry) and type(entry) ~= "table" then
+      return "the hub couldn't read this device's favorites"
+    end
+    for _, service in pairs(present(entry) and entry or {}) do
+      local stations = type(service) ~= "table" or service.stations
+      if present(stations) and (type(stations) ~= "table" or next(stations) ~= nil) then
+        return "the hub has favorites for this device but their channel list is missing"
+      end
+    end
+    return nil
+  end
+
+  -- Save a device's address through the DeviceList writer, if the list is
+  -- still the one the address was chosen from: true, or nil, why not and
+  -- whether DeviceList is as it was. The engine only passes the address on
+  -- in its config, so it isn't reloaded for it.
+  remoteImages.saveProfileAddress = function(deviceId, profile, oldText)
+    local old = resourceSnapshot("DeviceList")
+    local copied, deviceList = pcall(json.decode, oldText)
+    local entry = old and copied and deviceEntry(deviceList, deviceId)
+    if not entry then
+      return nil, "could not copy the local DeviceList", true
+    end
+    entry.Device.DeviceProfileUri = profile
+    local encoded, text = pcall(encodeDeviceList, deviceList)
+    if not encoded then
+      return nil, "could not encode DeviceList: " .. tostring(text), true
+    end
+    local saved, problem, stale = saveDeviceListText(text, deviceList, localEtag(), localHetag(), function()
+      return readFile(DEVICE_LIST_FILE) == oldText
+    end)
+    if saved then
+      return true
+    end
+    if stale then
+      return nil, "the devices changed on the hub; reload and try again", true
+    end
+    return nil, problem, saveDeviceListText(oldText, old.resource, old.etag, old.hetag, function()
+      -- Only over what was written here, whole or cut short, or not at all. A
+      -- file that can't be read, twice, may hold another client's changes.
+      local now = readFile(DEVICE_LIST_FILE) or readFile(DEVICE_LIST_FILE)
+      return now ~= nil and (now == oldText or now == string.sub(text, 1, #now))
+    end) == true
   end
 
   -- Station numbers and names from a provider lineup (CS_<serviceId>
@@ -4544,7 +4646,8 @@ end
     local resourceName = contentKey and ("CD_" .. contentKey) or ("CD_" .. deviceId)
     local snapshot = resourceSnapshot(resourceName)
     if not snapshot then
-      local problem = favoritesProfile(deviceId)
+      local problem = favoritesProfile(deviceId) or
+        remoteImages.firstListProblem(contentKey or deviceId, resourceSnapshot("ContentUser"))
       result.exists = false
       result.canCreate = problem == nil
       result.reason = problem
@@ -4709,19 +4812,25 @@ end
     local resourceName = "CD_" .. (remoteImages.favoriteContentKey(deviceId) or deviceId)
     local snapshot = resourceSnapshot(resourceName)
     local contentUser = resourceSnapshot("ContentUser")
-    local contentKey = remoteImages.favoriteContentKey(deviceId) or deviceId
+    local problem, profile, contentKey, unsaved = favoritesProfile(deviceId)
+    contentKey = contentKey or deviceId
     local content, serviceId
     if snapshot then
       if request.etag ~= nil and request.etag ~= json.null and request.etag ~= snapshot.etag then
         return refuse("the favorites changed on the hub; reload and try again")
       end
+      if not contentUser and not remoteImages.recordAbsent("ContentUser") then
+        return refuse("the hub couldn't read this device's favorites")
+      end
       content = snapshot.resource
+      -- A list made here whose device has lost its address gives it back.
+      unsaved = content.device_profile_uri == profile and unsaved
       serviceId = remoteImages.favoriteServiceFor(contentUser, contentKey)
       if not serviceId then
         serviceId = favoriteService(content)
       end
     else
-      local problem, profile = favoritesProfile(deviceId)
+      problem = problem or remoteImages.firstListProblem(contentKey, contentUser)
       if problem then
         return refuse(problem)
       end
@@ -4853,6 +4962,11 @@ end
         return refuse(tile.label .. ": an action tile needs a number no other favorite uses")
       end
     end
+    if unsaved and not snapshot and #entries == 0 then
+      local result = favoritesStatus({deviceId = deviceId})
+      result.configVersion = digest.configVersion
+      return result
+    end
 
     -- New logos first: a list never names a logo the hub doesn't hold.
     local newLogos = {}
@@ -4882,14 +4996,18 @@ end
     end
 
     local previous = snapshot and favoritesJson(snapshot.resource)
+    -- The stock store answers true whatever it wrote, so a record is back only
+    -- once it reads as it was.
+    local function putBack(name, old, text)
+      resources.saveResource("application/json", old.etag, text, name, nil, old.hetag)
+      local now = resourceSnapshot(name)
+      return now ~= nil and now.etag == old.etag and sameValue(json.decode(text), now.resource)
+    end
     local function restoreContent()
       if not snapshot then
-        return false
+        return remoteImages.dropRecord(resourceName)
       end
-      local ok = resources.saveResource(
-        "application/json", snapshot.etag, previous, resourceName, nil, snapshot.hetag
-      )
-      return ok and true or false
+      return putBack(resourceName, snapshot, previous)
     end
     -- Saved CD entries are the editor's overrides, then the dialPositions
     -- the remote wasn't showing. App services are different: the remote keeps
@@ -4933,12 +5051,19 @@ end
     local ok, saveError = saveFavoritesResource(resourceName, content, etag, localHetag())
     if not ok then
       local restored = restoreContent()
-      dropNewLogos()
+      -- A list that stays may name the new logos.
+      if restored then dropNewLogos() end
       return {ok = false, localOnly = true, rolledBack = restored, error = saveError}
     end
 
-    -- The user record repeats the station ids, in order. A hub set up
-    -- without Logitech has no such record and gets none.
+    -- The user record repeats the station ids, in order. The remote shows no
+    -- list without it, so a hub that has none gets it with its first favorites.
+    local newUser = not contentUser and #positions > 0
+    if newUser then
+      local context = resourceSnapshot("Context")
+      contentUser = {resource = {id = freshUuid(), preferences = {},
+        user_profile_uri = context and context.resource.HouseholdUserProfileUri}}
+    end
     if contentUser then
       local user = contentUser.resource
       local previousUser = favoritesJson(user)
@@ -4964,13 +5089,25 @@ end
         preference.stations = stations
       end
       ok, saveError = saveFavoritesResource("ContentUser", user, localEtag(), localHetag())
+      if ok and (newUser or not snapshot) and favoritesStatus({deviceId = deviceId}).count ~= #positions then
+        ok, saveError = false, "the hub couldn't read the saved favorites back"
+      end
+      -- DeviceList last: a full flash fails on the small records before it.
+      local restored = true
+      if ok and unsaved then
+        ok, saveError, restored = remoteImages.saveProfileAddress(deviceId, profile, unsaved)
+      end
       if not ok then
-        resources.saveResource(
-          "application/json", contentUser.etag, previousUser, "ContentUser", nil, contentUser.hetag
-        )
-        local restored = restoreContent()
-        dropNewLogos()
-        return {ok = false, localOnly = true, rolledBack = restored, error = saveError}
+        -- An old user record that doesn't read as it was is put back once more.
+        if newUser and not remoteImages.dropRecord("ContentUser") or not newUser and
+            not putBack("ContentUser", contentUser, previousUser) and
+            not putBack("ContentUser", contentUser, previousUser) then
+          -- It stays, so the list and logos it names stay with it.
+          return {ok = false, localOnly = true, rolledBack = false, error = saveError}
+        end
+        local listRestored = restoreContent()
+        if listRestored then dropNewLogos() end
+        return {ok = false, localOnly = true, rolledBack = listRestored and restored, error = saveError}
       end
     end
 
@@ -6714,8 +6851,29 @@ local function commitHaDevices(request, family)
       end
     else
       -- One counter for devices, commands and the protocol keeps every new
-      -- ID above all existing ones.
-      deviceId = tostring(nextId())
+      -- ID above all existing ones. A deleted device leaves its channel list
+      -- behind, so a number that still has one is passed over.
+      local taken
+      repeat
+        deviceId = tostring(nextId())
+        local name = "CD_" .. deviceId .. ".json"
+        local list, _, code = io.open("/data/resources/" .. name, "rb")
+        taken = list ~= nil
+        if list then
+          list:close()
+        elseif code ~= 2 then -- not ENOENT: it may be there, so look for its name
+          local looked, problem = pcall(function()
+            for entry in require("lfs").dir("/data/resources") do taken = taken or entry == name end
+          end)
+          if not looked then
+            return {
+              ok = false,
+              localOnly = true,
+              error = "could not check which device numbers are free: " .. tostring(problem)
+            }
+          end
+        end
+      until not taken
     end
     local oldEntity = old and haEntityOf(old) or nil
     local before = old and copyValue(old) or nil

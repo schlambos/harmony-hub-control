@@ -236,6 +236,25 @@ for _, item in ipairs(requests) do
 end
 check("second identical pass: every answer byte-identical (no loop)", stable)
 
+-- A box added in Melodious (#784): its first favorites give it an address, and
+-- the remote asks with that address after "device;" and the device's id beside
+-- it. A receiver added in Melodious still has no address, and is asked for too.
+local BOX_ADDRESS = "svcs.melodious.invalid/res/device/90000005-melodious"
+stored.CD_90000005 = {
+  etag = '"etag-box"', hetag = "14",
+  resource = { id = "cd-box", device_profile_uri = BOX_ADDRESS, services = { [LINEUP] = { dialPositions = {
+    { number = "702", name = "News", station = "st-box", added = true },
+  } } } },
+}
+local function fetchDevice(address, deviceId)
+  return getResource("proxy.resource?get", nil, { uri = "content://1.0/device;" .. address, deviceId = deviceId }).data
+end
+local box, receiver = fetchDevice(BOX_ADDRESS, "90000005"), fetchDevice("", "90000006")
+check("a local box's address finds its own list", box.code == "200" and box.etag == '"etag-box"' and
+  box.resource.services[LINEUP].dialPositions[1].number == "702", encode(box))
+check("a local receiver with no address gets an empty record of its own", receiver.code == "200" and
+  receiver.resource.id ~= "cd-box" and next(receiver.resource.services) == nil and receiver.uri ~= box.uri, encode(receiver))
+
 -- Nothing stored at all: the three records still answer 200 from the
 -- fallbacks, so a fresh hub syncs instead of looping 25% to 58%.
 stored.CD_12345, stored.ContentUser, stored["ci_" .. LOGO_UUID] = nil, nil, nil

@@ -3,6 +3,9 @@
 import { describe, it, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LOGO_SIZE } from "../public/js/views/favorites-model.js";
 
@@ -70,8 +73,7 @@ describe("simulator favorites", () => {
     const amp = await list("81897247");
     assert.deepEqual([amp.exists, amp.canCreate, amp.count, amp.positions], [false, true, 0, undefined]);
     const madeHere = await list("93111391");
-    assert.equal(madeHere.canCreate, false);
-    assert.match(madeHere.reason, /made on the hub/);
+    assert.deepEqual([madeHere.exists, madeHere.canCreate, madeHere.count, madeHere.reason], [false, true, 0, undefined]);
     assert.equal((await list("1")).canCreate, false);
     assert.equal((await fetch(`${BASE}/api/favorites?deviceId=5x`)).status, 400);
     assert.equal((await fetch(`${BASE}/api/favorites`)).status, 400);
@@ -192,12 +194,74 @@ describe("simulator favorites", () => {
     assert.deepEqual([r.ok, r.count, r.positions], [true, 0, undefined]);
   });
 
-  it("starts favorites for a device that had none, but not for one made on the hub", async () => {
+  it("starts favorites for a device that had none, but not for one the hub doesn't have", async () => {
     const r = await (await post("/api/favorites", { deviceId: "81897247", positions: [{ number: "1", name: "One" }] })).json();
     assert.deepEqual([r.ok, r.exists, r.count], [true, true, 1]);
-    const refused = await post("/api/favorites", { deviceId: "93111391", positions: [{ number: "1", name: "One" }] });
+    const refused = await post("/api/favorites", { deviceId: "1", positions: [{ number: "1", name: "One" }] });
     assert.equal(refused.status, 422);
-    assert.match((await refused.json()).error, /made on the hub/);
+    assert.match((await refused.json()).error, /isn't on this hub/);
+  });
+
+  it("starts, reopens and edits the list of a cable box added in Melodious (#784)", async () => {
+    const devices = async () => (await getJson("/api/activity-config")).deviceList.DevicesWithFeatures.map((e) => e.Device);
+    await fetch(`${BASE}/ir/new-device`, { method: "POST", body: new URLSearchParams({
+      name: "Cable box", manufacturer: "Acme", model: "X1", type: "Media Player" }) });
+    const box = String((await devices()).find((d) => d.Name === "Cable box")["Id-"]);
+    const before = await devices();
+    assert.deepEqual([(await list(box)).exists, (await list(box)).canCreate], [false, true]);
+    const nothing = await (await post("/api/favorites", { deviceId: box, positions: [] })).json();
+    assert.deepEqual([nothing.ok, nothing.exists, nothing.count], [true, false, 0]);
+    assert.deepEqual(await devices(), before, "opening the editor and an empty save change no device");
+
+    const saved = await (await post("/api/favorites", { deviceId: box, logos: [png(54, 54, 5)], positions: [
+      { number: "702", name: "News", logo: 0 }, { number: "5.1", name: "Kids" },
+    ] })).json();
+    assert.deepEqual(saved.positions.map((p) => [p.number, p.name, p.stored]), [["702", "News", true], ["5.1", "Kids", undefined]]);
+    assert.deepEqual(await list(box), saved, "reopened as saved");
+    const address = async (id) => (await devices()).find((d) => String(d["Id-"]) === id).DeviceProfileUri;
+    assert.equal(await address(box), `svcs.melodious.invalid/res/device/${box}-melodious`);
+
+    const stale = await post("/api/favorites", { deviceId: box, etag: "\"old\"", positions: [] });
+    assert.equal(stale.status, 422);
+    const [news, kids] = saved.positions;
+    const edited = await (await post("/api/favorites", { deviceId: box, etag: saved.etag, positions: [
+      { number: "5.1", name: "Children", station: kids.station },
+      { number: "702", name: "News", station: news.station, image: news.image },
+      { number: "9", name: "Sport" },
+    ] })).json();
+    assert.deepEqual(edited.positions.map((p) => [p.name, p.stored]), [["Children", undefined], ["News", true], ["Sport", undefined]]);
+    const logos = (await getJson("/api/remote-images")).images.filter((i) => i.deviceId === box);
+    assert.deepEqual(logos.map((i) => [i.name, i.stored]), [[news.logo, true]]);
+
+    // A second device made here has a list and an address of its own.
+    await post("/api/favorites", { deviceId: "93111391", positions: [{ number: "1", name: "One" }] });
+    assert.equal(await address("93111391"), "svcs.melodious.invalid/res/device/93111391-melodious");
+    assert.deepEqual((await list("93111391")).positions.map((p) => p.name), ["One"]);
+    assert.deepEqual(await list(box), edited);
+  });
+
+  it("doesn't give a new device the number, and with it the list, of a deleted one (#784)", async () => {
+    const add = async (name) => {
+      await fetch(`${BASE}/ir/new-device`, { method: "POST", body: new URLSearchParams({
+        name, manufacturer: "Acme", model: "X1", type: "Media Player" }) });
+      const { deviceList } = await getJson("/api/activity-config");
+      return String(deviceList.DevicesWithFeatures.find((e) => e.Device.Name === name).Device["Id-"]);
+    };
+    const remove = async (deviceId) => (await fetch(`${BASE}/ir/delete-device`, {
+      method: "POST", body: new URLSearchParams({ deviceId }) })).status;
+    const save = async (deviceId, name) => (await post("/api/favorites", { deviceId, positions: [{ number: "702", name }] })).json();
+
+    const box = await add("Cable box");
+    assert.equal(await remove(box), 200);
+    assert.equal(await add("Second box"), box, "a number that has no list is free again");
+
+    assert.equal((await save(box, "News")).ok, true);
+    assert.equal(await remove(box), 200);
+    const next = await add("Third box");
+    assert.equal(Number(next), Number(box) + 1);
+    const editor = await list(next);
+    assert.deepEqual([editor.exists, editor.canCreate, editor.count, editor.positions], [false, true, 0, undefined]);
+    assert.deepEqual((await save(next, "Kids")).positions.map((p) => p.name), ["Kids"]);
   });
 
   it("answers 400 for a malformed request and 422 for one the hub refuses", async () => {
@@ -297,5 +361,68 @@ describe("simulator favorites with a provider lineup", () => {
       ["3", "Lineup Three", "1003"],
       ["4", "Override Four", "1004"],
     ]);
+  });
+});
+
+describe("simulator favorites a first save must not guess at (#784)", () => {
+  // The same simulator, on a made-up set of devices of its own.
+  const device = (id, key, uri) => ({ Device: { "Id-": id, Name: `D${id}`, ContentProfileKey: key, DeviceProfileUri: uri } });
+  const own = (key) => `svcs.example.invalid/res/device/${key}-x`;
+  const fixture = {
+    deviceList: { DevicesWithFeatures: [
+      device(1, 1, ""), device(2, 1, own(2)), // 2 keeps its list under 1's key
+      device(3, 3, ""), device(4, 4, own(3)), // 4's address names 3's key
+      device(5, 6, ""), device(6, 6, ""), // 5 uses 6's list, and neither has an address
+      device(7, 7, own(70)), // its address names another key
+      device(8, 8, ""), // stations below, no list
+      device(9, 10, ""), device(10, 10, own(10)), // 9 uses 10's list and address
+    ] },
+    content: { ContentUser: { id: "user", preferences: { 8: { "{svc}": { stations: [{ id: "s" }] } } } } },
+  };
+  const port = 20300 + Math.floor(Math.random() * 200); // a range no other sim test uses
+  let dir;
+  let other;
+
+  before(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "sim-favorites-"));
+    fs.mkdirSync(path.join(dir, "fixtures"));
+    fs.copyFileSync(SERVER, path.join(dir, "server.mjs"));
+    fs.symlinkSync(path.join(path.dirname(SERVER), "public"), path.join(dir, "public"));
+    fs.writeFileSync(path.join(dir, "fixtures", "activity-config.json"), JSON.stringify(fixture));
+    other = spawn(process.execPath, [path.join(dir, "server.mjs")], { env: { ...process.env, PORT: String(port) }, stdio: ["ignore", "pipe", "inherit"] });
+    await new Promise((resolve, reject) => {
+      other.stdout.on("data", (chunk) => { if (String(chunk).includes("Listening")) resolve(); });
+      other.on("exit", (code) => reject(new Error(`simulator exited (${code})`)));
+    });
+    await fetch(`http://127.0.0.1:${port}/api/sim/reset`, { method: "POST" }); // loads the fixture's content too
+  });
+
+  after(() => {
+    other?.kill();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const ask = async (id) => (await fetch(`http://127.0.0.1:${port}/api/favorites?deviceId=${id}`)).json();
+  const save = (id) => fetch(`http://127.0.0.1:${port}/api/favorites`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ deviceId: id, positions: [{ number: "1", name: "One" }] }),
+  });
+
+  it("refuses, with the reason the editor shows, and saves nothing", async () => {
+    for (const [id, reason] of [["1", /another device/], ["3", /another device/], ["5", /made on the hub/],
+      ["7", /two different channel lists/], ["8", /channel list is missing/]]) {
+      const seen = await ask(id);
+      assert.deepEqual([seen.exists, seen.canCreate], [false, false], id);
+      assert.match(seen.reason, reason);
+      const refused = await save(id);
+      assert.equal(refused.status, 422, id);
+      assert.equal((await refused.json()).error, seen.reason);
+      assert.deepEqual(await ask(id), seen);
+    }
+  });
+
+  it("starts the list a device shares with the one its key names", async () => {
+    assert.equal((await ask("9")).canCreate, true);
+    assert.equal((await (await save("9")).json()).count, 1);
   });
 });
