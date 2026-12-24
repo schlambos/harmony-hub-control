@@ -92,7 +92,7 @@ if free < 1536:
 image = (b'\\x19\\x85' + sha.encode()).ljust(int(os.environ.get('FAKE_BLOCKS', '2')) * 65536, b'\\xff')
 open(a['--out'], 'wb').write(image)
 open(a['--out'] + '.sha256', 'w').write(hashlib.sha256(image).hexdigest() + '\\n')
-json.dump({'estimatedFreeKiB': free}, open(a['--out'] + '.report.json', 'w'))
+json.dump({'estimatedFreeKiB': free, 'warnings': os.environ.get('FAKE_WARNINGS', '').splitlines()}, open(a['--out'] + '.report.json', 'w'))
 json.dump([sys.argv[1:], open(a['--dropbear-pin']).read()], open(a['--out'] + '.argv', 'w'))
 `;
 
@@ -390,6 +390,8 @@ class FakeHub {
       this.unplugged = true;
       if (fault.backAfter) setTimeout(() => { this.unplugged = false; }, fault.backAfter);
     }
+    if (fault.slow) await new Promise((r) => setTimeout(r, fault.slow));
+    if (fault.silent) return; // nothing tells the PC
     if (fault.cut) return void socket.destroy();
     if (fault.status) return reply(fault.status, { ok: false, error: fault.error });
     reply(json.error ? 400 : 200, fault.json ?? json);
@@ -714,6 +716,15 @@ test("Step 0 stopped by a build starts over with a new backup, and can use anoth
   for (const [file, was] of Object.entries(saved)) assert.equal(now[file], was, file);
 });
 
+test("what the data builder warns about is shown once", async (t) => {
+  process.env.FAKE_WARNINGS = "hub_id absent\nauthorized_keys absent";
+  t.after(() => { delete process.env.FAKE_WARNINGS; });
+  const env = await setup(t);
+  await env.run();
+  assertMoved(env, "warned");
+  assert.deepEqual(env.steps.filter((s) => / absent$/.test(s)), ["Warning: hub_id absent", "Warning: authorized_keys absent"]);
+});
+
 test("a hub that writes while it is backed up gets three tries, each in a new folder", async (t) => {
   const env = await setup(t);
   let reads = 0;
@@ -861,6 +872,34 @@ test("journal lost after a second backup, anywhere else: nothing is written unti
   assert.equal(env.hub.mode, "layout-r");
 });
 
+test("a second backup is found where it was saved: beside the first one, or in the default folder", async (t) => {
+  const env = await setupReady(t);
+  const first = env.migration().slice(0, -".migration".length);
+  for (const [boundary, lost] of [["data done", false], ["final-boot done", true]]) {
+    for (const where of ["beside", "default folder, same name", "default folder, other name"]) {
+      const label = `${boundary}, ${where}`;
+      env.again();
+      env.hub.part(4)[2] = 0x77;
+      const elsewhere = fs.mkdtempSync(path.join(env.dir, "default-"));
+      if (where.endsWith("other name")) fs.mkdirSync(path.join(elsewhere, path.basename(first))); // so that name is taken
+      const base = where === "beside" ? env.backups : elsewhere;
+      const run = (options) => env.run({ migrationDir: first, backupBaseDir: elsewhere, ...options });
+      await assert.rejects(run({ backupBaseDir: base, onStep: (e) => { if (`${e.step} ${e.status}` === boundary) throw new Error("stopped"); } }), /stopped/, label);
+      if (lost) fs.rmSync(path.join(env.migration(), "journal.json"));
+      await run();
+      assertMoved(env, label);
+      const second = path.join(base, env.journal().dataBackup.folder);
+      assert.equal(env.hub.part(4).toString("latin1", 2, 66), sha256(fs.readFileSync(path.join(second, "mtd4.bin"))), label);
+      if (where === "beside") {
+        fs.rmSync(path.join(second, "manifest.json"));
+        await assert.rejects(run(), refusedWith("backup", /doesn't check out/), label);
+      }
+      remove(second);
+      remove(elsewhere);
+    }
+  }
+});
+
 test("stopped at any step boundary with the power cut, the hub still starts and the next run finishes", async (t) => {
   const env = await setupReady(t);
   for (const lost of [false, true]) {
@@ -967,6 +1006,34 @@ test("a hub that loses power once stage-2 is written starts 3.0, and the same ru
   env.hub.http = (req, res) => (++asked === 2 ? res.destroy() : FakeHub.prototype.http.call(env.hub, req, res));
   await env.run();
   assertMoved(env, "silent for a moment");
+});
+
+test("a reply that never comes: 3.0 is looked for, and a slow write is left alone", async (t) => {
+  const env = await setupReady(t);
+  const run = async (fault) => {
+    env.again();
+    env.hub.faults.push({ target: "/flash/stage2", ...fault });
+    const start = Date.now();
+    await env.run({ timeouts: { stallMs: 1000, replyMs: 60000 } });
+    assertMoved(env, JSON.stringify(fault));
+    assert.ok(Date.now() - start < 30000, "well before replyMs");
+  };
+  await run({ silent: true, powerCut: true, backAfter: 100 });
+  assert.deepEqual(env.hub.log.slice(-2), ["/flash/stage2", "recovery key"]); // no second store and no restart
+
+  // Recovery has SSH and 3.0's partitions too. With its address given as the hub's, it must not be taken for 3.0.
+  let asked = 0;
+  const { ssh, exec } = FakeHub.prototype;
+  const as3 = (hub) => Object.assign(Object.create(hub), { mode: "layout-r" });
+  t.mock.method(FakeHub.prototype, "ssh", async function (...args) {
+    if (this.mode !== "recovery") return ssh.apply(this, args);
+    asked++;
+    return (await ssh.apply(as3(this), args)).replace("-k6s2", "-recovery");
+  });
+  t.mock.method(FakeHub.prototype, "exec", function (...args) { return exec.apply(this.mode === "recovery" ? as3(this) : this, args); });
+  await run({ slow: 2500 });
+  assert.ok(asked > 0, "3.0 was looked for meanwhile");
+  assert.deepEqual(env.hub.log.slice(-3), ["/flash/stage2", "/reboot", "recovery key"]);
 });
 
 test("mtdflash is tried twice, and one left running by an earlier run is waited for", async (t) => {

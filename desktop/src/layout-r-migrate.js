@@ -209,6 +209,14 @@ function createRecovery({ host, port, timeouts: t, inLayoutR }) {
         clearTimeout(timer);
         if (!over) timer = setTimeout(lost, ms, why);
       };
+      // A PC isn't always told that the hub lost its power. Once a reply is late, look for 3.0 as well, and stop waiting only
+      // if this hub runs it: as long as a write goes on, however slowly, the hub is in recovery.
+      const lookFor3 = async () => {
+        for (let ms = t.stallMs; !over; ms = t.pollMs) {
+          await new Promise((r) => { setTimeout(r, ms).unref(); }); // it mustn't keep the program open after the reply
+          if (!over && await inLayoutR()) settle(reject, new MigrateError("layout-r", "The hub has started 3.0."));
+        }
+      };
       const send = (at) => {
         if (file && at < file.body.length) {
           within(t.stallMs, "the upload stalled");
@@ -216,6 +224,7 @@ function createRecovery({ host, port, timeouts: t, inLayoutR }) {
         } else {
           within(method === "POST" ? t.replyMs : t.stallMs, "no reply");
           req.end();
+          if (method === "POST") lookFor3();
         }
       };
       within(t.connectMs, "it isn't answering");
@@ -355,8 +364,9 @@ class Migration {
   /** Asked while recovery is silent: once stage-2 is written, a hub that loses power starts 3.0 instead. */
   async inLayoutR() {
     if (!this.journal || this.status("stage2") === "pending") return false;
-    const { labels, mfg } = await this.readSystem().catch(() => ({}));
-    return labels === LAYOUT_R_LABELS && mfg === this.journal.hub.mtd6Sha256;
+    const { kernel, labels, mfg } = await this.readSystem().catch(() => ({}));
+    // Recovery's own SSH shows the same partitions, if its address was given as the hub's.
+    return labels === LAYOUT_R_LABELS && !kernel.endsWith("-recovery") && mfg === this.journal.hub.mtd6Sha256;
   }
 
   async waitForHub(ms) {
@@ -487,7 +497,16 @@ class Migration {
     // If this stops, no journal has been saved yet, so the next run asks again.
     if (lost) journal.dataBackup = saved(await this.findDataBackup(original, live));
     const { dataBackup } = journal;
-    this.data = dataBackup.folder === original.folder ? original : this.openBackup(path.join(path.dirname(dir), dataBackup.folder));
+    // Beside `original`, or where capture() put it. It can have the same name there, so go by the manifest.
+    const places = [path.dirname(dir), this.backupBaseDir].map((base) => path.join(base, dataBackup.folder));
+    const isIt = (place) => {
+      try {
+        return readManifest(place).manifestSha256 === dataBackup.manifestSha256;
+      } catch {
+        return false;
+      }
+    };
+    this.data = dataBackup.manifestSha256 === original.manifestSha256 ? original : this.openBackup(places.find(isIt) ?? places[0]);
     if (original.manifestSha256 !== journal.originalBackup.manifestSha256 || this.data.manifestSha256 !== dataBackup.manifestSha256) {
       throw new MigrateError("backup", "The backup isn't the one this move was started with.");
     }
@@ -517,6 +536,7 @@ class Migration {
     const image = asImage(body, SIZES[label]);
     this.journal.images[label] = { from, size: body.length, sha256: image.sha256, padded: image.padded };
     journals.saveJournal(this.dir, this.journal);
+    for (const warning of report?.warnings ?? []) this.say(`Warning: ${warning}`);
     return image;
   }
 
