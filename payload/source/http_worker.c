@@ -7,14 +7,15 @@
  * The supervisor allows one outstanding send per plugin. Valid commands are
  * therefore acknowledged as "queued" immediately. Each device has one active
  * request and four waiting commands; different devices progress concurrently
- * in this nonblocking poll loop. Final outcomes arrive in state.changed.
+ * in the worker SDK's nonblocking poll loop (plugins/sdk/worker_runtime.c), which
+ * also talks to the hub. Final outcomes arrive in state.changed.
  *
  * Test hook: tools/http-devices-test/probe.c includes this file with connect
- * and poll substituted. Production builds use the real sockets below.
+ * substituted, and the SDK's loop with poll substituted. Production builds use
+ * the real sockets.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
-#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -31,17 +32,23 @@
 #include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
-#include <time.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #ifdef __APPLE__
 #include <ifaddrs.h>
 #endif
 
+#include "plugins/sdk/worker_json.h"
+#include "plugins/sdk/worker_runtime.h"
+#include "plugins/sdk/worker_util.h"
+
+/* Row commands are plugin protocol 1.2; the SDK speaks 1.1 unless it is told. */
+#if !defined(WORKER_PROTOCOL_MINOR) || WORKER_PROTOCOL_MINOR < 2
+#error "build with -DWORKER_PROTOCOL_MINOR=2 (tools/plugins/build_plugin.sh --minor 2)"
+#endif
+
 #define VERSION "1.0.0"
-#define IPC_FD 3
-#define FRAME_MAX 32768
-#define OUT_CAP (128 * 1024)
 #define MAX_DEVICES 16
 #define QUEUE_WAITING 4
 #define QUEUE_SLOTS (QUEUE_WAITING + 1)
@@ -56,33 +63,14 @@
 #define RESPONSE_MAX 4096
 #define CONNECT_MS 1000
 #define TOTAL_MS 2000
+#define POLL_MS 100
 
 #ifndef HTTP_CONNECT
 #define HTTP_CONNECT connect
 #endif
-#ifndef HTTP_POLL
-#define HTTP_POLL poll
-#endif
 
-static int minor_ver = -1;
-static int ipc_alive = 1;
+static struct worker_ctx *g_ctx;
 static int stopping;
-static long long stop_at;
-static unsigned char in_buf[4 + FRAME_MAX];
-static size_t in_n;
-static unsigned char out_buf[OUT_CAP];
-static size_t out_n, out_off;
-
-static long long now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
-static void secure_zero(void *ptr, size_t len) {
-    volatile unsigned char *p = (volatile unsigned char *)ptr;
-    while (len--) *p++ = 0;
-}
 
 static void logmsg(const char *fmt, ...) {
     va_list ap;
@@ -94,92 +82,16 @@ static void logmsg(const char *fmt, ...) {
     fflush(stderr);
 }
 
-/* ---- bounded JSON reader ---- */
-static const char *j_skip_ws(const char *p, const char *end) {
-    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
-    return p;
-}
-
-static const char *j_skip_str(const char *p, const char *end) {
-    if (p >= end || *p != '"') return p;
-    p++;
-    while (p < end) {
-        if (*p == '\\' && p + 1 < end) { p += 2; continue; }
-        if (*p == '"') return p + 1;
-        p++;
-    }
-    return end;
-}
-
-static const char *j_skip_val(const char *p, const char *end) {
-    p = j_skip_ws(p, end);
-    if (p >= end) return end;
-    if (*p == '"') return j_skip_str(p, end);
-    if (*p == '{' || *p == '[') {
-        char stack[16];
-        int depth = 0;
-        while (p < end) {
-            if (*p == '"') { p = j_skip_str(p, end); continue; }
-            if (*p == '{' || *p == '[') {
-                if (depth >= (int)sizeof(stack)) return end;
-                stack[depth++] = *p++;
-                continue;
-            }
-            if (*p == '}' || *p == ']') {
-                if (!depth || (stack[depth - 1] == '{' && *p != '}') ||
-                    (stack[depth - 1] == '[' && *p != ']')) return end;
-                depth--;
-                p++;
-                if (!depth) return p;
-                continue;
-            }
-            p++;
-        }
-        return end;
-    }
-    while (p < end && *p != ',' && *p != '}' && *p != ']' &&
-           *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
-    return p;
-}
-
-static const char *j_obj_find(const char *obj, const char *end, const char *key,
-                              const char **value_end) {
-    const char *p = j_skip_ws(obj, end);
-    size_t key_len = strlen(key);
-    if (p >= end || *p != '{') return NULL;
-    p++;
-    for (;;) {
-        p = j_skip_ws(p, end);
-        if (p >= end || *p == '}') return NULL;
-        if (*p != '"') return NULL;
-        const char *key_end = j_skip_str(p, end);
-        const char *colon = j_skip_ws(key_end, end);
-        if (colon >= end || *colon != ':') return NULL;
-        const char *value = j_skip_ws(colon + 1, end);
-        const char *vend = j_skip_val(value, end);
-        if (vend == end && value < end && *value != '"' && *value != '{' && *value != '[') return NULL;
-        if ((size_t)(key_end - p - 2) == key_len && !memcmp(p + 1, key, key_len)) {
-            if (value_end) *value_end = vend;
-            return value;
-        }
-        p = j_skip_ws(vend, end);
-        if (p < end && *p == ',') { p++; continue; }
-        return NULL;
-    }
-}
-
-static int hex_nibble(int c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
+/* ---- strict JSON values ----
+ * The SDK finds the members. Its string reader cuts a long value short and turns a
+ * non-ASCII \u escape into a space, and its number reader refuses 80.0. Here a
+ * long or malformed value must be refused, and a body must go out as it was saved.
+ */
 static int hex4(const char *p, const char *end, unsigned *value) {
     if (p + 4 > end) return -1;
     unsigned v = 0;
     for (int i = 0; i < 4; i++) {
-        int h = hex_nibble((unsigned char)p[i]);
+        int h = w_hex_nibble((unsigned char)p[i]);
         if (h < 0) return -1;
         v = (v << 4) | (unsigned)h;
     }
@@ -212,7 +124,7 @@ static int j_decode_str(const char *p, const char *end, char *out, size_t cap) {
     if (!cap) return -1;
     out[0] = 0;
 #define J_STRING_FAIL() do { out[0] = 0; return -1; } while (0)
-    p = j_skip_ws(p, end);
+    p = wjson_skip_ws(p, end);
     if (p >= end || *p != '"') J_STRING_FAIL();
     p++;
     while (p < end && *p != '"') {
@@ -266,14 +178,14 @@ static int j_decode_str(const char *p, const char *end, char *out, size_t cap) {
 static int j_obj_str(const char *obj, const char *end, const char *key,
                      char *out, size_t cap) {
     const char *vend = NULL;
-    const char *value = j_obj_find(obj, end, key, &vend);
+    const char *value = wjson_find(obj, end, key, &vend);
     if (!value) { if (cap) out[0] = 0; return -1; }
     return j_decode_str(value, vend, out, cap);
 }
 
 static int j_obj_int(const char *obj, const char *end, const char *key, int *out) {
     const char *vend = NULL;
-    const char *value = j_obj_find(obj, end, key, &vend);
+    const char *value = wjson_find(obj, end, key, &vend);
     if (!value || value >= vend || (size_t)(vend - value) >= 32) return -1;
     char buf[32];
     memcpy(buf, value, (size_t)(vend - value));
@@ -290,102 +202,18 @@ static int j_obj_int(const char *obj, const char *end, const char *key, int *out
 static int optional_str(const char *obj, const char *end, const char *key,
                         char *out, size_t cap, int *present) {
     const char *vend = NULL;
-    const char *value = j_obj_find(obj, end, key, &vend);
+    const char *value = wjson_find(obj, end, key, &vend);
     *present = value != NULL;
     if (!value) { out[0] = 0; return 0; }
     return j_decode_str(value, vend, out, cap);
 }
 
-/* ---- bounded JSON output and hub IPC ---- */
-struct sbuf { char *buf; size_t len, cap; int over; };
-
-static void sb_init(struct sbuf *s, size_t cap) {
-    memset(s, 0, sizeof(*s));
-    s->buf = (char *)malloc(cap ? cap : 64);
-    if (s->buf) { s->cap = cap; s->buf[0] = 0; } else s->over = 1;
-}
-
-static void sb_free(struct sbuf *s) { free(s->buf); memset(s, 0, sizeof(*s)); }
-
-static void sb_raw(struct sbuf *s, const char *raw, size_t len) {
-    if (s->over || !s->buf || len > s->cap - s->len - 1) { s->over = 1; return; }
-    memcpy(s->buf + s->len, raw, len);
-    s->len += len;
-    s->buf[s->len] = 0;
-}
-
-static void sb(struct sbuf *s, const char *fmt, ...) {
-    if (s->over || !s->buf) { s->over = 1; return; }
-    va_list ap;
-    va_start(ap, fmt);
-    int wanted = vsnprintf(s->buf + s->len, s->cap - s->len, fmt, ap);
-    va_end(ap);
-    if (wanted < 0 || (size_t)wanted >= s->cap - s->len) { s->over = 1; return; }
-    s->len += (size_t)wanted;
-}
-
-static void sb_str(struct sbuf *s, const char *text) {
-    sb(s, "\"");
-    for (const unsigned char *p = (const unsigned char *)(text ? text : ""); *p; p++) {
-        if (*p == '"' || *p == '\\') sb(s, "\\%c", *p);
-        else if (*p == '\n') sb(s, "\\n");
-        else if (*p == '\r') sb(s, "\\r");
-        else if (*p == '\t') sb(s, "\\t");
-        else if (*p < 0x20) sb(s, "\\u%04x", *p);
-        else sb(s, "%c", *p);
-    }
-    sb(s, "\"");
-}
-
-static void put_be32(unsigned char *p, uint32_t value) {
-    p[0] = (unsigned char)(value >> 24); p[1] = (unsigned char)(value >> 16);
-    p[2] = (unsigned char)(value >> 8); p[3] = (unsigned char)value;
-}
-
-static int ipc_queue(const char *json, size_t len) {
-    if (!ipc_alive || !len || len >= FRAME_MAX) return -1;
-    size_t pending = out_n - out_off;
-    if (pending + 4 + len > OUT_CAP) return -1;
-    if (out_n + 4 + len > OUT_CAP) {
-        memmove(out_buf, out_buf + out_off, pending);
-        out_n = pending;
-        out_off = 0;
-    }
-    put_be32(out_buf + out_n, (uint32_t)len);
-    memcpy(out_buf + out_n + 4, json, len);
-    out_n += 4 + len;
-    return 0;
-}
-
-static void ipc_flush(void) {
-    while (ipc_alive && out_off < out_n) {
-        ssize_t written = send(IPC_FD, out_buf + out_off, out_n - out_off, 0);
-        if (written > 0) { out_off += (size_t)written; continue; }
-        if (written < 0 && errno == EINTR) continue;
-        if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-        ipc_alive = 0;
-        break;
-    }
-    if (out_off == out_n) out_off = out_n = 0;
-}
-
 static void reply_result(const char *id_raw, const char *result) {
-    size_t cap = strlen(result) + 64;
-    char *frame = (char *)malloc(cap);
-    if (!frame) return;
-    int len = snprintf(frame, cap, "{\"id\":%s,\"result\":%s}", id_raw, result);
-    if (len > 0 && (size_t)len < cap) ipc_queue(frame, (size_t)len);
-    free(frame);
+    worker_reply_ok(g_ctx, id_raw, result);
 }
 
 static void reply_error(const char *id_raw, const char *code, const char *message) {
-    struct sbuf s;
-    sb_init(&s, 640);
-    sb(&s, "{\"id\":%s,\"error\":{\"code\":\"%s\",\"message\":", id_raw, code);
-    sb_str(&s, message ? message : "");
-    sb(&s, "}}");
-    if (!s.over) ipc_queue(s.buf, s.len);
-    sb_free(&s);
+    worker_reply_err(g_ctx, id_raw, code, message);
 }
 
 /* ---- destination and command validation ---- */
@@ -482,7 +310,7 @@ static int parse_destination(const char *values, const char *end,
         strcmp(canonical, host) || !private_destination(*address)) return -1;
     *port = 80;
     const char *port_end = NULL;
-    if (j_obj_find(values, end, "port", &port_end)) {
+    if (wjson_find(values, end, "port", &port_end)) {
         int number;
         if (j_obj_int(values, end, "port", &number) < 0 || number < 1 || number > 65535) return -1;
         *port = (unsigned)number;
@@ -555,22 +383,22 @@ static int parse_command_fields(const char *object, const char *end,
 static const char *custom_row(const char *values, const char *end, const char *wanted,
                               const char **row_end, const char **error) {
     const char *rows_end = NULL;
-    const char *rows = j_obj_find(values, end, "commands", &rows_end);
+    const char *rows = wjson_find(values, end, "commands", &rows_end);
     *row_end = NULL;
     *error = NULL;
     if (!rows) return NULL;
-    const char *p = j_skip_ws(rows, rows_end);
+    const char *p = wjson_skip_ws(rows, rows_end);
     if (p >= rows_end || *p != '[') { *error = "Custom commands must be a table."; return NULL; }
     p++;
     const char *found = NULL;
     while (p < rows_end) {
-        p = j_skip_ws(p, rows_end);
+        p = wjson_skip_ws(p, rows_end);
         if (p < rows_end && *p == ']') break;
-        const char *current_end = j_skip_val(p, rows_end);
+        const char *current_end = wjson_skip_val(p, rows_end);
         if (current_end == rows_end) { *error = "Invalid custom command table."; return NULL; }
         char label[49];
         const char *label_end = NULL;
-        const char *label_value = j_obj_find(p, current_end, "label", &label_end);
+        const char *label_value = wjson_find(p, current_end, "label", &label_end);
         if (label_value) {
             if (j_decode_str(label_value, label_end, label, sizeof(label)) < 0) {
                 *error = "Invalid command label.";
@@ -590,7 +418,7 @@ static const char *custom_row(const char *values, const char *end, const char *w
                 *row_end = current_end;
             }
         }
-        p = j_skip_ws(current_end, rows_end);
+        p = wjson_skip_ws(current_end, rows_end);
         if (p < rows_end && *p == ',') { p++; continue; }
         if (p < rows_end && *p == ']') break;
         *error = "Invalid custom command table.";
@@ -664,6 +492,7 @@ struct device {
     char error[192];
     int active;
     int fd;
+    short events;
     int connecting;
     size_t wire_sent;
     long long deadline;
@@ -694,27 +523,34 @@ static struct device *device_by_id(const char *id, int create) {
     return free_device;
 }
 
-static void device_clear(struct device *d) {
-    if (d->fd >= 0) close(d->fd);
-    secure_zero(d, sizeof(*d));
+static void close_socket(struct device *d) {
+    if (d->fd < 0) return;
+    worker_unwatch_fd(g_ctx, d->fd);
+    close(d->fd);
     d->fd = -1;
 }
 
-static void device_state_json(struct sbuf *s, const struct device *d, int with_id) {
-    if (with_id) { sb(s, "\"deviceId\":"); sb_str(s, d->id); sb(s, ","); }
-    sb(s, "\"reachable\":%s,\"keys_sent\":%lu,\"connects\":%lu,\"error\":",
-       d->reachable ? "true" : "false", d->keys_sent, d->connects);
-    sb_str(s, d->error);
+static void device_clear(struct device *d) {
+    close_socket(d);
+    w_secure_zero(d, sizeof(*d));
+    d->fd = -1;
+}
+
+static void device_state_json(struct wbuf *s, const struct device *d, int with_id) {
+    if (with_id) { wbuf_printf(s, "\"deviceId\":"); wbuf_str(s, d->id); wbuf_printf(s, ","); }
+    wbuf_printf(s, "\"reachable\":%s,\"keys_sent\":%lu,\"connects\":%lu,\"error\":",
+                d->reachable ? "true" : "false", d->keys_sent, d->connects);
+    wbuf_str(s, d->error);
 }
 
 static void emit_state(struct device *d) {
-    struct sbuf s;
-    sb_init(&s, 1024);
-    sb(&s, "{\"event\":\"state.changed\",\"params\":{");
+    char state[1024];
+    struct wbuf s;
+    wbuf_init_fixed(&s, state, sizeof(state));
+    wbuf_printf(&s, "{");
     device_state_json(&s, d, 1);
-    sb(&s, "}}");
-    if (!s.over) ipc_queue(s.buf, s.len);
-    sb_free(&s);
+    wbuf_printf(&s, "}");
+    if (!s.over) worker_emit_state_changed_now(g_ctx, state);
 }
 
 static void reject_command(struct device *d, const char *command, const char *message) {
@@ -728,8 +564,7 @@ static void finish_active(struct device *d, const char *error, int status, int r
     if (!d->active) return;
     char command[COMMAND_MAX];
     snprintf(command, sizeof(command), "%s", d->queue[0].command);
-    if (d->fd >= 0) close(d->fd);
-    d->fd = -1;
+    close_socket(d);
     d->active = 0;
     d->connecting = 0;
     int success = !error && status >= 200 && status < 300;
@@ -750,7 +585,7 @@ static void finish_active(struct device *d, const char *error, int status, int r
     if (d->count) {
         d->count--;
         if (d->count) memmove(&d->queue[0], &d->queue[1], d->count * sizeof(d->queue[0]));
-        secure_zero(&d->queue[d->count], sizeof(d->queue[0]));
+        w_secure_zero(&d->queue[d->count], sizeof(d->queue[0]));
     }
     d->wire_sent = 0;
     d->response_len = 0;
@@ -778,7 +613,7 @@ static void start_device(struct device *d) {
     d->active = 1;
     d->wire_sent = 0;
     d->response_len = 0;
-    d->deadline = now_ms() + TOTAL_MS;
+    d->deadline = w_now_ms() + TOTAL_MS;
     d->connect_deadline = d->deadline - TOTAL_MS + CONNECT_MS;
     struct pending_command *pending = &d->queue[0];
     if (!private_destination(pending->address) || hub_address(pending->address)) {
@@ -887,15 +722,15 @@ static int configuration_values(const char *params, const char *pend,
                                 const char **values, const char **values_end,
                                 size_t *configuration_len, int require_configuration) {
     const char *configuration_end = NULL;
-    const char *configuration = j_obj_find(params, pend, "configuration", &configuration_end);
+    const char *configuration = wjson_find(params, pend, "configuration", &configuration_end);
     if (configuration) {
         *configuration_len = (size_t)(configuration_end - configuration);
-        *values = j_obj_find(configuration, configuration_end, "values", values_end);
+        *values = wjson_find(configuration, configuration_end, "values", values_end);
         return *values != NULL ? 0 : -1;
     }
     if (require_configuration) return -1;
     *configuration_len = 0;
-    *values = j_obj_find(params, pend, "values", values_end);
+    *values = wjson_find(params, pend, "values", values_end);
     if (!*values) { *values = params; *values_end = pend; }
     return 0;
 }
@@ -950,7 +785,7 @@ static void on_send(const char *id_raw, const char *params, const char *pend) {
         return;
     }
     d->queue[d->count++] = pending;
-    secure_zero(&pending, sizeof(pending));
+    w_secure_zero(&pending, sizeof(pending));
     reply_result(id_raw, "{\"outcome\":\"queued\"}");
     logmsg("device %s command %s: queued", d->id, command);
     start_device(d);
@@ -959,31 +794,31 @@ static void on_send(const char *id_raw, const char *params, const char *pend) {
 static void on_state_get(const char *id_raw, const char *params, const char *pend) {
     char id[ID_MAX] = "";
     j_obj_str(params, pend, "deviceId", id, sizeof(id));
-    struct sbuf s;
-    sb_init(&s, VALUES_MAX + 1024);
+    struct wbuf s;
+    wbuf_init(&s, VALUES_MAX + 1024);
     if (id[0]) {
-        if (!valid_id(id)) { sb_free(&s); reply_error(id_raw, "invalid", "No such HTTP device."); return; }
+        if (!valid_id(id)) { wbuf_free(&s); reply_error(id_raw, "invalid", "No such HTTP device."); return; }
         struct device *d = device_by_id(id, 1);
-        if (!d) { sb_free(&s); reply_error(id_raw, "conflict", "This hub already has 16 HTTP devices."); return; }
-        sb(&s, "{");
+        if (!d) { wbuf_free(&s); reply_error(id_raw, "conflict", "This hub already has 16 HTTP devices."); return; }
+        wbuf_printf(&s, "{");
         device_state_json(&s, d, 0);
-        sb(&s, "}");
+        wbuf_printf(&s, "}");
     } else {
-        sb(&s, "{\"devices\":[");
+        wbuf_printf(&s, "{\"devices\":[");
         const char *comma = "";
         for (unsigned i = 0; i < MAX_DEVICES; i++) {
             struct device *d = &devices[i];
             if (!d->used) continue;
-            sb(&s, "%s{", comma);
+            wbuf_printf(&s, "%s{", comma);
             device_state_json(&s, d, 1);
-            sb(&s, "}");
+            wbuf_printf(&s, "}");
             comma = ",";
         }
-        sb(&s, "]}");
+        wbuf_printf(&s, "]}");
     }
-    if (s.over) reply_error(id_raw, "failed", "The HTTP state list is too large.");
-    else reply_result(id_raw, s.buf);
-    sb_free(&s);
+    if (s.over || !s.b) reply_error(id_raw, "failed", "The HTTP state list is too large.");
+    else reply_result(id_raw, s.b);
+    wbuf_free(&s);
 }
 
 static int validate_all(const char *values, const char *end) {
@@ -1076,18 +911,16 @@ static void on_settings_get(const char *id_raw, const char *params, const char *
     j_obj_str(params, pend, "deviceId", id, sizeof(id));
     struct device *d = device_by_id(id, 0);
     if (!d || !d->values_len) { reply_error(id_raw, "invalid", "No saved HTTP device settings."); return; }
-    struct sbuf s;
-    sb_init(&s, VALUES_MAX + 1024);
-    sb(&s, "{\"deviceId\":");
-    sb_str(&s, d->id);
-    sb(&s, ",\"revision\":");
-    sb_str(&s, d->revision);
-    sb(&s, ",\"values\":");
-    sb_raw(&s, d->values, d->values_len);
-    sb(&s, "}");
-    if (s.over) reply_error(id_raw, "failed", "The HTTP settings are too large.");
-    else reply_result(id_raw, s.buf);
-    sb_free(&s);
+    struct wbuf s;
+    wbuf_init(&s, VALUES_MAX + 1024);
+    wbuf_printf(&s, "{\"deviceId\":");
+    wbuf_str(&s, d->id);
+    wbuf_printf(&s, ",\"revision\":");
+    wbuf_str(&s, d->revision);
+    wbuf_printf(&s, ",\"values\":%s}", d->values);
+    if (s.over || !s.b) reply_error(id_raw, "failed", "The HTTP settings are too large.");
+    else reply_result(id_raw, s.b);
+    wbuf_free(&s);
 }
 
 static void on_unpair(const char *id_raw, const char *params, const char *pend) {
@@ -1101,33 +934,18 @@ static void on_unpair(const char *id_raw, const char *params, const char *pend) 
     reply_result(id_raw, "{}");
 }
 
-static void on_hello(const char *id_raw, const char *params, const char *pend) {
-    int major = 0, min_minor = 0, max_minor = 0;
-    j_obj_int(params, pend, "major", &major);
-    j_obj_int(params, pend, "minMinor", &min_minor);
-    j_obj_int(params, pend, "maxMinor", &max_minor);
-    if (major != 1 || min_minor > 2 || max_minor < 2) {
-        reply_error(id_raw, "unsupported", "HTTP row commands require plugin protocol 1.2.");
-        return;
-    }
-    minor_ver = 2;
-    reply_result(id_raw, "{\"major\":1,\"minor\":2}");
+/* The SDK has agreed protocol 1.2 with the hub. There is nothing to load first. */
+static int on_hello(struct worker_ctx *ctx, const char *params, size_t len) {
+    (void)params; (void)len;
+    worker_set_ready(ctx, 1);
+    return 0;
 }
 
-static void handle_request(const char *id_raw, const char *method,
-                           const char *params, const char *pend) {
-    if (!strcmp(method, "hello")) {
-        if (minor_ver >= 0) reply_error(id_raw, "conflict", "Hello was already negotiated.");
-        else on_hello(id_raw, params, pend);
-        return;
-    }
-    if (minor_ver < 0) { reply_error(id_raw, "unsupported", "Hello must come first."); return; }
-    if (!strcmp(method, "health")) reply_result(id_raw, "{\"ready\":true}");
-    else if (!strcmp(method, "stop")) {
-        reply_result(id_raw, "{}");
-        stopping = 1;
-        stop_at = now_ms() + 250;
-    } else if (!strcmp(method, "send")) on_send(id_raw, params, pend);
+static int on_rpc(struct worker_ctx *ctx, const char *id_raw, const char *method,
+                  const char *params, size_t len) {
+    const char *pend = params + len;
+    (void)ctx;
+    if (!strcmp(method, "send")) on_send(id_raw, params, pend);
     else if (!strcmp(method, "state.get")) on_state_get(id_raw, params, pend);
     else if (!strcmp(method, "settings.validate")) on_settings_validate(id_raw, params, pend);
     else if (!strcmp(method, "settings.apply")) on_settings_apply(id_raw, params, pend);
@@ -1139,106 +957,76 @@ static void handle_request(const char *id_raw, const char *method,
     else if (!strcmp(method, "pair.status")) reply_result(id_raw, "{\"state\":\"idle\"}");
     else if (!strcmp(method, "pair.cancel")) reply_result(id_raw, "{}");
     else reply_error(id_raw, "unsupported", "HTTP devices have no pairing, discovery or custom actions.");
+    return 0;
 }
 
-static void handle_frame(const char *message, size_t len) {
-    const char *end = message + len;
-    const char *id_end = NULL;
-    const char *id_value = j_obj_find(message, end, "id", &id_end);
-    char id_raw[24] = "";
-    if (id_value && id_end > id_value && (size_t)(id_end - id_value) < sizeof(id_raw)) {
-        memcpy(id_raw, id_value, (size_t)(id_end - id_value));
-        id_raw[id_end - id_value] = 0;
-        for (const char *p = id_raw; *p; p++) {
-            if (!isdigit((unsigned char)*p)) { id_raw[0] = 0; break; }
-        }
-    }
-    char method[40] = "";
-    if (!id_raw[0] || j_obj_str(message, end, "method", method, sizeof(method)) < 0) return;
-    const char *params_end = NULL;
-    const char *params = j_obj_find(message, end, "params", &params_end);
-    if (!params) { params = "{}"; params_end = params + 2; }
-    handle_request(id_raw, method, params, params_end);
+static void on_socket(struct worker_ctx *ctx, int fd, short revents, void *user) {
+    (void)ctx; (void)fd;
+    ((struct device *)user)->events = revents;
 }
 
-static int ipc_read(void) {
-    for (unsigned guard = 0; guard < 64; guard++) {
-        if (in_n >= sizeof(in_buf)) return 0;
-        ssize_t got = recv(IPC_FD, in_buf + in_n, sizeof(in_buf) - in_n, 0);
-        if (got > 0) in_n += (size_t)got;
-        else if (!got) return 0;
-        else if (errno == EINTR) continue;
-        else if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-        else return 0;
-        while (in_n >= 4) {
-            uint32_t len = (uint32_t)in_buf[0] << 24 | (uint32_t)in_buf[1] << 16 |
-                           (uint32_t)in_buf[2] << 8 | in_buf[3];
-            if (!len || len > FRAME_MAX) return 0;
-            if (in_n < 4 + (size_t)len) break;
-            char *message = (char *)malloc((size_t)len + 1);
-            if (!message) return 0;
-            memcpy(message, in_buf + 4, len);
-            message[len] = 0;
-            handle_frame(message, len);
-            secure_zero(message, len);
-            free(message);
-            memmove(in_buf, in_buf + 4 + len, in_n - 4 - len);
-            in_n -= 4 + len;
-        }
+static void on_alarm(int sig) { (void)sig; }
+
+/* The SDK's poll always waits POLL_MS. A signal ends it early, so a deadline is met
+ * when it falls due. It repeats, in case one lands just before the poll starts. */
+static void wake_after(long long ms) {
+    static int armed;
+    int arm = ms < POLL_MS;
+    if (!arm && !armed) return;
+    struct itimerval timer;
+    memset(&timer, 0, sizeof(timer));
+    if (arm) {
+        timer.it_value.tv_usec = (suseconds_t)ms * 1000;
+        timer.it_interval.tv_usec = 5000;
     }
-    return 1;
+    setitimer(ITIMER_REAL, &timer, NULL);
+    armed = arm;
 }
+
+/* Runs before every poll: finish what the last one woke or timed out, start what
+ * waits, and say what to wait for next. */
+static void on_tick(struct worker_ctx *ctx, uint64_t tick_ms) {
+    long long now = (long long)tick_ms, wait = POLL_MS;
+    g_ctx = ctx;
+    for (unsigned i = 0; i < MAX_DEVICES; i++) {
+        struct device *d = &devices[i];
+        if (d->used && d->active) poll_device(d, d->events, now);
+        d->events = 0;
+    }
+    for (unsigned i = 0; i < MAX_DEVICES; i++) {
+        struct device *d = &devices[i];
+        if (!stopping && d->used && !d->active && d->count) start_device(d);
+        if (!d->used || !d->active) continue;
+        long long left = (d->connecting ? d->connect_deadline : d->deadline) - now;
+        if (left < wait) wait = left;
+        worker_watch_fd(ctx, d->fd, d->connecting || d->wire_sent < d->queue[0].wire_len ? POLLOUT : POLLIN,
+                        on_socket, d);
+    }
+    wake_after(wait);
+}
+
+static void on_shutdown(struct worker_ctx *ctx) {
+    (void)ctx;
+    stopping = 1;
+}
+
+static const struct worker_ops http_ops = {
+    .plugin_id = "com.melodious.http",
+    .on_hello = on_hello,
+    .on_rpc = on_rpc,
+    .on_tick = on_tick,
+    .on_shutdown = on_shutdown,
+    .poll_ms = POLL_MS,
+};
 
 #ifndef HTTP_WORKER_NO_MAIN
 int main(void) {
-    signal(SIGPIPE, SIG_IGN);
     for (unsigned i = 0; i < MAX_DEVICES; i++) devices[i].fd = -1;
-    int flags = fcntl(IPC_FD, F_GETFL, 0);
-    if (flags >= 0) fcntl(IPC_FD, F_SETFL, flags | O_NONBLOCK);
-    while (ipc_alive) {
-        struct pollfd fds[1 + MAX_DEVICES];
-        struct device *map[1 + MAX_DEVICES];
-        nfds_t count = 0;
-        fds[count].fd = IPC_FD;
-        fds[count].events = POLLIN | (out_off < out_n ? POLLOUT : 0);
-        fds[count].revents = 0;
-        map[count] = NULL;
-        count++;
-        long long now = now_ms();
-        int timeout = 100;
-        for (unsigned i = 0; i < MAX_DEVICES; i++) {
-            struct device *d = &devices[i];
-            if (!d->used || !d->active || d->fd < 0) continue;
-            long long left = (d->connecting ? d->connect_deadline : d->deadline) - now;
-            if (left < timeout) timeout = left > 0 ? (int)left : 0;
-            fds[count].fd = d->fd;
-            fds[count].events = d->connecting || d->wire_sent < d->queue[0].wire_len ? POLLOUT : POLLIN;
-            fds[count].revents = 0;
-            map[count] = d;
-            count++;
-        }
-        int ready = HTTP_POLL(fds, count, timeout);
-        now = now_ms();
-        if (ready < 0 && errno != EINTR) break;
-        if (ready > 0 && (fds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
-            if (!ipc_read()) ipc_alive = 0;
-        }
-        if (ready > 0 && (fds[0].revents & POLLOUT)) ipc_flush();
-        if (ready > 0) {
-            for (nfds_t i = 1; i < count; i++)
-                if (map[i] && map[i]->active) poll_device(map[i], fds[i].revents, now);
-        } else {
-            for (unsigned i = 0; i < MAX_DEVICES; i++)
-                if (devices[i].used && devices[i].active) poll_device(&devices[i], 0, now);
-        }
-        if (!stopping)
-            for (unsigned i = 0; i < MAX_DEVICES; i++)
-                if (devices[i].used && !devices[i].active && devices[i].count) start_device(&devices[i]);
-        ipc_flush();
-        if (stopping && ((out_off == out_n) || now_ms() >= stop_at)) break;
-    }
+    signal(SIGALRM, on_alarm);
+    int result = worker_run(0, NULL, &http_ops, NULL);
+    g_ctx = NULL;   /* the SDK has freed it */
     for (unsigned i = 0; i < MAX_DEVICES; i++)
         if (devices[i].used) device_clear(&devices[i]);
-    return 0;
+    return result;
 }
 #endif

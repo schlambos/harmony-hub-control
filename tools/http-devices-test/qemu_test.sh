@@ -13,7 +13,8 @@ ZIG=${OFFICIAL_ZIG:-$HOME/Repos/harmony/toolchains/zig-aarch64-macos-0.16.0/zig}
 mkdir -p "$ROOT/build/tmp"
 TMP=$(mktemp -d "$ROOT/build/tmp/http-plugin-qemu.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
-OFFICIAL_ZIG="$ZIG" sh "$ROOT/tools/plugins/build_http_plugin.sh" "$ROOT/third_party" "$TMP/com.melodious.http.mpk"
+OFFICIAL_ZIG="$ZIG" sh "$ROOT/tools/plugins/build_plugin.sh" com.melodious.http payload/source/http_worker.c \
+  --minor 2 "$TMP/com.melodious.http.mpk"
 OFFICIAL_ZIG="$ZIG" sh "$ROOT/tools/plugins/build_test_service.sh" "$TMP/plugin-service-test"
 python3 - "$TMP" <<'PY'
 from pathlib import Path
@@ -39,8 +40,9 @@ docker run --rm --name "mh-http-qemu-$$" \
     apt-get update -qq >/dev/null
     apt-get install -y -qq --no-install-recommends \
       python3 qemu-user-static gcc libc6-dev iproute2 >/dev/null
-    cc -static -Os -Wall -Wextra -Werror /repo/payload/source/http_worker.c \
-      -o /tmp/http-worker-native
+    sdk=/repo/payload/source/plugins/sdk
+    cc -static -Os -Wall -Wextra -Werror -DWORKER_PROTOCOL_MINOR=2 /repo/payload/source/http_worker.c \
+      "$sdk/worker_util.c" "$sdk/worker_json.c" "$sdk/worker_runtime.c" -o /tmp/http-worker-native
     cc -static -Os -w -o /tmp/plugin-fixture /repo/tools/plugins/fixture_worker.c
     cc -static -Os -w -o /tmp/compat-worker /repo/tools/plugins/compat_worker.c
 

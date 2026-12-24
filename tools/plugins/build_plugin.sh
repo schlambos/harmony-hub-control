@@ -12,12 +12,13 @@
 #   --http     link worker_http.c.
 #   --ssdp     link worker_ssdp.c.
 #   --watch-slots N  compile the runtime with N fd watch slots (default 24)
+#   --minor N  speak plugin protocol 1.N and require it (default: 1.1, or 1.0 if the hub is older)
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$HERE/../.." && pwd)
 
 test "$#" -ge 3 || {
-  echo "usage: $0 <plugin-dir-name> <worker.c> [--bearssl] [--http] [--ssdp] [--watch-slots N] OUT.mpk [EXTRA_SRCS...]" >&2
+  echo "usage: $0 <plugin-dir-name> <worker.c> [--bearssl] [--http] [--ssdp] [--watch-slots N] [--minor N] OUT.mpk [EXTRA_SRCS...]" >&2
   exit 2
 }
 
@@ -39,12 +40,17 @@ while [ "$#" -gt 0 ]; do
       SDK_CFLAGS="$SDK_CFLAGS -DWORKER_WATCH_SLOTS=$2"
       shift 2
       ;;
+    --minor)
+      [ "$#" -ge 2 ] || { echo "--minor needs a number" >&2; exit 2; }
+      SDK_CFLAGS="$SDK_CFLAGS -DWORKER_PROTOCOL_MINOR=$2"
+      shift 2
+      ;;
     *) break ;;
   esac
 done
 
 test "$#" -ge 1 || {
-  echo "usage: $0 <plugin-dir-name> <worker.c> [--bearssl] [--http] [--ssdp] [--watch-slots N] OUT.mpk [EXTRA_SRCS...]" >&2
+  echo "usage: $0 <plugin-dir-name> <worker.c> [--bearssl] [--http] [--ssdp] [--watch-slots N] [--minor N] OUT.mpk [EXTRA_SRCS...]" >&2
   exit 2
 }
 
