@@ -125,6 +125,22 @@ def wait_tv(port: int, tv_id: str, connected: bool, pointer: bool = False, timeo
     raise AssertionError(f"TV {tv_id} did not reach connected={connected} pointer={pointer}; last={last}")
 
 
+def wait_sound(port: int, tv_id: str, output: str, timeout: float = 5.0) -> dict:
+    end = time.time() + timeout
+    last = {}
+    while time.time() < end:
+        try:
+            found = [t for t in call(port, "/status").get("tvs", []) if t.get("id") == tv_id]
+        except OSError:
+            found = []
+        if found:
+            last = found[0]
+            if last.get("soundOutput") == output:
+                return last
+        time.sleep(0.05)
+    raise AssertionError(f"TV {tv_id} never reported sound output {output}; last={last}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--webos-worker", required=True)
@@ -266,6 +282,30 @@ def main() -> int:
         ref = call(daemon_port, "/refresh", {"id": tv_id})
         assert ref["ok"] and len(ref["tv"]["inputs"]) == 4 and len(ref["tv"]["apps"]) >= 5, ref
 
+        # 7b. Sound output: webOS can't list a TV's outputs, so the worker
+        # learns each one the TV reports using (getSoundOutput subscription).
+        fake.wait_for("subscribe_sound_output")
+        tv = wait_sound(daemon_port, tv_id, "tv_speaker")
+        assert tv["soundOutputs"] == ["tv_speaker"], tv
+        m = fake.mark()
+        assert call(daemon_port, "/cmd", {"device": tv_id, "command": "sound:external_arc"})["ok"]
+        fake.wait_for("change_sound_output", since=m, output="external_arc")
+        tv = wait_sound(daemon_port, tv_id, "external_arc")
+        assert tv["soundOutputs"] == ["tv_speaker", "external_arc"], tv
+        # An output the TV doesn't have is refused by the TV and never learned.
+        m = fake.mark()
+        assert call(daemon_port, "/cmd", {"device": tv_id, "command": "sound:bt_soundbar"})["ok"]
+        time.sleep(0.3)
+        assert not any(e.get("event") == "change_sound_output" for e in fake.events[m:]), fake.events[m:]
+        tv = call(daemon_port, "/status")["tvs"][0]
+        assert tv["soundOutput"] == "external_arc" and tv["soundOutputs"] == ["tv_speaker", "external_arc"], tv
+        for bad in ("sound:", "sound:External_ARC", 'sound:x"y', "sound:a b", "sound:" + "a" * 33):
+            r = call(daemon_port, "/cmd", {"device": tv_id, "command": bad})
+            assert not r["ok"] and "invalid sound output" in str(r.get("error", "")).lower(), (bad, r)
+        assert call(daemon_port, "/cmd", {"device": tv_id, "command": "sound:tv_speaker"})["ok"]
+        tv = wait_sound(daemon_port, tv_id, "tv_speaker")
+        assert tv["soundOutputs"] == ["tv_speaker", "external_arc"], tv
+
         # 8. PowerOff -> TV turns off and goes offline -> unreachable errors -> PowerOn (WoL) -> reconnect
         m = fake.mark()
         assert call(daemon_port, "/cmd", {"device": tv_id, "command": "PowerOff"})["ok"]
@@ -339,6 +379,10 @@ def main() -> int:
         hub.restart()
         wait_tv(daemon_port, tv_id, connected=True, pointer=True)
         fake.wait_for("registered", since=m, reused=True)
+        # Learned sound outputs live in memory only; DeviceList.json keeps the
+        # commands made from them, so a restart starts over from the current one.
+        tv = wait_sound(daemon_port, tv_id, "tv_speaker")
+        assert tv["soundOutputs"] == ["tv_speaker"], tv
 
         # 10. Pointer socket unavailable: SSAP works, pointer key fails clearly (not faked)
         set_mode("no-pointer")

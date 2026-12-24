@@ -43,7 +43,7 @@ import { createIrLab, labNote } from "./ir-lab.js";
 import { androidTvDeviceSet, androidTvIdOf, isAndroidTvDevice, strandedTvs, tvStatusText } from "./androidtv-model.js";
 import { controllerTypeLabel, isSwitch2Device, switch2ConfigOf, switch2DeviceSet, switch2IdOf } from "./switch2-model.js";
 import { openSwitch2Sheet } from "./switch2-sheet.js";
-import { isWebOsDevice, webOsAppsFromTv, webOsConfigOf, webOsDeviceSet, webOsIdOf, webOsInputsFromTv, webOsStatusText } from "./webos-model.js";
+import { isWebOsDevice, webOsAppsFromTv, webOsConfigOf, webOsDeviceSet, webOsIdOf, webOsInputsFromTv, webOsSoundOutputsFromTv, webOsStatusText } from "./webos-model.js";
 import { denonAvrDeviceSet, denonConfigOf, denonFavouritesFromDevice, denonHeosDeviceSet, denonIdOf, denonInputsFromDevice, denonStatusText, isDenonDevice } from "./denon-model.js";
 import { openWebOsSheet } from "./webos-sheet.js";
 import { isRokuDevice, rokuAppsFromRoku, rokuConfigOf, rokuDeviceSet, rokuIdOf, rokuStatusText } from "./roku-model.js";
@@ -842,6 +842,7 @@ export function createDevicesView(section) {
       const cfg = webOsConfigOf(d);
       const inputs = webOsInputsFromTv(tv);
       const apps = webOsAppsFromTv(tv);
+      const soundOutputs = webOsSoundOutputsFromTv(tv);
       const config = await getConfig();
       await saveWebOsDevices(webOsDeviceSet(config, {
         add: {
@@ -852,10 +853,11 @@ export function createDevicesView(section) {
           paired: Boolean(tv?.paired ?? cfg.paired),
           ...(inputs.length ? { inputs } : {}),
           ...(apps.length ? { apps } : {}),
+          ...(soundOutputs.length ? { soundOutputs } : {}),
         },
       }));
       await hub.refreshConfig();
-      snackbar(`Updated ${d.name} (${inputs.length} HDMI input${inputs.length === 1 ? "" : "s"}, ${apps.length} app${apps.length === 1 ? "" : "s"})`);
+      snackbar(`Updated ${d.name} (${inputs.length} HDMI input${inputs.length === 1 ? "" : "s"}, ${apps.length} app${apps.length === 1 ? "" : "s"}, ${soundOutputs.length} sound output${soundOutputs.length === 1 ? "" : "s"})`);
     } catch (error) {
       snackbar(error.message || "Could not refresh inputs and apps.", { error: true });
     } finally {

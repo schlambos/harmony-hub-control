@@ -6497,6 +6497,39 @@ local function webosAppsFrom(raw, label)
   return apps
 end
 
+-- Sound outputs the TV has reported using, as {name = "SoundOutput HDMI ARC",
+-- output = "external_arc"}; each becomes a command sending sound:<output>.
+local function webosSoundOutputsFrom(raw, label)
+  if raw == nil or raw == json.null then
+    return nil
+  end
+  local list = haList(raw)
+  if not list or #list > 16 then
+    return nil, label .. ": soundOutputs must list at most 16 outputs"
+  end
+  local outputs, names, values = {}, {}, {}
+  for i, item in ipairs(list) do
+    if type(item) ~= "table" then
+      return nil, label .. ": sound output " .. i .. " must be an object"
+    end
+    local name = haLabel(item.name, 48)
+    if not name or not string.match(name, "^SoundOutput [%w][%w _%.%+%-]*$") then
+      return nil, label .. ": sound output " .. i .. " needs a name like 'SoundOutput HDMI ARC'"
+    end
+    local output = item.output
+    if type(output) ~= "string" or #output > 32 or not string.match(output, "^[a-z0-9_]+$") then
+      return nil, label .. ": sound output " .. name .. " needs a webOS output id such as external_arc"
+    end
+    if names[string.lower(name)] or values[output] then
+      return nil, label .. ": sound output " .. name .. " is listed twice"
+    end
+    names[string.lower(name)] = true
+    values[output] = true
+    outputs[i] = {name = name, value = "sound:" .. output}
+  end
+  return outputs
+end
+
 -- A Roku's installed apps: {name = "App Netflix", id = "12"} from the worker's
 -- app list; the command value the engine sends is "app:12". Returns nil (keep
 -- the device's current app commands) when the request omits apps.
@@ -6852,6 +6885,11 @@ local function haDeviceSpecFrom(raw, index, family)
         return nil, appsError
       end
       spec.apps = apps
+      local soundOutputs, soundError = webosSoundOutputsFrom(raw.soundOutputs, label)
+      if soundError then
+        return nil, soundError
+      end
+      spec.soundOutputs = soundOutputs
       if raw.inputDelay ~= nil and raw.inputDelay ~= json.null then
         local delay = tonumber(raw.inputDelay)
         if not delay or delay < 0 or delay > 60000 or delay % 1 ~= 0 then
@@ -7316,6 +7354,36 @@ local function webosResolveInputsAndApps(spec, family, old)
     if not have[string.lower(app.name)] and #spec.commands < HA_MAX_COMMANDS then
       spec.commands[#spec.commands + 1] = {name = app.name, value = app.value}
       have[string.lower(app.name)] = true
+    end
+  end
+  -- Sound outputs are only ever added: the webOS plugin forgets the outputs
+  -- it learned when it restarts, so a refresh must not drop the commands an
+  -- earlier one made. The device's existing ones come first and keep their
+  -- names; the request adds outputs the device doesn't have yet.
+  local sounds, soundValues = {}, {}
+  for _, command in ipairs(old and type(old.Commands) == "table" and old.Commands or {}) do
+    if type(command) == "table" and type(command.Name) == "string" and
+        string.sub(command.Name, 1, 12) == "SoundOutput " then
+      for _, p in ipairs(type(command.Parameters) == "table" and command.Parameters or {}) do
+        if type(p) == "table" and p.Key == "{c}" and type(p.Value) == "string" and
+            string.match(p.Value, "^sound:[a-z0-9_]+$") then
+          sounds[#sounds + 1] = {name = command.Name, value = p.Value}
+          soundValues[p.Value] = true
+          break
+        end
+      end
+    end
+  end
+  for _, sound in ipairs(spec.soundOutputs or {}) do
+    if not soundValues[sound.value] then
+      sounds[#sounds + 1] = sound
+      soundValues[sound.value] = true
+    end
+  end
+  for _, sound in ipairs(sounds) do
+    if not have[string.lower(sound.name)] and #spec.commands < HA_MAX_COMMANDS then
+      spec.commands[#spec.commands + 1] = {name = sound.name, value = sound.value}
+      have[string.lower(sound.name)] = true
     end
   end
 end

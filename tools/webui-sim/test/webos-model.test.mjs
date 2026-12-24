@@ -15,6 +15,9 @@ import {
   webOsInputsFromTv,
   webOsPairStateText,
   webOsSendBlocker,
+  webOsSoundOutputLabel,
+  webOsSoundOutputName,
+  webOsSoundOutputsFromTv,
   webOsStatusText,
 } from "../public/js/views/webos-model.js";
 import { deviceDomainLabel, isHaDevice } from "../public/js/views/remote-model.js";
@@ -119,6 +122,40 @@ describe("webos-model", () => {
       { name: "App Netflix", id: "netflix" },
       { name: "App Plex", id: "cdp-30" },
     ]);
+  });
+
+  it("turns only the sound outputs the TV reported into SoundOutput commands", () => {
+    const tv = {
+      soundOutputs: ["tv_speaker", "external_arc", "external_arc", "Bad", "x\"y", "_", "a".repeat(33), "new_box_2"],
+    };
+    assert.deepEqual(webOsSoundOutputsFromTv(tv), [
+      { name: "SoundOutput TV Speaker", output: "tv_speaker" },
+      { name: "SoundOutput HDMI ARC", output: "external_arc" },
+      { name: "SoundOutput New Box 2", output: "new_box_2" },
+    ]);
+    assert.deepEqual(webOsSoundOutputsFromTv({}), []);
+    assert.deepEqual(webOsSoundOutputsFromTv({ soundOutputs: ["a_b", "a__b"] }), [{ name: "SoundOutput A B", output: "a_b" }],
+      "ids that read the same are offered once");
+    assert.equal(webOsSoundOutputName("bt_soundbar"), "SoundOutput Bluetooth");
+    assert.equal(webOsSoundOutputName("tv_external_speaker"), "SoundOutput TV and External Speaker");
+    // Every fallback name fits the hub's 48-character command-name check.
+    assert.ok(webOsSoundOutputName("a_".repeat(16)).length <= 48);
+
+    const config = { deviceList: { DevicesWithFeatures: [sampleEntry()] } };
+    const set = webOsDeviceSet(config, {
+      add: { entity: "webos1a2b3c4d", name: "Living Room LG", host: "192.168.1.40", paired: true, soundOutputs: webOsSoundOutputsFromTv(tv) },
+    });
+    assert.equal(set.devices[0].soundOutputs.length, 3);
+    const plain = webOsDeviceSet(config, { add: { entity: "webos1a2b3c4d", name: "Living Room LG", host: "192.168.1.40" } });
+    assert.equal("soundOutputs" in plain.devices[0], false);
+  });
+
+  it("shows the current sound output on the status line", () => {
+    const tv = { paired: true, connected: true, pointerReady: true, volume: 12, muted: false, host: "192.168.1.40" };
+    assert.equal(webOsSoundOutputLabel({ soundOutput: "external_arc" }), "HDMI ARC");
+    assert.equal(webOsSoundOutputLabel({ soundOutput: "<b>" }), "");
+    assert.match(webOsStatusText({ ...tv, soundOutput: "external_arc" }), /Volume 12 · Sound: HDMI ARC · 192\.168\.1\.40/);
+    assert.doesNotMatch(webOsStatusText(tv), /Sound:/);
   });
 
   it("builds CommitWebOsDevices device sets for add, edit, and remove without client-keys", () => {
