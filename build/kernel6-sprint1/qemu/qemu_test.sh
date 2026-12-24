@@ -1764,6 +1764,9 @@ PY
     # ask for it the way every browser does. \015\012, not \r\n: qemu_run.py turns \r and \n in a
     # --send string into real line ends.
     local p1_mel='grep -q "^overlay / overlay .*upperdir=/data/upper" /proc/mounts && grep -q "codex init done" /var/volatile/codex-init.log && pidof codex_webui >/dev/null && pidof plugin-service >/dev/null && pidof dropbear >/dev/null && printf "GET / HTTP/1.1\015\012Host: 127.0.0.1\015\012Accept-Encoding: gzip\015\012Connection: close\015\012\015\012" | nc 127.0.0.1 8080 | grep -q "HTTP/1.1 200 OK" && echo RESULT lr_melodious_running=O""K'
+    # The engine sends itself SIGUSR2 for a crash dump at every error or warning it logs. Without syslogd's
+    # buffer, libcrashlog (preloaded by rcS) kills it there. klogd's own start line is not a kernel message.
+    local p1_log='for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do pidof lua >/dev/null && break; sleep 2; done; logger -t lr-check probe; sleep 1; logread | grep -q "lr-check: probe" && logread | grep " kernel: " | grep -qv "klogd started" && echo RESULT lr_system_log=O""K; p=$(pidof lua) && kill -USR2 $p && sleep 6 && [ "$(pidof lua)" = "$p" ] && echo RESULT lr_engine_survives_a_crash_dump=O""K'
     # melodious-usbd replaces usbhid (Malta has no UDC: this proves boot, start-up and the absence of
     # stock usbhid/usbmgr only). The daemon waits for a gadget role and UDC, so it is still running.
     local p1_usb='test "$(readlink /usr/bin/usbhid)" = /data/codex/bin/melodious-usbd && test -x /data/codex/bin/melodious-usbd && pidof melodious-usbd >/dev/null && ! grep -q killall /opt/luaworks/works/usbmgr.lua && grep -q getUSBMode /opt/luaworks/works/usbmgr.lua && ! logread | grep -Ei "usb_hid|usbhid|usbmgr|can.t mount /dev/gadget|autoUSBSwap" && echo RESULT lr_usbd_no_stock_usbhid=O""K'
@@ -1772,6 +1775,7 @@ PY
         --send '+18:\r' \
         --send "+20:$p1_wait; $p1_slim\r" \
         --send "+24:$p1_mel\r" \
+        --send "+26:$p1_log\r" \
         --send "+27:$p1_usb; echo RESULT lr_proof1_done=O\"\"K\r" \
         --pmemsave "$FLASH_ADDR:0x1000000:$lr_boot1" -- \
         "${LR_LOADER_QEMU[@]}" -nic none -serial null -serial stdio \
@@ -1781,6 +1785,8 @@ PY
     grep -aF "handing over to stock /sbin/init" "$R/lr-proof1-normal.log"
     guest_result lr_slim_userland "$R/lr-proof1-normal.log"
     guest_result lr_melodious_running "$R/lr-proof1-normal.log"
+    guest_result lr_system_log "$R/lr-proof1-normal.log"
+    guest_result lr_engine_survives_a_crash_dump "$R/lr-proof1-normal.log"
     guest_result lr_usbd_no_stock_usbhid "$R/lr-proof1-normal.log"
     guest_result lr_proof1_done "$R/lr-proof1-normal.log"
     python3 - "$lr_staged" "$lr_boot1" <<'PY' | tee -a "$R/lr-proof1-normal.log"
