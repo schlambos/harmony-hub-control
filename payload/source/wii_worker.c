@@ -13,249 +13,71 @@
 #define _POSIX_C_SOURCE 200809L
 #include "wii_radio.h"
 #include "wii_store.h"
-#include "plugins/wire.h"
+#include "plugins/sdk/worker_json.h"
+#include "plugins/sdk/worker_runtime.h"
+#include "plugins/sdk/worker_util.h"
 
-#include <errno.h>
-#include <fcntl.h>
 #include <poll.h>
-#include <signal.h>
-#include <stdarg.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
-#define IPC_FD 3
-#define OUT_CAP 65536
 #define MAX_DEVICES 8
 #define MAX_WORK 8
 #define EVENT_MIN_MS 250
 #define EVENT_BEAT_MS 10000
 #define STATE_TTL_MS 30000
-#define VAULT_TIMEOUT_MS 4000
+#define VAULT_TIMEOUT_MS 4000 /* the SDK's own limit for a hub call */
+#define STOP_MS 140           /* the hub kills a worker 150 ms after "stop" */
 #define VERSION "1.0.0"
 
-static int minor_version = -1;
-static int ipc_alive = 1;
+static struct worker_ctx *g_ctx;
 static int stopping;
-static int ready_sent;
-static unsigned long next_vault_id = 1000000;
-static uint64_t entropy_state = 0x9e3779b97f4a7c15ULL;
-
-static char out_buf[OUT_CAP];
-static size_t out_n, out_off;
+static uint64_t stop_at;
 
 static uint64_t now_ms(void)
 {
-    return plugin_now();
-}
-
-static uint32_t random_u32(void)
-{
-    entropy_state ^= entropy_state >> 12;
-    entropy_state ^= entropy_state << 25;
-    entropy_state ^= entropy_state >> 27;
-    return (uint32_t)((entropy_state * 0x2545f4914f6cdd1dULL) >> 32);
+    return (uint64_t)w_now_ms();
 }
 
 static void make_id(char *out, size_t cap, const char *prefix)
 {
-    snprintf(out, cap, "%s%08x%08x", prefix, random_u32(), random_u32());
+    uint32_t id[2];
+    w_prng_bytes(worker_prng(g_ctx), (unsigned char *)id, sizeof(id));
+    snprintf(out, cap, "%s%08x%08x", prefix, id[0], id[1]);
 }
 
-/* ---- small JSON output builder ---- */
-struct sbuf {
-    char *data;
-    size_t cap, len;
-    int over;
-};
-
-static void sb_init(struct sbuf *s, char *data, size_t cap)
+static void reply_result(const char *id, const char *result)
 {
-    s->data = data;
-    s->cap = cap;
-    s->len = 0;
-    s->over = 0;
-    if (cap) data[0] = '\0';
+    worker_reply_ok(g_ctx, id, result);
 }
 
-static void sb_printf(struct sbuf *s, const char *fmt, ...)
+static void reply_error(const char *id, const char *code, const char *message)
 {
-    if (s->over || s->len >= s->cap) { s->over = 1; return; }
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(s->data + s->len, s->cap - s->len, fmt, ap);
-    va_end(ap);
-    if (n < 0 || (size_t)n >= s->cap - s->len) { s->over = 1; return; }
-    s->len += (size_t)n;
+    worker_reply_err(g_ctx, id, code, message);
 }
 
-static void sb_string(struct sbuf *s, const char *text)
+/* A string that is empty, too long or has an escape counts as missing. The
+ * SDK's wjson_str() would shorten or decode it instead. */
+static int field_text(const char *obj, const char *end, const char *name, char *out, size_t cap)
 {
-    sb_printf(s, "\"");
-    for (const unsigned char *p = (const unsigned char *)(text ? text : ""); *p; p++) {
-        switch (*p) {
-        case '"': case '\\': sb_printf(s, "\\%c", *p); break;
-        case '\n': sb_printf(s, "\\n"); break;
-        case '\r': sb_printf(s, "\\r"); break;
-        case '\t': sb_printf(s, "\\t"); break;
-        default:
-            if (*p < 0x20) sb_printf(s, " ");
-            else sb_printf(s, "%c", *p);
-            break;
-        }
-    }
-    sb_printf(s, "\"");
-}
-
-static void sb_field_string(struct sbuf *s, const char *name, const char *value, int *first)
-{
-    if (!*first) sb_printf(s, ",");
-    *first = 0;
-    sb_string(s, name);
-    sb_printf(s, ":");
-    sb_string(s, value);
-}
-
-/* ---- framed, nonblocking fd-3 IPC ---- */
-static int ipc_queue(const char *json, size_t len)
-{
-    if (!ipc_alive || !len || len >= PLUGIN_FRAME_MAX) return -1;
-    size_t pending = out_n - out_off;
-    if (pending + 4 + len > OUT_CAP) return -1;
-    if (out_n + 4 + len > OUT_CAP) {
-        memmove(out_buf, out_buf + out_off, pending);
-        out_n = pending;
-        out_off = 0;
-    }
-    plugin_put_u32((unsigned char *)out_buf + out_n, (uint32_t)len);
-    memcpy(out_buf + out_n + 4, json, len);
-    out_n += 4 + len;
+    size_t len = 0;
+    const char *value = wjson_raw(obj, end, name, &len);
+    if (!value || *value != '"' || len < 3 || len - 2 >= cap || memchr(value, '\\', len)) return -1;
+    memcpy(out, value + 1, len - 2);
+    out[len - 2] = '\0';
     return 0;
 }
 
-static void ipc_flush(void)
+static int param_text(const char *params, const char *pend, const char *name, char *out, size_t cap)
 {
-    while (ipc_alive && out_off < out_n) {
-        ssize_t n = send(IPC_FD, out_buf + out_off, out_n - out_off, MSG_NOSIGNAL);
-        if (n > 0) { out_off += (size_t)n; continue; }
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-        ipc_alive = 0;
-        break;
-    }
-    if (out_off == out_n) out_off = out_n = 0;
-}
-
-static void reply_result(unsigned id, const char *result)
-{
-    char buf[4096];
-    struct sbuf s;
-    sb_init(&s, buf, sizeof(buf));
-    sb_printf(&s, "{\"id\":%u,\"result\":%s}", id, result);
-    if (!s.over) (void)ipc_queue(buf, s.len);
-}
-
-static void reply_error(unsigned id, const char *code, const char *message)
-{
-    char buf[1024];
-    struct sbuf s;
-    sb_init(&s, buf, sizeof(buf));
-    sb_printf(&s, "{\"id\":%u,\"error\":{\"code\":", id);
-    sb_string(&s, code);
-    sb_printf(&s, ",\"message\":");
-    sb_string(&s, message);
-    sb_printf(&s, "}}");
-    if (!s.over) (void)ipc_queue(buf, s.len);
-}
-
-/* ---- semantic JSON input helpers (duplicate keys are rejected by wire.c) ---- */
-static int node_text(const struct semantic_json_doc *doc, int node, char *out, size_t cap)
-{
-    if (!plugin_json_type(doc, node, SEMANTIC_JSON_STRING)) return -1;
-    size_t len = doc->nodes[node].end - doc->nodes[node].start;
-    if (!len || len >= cap || memchr(doc->text + doc->nodes[node].start, '\\', len)) return -1;
-    memcpy(out, doc->text + doc->nodes[node].start, len);
-    out[len] = '\0';
-    return 0;
-}
-
-static int field_text(const struct semantic_json_doc *doc, int parent,
-                      const char *name, char *out, size_t cap)
-{
-    return node_text(doc, plugin_field(doc, parent, name), out, cap);
-}
-
-static int param_text(const struct semantic_json_doc *doc, int params,
-                      const char *name, char *out, size_t cap)
-{
-    if (field_text(doc, params, name, out, cap) == 0) return 0;
-    int values = plugin_field(doc, params, "values");
-    if (field_text(doc, values, name, out, cap) == 0) return 0;
-    int configuration = plugin_field(doc, params, "configuration");
-    values = plugin_field(doc, configuration, "values");
-    return field_text(doc, values, name, out, cap);
-}
-
-static int field_bool(const struct semantic_json_doc *doc, int parent,
-                      const char *name, int *value)
-{
-    int node = plugin_field(doc, parent, name);
-    if (plugin_json_type(doc, node, SEMANTIC_JSON_TRUE)) { *value = 1; return 0; }
-    if (plugin_json_type(doc, node, SEMANTIC_JSON_FALSE)) { *value = 0; return 0; }
-    return -1;
-}
-
-/* ---- base64 for binary vault records ---- */
-static size_t b64_encode(char *out, const unsigned char *data, size_t len)
-{
-    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    size_t o = 0;
-    for (size_t i = 0; i < len; i += 3) {
-        unsigned value = (unsigned)data[i] << 16;
-        if (i + 1 < len) value |= (unsigned)data[i + 1] << 8;
-        if (i + 2 < len) value |= data[i + 2];
-        out[o++] = alphabet[value >> 18];
-        out[o++] = alphabet[(value >> 12) & 63];
-        out[o++] = i + 1 < len ? alphabet[(value >> 6) & 63] : '=';
-        out[o++] = i + 2 < len ? alphabet[value & 63] : '=';
-    }
-    out[o] = '\0';
-    return o;
-}
-
-static int b64_value(unsigned char c)
-{
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+') return 62;
-    if (c == '/') return 63;
-    return -1;
-}
-
-static int b64_decode(const char *text, size_t len, unsigned char *out,
-                      size_t cap, size_t *out_len)
-{
-    size_t o = 0;
-    unsigned accumulator = 0;
-    int bits = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (text[i] == '=') break;
-        int value = b64_value((unsigned char)text[i]);
-        if (value < 0) return -1;
-        accumulator = (accumulator << 6) | (unsigned)value;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            if (o >= cap) return -1;
-            out[o++] = (unsigned char)(accumulator >> bits);
-        }
-    }
-    *out_len = o;
-    return 0;
+    const char *end = NULL, *values, *configuration;
+    if (field_text(params, pend, name, out, cap) == 0) return 0;
+    values = wjson_find(params, pend, "values", &end);
+    if (values && field_text(values, end, name, out, cap) == 0) return 0;
+    configuration = wjson_find(params, pend, "configuration", &end);
+    values = configuration ? wjson_find(configuration, end, "values", &end) : NULL;
+    return values ? field_text(values, end, name, out, cap) : -1;
 }
 
 /* ---- device cache and bounded work queue ---- */
@@ -358,42 +180,38 @@ static void device_from_store(struct device *device, const struct wii_store_reco
     device->revision++;
 }
 
-static void device_json(struct sbuf *s, const struct device *device)
+static void device_json(struct wbuf *s, const struct device *device)
 {
     int first = 1;
-    sb_printf(s, "{");
-    sb_field_string(s, "deviceId", device->id, &first);
-    sb_printf(s, ",\"reachable\":%s,\"fresh\":%s", device->reachable ? "true" : "false",
-              device->fresh ? "true" : "false");
-    sb_field_string(s, "power", device->power, &first);
-    sb_printf(s, ",\"paired\":%s,\"connected\":%s,\"keys_sent\":%u,\"connects\":%u",
-              device->paired ? "true" : "false", device->connected ? "true" : "false",
-              device->keys_sent, device->connects);
+    wbuf_printf(s, "{");
+    wbuf_kv_str(s, &first, "deviceId", device->id);
+    wbuf_printf(s, ",\"reachable\":%s,\"fresh\":%s", device->reachable ? "true" : "false",
+                device->fresh ? "true" : "false");
+    wbuf_kv_str(s, &first, "power", device->power);
+    wbuf_printf(s, ",\"paired\":%s,\"connected\":%s,\"keys_sent\":%u,\"connects\":%u",
+                device->paired ? "true" : "false", device->connected ? "true" : "false",
+                device->keys_sent, device->connects);
     if (!strcmp(device->power, "on") || !strcmp(device->power, "off"))
-        sb_printf(s, ",\"on\":%s", !strcmp(device->power, "on") ? "true" : "false");
-    sb_field_string(s, "mac", device->mac, &first);
-    sb_field_string(s, "name", device->name, &first);
-    sb_field_string(s, "error", device->error, &first);
-    sb_printf(s, "}");
+        wbuf_printf(s, ",\"on\":%s", !strcmp(device->power, "on") ? "true" : "false");
+    wbuf_kv_str(s, &first, "mac", device->mac);
+    wbuf_kv_str(s, &first, "name", device->name);
+    wbuf_kv_str(s, &first, "error", device->error);
+    wbuf_printf(s, "}");
 }
 
+/* Paced here and not by the SDK, which keeps 31 characters of a device ID. These have up to 48. */
 static void emit_device(struct device *device, int force)
 {
-    if (!ready_sent || !device || !device->used) return;
+    if (!worker_ready_sent(g_ctx) || !device || !device->used) return;
     uint64_t now = now_ms();
     if (force) device->event_pending = 1;
     if (!device->event_pending && now - device->last_event < EVENT_BEAT_MS) return;
     if (now - device->last_event < EVENT_MIN_MS) return;
     char buf[2048];
-    struct sbuf state;
-    sb_init(&state, buf, sizeof(buf));
+    struct wbuf state;
+    wbuf_init_fixed(&state, buf, sizeof(buf));
     device_json(&state, device);
-    if (state.over) return;
-    char event[2304];
-    struct sbuf s;
-    sb_init(&s, event, sizeof(event));
-    sb_printf(&s, "{\"event\":\"state.changed\",\"params\":%s}", buf);
-    if (!s.over && ipc_queue(event, s.len) == 0) {
+    if (!state.over && worker_emit_event(g_ctx, "state.changed", buf) == 0) {
         device->last_event = now;
         device->event_pending = 0;
     }
@@ -401,22 +219,22 @@ static void emit_device(struct device *device, int force)
 
 static void emit_outcome(const struct work_item *item, const char *outcome, const char *error)
 {
-    if (!ready_sent || !item) return;
+    if (!worker_ready_sent(g_ctx) || !item) return;
     char buf[1024];
-    struct sbuf s;
-    sb_init(&s, buf, sizeof(buf));
-    sb_printf(&s, "{\"event\":\"command.outcome\",\"params\":{\"deviceId\":");
-    sb_string(&s, item->device_id);
-    sb_printf(&s, ",\"commandId\":");
-    sb_string(&s, item->command);
-    sb_printf(&s, ",\"outcome\":");
-    sb_string(&s, outcome);
+    struct wbuf s;
+    wbuf_init_fixed(&s, buf, sizeof(buf));
+    wbuf_printf(&s, "{\"deviceId\":");
+    wbuf_str(&s, item->device_id);
+    wbuf_printf(&s, ",\"commandId\":");
+    wbuf_str(&s, item->command);
+    wbuf_printf(&s, ",\"outcome\":");
+    wbuf_str(&s, outcome);
     if (error && error[0]) {
-        sb_printf(&s, ",\"error\":");
-        sb_string(&s, error);
+        wbuf_printf(&s, ",\"error\":");
+        wbuf_str(&s, error);
     }
-    sb_printf(&s, "}}");
-    if (!s.over) (void)ipc_queue(buf, s.len);
+    wbuf_printf(&s, "}");
+    if (!s.over) (void)worker_emit_event(g_ctx, "command.outcome", buf);
 }
 
 static void work_clear(int index)
@@ -432,13 +250,13 @@ static void work_state_reply(struct work_item *item)
     if (!item->reply_pending) return;
     struct device *device = device_find(item->device_id);
     if (!device) {
-        reply_error((unsigned)strtoul(item->reply_id, NULL, 10), "invalid", "No such Wii.");
+        reply_error(item->reply_id, "invalid", "No such Wii.");
     } else {
         char buf[2048];
-        struct sbuf s;
-        sb_init(&s, buf, sizeof(buf));
+        struct wbuf s;
+        wbuf_init_fixed(&s, buf, sizeof(buf));
         device_json(&s, device);
-        if (!s.over) reply_result((unsigned)strtoul(item->reply_id, NULL, 10), buf);
+        if (!s.over) reply_result(item->reply_id, buf);
     }
     item->reply_pending = 0;
     item->reply_id[0] = '\0';
@@ -454,7 +272,7 @@ static void work_fail(struct work_item *item, const char *code, const char *mess
         emit_device(device, 1);
     }
     if (item->reply_pending) {
-        reply_error((unsigned)strtoul(item->reply_id, NULL, 10), code, message);
+        reply_error(item->reply_id, code, message);
         item->reply_pending = 0;
         item->reply_id[0] = '\0';
     } else {
@@ -473,7 +291,6 @@ static int radio_busy(void)
 enum vault_purpose { VAULT_NONE = 0, VAULT_LOAD, VAULT_PAIR_SAVE, VAULT_UNPAIR_DELETE, VAULT_DEVICE_SAVE };
 static struct {
     enum vault_purpose purpose;
-    unsigned long id;
     int work_index;
     int device_index;
     unsigned revision;
@@ -481,45 +298,34 @@ static struct {
 } vault_call;
 static uint64_t vault_retry_at;
 
+static void on_vault_reply(struct worker_ctx *ctx, int ok, const char *key,
+                           const void *data, size_t len, void *user);
+
 static int vault_start(enum vault_purpose purpose, const char *key,
                        const unsigned char *record, int work_index, int device_index,
                        unsigned revision)
 {
-    if (vault_call.purpose != VAULT_NONE || minor_version < 1 || now_ms() < vault_retry_at) return -1;
-    char params[512];
-    char method[24];
-    if (purpose == VAULT_LOAD) {
-        snprintf(method, sizeof(method), "vault.get");
-        snprintf(params, sizeof(params), "{\"key\":\"%s\",\"encoding\":\"base64\"}", key);
-    } else if (purpose == VAULT_UNPAIR_DELETE) {
-        snprintf(method, sizeof(method), "vault.delete");
-        snprintf(params, sizeof(params), "{\"key\":\"%s\"}", key);
-    } else {
-        if (!record) return -1;
-        char encoded[((WII_STORE_RECORD_SIZE + 2) / 3) * 4 + 1];
-        b64_encode(encoded, record, WII_STORE_RECORD_SIZE);
-        snprintf(method, sizeof(method), "vault.set");
-        snprintf(params, sizeof(params), "{\"key\":\"%s\",\"encoding\":\"base64\",\"data\":\"%s\"}", key, encoded);
-    }
-    char frame[640];
-    struct sbuf s;
-    sb_init(&s, frame, sizeof(frame));
-    unsigned long id = next_vault_id++;
-    sb_printf(&s, "{\"id\":%lu,\"method\":\"%s\",\"params\":%s}", id, method, params);
-    if (s.over || ipc_queue(frame, s.len) < 0) return -1;
+    uint64_t now = now_ms();
+    if (vault_call.purpose != VAULT_NONE || now < vault_retry_at) return -1;
+    int rc;
+    if (purpose == VAULT_LOAD)
+        rc = worker_vault_get(g_ctx, key, on_vault_reply, NULL);
+    else if (purpose == VAULT_UNPAIR_DELETE)
+        rc = worker_vault_delete_now(g_ctx, key, on_vault_reply, NULL);
+    else
+        rc = worker_vault_set_now(g_ctx, key, record, WII_STORE_RECORD_SIZE, on_vault_reply, NULL);
+    if (rc < 0) return -1;
     vault_call.purpose = purpose;
-    vault_call.id = id;
     vault_call.work_index = work_index;
     vault_call.device_index = device_index;
     vault_call.revision = revision;
-    vault_call.deadline = now_ms() + VAULT_TIMEOUT_MS;
+    vault_call.deadline = now + VAULT_TIMEOUT_MS;
     return 0;
 }
 
 static void vault_finished(void)
 {
     vault_call.purpose = VAULT_NONE;
-    vault_call.id = 0;
     vault_call.work_index = -1;
     vault_call.device_index = -1;
     vault_call.revision = 0;
@@ -551,31 +357,31 @@ static const char *pair_state_name(enum pair_state state)
     }
 }
 
-static void pair_json(struct sbuf *s)
+static void pair_json(struct wbuf *s)
 {
-    sb_printf(s, "{\"state\":\"%s\",\"sessionId\":", pair_state_name(pair_session.state));
-    sb_string(s, pair_session.session_id);
-    sb_printf(s, ",\"deviceId\":");
-    sb_string(s, pair_session.device_id);
+    wbuf_printf(s, "{\"state\":\"%s\",\"sessionId\":", pair_state_name(pair_session.state));
+    wbuf_str(s, pair_session.session_id);
+    wbuf_printf(s, ",\"deviceId\":");
+    wbuf_str(s, pair_session.device_id);
     if (pair_session.state == PAIR_SUCCESS) {
         char mac[WII_ADDRESS_TEXT_SIZE];
         wii_address_format(pair_session.record.address, mac);
-        sb_printf(s, ",\"paired\":true,\"settings\":{\"typeId\":\"wii\",\"values\":{\"mac\":\"%s\"}}}", mac);
+        wbuf_printf(s, ",\"paired\":true,\"settings\":{\"typeId\":\"wii\",\"values\":{\"mac\":\"%s\"}}}", mac);
     } else {
-        sb_printf(s, ",\"paired\":false");
+        wbuf_printf(s, ",\"paired\":false");
         if (pair_session.error[0]) {
-            sb_printf(s, ",\"error\":");
-            sb_string(s, pair_session.error);
+            wbuf_printf(s, ",\"error\":");
+            wbuf_str(s, pair_session.error);
         }
-        sb_printf(s, "}");
+        wbuf_printf(s, "}");
     }
 }
 
-static void pair_reply(unsigned id)
+static void pair_reply(const char *id)
 {
     char buf[2048];
-    struct sbuf s;
-    sb_init(&s, buf, sizeof(buf));
+    struct wbuf s;
+    wbuf_init_fixed(&s, buf, sizeof(buf));
     pair_json(&s);
     if (!s.over) reply_result(id, buf);
 }
@@ -811,22 +617,20 @@ static void pump_work(void)
 }
 
 /* ---- vault replies ---- */
-static void vault_load_result(const struct semantic_json_doc *doc, int result, int ok)
+static void vault_load_result(int index, int ok, int unanswered, const void *data, size_t len)
 {
-    int index = vault_call.work_index;
     if (index < 0 || index >= MAX_WORK || !work[index].used) return;
     struct work_item *item = &work[index];
     if (!ok) {
-        work_fail(item, "unavailable", "Could not read the Wii pairing record from the hub vault.");
+        work_fail(item, "unavailable", unanswered ? "The hub vault did not answer. Try again." :
+                  "Could not read the Wii pairing record from the hub vault.");
         work_clear(index);
         return;
     }
-    int found = 0;
-    (void)field_bool(doc, result, "found", &found);
-    if (!found) {
+    if (!data) { /* no such record */
         if (item->kind == WORK_UNPAIR) {
             if (item->reply_pending) {
-                reply_result((unsigned)strtoul(item->reply_id, NULL, 10), "{\"ok\":true}");
+                reply_result(item->reply_id, "{\"ok\":true}");
                 item->reply_pending = 0;
             }
             work_clear(index);
@@ -836,17 +640,8 @@ static void vault_load_result(const struct semantic_json_doc *doc, int result, i
         }
         return;
     }
-    char encoded[256];
-    if (field_text(doc, result, "data", encoded, sizeof(encoded)) < 0) {
-        work_fail(item, "unavailable", "The Wii pairing record is damaged. Pair the console again.");
-        work_clear(index);
-        return;
-    }
-    unsigned char raw[WII_STORE_RECORD_SIZE];
-    size_t raw_len = 0;
     struct wii_store_record record;
-    if (b64_decode(encoded, strlen(encoded), raw, sizeof(raw), &raw_len) < 0 ||
-        wii_store_decode(&record, raw, raw_len) < 0) {
+    if (wii_store_decode(&record, data, len) < 0) {
         work_fail(item, "unavailable", "The Wii pairing record is damaged. Pair the console again.");
         work_clear(index);
         return;
@@ -863,28 +658,28 @@ static void vault_load_result(const struct semantic_json_doc *doc, int result, i
     start_work_radio(index);
 }
 
-static void handle_vault_reply(const struct semantic_json_doc *doc)
+static void on_vault_reply(struct worker_ctx *ctx, int ok, const char *key,
+                           const void *data, size_t len, void *user)
 {
+    (void)ctx; (void)key; (void)user;
     enum vault_purpose purpose = vault_call.purpose;
     int work_index = vault_call.work_index;
     int device_index_copy = vault_call.device_index;
     unsigned revision = vault_call.revision;
-    int result = plugin_field(doc, 0, "result");
-    int ok = result >= 0 && plugin_field(doc, 0, "error") < 0;
+    /* The SDK reports a call the hub never answered like one it refused. */
+    int unanswered = !ok && now_ms() >= vault_call.deadline;
     vault_finished();
     vault_retry_at = now_ms() + (ok ? 0 : 500);
 
     if (purpose == VAULT_LOAD) {
-        /* vault_load_result expects the call metadata to still be present. */
-        vault_call.work_index = work_index;
-        vault_load_result(doc, result, ok);
-        vault_call.work_index = -1;
+        vault_load_result(work_index, ok, unanswered, data, len);
         return;
     }
     if (purpose == VAULT_PAIR_SAVE) {
         if (pair_session.state != PAIR_SAVING) return;
         if (!ok) {
-            pair_save_error("Could not save the Wii pairing in the hub vault. Try again.");
+            pair_save_error(unanswered ? "The hub vault did not answer. Try pairing again." :
+                            "Could not save the Wii pairing in the hub vault. Try again.");
             return;
         }
         struct device *device = device_find(pair_session.device_id);
@@ -904,7 +699,8 @@ static void handle_vault_reply(const struct semantic_json_doc *doc)
         struct work_item *item = &work[work_index];
         struct device *device = device_find(item->device_id);
         if (!ok) {
-            work_fail(item, "unavailable", "The Wii pairing was removed from the radio, but the hub vault could not be updated.");
+            work_fail(item, "unavailable", unanswered ? "The hub vault did not answer. Try again." :
+                      "The Wii pairing was removed from the radio, but the hub vault could not be updated.");
         } else {
             if (device) {
                 memset(device->key, 0, sizeof(device->key));
@@ -919,7 +715,7 @@ static void handle_vault_reply(const struct semantic_json_doc *doc)
                 emit_device(device, 1);
             }
             if (item->reply_pending) {
-                reply_result((unsigned)strtoul(item->reply_id, NULL, 10), "{\"ok\":true}");
+                reply_result(item->reply_id, "{\"ok\":true}");
                 item->reply_pending = 0;
             } else {
                 emit_outcome(item, "sent", NULL);
@@ -936,27 +732,9 @@ static void handle_vault_reply(const struct semantic_json_doc *doc)
 
 static void pump_vault(void)
 {
-    uint64_t now = now_ms();
-    if (vault_call.purpose != VAULT_NONE) {
-        if (now >= vault_call.deadline) {
-            enum vault_purpose purpose = vault_call.purpose;
-            int work_index = vault_call.work_index;
-            vault_finished();
-            vault_retry_at = now + 500;
-            if (purpose == VAULT_LOAD && work_index >= 0 && work[work_index].used) {
-                work_fail(&work[work_index], "unavailable", "The hub vault did not answer. Try again.");
-                work_clear(work_index);
-            } else if (purpose == VAULT_PAIR_SAVE && pair_session.state == PAIR_SAVING) {
-                pair_save_error("The hub vault did not answer. Try pairing again.");
-            } else if (purpose == VAULT_UNPAIR_DELETE && work_index >= 0 && work[work_index].used) {
-                work_fail(&work[work_index], "unavailable", "The hub vault did not answer. Try again.");
-                work_clear(work_index);
-            }
-        }
-        return;
-    }
+    if (vault_call.purpose != VAULT_NONE) return;
     if (stopping) return;
-    if (now < vault_retry_at) return;
+    if (now_ms() < vault_retry_at) return;
 
     for (int i = 0; i < MAX_WORK; i++) {
         struct work_item *item = &work[i];
@@ -998,7 +776,7 @@ static void pump_vault(void)
 
 /* ---- hub methods ---- */
 static int alloc_work(enum work_kind kind, const char *device_id, const char *command,
-                      const char *name, const char *mac, unsigned reply_id, int reply_pending,
+                      const char *name, const char *mac, const char *reply_id, int reply_pending,
                       uint64_t deadline)
 {
     for (int i = 0; i < MAX_WORK; i++) {
@@ -1014,7 +792,7 @@ static int alloc_work(enum work_kind kind, const char *device_id, const char *co
         snprintf(work[i].name, sizeof(work[i].name), "%s", name ? name : "");
         snprintf(work[i].mac, sizeof(work[i].mac), "%s", mac ? mac : "");
         if (reply_pending) {
-            snprintf(work[i].reply_id, sizeof(work[i].reply_id), "%u", reply_id);
+            snprintf(work[i].reply_id, sizeof(work[i].reply_id), "%s", reply_id);
             work[i].reply_pending = 1;
         }
         return i;
@@ -1033,15 +811,15 @@ static void normalize_command(const char *input, char *out, size_t cap)
     out[n] = '\0';
 }
 
-static void on_pair_start(unsigned id, const struct semantic_json_doc *doc, int params)
+static void on_pair_start(const char *id, const char *params, const char *pend)
 {
     char device_id[WII_DEVICE_ID_MAX + 1] = "", name[WII_STORE_NAME_MAX + 1] = "Nintendo Wii";
     char mac[WII_ADDRESS_TEXT_SIZE] = "", type[24] = "wii";
-    if (param_text(doc, params, "deviceId", device_id, sizeof(device_id)) < 0)
-        (void)param_text(doc, params, "id", device_id, sizeof(device_id));
-    (void)param_text(doc, params, "name", name, sizeof(name));
-    (void)param_text(doc, params, "mac", mac, sizeof(mac));
-    (void)param_text(doc, params, "typeId", type, sizeof(type));
+    if (param_text(params, pend, "deviceId", device_id, sizeof(device_id)) < 0)
+        (void)param_text(params, pend, "id", device_id, sizeof(device_id));
+    (void)param_text(params, pend, "name", name, sizeof(name));
+    (void)param_text(params, pend, "mac", mac, sizeof(mac));
+    (void)param_text(params, pend, "typeId", type, sizeof(type));
     if (!device_id[0]) make_id(device_id, sizeof(device_id), "wii");
     if (!wii_device_id_valid(device_id) || strcmp(type, "wii")) {
         reply_error(id, "invalid", "Invalid Wii device ID or type.");
@@ -1085,16 +863,16 @@ static void on_pair_start(unsigned id, const struct semantic_json_doc *doc, int 
     pair_reply(id);
 }
 
-static void on_send(unsigned id, const struct semantic_json_doc *doc, int params)
+static void on_send(const char *id, const char *params, const char *pend)
 {
     char device_id[WII_DEVICE_ID_MAX + 1] = "", command[64] = "", normalized[24] = "";
     char name[WII_STORE_NAME_MAX + 1] = "", mac[WII_ADDRESS_TEXT_SIZE] = "", phase[16] = "fire";
-    (void)param_text(doc, params, "deviceId", device_id, sizeof(device_id));
-    if (param_text(doc, params, "commandId", command, sizeof(command)) < 0)
-        (void)param_text(doc, params, "command", command, sizeof(command));
-    (void)param_text(doc, params, "phase", phase, sizeof(phase));
-    (void)param_text(doc, params, "name", name, sizeof(name));
-    (void)param_text(doc, params, "mac", mac, sizeof(mac));
+    (void)param_text(params, pend, "deviceId", device_id, sizeof(device_id));
+    if (param_text(params, pend, "commandId", command, sizeof(command)) < 0)
+        (void)param_text(params, pend, "command", command, sizeof(command));
+    (void)param_text(params, pend, "phase", phase, sizeof(phase));
+    (void)param_text(params, pend, "name", name, sizeof(name));
+    (void)param_text(params, pend, "mac", mac, sizeof(mac));
     normalize_command(command, normalized, sizeof(normalized));
     if (!wii_device_id_valid(device_id) ||
         (strcmp(normalized, "poweron") && strcmp(normalized, "poweroff") && strcmp(normalized, "powertoggle"))) {
@@ -1116,7 +894,9 @@ static void on_send(unsigned id, const struct semantic_json_doc *doc, int params
         reply_error(id, "invalid", "Unknown command phase.");
         return;
     }
-    unsigned deadline_ms = plugin_json_uint(doc, plugin_field(doc, params, "deadlineMs"), 10000);
+    int deadline_ms = 10000;
+    (void)wjson_int(params, pend, "deadlineMs", &deadline_ms);
+    if (deadline_ms < 0) deadline_ms = 10000;
     if (deadline_ms < 1) deadline_ms = 1;
     if (deadline_ms > 120000) deadline_ms = 120000;
     if (alloc_work(WORK_SEND, device_id, normalized, name, mac, id, 0,
@@ -1127,23 +907,23 @@ static void on_send(unsigned id, const struct semantic_json_doc *doc, int params
     reply_result(id, "{\"outcome\":\"queued\"}");
 }
 
-static void on_state_get(unsigned id, const struct semantic_json_doc *doc, int params)
+static void on_state_get(const char *id, const char *params, const char *pend)
 {
     char device_id[WII_DEVICE_ID_MAX + 1] = "";
-    (void)param_text(doc, params, "deviceId", device_id, sizeof(device_id));
+    (void)param_text(params, pend, "deviceId", device_id, sizeof(device_id));
     if (!device_id[0]) {
         char buf[4096];
-        struct sbuf s;
-        sb_init(&s, buf, sizeof(buf));
-        sb_printf(&s, "{\"devices\":[");
+        struct wbuf s;
+        wbuf_init_fixed(&s, buf, sizeof(buf));
+        wbuf_printf(&s, "{\"devices\":[");
         int first = 1;
         for (int i = 0; i < MAX_DEVICES; i++) {
             if (!devices[i].used) continue;
-            if (!first) sb_printf(&s, ",");
+            if (!first) wbuf_printf(&s, ",");
             first = 0;
             device_json(&s, &devices[i]);
         }
-        sb_printf(&s, "]}");
+        wbuf_printf(&s, "]}");
         if (!s.over) reply_result(id, buf);
         else reply_error(id, "failed", "The Wii list is too large.");
         return;
@@ -1155,8 +935,8 @@ static void on_state_get(unsigned id, const struct semantic_json_doc *doc, int p
     struct device *device = device_find(device_id);
     if (device) {
         char buf[2048];
-        struct sbuf s;
-        sb_init(&s, buf, sizeof(buf));
+        struct wbuf s;
+        wbuf_init_fixed(&s, buf, sizeof(buf));
         device_json(&s, device);
         if (!s.over) reply_result(id, buf);
         if (device->paired && !radio_busy() && active_work < 0)
@@ -1167,10 +947,10 @@ static void on_state_get(unsigned id, const struct semantic_json_doc *doc, int p
         reply_error(id, "busy", "Too many Wii requests are waiting. Try again in a moment.");
 }
 
-static void on_unpair(unsigned id, const struct semantic_json_doc *doc, int params)
+static void on_unpair(const char *id, const char *params, const char *pend)
 {
     char device_id[WII_DEVICE_ID_MAX + 1] = "";
-    (void)param_text(doc, params, "deviceId", device_id, sizeof(device_id));
+    (void)param_text(params, pend, "deviceId", device_id, sizeof(device_id));
     if (!wii_device_id_valid(device_id)) {
         reply_error(id, "invalid", "Invalid Wii device ID.");
         return;
@@ -1183,66 +963,48 @@ static void on_unpair(unsigned id, const struct semantic_json_doc *doc, int para
         reply_error(id, "busy", "Too many Wii requests are waiting.");
 }
 
-static void on_hello(unsigned id, const struct semantic_json_doc *doc, int params)
+static int on_hello(struct worker_ctx *ctx, const char *hello_json, size_t len)
 {
-    unsigned major = plugin_json_uint(doc, plugin_field(doc, params, "major"), 0);
-    unsigned max_minor = plugin_json_uint(doc, plugin_field(doc, params, "maxMinor"), 0);
-    if (major != 1) {
-        reply_error(id, "unsupported", "Protocol major 1 only.");
-        return;
-    }
-    minor_version = max_minor >= 1 ? 1 : 0;
-    char entropy[80];
-    if (field_text(doc, params, "entropy", entropy, sizeof(entropy)) == 0) {
-        entropy_state = 0xcbf29ce484222325ULL;
-        for (const unsigned char *p = (const unsigned char *)entropy; *p; p++) {
-            entropy_state ^= *p;
-            entropy_state *= 0x100000001b3ULL;
-        }
-        if (!entropy_state) entropy_state = 0x9e3779b97f4a7c15ULL;
-    }
-    char result[64];
-    snprintf(result, sizeof(result), "{\"major\":1,\"minor\":%d}", minor_version);
-    reply_result(id, result);
+    (void)hello_json; (void)len;
+    worker_set_ready(ctx, 1); /* nothing to load first: a record is read when it is needed */
+    return 0;
 }
 
-static void handle_request(unsigned id, const char *method,
-                           const struct semantic_json_doc *doc, int params)
+static void on_shutdown(struct worker_ctx *ctx)
 {
-    if (!strcmp(method, "hello")) { on_hello(id, doc, params); return; }
-    if (minor_version < 0) {
-        reply_error(id, "unsupported", "hello must come first.");
-        return;
+    (void)ctx;
+    stopping = 1;
+    stop_at = now_ms() + STOP_MS;
+    wii_radio_cancel(&radio);
+    if (pair_session.state != PAIR_SAVING) {
+        discard_new_pair_device();
+        pair_reset();
     }
-    if (stopping && strcmp(method, "health") && strcmp(method, "stop")) {
+}
+
+static int on_rpc(struct worker_ctx *ctx, const char *id, const char *method,
+                  const char *params, size_t len)
+{
+    const char *pend = params + len;
+    (void)ctx;
+    if (stopping) {
         reply_error(id, "unavailable", "The Wii worker is stopping.");
-        return;
+        return 0;
     }
-    if (!strcmp(method, "health")) {
-        reply_result(id, "{\"ready\":true}");
-        ready_sent = 1;
-    } else if (!strcmp(method, "stop")) {
-        reply_result(id, "{}");
-        stopping = 1;
-        wii_radio_cancel(&radio);
-        if (pair_session.state != PAIR_SAVING) {
-            discard_new_pair_device();
-            pair_reset();
-        }
-    } else if (!strcmp(method, "pair.start")) {
-        on_pair_start(id, doc, params);
+    if (!strcmp(method, "pair.start")) {
+        on_pair_start(id, params, pend);
     } else if (!strcmp(method, "pair.status") || !strcmp(method, "pair.submit") ||
                !strcmp(method, "pair.cancel")) {
         char session[32] = "";
-        if (param_text(doc, params, "sessionId", session, sizeof(session)) == 0 &&
+        if (param_text(params, pend, "sessionId", session, sizeof(session)) == 0 &&
             strcmp(session, pair_session.session_id)) {
             reply_error(id, "invalid", "That pairing session is no longer active. Start again.");
-            return;
+            return 0;
         }
         if (!strcmp(method, "pair.cancel")) {
             if (pair_session.state == PAIR_SAVING) {
                 reply_error(id, "conflict", "Pairing is already being saved. Let it finish.");
-                return;
+                return 0;
             }
             if (pair_session.state == PAIR_SEARCHING || pair_session.state == PAIR_CONNECTING)
                 wii_radio_cancel(&radio);
@@ -1253,70 +1015,52 @@ static void handle_request(unsigned id, const char *method,
             pair_reply(id);
         }
     } else if (!strcmp(method, "send")) {
-        on_send(id, doc, params);
+        on_send(id, params, pend);
     } else if (!strcmp(method, "state.get")) {
-        on_state_get(id, doc, params);
+        on_state_get(id, params, pend);
     } else if (!strcmp(method, "unpair")) {
-        on_unpair(id, doc, params);
+        on_unpair(id, params, pend);
     } else if (!strcmp(method, "settings.validate")) {
         char mac[WII_ADDRESS_TEXT_SIZE];
-        if (param_text(doc, params, "mac", mac, sizeof(mac)) == 0 && mac[0]) {
+        if (param_text(params, pend, "mac", mac, sizeof(mac)) == 0 && mac[0]) {
             unsigned char address[6];
             if (wii_address_parse(mac, address) < 0) {
                 reply_error(id, "invalid", "Enter the Wii Bluetooth MAC as AA:BB:CC:DD:EE:FF.");
-                return;
+                return 0;
             }
         }
         reply_result(id, "{\"valid\":true}");
     } else if (!strcmp(method, "settings.get") || !strcmp(method, "settings.apply")) {
         char device_id[WII_DEVICE_ID_MAX + 1] = "";
-        (void)param_text(doc, params, "deviceId", device_id, sizeof(device_id));
+        (void)param_text(params, pend, "deviceId", device_id, sizeof(device_id));
         struct device *device = device_find(device_id);
         if (!device) {
             reply_error(id, "invalid", "No such Wii.");
-            return;
+            return 0;
         }
         if (!strcmp(method, "settings.apply")) {
             char name[WII_STORE_NAME_MAX + 1];
-            if (param_text(doc, params, "name", name, sizeof(name)) == 0 && name[0]) {
+            if (param_text(params, pend, "name", name, sizeof(name)) == 0 && name[0]) {
                 snprintf(device->name, sizeof(device->name), "%s", name);
                 device->dirty = device->paired;
                 device->revision++;
             }
         }
         char buf[1024];
-        struct sbuf s;
-        sb_init(&s, buf, sizeof(buf));
-        sb_printf(&s, "{\"deviceId\":\"%s\",\"revision\":%u,\"values\":{\"mac\":\"%s\",\"name\":",
-                  device->id, device->revision, device->mac);
-        sb_string(&s, device->name);
-        sb_printf(&s, "}}");
+        struct wbuf s;
+        wbuf_init_fixed(&s, buf, sizeof(buf));
+        wbuf_printf(&s, "{\"deviceId\":\"%s\",\"revision\":%u,\"values\":{\"mac\":\"%s\",\"name\":",
+                    device->id, device->revision, device->mac);
+        wbuf_str(&s, device->name);
+        wbuf_printf(&s, "}}");
         if (!s.over) reply_result(id, buf);
     } else if (!strcmp(method, "discover.start") || !strcmp(method, "discover.status") ||
                !strcmp(method, "discover.cancel")) {
         reply_error(id, "unsupported", "Wii discovery uses pairing. Put the console in SYNC mode and choose Find console.");
     } else {
-        reply_error(id, "unsupported", "Unknown method.");
+        return -1;
     }
-}
-
-static void handle_frame(const char *text, size_t len)
-{
-    struct semantic_json_doc doc;
-    if (!plugin_json(&doc, text, len)) return;
-    int method_node = plugin_field(&doc, 0, "method");
-    unsigned id = plugin_json_uint(&doc, plugin_field(&doc, 0, "id"), 0);
-    if (method_node >= 0 && id) {
-        char method[48];
-        if (node_text(&doc, method_node, method, sizeof(method)) == 0) {
-            int params = plugin_field(&doc, 0, "params");
-            if (params < 0) params = 0;
-            handle_request(id, method, &doc, params);
-        }
-    } else if (id && id == vault_call.id) {
-        handle_vault_reply(&doc);
-    }
-    free(doc.nodes);
+    return 0;
 }
 
 static void update_active_radio(void)
@@ -1343,53 +1087,49 @@ static void update_active_radio(void)
     }
 }
 
-int main(void)
+static void on_tick(struct worker_ctx *ctx, uint64_t now)
 {
-    signal(SIGPIPE, SIG_IGN);
-    (void)plugin_nonblock(IPC_FD);
+    g_ctx = ctx;
+    wii_radio_step(&radio, now);
+    update_active_radio();
+    if (!stopping) pump_work();
+    pump_vault();
+
+    for (int i = 0; i < MAX_DEVICES; i++) {
+        struct device *device = &devices[i];
+        if (device->used && device->fresh && now - device->fresh_at > STATE_TTL_MS) {
+            device->fresh = 0;
+            device->reachable = 0;
+            device->fresh_at = 0;
+            emit_device(device, 1);
+        }
+        if (device->used) emit_device(device, 0);
+    }
+}
+
+static const struct worker_ops wii_ops = {
+    .plugin_id = "com.melodious.wii",
+    .on_hello = on_hello,
+    .on_rpc = on_rpc,
+    .on_tick = on_tick,
+    .on_shutdown = on_shutdown,
+    .poll_ms = 10,
+};
+
+int main(int argc, char **argv)
+{
     wii_radio_init(&radio, wii_linux_ops());
     vault_finished();
     pair_reset();
-    struct plugin_frame frame = {0};
-    uint64_t stop_at = 0;
+    int rc = worker_run(argc, argv, &wii_ops, NULL);
 
-    while (ipc_alive) {
-        uint64_t now = now_ms();
-        wii_radio_step(&radio, now);
+    /* worker_run() ends as soon as the reply to "stop" is out. The rest of the stop time
+     * is for the radio, to give the adapter its own name, class and scan settings back. */
+    g_ctx = NULL;
+    while (stopping && radio_busy() && now_ms() < stop_at) {
+        poll(NULL, 0, 10);
+        wii_radio_step(&radio, now_ms());
         update_active_radio();
-        if (!stopping) pump_work();
-        pump_vault();
-        ipc_flush();
-
-        for (int i = 0; i < MAX_DEVICES; i++) {
-            struct device *device = &devices[i];
-            if (device->used && device->fresh && now - device->fresh_at > STATE_TTL_MS) {
-                device->fresh = 0;
-                device->reachable = 0;
-                device->fresh_at = 0;
-                emit_device(device, 1);
-            }
-            if (device->used) emit_device(device, 0);
-        }
-        if (stopping) {
-            if (!stop_at) stop_at = now + 140;
-            if ((!radio_busy() && out_off == out_n) || now >= stop_at) break;
-        }
-
-        struct pollfd pfd = {IPC_FD, POLLIN | (out_off < out_n ? POLLOUT : 0), 0};
-        if (poll(&pfd, 1, 10) < 0 && errno != EINTR) continue;
-        if (pfd.revents & POLLOUT) ipc_flush();
-        if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
-            for (unsigned guard = 0; guard < 16; guard++) {
-                int rc = plugin_frame_read(IPC_FD, &frame);
-                if (rc < 0) { ipc_alive = 0; break; }
-                if (rc == 0) break;
-                handle_frame(frame.text, frame.len);
-                plugin_frame_reset(&frame);
-            }
-        }
     }
-    plugin_frame_reset(&frame);
-    ipc_flush();
-    return 0;
+    return rc;
 }
