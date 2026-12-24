@@ -50,6 +50,10 @@ static int bt_harmony_device_type_allowed(const char *type) {
         strcmp(type, "Game Console") == 0;
 }
 
+static int bt_harmony_can_publish_type(const char *type) {
+    return type && (strcmp(type, "btkeyboard") == 0 || strcmp(type, "btkeyboard-xgimi") == 0);
+}
+
 static const char *bt_hal_profile(const char *type) {
     if (type && strcmp(type, "btkeyboard-xgimi") == 0) return "btkeyboard";
     return (type && type[0]) ? type : "btkeyboard";
@@ -692,7 +696,7 @@ static int upsert_bt_device(const char *device_id, const char *name, const char 
         memset(&inv.devices[idx], 0, sizeof(inv.devices[idx]));
         make_bt_device_id(inv.devices[idx].id, sizeof(inv.devices[idx].id));
     }
-    if (inv.devices[idx].harmony && strcmp(type, "btkeyboard") != 0) {
+    if (inv.devices[idx].harmony && !bt_harmony_can_publish_type(type)) {
         snprintf(msg, msglen,
             "Bluetooth device %s is a Harmony device; remove it from Harmony before changing its keyboard type.",
             inv.devices[idx].name);
@@ -3280,10 +3284,6 @@ static int bt_harmony_cleanup_retained(struct bt_inventory *inv, const char *rep
         dev->command_count = kept;
     }
     return changed;
-}
-
-static int bt_harmony_can_publish_type(const char *type) {
-    return type && (strcmp(type, "btkeyboard") == 0 || strcmp(type, "btkeyboard-xgimi") == 0);
 }
 
 /* {"devices":[...]} for every saved btkeyboard / btkeyboard-xgimi device marked harmony. */

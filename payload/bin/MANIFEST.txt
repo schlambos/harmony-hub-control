@@ -19,4 +19,4 @@
 ae43e73bdd9ca1054bfd277d1627438a  codex_portal
 28e141eed4b4165edea1aa84ea9af0f7  codex_usbeth
 597ee11af6117de016347e9a9f42db1f  codex_webos
-46d8b9fd753ed0591e60129f2d1d08e4  codex_webui
+1d85f60e4f5687383bef51b48084dea8  codex_webui
