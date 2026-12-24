@@ -18,6 +18,7 @@ Run in Linux as root, for example in the CI container:
     cc -static -Os -w -I<bearssl>/inc -I<bearssl>/src \\
       -Ithird_party/monocypher -Ipayload/source -o /tmp/appletv-worker \\
       payload/source/appletv_worker.c payload/source/appletv/*.c \\
+      payload/source/plugins/sdk/worker_{util,json,runtime}.c \\
       third_party/monocypher/*.c <BearSSL sources>
     python3 tools/appletv/jail_test.py --worker /tmp/appletv-worker \\
       qemu-mips payload/bin/plugin-service
