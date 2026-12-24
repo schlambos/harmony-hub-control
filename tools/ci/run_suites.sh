@@ -95,6 +95,7 @@ k6-stage-recovery|cc -Wall -Wextra -Werror -o $LOGS/stage_recovery_test build/ke
 k6-recovery-api|cc -Wall -Wextra -Werror -o $LOGS/recovery_api_test build/kernel6-sprint1/tests/recovery_api_test.c && $LOGS/recovery_api_test
 k6-unlzma|cc -Wall -Wextra -Werror -I build/kernel6-sprint1/initramfs -o $LOGS/unlzma_test build/kernel6-sprint1/tests/unlzma_test.c && $LOGS/unlzma_test
 k6-bluetoothd|sh build/kernel6-sprint1/tests/bluetoothd_wrapper_test.sh
+k6-mtd4-builder|python3 build/kernel6-sprint1/tests/test_build_migrated_mtd4.py
 k6-i2s|cc -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -I build/kernel6-sprint1/tests/host-shim -I build/kernel6-sprint1/drivers -o $LOGS/harmony_i2s_state_test build/kernel6-sprint1/tests/harmony_i2s_state_test.c && $LOGS/harmony_i2s_state_test
 k6-dongle|sh build/kernel6-sprint1/tests/dongle_storage_test.sh
 night-mode|sh tools/night-mode-test/run.sh
