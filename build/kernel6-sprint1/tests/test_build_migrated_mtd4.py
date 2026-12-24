@@ -23,6 +23,7 @@ import tempfile
 import unittest
 import zlib
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve()
 REPO = HERE.parents[3]
@@ -692,6 +693,78 @@ class MigratedMtd4BuilderTest(unittest.TestCase):
         self.assertEqual(wh.rdev, (0, 0))
         self.assertEqual(built.get("upper/data/shared/one")[0], built.get("upper/data/shared/two")[0])
         self.assertEqual(built.get("upper/data/codex/bin/dropbearmulti")[1].data, DROPBEAR.read_bytes())
+
+    def _build_from(self, name: str, files: dict[str, bytes],
+                    preferences: bytes | None = None) -> tuple[dict, bmm.Jffs2Tree]:
+        t = bmm.Jffs2Tree()
+        _add_file(t, "home/root/.ssh/authorized_keys", b"ssh-ed25519 AAAA test\n", 0o600)
+        for path, data in files.items():
+            _add_file(t, path, data, 0o640)  # a mode the builder never uses itself
+        if preferences is not None:
+            _add_file(t, "data/luaworks/provision/preferences", preferences)
+        return self._run_build(_write_step0_backup(self.dir / name, _pack_to_5m(t)), self.dir / f"{name}.jffs2")
+
+    def test_first_install_files_match_the_installers_own_list(self):
+        """A hub that never ran 2.x gets every file install_webui.py writes on a first install, and no others."""
+        sys.path.insert(0, str(REPO))
+        import install_webui as iw  # only here: the QEMU gates import this module too
+        key = self.dir / "key"
+        key.touch()
+        seen = []
+        # main() as far as the hub, so the defaults are the installer's own
+        with mock.patch.object(iw.Installer, "run", lambda installer: seen.append(installer) or 0):
+            self.assertEqual(iw.main(["--hub-host", "192.0.2.1", "--key-path", str(key), "--no-prompt",
+                                      "--clean-install", "--dropbearmulti", str(DROPBEAR)]), 0)
+        installer = seen[0]
+        installer.hub_id, installer.is_kernel6 = "12345678", True
+        installer.build_inventory()
+
+        res, built = self._build_from("fresh", {}, b'{"mode":3,"remoteId":12345678}')
+        for cand in installer.candidates:
+            with self.subTest(dest=cand.dest):
+                hit = built.get("upper" + cand.dest)
+                self.assertIsNotNone(hit)
+                self.assertEqual(stat.S_IMODE(hit[1].mode), int(cand.mode, 8))
+                self.assertTrue(hit[1].data == cand.data(), "the contents differ")
+        self.assertEqual(sorted("/" + rel for rel in res["setupFilesCreated"]),
+                         sorted(c.dest for c in installer.candidates if c.kind == "config"))
+        self.assertEqual(res["warnings"], [])
+
+    def test_setup_files_already_there_are_kept(self):
+        mine = {
+            "data/codex/hub_id": b"87654321\n",
+            "data/codex/cloud_blocker.conf": b"0\n",
+            "data/codexmqtt/config.json": b'{"enabled":true,"broker":{"host":"192.0.2.9"}}\n',
+            "etc/tdeenable": b"1",
+            "pkg/codexactivity/manifest.json": b'{"plugin":"codexactivity","mine":1}\n',
+            "pkg/codexmqtt/manifest.json": b'{"plugin":"codexmqtt","mine":1}\n',
+        }
+        res, built = self._build_from("from2x", mine, b'{"remoteId":12345678}')
+        for path, data in mine.items():
+            node = built.get("upper/" + path)[1]
+            self.assertEqual((node.data, stat.S_IMODE(node.mode)), (data, 0o640), path)
+        # The one file a hub from any released 2.x lacks: none of them knew this plugin.
+        self.assertEqual(res["setupFilesCreated"], ["pkg/haautomation/manifest.json"])
+
+    def test_hub_id_is_never_invented(self):
+        for name, preferences in (
+            ("absent", None), ("empty", b"{}"), ("broken", b"{"), ("list", b"[]"),
+            ("null", b'{"remoteId":null}'), ("bool", b'{"remoteId":true}'), ("float", b'{"remoteId":12345678.0}'),
+            ("short", b'{"remoteId":123}'), ("negative", b'{"remoteId":-12345678}'),
+            ("words", b'{"remoteId":"abcd1234"}'), ("zeros", b'{"remoteId":"00000000"}'),
+            ("account", b'{"accountId":12345678,"cloudAuth":"svcs;12345678;87654321;t"}'),
+        ):
+            with self.subTest(case=name):
+                res, built = self._build_from(name, {}, preferences)
+                self.assertIsNone(built.get("upper/data/codex/hub_id"))
+                self.assertTrue([w for w in res["warnings"] if "hub_id" in w])
+        # The stock setup code stores what the phone app sent, so the ID can be quoted.
+        _res, built = self._build_from("quoted", {}, b'{"remoteId":"12345678"}')
+        self.assertEqual(built.get("upper/data/codex/hub_id")[1].data, b"12345678\n")
+
+    def test_a_whiteout_does_not_hide_a_setup_file(self):
+        _res, built = self._build_from("whiteout", {"pkg/codexmqtt/.wh.manifest.json": b""})
+        self.assertEqual(built.get("upper/pkg/codexmqtt/manifest.json")[1].data, b'{"plugin":"codexmqtt"}\n')
 
     def test_8_determinism(self):
         src = _build_synthetic_stock_tree()

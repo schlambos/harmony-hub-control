@@ -137,6 +137,21 @@ PAYLOAD_WIRING_DIRS = (
     ("pkg/codexmqtt", 0o755),
     ("pkg/haautomation", 0o755),
 )
+# What a first install by install_webui.py writes besides HUB_FILES (a test compares the two). A hub that never
+# ran 2.x has none of these, and no released 2.x wrote haautomation's. Written only where missing.
+SETUP_FILES = (
+    ("etc/tdeenable", 0o644, b"1\n"),
+    ("data/codex/cloud_blocker.conf", 0o644, b"1\n"),
+    ("data/codexmqtt/config.json", 0o600,  # MQTT off
+     b'{"enabled":false,"name":"Harmony Hub","clientId":"harmony-local-mqtt","baseTopic":"harmony/hub",'
+     b'"discoveryPrefix":"homeassistant","haDiscovery":true,"pollSeconds":10,"keepAlive":60,'
+     b'"broker":{"host":"","port":1883,"username":"","password":""}}\n'),
+    ("pkg/codexactivity/manifest.json", 0o644, b'{"plugin":"codexactivity"}\n'),
+    ("pkg/codexmqtt/manifest.json", 0o644, b'{"plugin":"codexmqtt"}\n'),
+    ("pkg/haautomation/manifest.json", 0o644, b'{"plugin":"haautomation"}\n'),
+)
+HUB_ID_PATH = "data/codex/hub_id"
+PREFERENCES_PATH = "data/luaworks/provision/preferences"
 FULL_BACKUP_RE = re.compile(r"^\d{8}_\d{6}$")
 SETTINGS_BACKUP_RE = re.compile(r"^settings_\d{8}_\d{6}$")
 HANDOFF_RE = re.compile(r"^webui-handoff-\d{8}-\d{6}$")
@@ -1199,6 +1214,16 @@ def _is_volatile_data_path(rel: str) -> bool:
     return False
 
 
+def _reported_hub_id(preferences: bytes) -> str | None:
+    """The hub's own ID, or None. Logitech's engine refuses every other one, so it is never guessed."""
+    try:
+        value = json.loads(preferences.decode("utf-8")).get("remoteId")
+    except (ValueError, AttributeError):
+        return None
+    text = str(value) if type(value) in (int, str) else ""
+    return text if re.fullmatch(r"[1-9][0-9]{3,}", text) else None
+
+
 def _filter_and_assemble(
     src_tree: Jffs2Tree,
     tar_index: dict[str, tuple[int, str]],
@@ -1456,6 +1481,27 @@ def _filter_and_assemble(
         m_ino = dst.add_inode(stat.S_IFREG | 0o644, uid=0, gid=0, data=b"")
         dst.link(dst.ensure_dir("upper/data/codex"), b"repair_remote_maps", m_ino)
 
+    def _missing(rel: str) -> bool:
+        hit = dst.get(f"upper/{rel}")
+        return hit is None or (stat.S_ISCHR(hit[1].mode) and hit[1].rdev == (0, 0))  # or a whiteout
+
+    prefs = kept.get(PREFERENCES_PATH)
+    hub_id = _reported_hub_id(prefs[1].data) if prefs is not None else None
+    setup_files = list(SETUP_FILES)
+    if hub_id:
+        setup_files.append((HUB_ID_PATH, 0o644, f"{hub_id}\n".encode("ascii")))
+    created: list[str] = []
+    for rel, mode, raw in setup_files:
+        if _missing(rel):
+            s_ino = dst.add_inode(stat.S_IFREG | mode, uid=0, gid=0, data=raw)
+            dst.link(dst.ensure_dir(f"upper/{posixpath.dirname(rel)}"), posixpath.basename(rel).encode("utf-8"), s_ino)
+            created.append(rel)
+
+    warnings = [] if authorized_keys_present else ["authorized_keys absent; recovery stays HTTP-only"]
+    if _missing(HUB_ID_PATH):
+        warnings.append("hub_id absent and no valid remoteId in the hub's preferences; "
+                        "the web app can't use the engine until the ID is set")
+
     # Ensure root upper/ mode stays 0755 regardless of source root.
     dst.inodes[upper_ino].mode = stat.S_IFDIR | 0o755
 
@@ -1469,7 +1515,8 @@ def _filter_and_assemble(
         "droppedSummary": dropped_stats,
         "keptSourceEntries": len(kept),
         "authorizedKeysPresent": authorized_keys_present,
-        "warnings": [] if authorized_keys_present else ["authorized_keys absent; recovery stays HTTP-only"],
+        "setupFilesCreated": created,
+        "warnings": warnings,
     }
     return dst, meta
 
@@ -1575,6 +1622,7 @@ def build_migrated_mtd4(
         "droppedSummary": meta["droppedSummary"],
         "keptSourceEntries": meta["keptSourceEntries"],
         "authorizedKeysPresent": meta["authorizedKeysPresent"],
+        "setupFilesCreated": meta["setupFilesCreated"],
         "warnings": meta["warnings"],
         "imageStats": stats,
         "estimatedFreeKiB": stats["estimatedFreeKiB"],
