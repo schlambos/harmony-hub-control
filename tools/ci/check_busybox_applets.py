@@ -44,6 +44,12 @@ BUSYBOX_APPLETS = _busybox_applets()
 #: the BusyBox applet itself (`busybox <applet>`), which applets.txt omits
 BUSYBOX_APPLETS.add("busybox")
 
+#: syslogd options that must stay off, as in the stock 1.13.4. With SYSLOGD_CFG, 1.37 quits on Logitech's
+#: /etc/syslog.conf (a shell fragment); with REMOTE_LOG, 1.37.0 drops every message it receives unless -L is
+#: given (upstream fc466720, fixed in 1.38.0).
+SYSLOGD_OFF = ("CONFIG_FEATURE_SYSLOGD_CFG", "CONFIG_FEATURE_REMOTE_LOG")
+BUSYBOX_CONFIG = REPO / "third_party/busybox-1.37.0/busybox.config"
+
 #: the applets 3.0 depends on by name (see docs/BUSYBOX.md). `command` is an
 #: ash builtin, checked through ASH_BUILTINS below.
 REQUIRED_APPLETS = {
@@ -557,6 +563,9 @@ def main(argv: list[str]) -> int:
     missing = sorted(REQUIRED_APPLETS - BUSYBOX_APPLETS)
     if missing:
         findings.append(f"{APPLET_LIST}: missing required applets: {', '.join(missing)}")
+    config = BUSYBOX_CONFIG.read_text(encoding="utf-8").splitlines()
+    findings += [f"{BUSYBOX_CONFIG}: {name} must be off (3.0 has no system log otherwise)"
+                 for name in SYSLOGD_OFF if f"# {name} is not set" not in config]
     if "command" not in ASH_BUILTINS:
         findings.append("ASH_BUILTINS: missing the `command` builtin")
     allowed = BUSYBOX_APPLETS | ASH_BUILTINS | payload_basenames() | STOCK_FIRMWARE

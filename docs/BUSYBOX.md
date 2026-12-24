@@ -30,7 +30,7 @@ client only (no `-l`, no `-e`).
 The binary is static MIPS32 big-endian, built reproducibly with the pinned
 Zig 0.16.0 (musl) and one patch; the configuration is
 [`busybox.config`](../third_party/busybox-1.37.0/busybox.config). It replaces
-the stock 332 KB binary with 779,224 B (924,520 B untrimmed) in the read-only
+the stock 332 KB binary with 777,512 B (924,520 B untrimmed) in the read-only
 squashfs-xz image: 135 feature options nothing uses are off (unicode, xz/lzma/
 bzip2 archive autodetect, the TLS/wget-https stack, volumeid probes except the
 swap signature, vi/less/top/editing extras) while every
@@ -38,6 +38,13 @@ applet and the stock scripts' behaviour is kept. mtd3 carries it in 3,136 KiB
 (2,944 + 3 erase blocks), and removing `busybox-extra` from mtd4 more than
 pays that back on Hub 1 (see
 [`build/kernel6-sprint1/README.md`](../build/kernel6-sprint1/README.md)).
+
+Two `syslogd` options must stay off, as in the stock build, or the hub has no
+system log. With `FEATURE_SYSLOGD_CFG`, `syslogd` quits on Logitech's
+`/etc/syslog.conf`, which is a shell fragment. With `FEATURE_REMOTE_LOG`,
+1.37.0 drops every message it receives (fixed upstream in 1.38.0). Without
+`syslogd`, Logitech's engine crashes at the next error or warning it logs.
+`tools/ci/check_busybox_applets.py` fails if either option is turned back on.
 
 ## Source and licence
 

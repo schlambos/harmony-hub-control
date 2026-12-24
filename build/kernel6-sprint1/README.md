@@ -10,7 +10,9 @@ BusyBox 1.37 build (135 applets), which replaces the stock BusyBox 1.13.4
 (332,108 B) and the retired `busybox-extra`. 135 unused `FEATURE_*` options
 were trimmed (unicode, xz/lzma/bzip2 archive autodetect, the TLS/wget-https
 stack, volumeid probes except the swap signature,
-vi/less/top/editing extras): 924,520 -> 779,224 B with the same applet list.
+vi/less/top/editing extras), and two `syslogd` options that break the system
+log are off ([BUSYBOX.md](../../docs/BUSYBOX.md)): 924,520 -> 777,512 B with
+the same applet list.
 The slim root image measures **3,117,056 B (3,044 KiB)** with the new binary
 (vs 2,953,216 B with the stock binary in the same tree): +163,840 B, so 48
 EBs fit and the 49th is the required margin. `tools/build-slim-root.sh`
