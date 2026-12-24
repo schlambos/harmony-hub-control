@@ -17,6 +17,7 @@ class BluetoothSetupModelTest {
         assertEquals(
             listOf(
                 "btkeyboard" to "Standard keyboard (Android TV / SHIELD)",
+                "btkeyboard-xgimi" to "XGIMI Projector",
                 "btkeyboard-nexus" to "Nexus Player keyboard",
                 "fire" to "Fire TV / media keys",
                 "ps3" to "PlayStation 3",

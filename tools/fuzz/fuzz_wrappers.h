@@ -14,6 +14,8 @@ int fuzz_parse_catalog_import(const char *body, char *msg, size_t msglen);
 
 /* routes_tv_lan.c */
 int fuzz_parse_ha_states_array(const char *raw, char *msg, size_t msglen);
+
+/* ble.c */
 int fuzz_switch2_parse_mac(const char *text, unsigned char out[6]);
 int fuzz_switch2_parse_pid(const char *text, unsigned char out[2]);
 

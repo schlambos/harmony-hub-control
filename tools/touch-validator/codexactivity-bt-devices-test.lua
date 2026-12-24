@@ -639,6 +639,45 @@ check("deleting second side of collision keeps Cafe -> T1 and retains bound Cafe
   encodeJson(delSecondByName) .. " " .. encodeJson(deleteSecond.retainedCommands))
 hub.files.MapList.text = encodeJson({ ButtonMaps = {} })
 
+-- Projector deviceType for Bluetooth HID targets (e.g. XGIMI projector) ----
+resetHub(seedState())
+local projCommit = commitBt({
+  devices = {
+    {
+      entity = "bt_1730000000_99",
+      name = "XGIMI Projector",
+      manufacturer = "XGIMI",
+      model = "Titan Noir Max",
+      deviceType = "Projector",
+      power = { on = "PowerOn", off = "PowerOff" },
+      commands = {
+        { name = "PowerOn", value = "xgimiwake" },
+        { name = "PowerOff", value = "tvsleep" },
+      },
+    },
+  },
+})
+local projEntry = entryBy("Melodious Bluetooth")
+check("CommitBtDevices accepts deviceType=Projector",
+  projCommit.ok and projEntry ~= nil and
+    projEntry.Device.DeviceType == 7 and
+    projEntry.Device.DeviceTypeDisplayName == "Projector" and
+    projEntry.Device.Icon == 7,
+  encodeJson(projCommit))
+local badTypeCommit = commitBt({
+  devices = {
+    {
+      entity = "bt_1730000000_99",
+      name = "XGIMI Projector",
+      deviceType = "Toaster",
+      power = { on = "PowerOn", off = "PowerOff" },
+      commands = { { name = "PowerOn", value = "tvwake" } },
+    },
+  },
+})
+check("CommitBtDevices rejects unsupported deviceType",
+  not badTypeCommit.ok, encodeJson(badTypeCommit))
+
 -- A set file from codex_webui (tools/bt_harmony_webui_smoke.py) ------------
 if arg and arg[1] then
   local file = assert(io.open(arg[1], "r"))

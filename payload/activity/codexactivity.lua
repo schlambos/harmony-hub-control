@@ -5613,6 +5613,7 @@ local BT_FAMILY = {
   label = "Bluetooth keyboard", tag = "melodious-bt-", protocolName = "Melodious Bluetooth keyboard",
   manufacturer = "Melodious Bluetooth", defaultModel = "Bluetooth keyboard target",
   deviceType = 44, typeName = "Home Appliance", icon = 44,
+  allowDeviceType = true, preserveInputs = true,
   idPattern = "^bt_[0-9]+_[0-9]+$", idHint = "a saved Bluetooth device ID such as bt_1730000000_42",
   -- Only codex_webui on this hub; never a URL from the request.
   webhook = "http://127.0.0.1:8080/api/bt-webhook",
@@ -5878,6 +5879,22 @@ local function haDeviceSpecFrom(raw, index, family)
   end
   if not spec.manufacturer then
     return nil, label .. ": manufacturer must be 1-64 characters without quotes or backslashes"
+  end
+  if family.allowDeviceType and raw.deviceType ~= nil and raw.deviceType ~= json.null and raw.deviceType ~= "" then
+    local BT_HARMONY_DEVICE_TYPES = {
+      ["Home Appliance"] = {deviceType = 44, typeName = "Home Appliance", icon = 44},
+      ["Projector"] = {deviceType = 7, typeName = "Projector", icon = 7},
+      ["Television"] = {deviceType = 1, typeName = "Television", icon = 1},
+      ["Media Player"] = {deviceType = 22, typeName = "Media Player", icon = 22},
+      ["Game Console"] = {deviceType = 23, typeName = "Game Console", icon = 23}
+    }
+    local info = type(raw.deviceType) == "string" and BT_HARMONY_DEVICE_TYPES[raw.deviceType] or nil
+    if not info then
+      return nil, label .. ": unsupported deviceType"
+    end
+    spec.deviceType = info.deviceType
+    spec.typeName = info.typeName
+    spec.icon = info.icon
   end
   if family.commandNames then
     if family.wol then
@@ -6200,10 +6217,10 @@ end
 local function haDeviceTable(spec, deviceId, now, family)
   family = family or HA_FAMILY
   return {
-    DongleIndex = 0, InterDeviceDelay = 0, HoldInterKeyDelay = 0, DeviceType = family.deviceType,
+    DongleIndex = 0, InterDeviceDelay = 0, HoldInterKeyDelay = 0, DeviceType = spec.deviceType or family.deviceType,
     RegisterSection = json.null, ContentProfileKey = tonumber(deviceId), DeviceOrder = 0,
     DeviceProfileUri = "", SetupState = 1, DeviceSearchType = -1,
-    ["GlobalDeviceVersionId-"] = 0, DeviceTypeDisplayName = family.typeName,
+    ["GlobalDeviceVersionId-"] = 0, DeviceTypeDisplayName = spec.typeName or family.typeName,
     FriendlyName = json.null, PressMinRepeats = 0, PrivateAddType = 1,
     RegionalCharset = json.null, BTAddress = json.null, DongleRFID = 0,
     ["GlobalLanguageVersionId-"] = 0, ParentDeviceId = json.null, DecodedEdid = json.null,
@@ -6211,7 +6228,7 @@ local function haDeviceTable(spec, deviceId, now, family)
     IsMultiCode = false, GroupName = json.null, DefaultInterDeviceDelay = 0,
     ["ParentDevice-"] = 0, DeviceAddedDate = now, AppLaunchConfigs = json.null,
     PictureId = json.null, IsKeyboardAssociated = false, IsScartCableSupported = false,
-    Icon = family.icon, ["Id-"] = tonumber(deviceId), IsInterKeyDelayOptimized = false,
+    Icon = spec.icon or family.icon, ["Id-"] = tonumber(deviceId), IsInterKeyDelayOptimized = false,
     SuggestedDisplay = "DEFAULT", ControlPort = 7, EncodedEdid = json.null,
     InterKeyDelay = 0, DeviceClassification = 0, DeviceCapabilitiesWithPriority = {},
     CopiedDeviceSource = -1, State = 1, HoldInterDeviceDelay = 0, ActivityIds = json.null,
@@ -6337,6 +6354,11 @@ local function haDeviceEntry(spec, old, deviceId, protocolId, nextId, now, famil
   device.Model = spec.model
   device.Manufacturer = spec.manufacturer
   device.ParentDeviceManufacturer = spec.manufacturer
+  if family.allowDeviceType then
+    device.DeviceType = spec.deviceType or family.deviceType
+    device.DeviceTypeDisplayName = spec.typeName or family.typeName
+    device.Icon = spec.icon or family.icon
+  end
   device.Transport = 64
   if family.wol then
     device.Tokens = {
@@ -6407,11 +6429,13 @@ local function haDeviceEntry(spec, old, deviceId, protocolId, nextId, now, famil
     power.IsPoweredOnBetweenActivities = false
   end
   local inputFeature = featureOf(entry, "InputFeature")
-  applyInputs(entry, power, {
-    type = #spec.inputs > 0 and "discrete" or "none",
-    delay = spec.inputDelay or inputFeature and tonumber(inputFeature.InputDelay) or 0,
-    list = spec.inputs
-  })
+  if not (family.preserveInputs and #spec.inputs == 0 and inputFeature) then
+    applyInputs(entry, power, {
+      type = #spec.inputs > 0 and "discrete" or "none",
+      delay = spec.inputDelay or inputFeature and tonumber(inputFeature.InputDelay) or 0,
+      list = spec.inputs
+    })
+  end
   return entry
 end
 

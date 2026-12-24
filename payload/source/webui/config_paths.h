@@ -76,6 +76,10 @@
 #ifndef SWITCH2_BURST_MS
 #define SWITCH2_BURST_MS 2000
 #endif
+#ifndef XGIMI_WAKE_COUNTER_FILE
+#define XGIMI_WAKE_COUNTER_FILE "/var/run/codex-xgimi-wake.counter"
+#endif
+#define XGIMI_WAKE_BURST_MS 1500
 #ifndef WEBUI_AUTH_CONFIG /* tools/bt_harmony_webui_harness.c points it elsewhere */
 #define WEBUI_AUTH_CONFIG "/data/codex/webui_auth.conf"
 #endif
@@ -464,6 +468,7 @@ struct bt_saved_device {
     char type[40];
     char bdaddr[32];
     int harmony;    /* published as a Harmony device (CommitBtDevices) */
+    char harmony_type[32]; /* Harmony DeviceTypeDisplayName (default Home Appliance) */
     int press_ms;   /* HID key press duration, 5-500 ms (default 5) */
     int command_count;
     struct bt_saved_command commands[MAX_BT_COMMANDS];

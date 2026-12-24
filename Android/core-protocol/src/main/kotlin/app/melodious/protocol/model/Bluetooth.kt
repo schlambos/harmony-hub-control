@@ -15,6 +15,7 @@ object BluetoothSetup {
 
     val profiles: List<Profile> = listOf(
         Profile("btkeyboard", "Standard keyboard (Android TV / SHIELD)"),
+        Profile("btkeyboard-xgimi", "XGIMI Projector"),
         Profile("btkeyboard-nexus", "Nexus Player keyboard"),
         Profile("fire", "Fire TV / media keys"),
         Profile("ps3", "PlayStation 3"),

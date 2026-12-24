@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   BT_TYPES,
+  BT_HARMONY_DEVICE_TYPES,
   BT_HARMONY_FIXED_NAMES,
+  BT_XGIMI_HARMONY_FIXED_NAMES,
   QUICK_KEYS,
   TV_KEYS,
   canBeHarmonyDevice,
@@ -11,6 +13,7 @@ import {
   planBtHarmonyCommands,
   btTypeLabel,
   isAllowedBtType,
+  isAllowedBtHarmonyType,
   isValidBtAddr,
   normalizeBtAddr,
   isValidBtPin,
@@ -75,8 +78,8 @@ describe("isValidBtName", () => {
 });
 
 describe("isAllowedBtType / BT_TYPES", () => {
-  it("accepts exactly the five hub profiles", () => {
-    for (const t of ["fire", "btkeyboard", "btkeyboard-nexus", "ps3", "wii"]) {
+  it("accepts exactly the six hub profiles", () => {
+    for (const t of ["fire", "btkeyboard", "btkeyboard-xgimi", "btkeyboard-nexus", "ps3", "wii"]) {
       assert.equal(isAllowedBtType(t), true);
     }
     assert.equal(isAllowedBtType("mouse"), false);
@@ -174,6 +177,7 @@ describe("parseBtInventory", () => {
           id: "bt_1_2",
           name: "Shield",
           type: "btkeyboard",
+          harmonyType: "Projector",
           bdaddr: "AA:BB:CC:DD:EE:FF",
           pressMs: 120,
           commands: [
@@ -187,7 +191,11 @@ describe("parseBtInventory", () => {
     const inv = parseBtInventory(text);
     assert.equal(inv.length, 1);
     assert.equal(inv[0].id, "bt_1_2");
+    assert.equal(inv[0].harmonyType, "Projector");
     assert.equal(inv[0].commands.length, 1);
+    assert.equal(isAllowedBtHarmonyType("Projector"), true);
+    assert.equal(isAllowedBtHarmonyType("Bogus"), false);
+    assert.ok(BT_HARMONY_DEVICE_TYPES.some((t) => t.value === "Projector"));
     assert.equal(inv[0].commands[0].name, "Open YT");
     assert.equal(inv[0].commands[0].delayMs, 40);
     assert.equal(inv[0].pressMs, 120);
@@ -201,6 +209,35 @@ describe("parseBtInventory", () => {
     ] }));
     assert.deepEqual(inv.map((d) => d.pressMs), [5, 500, 5]);
   });
+});
+
+describe("btkeyboard-xgimi profile", () => {
+  it("defaults harmonyType to Projector and mirrors BT_XGIMI_HARMONY_COMMANDS", () => {
+    const inv = parseBtInventory(JSON.stringify({
+      devices: [{ id: "bt_1_9", name: "XGIMI", type: "btkeyboard-xgimi", bdaddr: "AA:BB:CC:DD:EE:FF" }],
+    }));
+    assert.equal(inv[0].harmonyType, "Projector");
+
+    const source = readFileSync(new URL("../../../payload/source/codex_webui.c", import.meta.url), "utf8");
+    const start = source.indexOf("} BT_XGIMI_HARMONY_COMMANDS[] = {");
+    const end = source.indexOf("};", start);
+    const block = source.slice(start, end);
+    const cNames = [...block.matchAll(/\{"([^"]+)",\s*"[^"]+"\}/g)].map((m) => m[1]);
+    assert.deepEqual(BT_XGIMI_HARMONY_FIXED_NAMES, cNames);
+
+    const plan = planBtHarmonyCommands({
+      id: "bt_1730000000_99",
+      name: "XGIMI Projector",
+      type: "btkeyboard-xgimi",
+      harmony: true,
+      commands: [{ name: "Autofocus", delayMs: 35, script: "KEY f11" }],
+    }, { Commands: [] });
+    assert.equal(plan.items[0].harmonyName, "Autofocus Saved");
+    assert.equal(plan.items[0].renamed, true);
+  });
+});
+
+describe("parseBtInventory extra", () => {
 
   it("reads the Harmony device flag strictly", () => {
     const inv = parseBtInventory(JSON.stringify({ devices: [
@@ -322,8 +359,9 @@ describe("TV_KEYS", () => {
 });
 
 describe("canBeHarmonyDevice", () => {
-  it("allows only the Standard keyboard profile", () => {
+  it("allows Standard keyboard and XGIMI Projector profiles", () => {
     assert.equal(canBeHarmonyDevice({ type: "btkeyboard" }), true);
+    assert.equal(canBeHarmonyDevice({ type: "btkeyboard-xgimi" }), true);
     for (const type of ["btkeyboard-nexus", "fire", "ps3", "wii", "", undefined]) {
       assert.equal(canBeHarmonyDevice({ type }), false, String(type));
     }

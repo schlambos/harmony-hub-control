@@ -476,7 +476,7 @@ private fun SavedBtDeviceCard(
                     enabled = !busy && commandName.isNotBlank() && commandScript.isNotBlank(),
                     modifier = Modifier.fillMaxWidth().height(52.dp),
                 ) { Text("Save command") }
-                if (device.type == BluetoothSetup.DEFAULT_PROFILE) {
+                if (device.type == BluetoothSetup.DEFAULT_PROFILE || device.type == "btkeyboard-xgimi") {
                     OutlinedButton(
                         onClick = onToggleHarmony,
                         enabled = !busy,
@@ -484,7 +484,7 @@ private fun SavedBtDeviceCard(
                     ) { Text(if (device.harmony) "Remove from Harmony" else "Add to Harmony") }
                 } else {
                     Text(
-                        "Only the Standard keyboard (Android TV / SHIELD) profile can be a Harmony device.",
+                        "Only the Standard keyboard (Android TV / SHIELD) and XGIMI profiles can be a Harmony device.",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

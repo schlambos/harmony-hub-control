@@ -16,6 +16,7 @@ import { getJson, getText, postApiForm, postHubForm } from "../api.js";
 import * as hub from "../state.js";
 import {
   BT_TYPES,
+  BT_HARMONY_DEVICE_TYPES,
   QUICK_KEYS,
   TV_KEYS,
   canBeHarmonyDevice,
@@ -648,10 +649,11 @@ export function createBluetoothView(section) {
     if (!canBeHarmonyDevice(dev)) {
       row.appendChild(el("p", {
         className: "mini muted",
-        text: "Only the Standard keyboard (Android TV / SHIELD) profile can be a Harmony device.",
+        text: "Only the Standard keyboard and XGIMI Projector profiles can be a Harmony device.",
       }));
       return row;
     }
+    const harmonyType = selectInput(`harmony-type-${dev.id}`, BT_HARMONY_DEVICE_TYPES, dev.harmonyType || "Home Appliance");
     if (dev.harmony) {
       const removeBtn = el("button", { type: "button", className: "btn btn-danger btn-sm", text: "Remove from Harmony" });
       dangerGuard(removeBtn, {
@@ -662,7 +664,7 @@ export function createBluetoothView(section) {
       // Publishing again brings an existing Harmony device up to this hub's
       // command set (TV keys, discrete power, saved scripts) and keeps every ID.
       const updateBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm", text: "Update Harmony device" });
-      updateBtn.addEventListener("click", () => setHarmony(dev, true, updateBtn));
+      updateBtn.addEventListener("click", () => setHarmony(dev, true, updateBtn, harmonyType.select.value));
       const publishedCount = plan ? plan.published.length : 0;
       const scriptSummary = publishedCount
         ? `, plus ${publishedCount} saved script${publishedCount === 1 ? "" : "s"}`
@@ -670,8 +672,9 @@ export function createBluetoothView(section) {
       row.append(
         el("p", {
           className: "mini",
-          text: `On the Harmony side as “${dev.name}” with power (on, off), Home, Back, OK, Menu, D-pad, media, channel, volume and number buttons${scriptSummary}. Map them in an activity or on the Devices page.`,
+          text: `On the Harmony side as “${dev.name}” (${dev.harmonyType || "Home Appliance"}) with power (on, off), Home, Back, OK, Menu, D-pad, media, channel, volume and number buttons${scriptSummary}. Map them in an activity or on the Devices page.`,
         }),
+        el("div", { className: "row", attrs: { style: "margin-top:var(--space-2)" }, children: [labeled(harmonyType.id, "Harmony device type", harmonyType.select), el("div")] }),
       );
       if (plan && plan.unpublished.length) {
         const list = plan.unpublished.map((u) => `“${u.name}” (${u.reason.replace(/^Not published to Harmony:\s*/i, "").replace(/\.$/, "")})`).join("; ");
@@ -703,22 +706,25 @@ export function createBluetoothView(section) {
       row.appendChild(el("div", { className: "setup-actions", children: [updateBtn, removeBtn] }));
     } else {
       const addBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm", text: "Add to Harmony" });
-      addBtn.addEventListener("click", () => setHarmony(dev, true, addBtn));
+      addBtn.addEventListener("click", () => setHarmony(dev, true, addBtn, harmonyType.select.value));
       row.append(
         el("p", {
           className: "mini muted",
-          text: "Add this target as a Harmony device, so its TV keys and saved keyboard scripts can be mapped to remote buttons and activities.",
+          text: "Add this target as a Harmony device (for example as a Projector or Television), so its TV keys and saved keyboard scripts can be mapped to remote buttons and activities.",
         }),
+        el("div", { className: "row", attrs: { style: "margin-top:var(--space-2)" }, children: [labeled(harmonyType.id, "Harmony device type", harmonyType.select), el("div")] }),
         el("div", { className: "setup-actions", children: [addBtn] }),
       );
     }
     return row;
   }
 
-  async function setHarmony(dev, publish, btn) {
+  async function setHarmony(dev, publish, btn, deviceType) {
     await withButton(btn, async () => {
       try {
-        const res = await postApiForm("/api/bt-harmony-device", { deviceId: dev.id, publish: publish ? "1" : "0" });
+        const body = { deviceId: dev.id, publish: publish ? "1" : "0" };
+        if (publish && deviceType) body.deviceType = deviceType;
+        const res = await postApiForm("/api/bt-harmony-device", body);
         const changed = res.changed !== false;
         savedOut.show({
           kind: "ok",
