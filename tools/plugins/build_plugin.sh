@@ -6,6 +6,9 @@
 #   OFFICIAL_ZIG=/path/to/zig PDR_LD=build/discard-mips-pdr.ld \
 #     sh tools/plugins/build_plugin.sh <plugin-dir-name> <worker.c> [--bearssl] [--http] [--ssdp] OUT.mpk [EXTRA_SRCS...]
 #
+# --embed NAME=FILE puts a file inside the worker: it writes NAME.h, which defines
+# NAME[], NAME_LEN and NAME_SHA256 in upper case.
+#
 # Optional SDK modules:
 #   --bearssl  link BearSSL 0.6 (BEARSSL_DIR / BEARSSL, default build/tmp/bearssl-0.6)
 #              plus worker_tls.c and worker_ws.c (and -DWORKER_HTTP_TLS when --http is set).
@@ -29,11 +32,17 @@ USE_BEARSSL=0
 USE_HTTP=0
 USE_SSDP=0
 SDK_CFLAGS=""
+EMBED=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --bearssl) USE_BEARSSL=1; shift ;;
     --http) USE_HTTP=1; shift ;;
     --ssdp) USE_SSDP=1; shift ;;
+    --embed)
+      [ "$#" -ge 2 ] || { echo "--embed needs NAME=FILE" >&2; exit 2; }
+      EMBED=$2
+      shift 2
+      ;;
     --watch-slots)
       [ "$#" -ge 2 ] || { echo "--watch-slots needs a number" >&2; exit 2; }
       SDK_CFLAGS="$SDK_CFLAGS -DWORKER_WATCH_SLOTS=$2"
@@ -74,6 +83,29 @@ done
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/plugin-build.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
+
+if [ -n "$EMBED" ]; then
+  EMBED_FILE=${EMBED#*=}
+  case "$EMBED_FILE" in
+    /*) ;;
+    *) EMBED_FILE="$REPO_ROOT/$EMBED_FILE" ;;
+  esac
+  test -f "$EMBED_FILE" || { echo "error: file to embed not found: $EMBED_FILE" >&2; exit 2; }
+  python3 - "$EMBED_FILE" "$TMP/${EMBED%%=*}.h" <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+
+data, header = Path(sys.argv[1]).read_bytes(), Path(sys.argv[2])
+name = header.stem.upper()
+header.write_text(
+    f"static const unsigned char {name}[] = {{{', '.join(map(str, data))}}};\n"
+    f"#define {name}_LEN {len(data)}\n"
+    f'#define {name}_SHA256 "{hashlib.sha256(data).hexdigest()}"\n'
+)
+PY
+  SDK_CFLAGS="$SDK_CFLAGS -I$TMP"
+fi
 
 SDK_SRCS="$SDK_DIR/worker_util.c $SDK_DIR/worker_json.c $SDK_DIR/worker_runtime.c"
 if [ "$USE_HTTP" -eq 1 ]; then
