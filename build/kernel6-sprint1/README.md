@@ -455,9 +455,12 @@ uses `hciops`, the 2.6.31 behaviour, and the class sticks. `/init` never
 modifies the squashfs: it bind-mounts the real binary to
 `/ram/bluetoothd.real`, then bind-mounts a three-line `/bin/sh` wrapper
 (`initramfs/bluetoothd-wrapper.h`) over `/usr/sbin/bluetoothd` that execs it
-with `-P mgmtops "$@"`. `bluetoothd` therefore never starts in `mgmtops`
-mode and never races `hal`; stock 2.6.31 does not run this initramfs and is
-untouched. Host test: `tests/bluetoothd_wrapper_test.sh`.
+with `-P mgmtops "$@"`. The first mount has to be made on
+`/newroot/ram/bluetoothd.real`: `/ram` is already bound into the new root by
+then, and later mounts on the old `/ram` are not visible there. `bluetoothd`
+therefore never starts in `mgmtops` mode and never races `hal`; stock 2.6.31
+does not run this initramfs and is untouched. Host test:
+`tests/bluetoothd_wrapper_test.sh`; the `layout-r` gate runs the wrapper.
 
 
 **GPL (H).** A release carrying this image must ship, for the exact build:
@@ -677,7 +680,9 @@ Melodious 2.5.0. The earlier `62b5f331` image used a RAM upper.
   2.6.31 behaviour) it did (0x002540). The phone still paired with the class written by hand, so
   this one is open, not a blocker.
   **2026-12-11: `/init` now bind-mounts a wrapper over `/usr/sbin/bluetoothd` that execs the real
-  binary with `-P mgmtops "$@"` (see "BlueZ `Write Class`" above).** Not yet exercised on Hub 2:
+  binary with `-P mgmtops "$@"` (see "BlueZ `Write Class`" above).** Until 2026-12-24 it mounted the
+  binary where the running system could not see it, so `bluetoothd` never started (Hub 2,
+  2026-12-23). Not yet exercised on Hub 2:
   that a phone still pairs and types with the class `0x002540` written by `hal` rather than by
   hand, and that `codex_ble` still binds `hci1` (`usb_port_service.sh ble` now reports a failed
   `hciconfig hci1 down` instead of swallowing it).

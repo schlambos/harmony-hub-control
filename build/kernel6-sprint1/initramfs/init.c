@@ -832,18 +832,18 @@ static void recovery_root(int data_mounted, int restore, int serial_only, int ma
  *   2. a two-line /bin/sh wrapper that execs that path with "-P mgmtops \"$@\"" is
  *      bind-mounted over /usr/sbin/bluetoothd.
  * bluetoothd therefore never starts in mgmtops mode at all, and never races hal.
- * Stock 2.6.31 does not run this initramfs, so it is untouched; a hub without
- * /usr/sbin/bluetoothd (QEMU/malta) skips it. */
+ * /ram is already bound into the new root when this runs, so the program has to be mounted
+ * below /newroot: a mount made on the old /ram now is not visible there. On Hub 2 that left
+ * an empty file behind the wrapper, which sh runs as an empty script with exit code 0.
+ * Stock 2.6.31 does not run this initramfs, so it is untouched. */
 #define BT_TARGET	"/newroot/usr/sbin/bluetoothd"
-#define BT_REAL		"/ram/bluetoothd.real"
+#define BT_REAL		"/newroot/ram/bluetoothd.real"
 #define BT_WRAPPER	"/ram/bluetoothd"
 
-static void bind_bluetoothd_mgmtops(int malta)
+static void bind_bluetoothd_mgmtops(void)
 {
 	int fd;
 
-	if (malta)
-		return;
 	if (access(BT_TARGET, F_OK)) {
 		log_message("no /usr/sbin/bluetoothd in this root; skipping the mgmtops wrapper");
 		return;
@@ -1047,7 +1047,7 @@ int main(int argc, char **argv)
 		}
 	}
 	/* BlueZ 4.101 Write Class: run bluetoothd with the mgmtops plugin disabled. */
-	bind_bluetoothd_mgmtops(malta);
+	bind_bluetoothd_mgmtops();
 	/* The optional USB dongle set is pinned the same way the core module set is: the ID
 	 * compiled into this image, written to RAM. usb_port_service.sh refuses any set whose
 	 * manifest does not hash to it, so a set from another build, or one that only agrees
