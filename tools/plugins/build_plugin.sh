@@ -1,7 +1,8 @@
 #!/bin/sh
 # Build a device-plugin worker against payload/source/plugins/sdk/ and pack it
 # with its manifest as an MPK1 (docs/PLUGINS.md) for the plugin repository.
-# Melodious releases do not include the output.
+# Melodious releases do not include the output. EXTRA_SRCS are linked in, and
+# their own folders are searched for headers.
 #
 #   OFFICIAL_ZIG=/path/to/zig PDR_LD=build/discard-mips-pdr.ld \
 #     sh tools/plugins/build_plugin.sh <plugin-dir-name> <worker.c> [--bearssl] [--http] [--ssdp] OUT.mpk [EXTRA_SRCS...]
@@ -76,9 +77,10 @@ SDK_DIR="$REPO_ROOT/payload/source/plugins/sdk"
 EXTRA=""
 for s in "$@"; do
   case "$s" in
-    /*) EXTRA="$EXTRA $s" ;;
-    *) EXTRA="$EXTRA $REPO_ROOT/$s" ;;
+    /*) ;;
+    *) s="$REPO_ROOT/$s" ;;
   esac
+  EXTRA="$EXTRA -I$(dirname "$s") $s"
 done
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/plugin-build.XXXXXX")
