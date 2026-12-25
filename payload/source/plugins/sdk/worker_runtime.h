@@ -66,6 +66,7 @@ int worker_reply_ok(struct worker_ctx *ctx, const char *req_id, const char *resu
 int worker_reply_err(struct worker_ctx *ctx, const char *req_id, const char *code, const char *msg);
 void worker_emit_state_changed(struct worker_ctx *ctx, const char *device_id, const char *state_json);
 void worker_emit_state_changed_now(struct worker_ctx *ctx, const char *state_json);
+int worker_emit_event(struct worker_ctx *ctx, const char *event, const char *params_json);
 void worker_state_dirty(struct worker_ctx *ctx, const char *device_id);
 void worker_state_forget(struct worker_ctx *ctx, const char *device_id);
 
@@ -76,6 +77,7 @@ unsigned worker_vault_set(struct worker_ctx *ctx, const char *key, const void *d
 unsigned worker_vault_delete(struct worker_ctx *ctx, const char *key, worker_broker_cb cb, void *user);
 int worker_vault_set_now(struct worker_ctx *ctx, const char *key, const void *data, size_t len,
                          worker_broker_cb cb, void *user);
+int worker_vault_delete_now(struct worker_ctx *ctx, const char *key, worker_broker_cb cb, void *user);
 int worker_wol(struct worker_ctx *ctx, const char *mac, const char *ip_hint,
                worker_broker_cb cb, void *user);
 int worker_arp_lookup(struct worker_ctx *ctx, const char *ip, worker_broker_cb cb, void *user);
