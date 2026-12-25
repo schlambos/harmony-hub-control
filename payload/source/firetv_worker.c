@@ -659,6 +659,7 @@ struct tv {
 	int on, power_known;		/* last STATE answer */
 	long long last_ok, last_poll, last_ensure;
 	int arp_asked;
+	int refused;		/* last helper connect got a TCP reset: the TV is up */
 	int dirty;
 	int held_code[4];
 	long long held_at[4];
@@ -902,8 +903,10 @@ static int adb_send_packet(struct adb *a, const char *cmd, uint32_t arg0, uint32
 	le32(hdr + 4, arg0);
 	le32(hdr + 8, arg1);
 	le32(hdr + 12, len);
-	le32(hdr + 16, wire ^ 0xffffffffu);
-	le32(hdr + 20, 0);
+	uint32_t sum = 0;
+	for (uint32_t i = 0; i < len; i++) sum += data[i];
+	le32(hdr + 16, sum);
+	le32(hdr + 20, wire ^ 0xffffffffu);
 	if (write_deadline(a->fd, hdr, sizeof hdr, deadline) != 1) return -1;
 	if (len && write_deadline(a->fd, data, len, deadline) != 1) return -1;
 	return 0;
@@ -944,7 +947,7 @@ static int adb_read_packet(struct adb *a, uint32_t *cmd, uint32_t *arg0, uint32_
 		*arg1 = rdle32(a->rxhdr + 8);
 		*len = rdle32(a->rxhdr + 12);
 		if (*len > ADB_MAXDATA) { snprintf(a->err, sizeof a->err, "ADB packet too large"); return -1; }
-		if (rdle32(a->rxhdr + 16) != (*cmd ^ 0xffffffffu)) { snprintf(a->err, sizeof a->err, "ADB packet magic mismatch"); return -1; }
+		if (rdle32(a->rxhdr + 20) != (*cmd ^ 0xffffffffu)) { snprintf(a->err, sizeof a->err, "ADB packet magic mismatch"); return -1; }
 		a->rxlen = *len;
 		a->rxcmd = *cmd;
 		a->rxarg0 = *arg0;
@@ -1096,7 +1099,7 @@ static int adb_handshake_blocking(struct adb *a, long long deadline) {
 static int adb_open(struct adb *a, const char *service, uint32_t *remote_out, long long deadline) {
 	uint32_t local = a->next_local++;
 	if (adb_send_packet(a, "OPEN", local, 0, (const unsigned char *)service,
-	                    (uint32_t)strlen(service), deadline) < 0) {
+	                    (uint32_t)strlen(service) + 1, deadline) < 0) {
 		adb_fail(a, "opening a stream failed");
 		return -1;
 	}
@@ -1261,8 +1264,13 @@ static int adb_connect_blocking(struct adb *a, const char *host, long long deadl
 /* ================================================================== inject helper client (:16999) */
 
 /* One line command, one line answer. 1 ok (reply in out), 0 no answer/err_str, -1 io. */
+static long long pass_deadline;
+#define PASS_BUDGET_MS 150
 static int helper_rpc(struct tv *t, const char *line, char *out, size_t cap, int timeout_ms) {
 	long long deadline = now_ms() + timeout_ms;
+	t->refused = 0;
+	if (pass_deadline && deadline > pass_deadline) deadline = pass_deadline;
+	if (deadline <= now_ms()) return -1;
 	struct sockaddr_in sa;
 	memset(&sa, 0, sizeof sa);
 	sa.sin_family = AF_INET;
@@ -1274,7 +1282,7 @@ static int helper_rpc(struct tv *t, const char *line, char *out, size_t cap, int
 	fcntl(fd, F_SETFD, FD_CLOEXEC);
 	int one = 1;
 	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-	if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0 && errno != EINPROGRESS) { close(fd); return -1; }
+	if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0 && errno != EINPROGRESS) { t->refused = errno == ECONNREFUSED; close(fd); return -1; }
 	struct pollfd p = { .fd = fd, .events = POLLOUT };
 	int pr;
 	do { pr = poll(&p, 1, (int)(deadline - now_ms() > 0 ? deadline - now_ms() : 0)); } while (pr < 0 && errno == EINTR);
@@ -1282,7 +1290,7 @@ static int helper_rpc(struct tv *t, const char *line, char *out, size_t cap, int
 	int err = 0;
 	socklen_t el = sizeof err;
 	getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el);
-	if (err) { close(fd); return -1; }
+	if (err) { t->refused = err == ECONNREFUSED; close(fd); return -1; }
 	char sendbuf[64];
 	snprintf(sendbuf, sizeof sendbuf, "%s\n", line);
 	if (write_deadline(fd, (unsigned char *)sendbuf, strlen(sendbuf), deadline) != 1) { close(fd); return -1; }
@@ -1326,7 +1334,7 @@ static int helper_rpc(struct tv *t, const char *line, char *out, size_t cap, int
 
 static int tv_helper_state(struct tv *t) {
 	char reply[64];
-	int r = helper_rpc(t, "STATE", reply, sizeof reply, 600);
+	int r = helper_rpc(t, "STATE", reply, sizeof reply, 250);
 	if (r == 1 && !strcmp(reply, "awake")) { t->on = 1; t->power_known = 1; t->dirty = 1; t->error[0] = 0; return 1; }
 	if (r == 1 && !strcmp(reply, "asleep")) { t->on = 0; t->power_known = 1; t->dirty = 1; t->error[0] = 0; return 1; }
 	return 0;
@@ -1384,11 +1392,12 @@ static void tv_process(struct tv *t, long long now) {
 	char line[40];
 	snprintf(line, sizeof line, "%s %d", o->dir == 3 ? "KEY" : o->dir == 1 ? "DOWN" : "UP", o->code);
 	char reply[64];
-	int r = helper_rpc(t, line, reply, sizeof reply, 600);
+	int r = helper_rpc(t, line, reply, sizeof reply, 300);
 	if (r != 1 && !o->retried) {
 		o->retried = 1;
-		if (tv_ensure_helper(t) == 0) {
-			r = helper_rpc(t, line, reply, sizeof reply, 600);
+		if (t->refused && tv_ensure_helper(t) == 0) {
+			pass_deadline = now_ms() + PASS_BUDGET_MS;
+			r = helper_rpc(t, line, reply, sizeof reply, 300);
 		}
 	}
 	/* pop */
@@ -1588,16 +1597,8 @@ static void p_tv_id(const char *params, const char *pend, char *id, size_t cap) 
 }
 
 static int mac_ok(const char *s) {
-	if (!s[0]) return 1;
-	int groups = 0;
-	for (const char *p = s; ; p++) {
-		if (!isxdigit((unsigned char)p[0]) || !isxdigit((unsigned char)p[1])) return 0;
-		groups++;
-		p++;
-		if (!*p) break;
-		if (*p != ':' && *p != '-') return 0;
-	}
-	return groups == 6;
+	char norm[18];
+	return w_normalize_mac(s, norm) == 0;
 }
 
 static unsigned cfg_revision = 1;
@@ -1797,7 +1798,10 @@ static void on_settings_apply(const char *id_raw, const char *params, const char
 	if (has_mac && !mac_ok(mac)) { reply_error(id_raw, "invalid", "The MAC address is six pairs of hex digits, like 00:11:22:33:44:55."); return; }
 	if (waiter.used) { reply_error(id_raw, "busy", "The hub is still saving the last change."); return; }
 	if (has_host) { snprintf(t->host, sizeof t->host, "%s", host); t->last_ok = 0; t->power_known = 0; }
-	if (has_mac) snprintf(t->mac, sizeof t->mac, "%s", mac);
+	if (has_mac) {
+		w_normalize_mac(mac, t->mac);
+		for (char *c = t->mac; *c; c++) *c = (char)tolower((unsigned char)*c);
+	}
 	if (has_name) { snprintf(t->name, sizeof t->name, "%s", name); sanitize(t->name); }
 	t->dirty = 1;
 	cfg_revision++;
@@ -1950,8 +1954,11 @@ static void on_tick(struct worker_ctx *ctx, uint64_t tick_ms) {
 
 	pair_step();
 
-	for (int i = 0; i < MAX_TVS; i++) {
-		struct tv *t = &tvs[i];
+	static int rr;
+	pass_deadline = now_ms() + PASS_BUDGET_MS;
+	for (int k = 0; k < MAX_TVS && worker_ready_sent(ctx); k++) {
+		if (now_ms() >= pass_deadline) break;
+		struct tv *t = &tvs[(rr + k) % MAX_TVS];
 		if (!t->used) continue;
 		if (!t->mac[0] && !t->arp_asked && vault_loaded) broker_arp(t);
 		/* One queued key at a time; when idle, a STATE poll every 15 s. */
@@ -1968,6 +1975,8 @@ static void on_tick(struct worker_ctx *ctx, uint64_t tick_ms) {
 		}
 	}
 
+	rr = (rr + 1) % MAX_TVS;
+	pass_deadline = 0;
 	load_next();
 	if (waiter.used && now >= waiter.deadline) waiter_finish(0);
 	emit_states(ctx, now);

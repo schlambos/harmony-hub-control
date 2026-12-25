@@ -189,6 +189,48 @@ def main() -> int:
         wait_until(lambda: "Cinema Fire TV" in (hub.vault_text("tvs.tsv") or ""), 10, "rename in vault")
         check("rename saved to the vault", True)
 
+        # -- MAC address ---------------------------------------------------------------------
+        for mac in ("00:11:22:33:44:55", "AA-BB-CC-DD-EE-FF", "001122334455"):
+            r = hub.request("settings.validate", {"mac": mac})
+            check(f"settings.validate accepts MAC {mac}", "result" in r, str(r))
+        for mac in ("00:11:22:33:44", "00:11:22:33:44:5g", "00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"):
+            r = hub.request("settings.validate", {"mac": mac})
+            check(f"settings.validate refuses MAC {mac}", "error" in r, str(r))
+        rev = hub.request("settings.get", {"deviceId": tv_id})["result"]["revision"]
+        r = hub.request("settings.apply", {"deviceId": tv_id, "revision": rev, "mac": "AA-BB-CC-DD-EE-FF"})
+        check("MAC applies", "result" in r, str(r))
+        wait_until(lambda: "\taa:bb:cc:dd:ee:ff\t" in (hub.vault_text("tvs.tsv") or ""), 10, "MAC in vault")
+        check("MAC saved normalized and lower case", True)
+
+        # -- offline TV: health stays fast, PowerOn wakes it, no ADB attempt -----------------
+        fake.offline = True
+        health_ms: list[float] = []
+        orig_request = hub.request
+
+        def timed_request(method, params, timeout=None):
+            t0 = time.monotonic()
+            try:
+                return orig_request(method, params, timeout)
+            finally:
+                if method == "health":
+                    health_ms.append((time.monotonic() - t0) * 1000)
+        hub.request = timed_request
+        hub.restart()
+        time.sleep(17)  # past the first STATE poll and the next one 15 s later
+        for cmd in ("PowerOn", "directionup", "select"):
+            send(cmd)
+            time.sleep(1)
+        time.sleep(2)
+        hub.request = orig_request
+        check("worker stays alive with the TV offline", hub.alive() and hub.ready)
+        worst = max(health_ms) if health_ms else -1
+        check("every health reply under 450 ms with the TV offline", 0 <= worst < 450,
+              f"worst {worst:.0f} ms over {len(health_ms)} replies")
+        check("PowerOn to the offline TV sends Wake-on-LAN to the saved MAC", "aa:bb:cc:dd:ee:ff" in [m.lower() for m in hub.wol],
+              str(hub.wol))
+        check("no ADB relaunch tried against the offline TV", not tv_error().startswith("ADB"), tv_error())
+        fake.offline = False
+
         r = hub.request("unpair", {"deviceId": tv_id})
         check("unpair replies", "result" in r, str(r))
         wait_until(lambda: tv_id not in (hub.vault_text("tvs.tsv") or ""), 10, "unpair in vault")
