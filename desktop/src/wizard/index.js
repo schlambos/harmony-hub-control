@@ -725,7 +725,7 @@ function createWizardIpcHandlers({
         ignoreSavedHubId: Boolean(args.ignoreSavedHubId),
         resetPayload: args.resetPayload ?? "1",
         // Rooting fetches the same release's Dropbear, never the newest by chance.
-        dropbearRelease: appVersion ? `desktop-v${String(appVersion).trim()}` : "",
+        dropbearRelease: String(appVersion || "").trim() ? `v${String(appVersion).trim()}` : "",
         onEvent: forwardEventToWindow(win),
       });
     },

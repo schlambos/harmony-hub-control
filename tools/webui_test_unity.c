@@ -20,6 +20,7 @@
 #include "../payload/source/plugins/proto.c"
 #include "../payload/source/plugins/store.c"
 #include "../payload/source/webui/engine.c"
+#include "../payload/source/webui/wol.c"
 #include "../payload/source/webui/routes_tv_lan.c"
 #include "../payload/source/webui/routes_plugins.c"
 #include "../payload/source/webui/routes_plugin_devices.c"
@@ -34,6 +35,12 @@
 #include "../payload/source/webui/remote_diag.c"
 #include "../payload/source/webui/routes_remote_diag.c"
 #include "../payload/source/webui/routes_network.c"
+#ifdef BT_WEBHOOK_TEST_HOOKS
+#define ensure_bt_address_connection test_ensure_bt_address_connection
+#endif
 #include "../payload/source/webui/routes_bt.c"
+#ifdef BT_WEBHOOK_TEST_HOOKS
+#undef ensure_bt_address_connection
+#endif
 #include "../payload/source/webui/routes_ble.c"
 #include "../payload/source/webui/main.c"

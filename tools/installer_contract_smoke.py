@@ -60,6 +60,7 @@ Python stdlib only. The Python behavioral suite does NOT require pwsh.
 from __future__ import annotations
 
 import ast
+import base64
 import contextlib
 import hashlib
 import fnmatch
@@ -67,13 +68,16 @@ import json
 import importlib.util
 import io
 import os
+import platform
 import random
 import re
 import shutil
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -292,6 +296,10 @@ class FakeHub:
         # Model --ensure's conversion-only swap margin and the flash it charges.
         self.plugin_flash_model = False
         self.ensure_replies: list[str] = []
+        # ha-melodious#60: folders, FIFOs and the like (the probe's "other"),
+        # and files rm can't remove.
+        self.other_paths: set[str] = set()
+        self.unremovable: set[str] = set()
 
     # ------------------------------------------------------------- fs model
 
@@ -462,6 +470,25 @@ class FakeHub:
         for missing in ("mktemp", "stat", "readlink", "df", "statvfs"):
             if re.search(rf"(?<![\w-]){missing}(?![\w-])", c):
                 raise AssertionError(f"fake hub has no {missing!r}: {c!r}")
+
+        # ha-melodious#60: a temporary name is cleared before it is written.
+        # Anything but a regular file there is refused, and nothing runs after
+        # a failed rm (TempNameRealSh runs the same text under a real sh).
+        clear = re.match(r"^if \[ -L (\S+) \] .*?; fi; rm -f \1(?: && (.+))?$", c, re.S)
+        if clear:
+            path, rest = shlex.split(clear.group(1))[0], clear.group(2)
+            if path in self.symlinks or path in self.other_paths:
+                return INST.TEMP_NAME_TAKEN, "", f"{path} is not a regular file"
+            if path in self.unremovable:
+                return 1, "", f"rm: can't remove '{path}': Read-only file system"
+            if path in self.fs:
+                self.remove_file(path)
+                self.events.append(("rm", path))
+            if not rest:
+                return 0, "", ""
+            # The restore simulation below is keyed on the rm that comes first.
+            restore = path.endswith(INST.RESTORE_SUFFIX) and rest.startswith("cp ")
+            c = f"rm -f {path}; {rest}" if restore else rest
 
         if c == "id; uname -a":
             return 0, self.uname, ""
@@ -793,6 +820,9 @@ class FakeHub:
 
         if c.startswith("rm -f "):
             target = shlex.split(c)[2]
+            if target in self.unremovable or target in self.other_paths:
+                return 1, "", f"rm: can't remove '{target}': Read-only file system"
+            self.symlinks.discard(target)  # the link goes, not what it points at
             self.remove_file(target)
             self.events.append(("rm", target))
             return 0, "", ""
@@ -945,6 +975,8 @@ class FakeHub:
                 lines.append(f"file_status type=regular perm=?????????? bytes=x md5=none path={path}")
             elif path in self.symlinks:
                 lines.append(f"file_status type=symlink path={path}")
+            elif path in self.other_paths:
+                lines.append(f"file_status type=other path={path}")
             elif path not in self.fs:
                 lines.append(f"file_status type=absent path={path}")
             else:
@@ -997,6 +1029,9 @@ class FakeHub:
         src, dst = shlex.split(segments[0])[1:3]
         mode = shlex.split(segments[1])[1]
         data = self.fs[src]["data"]
+        if dst in self.symlinks:  # the worst a cp does; the hub's 1.13.4 replaces the link
+            self.set_file(self.link_targets[dst], data, mode)
+            return 0, f"{md5_bytes(data)}  {dst}\n", ""
         if dst.endswith(INST.NEW_SUFFIX):
             dest = dst[: -len(INST.NEW_SUFFIX)]
             if self.crash_copy_dest == dest:
@@ -1059,6 +1094,7 @@ class FakeHub:
         elif tmp in self.fs:
             self.remove_file(tmp)
             self.events.append(("rm", tmp))
+        self.symlinks.discard(tmp)
         self.events.append(("rollback_restore_try", dest, freed_first))
         cost = INST.flash_estimate(entry["data"], tmp.rsplit("/", 1)[-1])
         if cost + self.write_floor > self.available_bytes:
@@ -1084,6 +1120,8 @@ class FakeHub:
         mode = shlex.split(segments[1])[1]
         if self.fail_link or src not in self.fs:
             return 1, "", f"ln: {dst}: Operation not permitted"
+        if dst in self.fs or dst in self.symlinks:
+            return 1, "", f"ln: {dst}: File exists"
         entry = self.fs[src]
         self.fs[dst] = entry
         entry["mode"] = mode
@@ -1096,6 +1134,13 @@ class FakeHub:
             raise subprocess.TimeoutExpired(cmd=f"ssh mv {dst}", timeout=60, output=None, stderr=None)
         if self.fail_rename_dest == dst:
             return 1, "", f"mv: can't rename '{src}': simulated failure"
+        if src in self.symlinks:  # the link itself lands over the file
+            self.symlinks.discard(src)
+            self.symlinks.add(dst)
+            self.link_targets[dst] = self.link_targets.pop(src)
+            self.fs.pop(dst, None)
+            self.events.append(("persistent_write", dst))
+            return 0, "", ""
         self.release(dst)
         # Same file under a new name: hard links stay links.
         self.fs[dst] = self.fs.pop(src)
@@ -4209,6 +4254,14 @@ class PythonInstallerLegacyCleanup(unittest.TestCase):
         self.hub.fs["/data/resources/DeviceList.json"] = {"data": b"{\"devices\":[]}", "mode": "644"}
         self.hub.fs["/usr/bin/hal"] = {"data": b"stock hal bytes", "mode": "755"}
         self.hub.moosehead = (5_557_453, 212)
+        self.hub.root_stages["/data/codexssh_19f9ec4dbc1_094b_stage"] = (771_000, 556)
+        code, stdout, stderr = self.run_install()
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertIn("removed_legacy class=root_tool_stage", stdout)  # the cleanup did run
+        removed = [e[1] for e in self.hub.events if e[0] in ("rm", "rm_rf")]
+        self.assertFalse([p for p in removed if p.startswith(INST.NEVER_REMOVE_PREFIXES)], removed)
+        self.assertEqual(self.hub.fs["/data/resources/DeviceList.json"]["data"], b"{\"devices\":[]}")
+        self.assertEqual(self.hub.fs["/usr/bin/hal"]["data"], b"stock hal bytes")
         for path in ("/data/resources/DeviceList.json", "/usr/bin/hal", INST.DROPBEAR_DEST, "/usr/sbin/dropbear"):
             self.assertIn(path, self.hub.fs)
         with self.assertRaises(RuntimeError):
@@ -4268,6 +4321,92 @@ class PythonInstallerLegacyCleanup(unittest.TestCase):
             self.assertIn(f"/data/codex/resource-backups/{name}/DeviceList.json", self.hub.fs)
         self.assertNotIn(INST.ROOT_TOOL_DROPBEAR, self.hub.fs)
         self.assertIn(INST.DROPBEAR_DEST, self.hub.fs)
+
+    def _seed_five_compressible_resource_gens(self) -> tuple[int, int]:
+        """Seed 5 compressible JSON-like resource backups (~15% jffs2 size)
+        matching Hub 1's 2.6.0 gate sizes. Returns (oldest_two_raw, all_four_old_jffs)."""
+        sizes = [554323, 544876, 544876, 544876, 544876]
+        names = [
+            "20261217_205727", "20261218_093305", "20261218_120000",
+            "20261219_090000", "20261219_093000",
+        ]
+        oldest_two_raw = 0
+        all_four_jffs = 0
+        for idx, (name, size) in enumerate(zip(names, sizes)):
+            data = _sized_bytes(2000 + idx, size)
+            self.hub.fs[f"/data/codex/resource-backups/{name}/DeviceList.json"] = {
+                "data": data, "mode": "644"}
+            if idx < 2:
+                oldest_two_raw += size
+            if idx < 4:
+                all_four_jffs += INST.flash_estimate(data, "DeviceList.json")
+        return oldest_two_raw, all_four_jffs
+
+    def test_preflight_blocks_when_real_backup_recovery_is_short(self):
+        """[PYTHON BEHAVIORAL] a low-flash hub with 5 compressible JSON
+        resource backups whose real recovery falls short must be refused at
+        --preflight-only (60% credit and double-counting used to allow it)."""
+        prime_current_hub(self.hub)
+        self.hub.fs[INST.WEBUI_DEST] = {"data": b"hub1 older codex_webui\n", "mode": "755"}
+        oldest_two_raw, all_four_jffs = self._seed_five_compressible_resource_gens()
+        self.hub.available_bytes = 253952
+        code, stdout, _ = self.run_install("--preflight-only")
+        real_required = int(kv_value(stdout, "flash_required_bytes"))
+        # Place free flash so real recovery of all 4 prunable gens is still short.
+        self.hub.available_bytes = max(0, real_required - all_four_jffs - 10_000)
+        code, stdout, _ = self.run_install("--preflight-only")
+        self.assertEqual(code, 2, stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_CAPACITY)
+        credit = int(kv_value(stdout, "legacy_credit_bytes"))
+        self.assertLessEqual(credit, oldest_two_raw // 8)
+        # Double-counting the oldest 2 gens would exceed 1/8 of all 4 prunable gens.
+        prune_credit = int(kv_value(stdout, "low_flash_prune_credit_bytes") or 0)
+        self.assertLessEqual(credit + prune_credit, all_four_jffs)
+
+    def test_preflight_hub1_gate_shape_avoids_false_two_phase(self):
+        """[PYTHON BEHAVIORAL] Hub 1's 2.6.0 gate shape (5 compressible JSON
+        backups, 253952 free, --clean-install --preflight-only): corrected
+        1/8 credit (137399) does not cover two-phase (446741), so preflight
+        selects sequential/ram (131419) and ALLOWs with real recovery room."""
+        prime_current_hub(self.hub)
+        inst = INST.Installer.__new__(INST.Installer)
+        inst.args = INST.parse_args(["--hub-host", FAKE_HUB_HOST, "--hub-id", FAKE_HUB_ID])
+        inst.hub_id = FAKE_HUB_ID
+        inst.build_inventory()
+        for cand in inst.candidates:
+            if cand.local is None and cand.dest != INST.DROPBEAR_DEST:
+                self.hub.fs[cand.dest] = {"data": cand.data(), "mode": cand.mode}
+        self.hub.fs["/data/codexmqtt/config.json"] = {"data": b"x" * 254, "mode": "600"}
+        oldest_two_raw, _all_four_jffs = self._seed_five_compressible_resource_gens()
+        self.hub.available_bytes = 253952
+        code, stdout, stderr = self.run_install("--preflight-only", "--clean-install")
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ALLOWED)
+        self.assertEqual(kv_value(stdout, "changed_count"), "1")
+        self.assertEqual(kv_value(stdout, "install_mode"), "sequential")
+        self.assertEqual(kv_value(stdout, "handoff_placement"), "ram")
+        self.assertEqual(kv_value(stdout, "flash_required_bytes"), "131419")
+        self.assertEqual(int(kv_value(stdout, "legacy_credit_bytes")), 554323 // 8 + 544876 // 8)
+        self.assertLessEqual(int(kv_value(stdout, "legacy_credit_bytes")), oldest_two_raw // 8)
+
+    def test_preflight_allows_when_real_backup_recovery_fits(self):
+        """[PYTHON BEHAVIORAL] a low-flash hub with 5 compressible JSON
+        resource backups whose real recovery fits (even after pruning past 3)
+        is ALLOWED at --preflight-only with no double-counted credit."""
+        prime_current_hub(self.hub)
+        self.hub.fs[INST.WEBUI_DEST] = {"data": b"hub1 older codex_webui\n", "mode": "755"}
+        _oldest_two_raw, all_four_jffs = self._seed_five_compressible_resource_gens()
+        self.hub.available_bytes = 253952
+        _code, probe_out, _ = self.run_install("--preflight-only")
+        req = int(kv_value(probe_out, "flash_required_bytes"))
+        # Need slightly less than the conservative 1/8 credit across 4 prunable gens.
+        self.hub.available_bytes = req - (554323 // 8 + 3 * (544876 // 8)) + 1024
+        code, stdout, stderr = self.run_install("--preflight-only")
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ALLOWED)
+        credit = int(kv_value(stdout, "legacy_credit_bytes"))
+        prune_credit = int(kv_value(stdout, "low_flash_prune_credit_bytes") or 0)
+        self.assertLessEqual(credit + prune_credit, all_four_jffs)
 
 
 class PythonInstallerFileStatus(unittest.TestCase):
@@ -5278,6 +5417,155 @@ sleep() {{ :; }}
         self.assertIsNone(self.get("run/codex_hal_gates"))
         self.assertIn("not bound", self.get("var/volatile/codex-init.log"))
 
+    def test_usb_ethernet_binds_the_copy_with_a_fourth_gate(self):
+        """#705: the copy answers wifi.status for the cable."""
+        self.put("usb_eth.conf", "ENABLED=1\nWIFI_OFF=1\n")
+        for two, multi, gates in (("", "0", "0001"), ("", "1", "0101"), ("1", "0", "1001"), ("serial", "1", "1111")):
+            with self.subTest(two=two, multi=multi):
+                self.put("bin/hal_remotes", "copy")
+                self.put("bin/hal_multiremote", "copy")
+                self.put("two_screen.conf", two + "\n")
+                self.put("multi_remote.conf", multi + "\n")
+                self.assertEqual(self.boot(), "hal_remotes")
+                self.assertEqual(self.get("run/codex_hal_gates"), gates + "\n")
+                self.assertEqual(self.get("data/codex/hal_remotes.tries").strip(), "0")
+
+    def test_usb_ethernet_off_is_stock_and_the_copy_goes(self):
+        self.put("bin/hal_remotes", "copy")
+        self.put("usb_eth.conf", "ENABLED=0\n")
+        self.assertEqual(self.boot(), "")
+        self.assertIsNone(self.get("run/codex_hal_gates"))
+        self.assertIsNone(self.get("data/codex/bin/hal_remotes"))
+
+    def test_usb_ethernet_without_the_copy_is_stock(self):
+        self.put("usb_eth.conf", "ENABLED=1\n")
+        self.assertEqual(self.boot(), "")
+        self.assertIsNone(self.get("run/codex_hal_gates"))
+
+    def test_usb_ethernet_fails_closed_and_stops_after_three_boots(self):
+        self.put("bin/hal_remotes", "copy")
+        self.put("usb_eth.conf", "ENABLED=1\n")
+        for env in ({"HAL_MD5": "0" * 32}, {"REMOTES_MD5": "1" * 32}):
+            self.assertEqual(self.boot(**env), "")
+        for _ in range(3):
+            self.assertEqual(self.boot(HAL_DIED="1"), "hal_remotes")
+        self.assertEqual(self.boot(), "")
+        self.assertIsNone(self.get("run/codex_hal_gates"))
+
+    def test_the_copy_before_wifi_status_still_binds(self):
+        """Updating rcS.local alone must not stop two-screen."""
+        self.put("bin/hal_remotes", "copy")
+        self.put("two_screen.conf", "1\n")
+        self.assertEqual(self.boot(REMOTES_MD5="904560dfaa3dc84a175524c2a80ec240"), "hal_remotes")
+        self.assertEqual(self.get("run/codex_hal_gates"), "100\n")
+
+    # rcS.local builds the copy for USB Ethernet (codex_usbeth hal-copy). In
+    # these a file's second line is its MD5, and "-h" runs it.
+    OLD = "904560dfaa3dc84a175524c2a80ec240"
+    NEW_LOG, FAIL_LOG = "hal copy for USB Ethernet built", "hal copy for USB Ethernet not built"
+
+    @staticmethod
+    def hal(md5: str, usage: str = "Usage: hal") -> str:
+        return f"#!/bin/sh\n#md5 {md5}\necho '{usage}'\nexit 1\n"
+
+    def put_exe(self, name: str, text: str) -> None:
+        self.put(name, text)
+        (self.root / "data/codex" / name).chmod(0o755)
+
+    def put_builder(self, body: str) -> None:
+        self.put_exe("bin/codex_usbeth", f'#!/bin/sh\necho "$1 $2" >> "{self.root}/builds"\n{body}\n')
+
+    def setup_build(self, *, copy: str = "", two: str = "", multi: str = "0", eth: str = "1", stock: str = "") -> None:
+        for name in ("bin/hal_remotes", "bin/hal_remotes.codex-new", "bin/codex_usbeth", "hal_remotes.tries"):
+            (self.root / "data/codex" / name).unlink(missing_ok=True)
+        for name in ("builds", "var/volatile/codex-init.log"):
+            (self.root / name).unlink(missing_ok=True)
+        (self.root / "usr/bin/hal").write_text(self.hal(stock or self.STOCK))
+        if copy:
+            self.put_exe("bin/hal_remotes", self.hal(copy))
+        self.put_exe("bin/hal_multiremote", self.hal(self.MULTI))
+        self.put("two_screen.conf", two + "\n")
+        self.put("multi_remote.conf", multi + "\n")
+        self.put("usb_eth.conf", f"ENABLED={eth}\n")
+        self.put_builder(f"cat > \"$3\" <<'EOF'\n{self.hal(self.remotes_md5)}EOF\nchmod 755 \"$3\"")
+
+    def boot_build(self, **env: str) -> tuple[str, str | None, str | None]:
+        """One boot: (the copy bound, its MD5 on flash, the gates)."""
+        script = self.script
+        by_content = 'md5sum() { [ -f "$1" ] && echo "$(sed -n "s/^#md5 //p" "$1")  $1"; }\n'
+        self.script = script.replace("\nmount() {", "\n" + by_content + "mount() {", 1)
+        try:
+            bound = self.boot(**env)
+        finally:
+            self.script = script
+        self.assertIsNone(self.get("data/codex/bin/hal_remotes.codex-new"))
+        copy = self.get("data/codex/bin/hal_remotes")
+        return bound, copy and copy.split("#md5 ")[-1].split("\n")[0], self.get("run/codex_hal_gates")
+
+    def test_usb_ethernet_builds_a_missing_or_older_copy(self):
+        for name, setup, gates in (
+            ("no copy", {}, "0001\n"),
+            ("old copy, two-screen", {"copy": self.OLD, "two": "1"}, "1001\n"),
+            ("old copy alone", {"copy": self.OLD}, "0001\n"),
+            ("multi-remote", {"multi": "1"}, "0101\n"),
+            ("truncated copy", {"copy": "2" * 32}, "0001\n"),
+        ):
+            with self.subTest(name):
+                self.setup_build(**setup)
+                self.put("bin/hal_remotes.codex-new", "left by a power cut")
+                self.assertEqual(self.boot_build(), ("hal_remotes", self.remotes_md5, gates))
+                self.assertIn(self.NEW_LOG, self.get("var/volatile/codex-init.log"))
+                for _ in range(2):  # built once: later boots only check it
+                    self.assertEqual(self.boot_build(), ("hal_remotes", self.remotes_md5, gates))
+                self.assertEqual(self.get("builds"), f"hal-copy {self.root}/usr/bin/hal\n")
+
+    def test_the_copy_is_not_built_without_usb_ethernet_or_the_stock_hal(self):
+        self.setup_build(copy=self.OLD, two="1", eth="0")
+        self.assertEqual(self.boot_build(), ("hal_remotes", self.OLD, "100\n"))
+        self.setup_build(stock="0" * 32)
+        self.assertEqual(self.boot_build(), ("", None, None))
+        self.setup_build(copy=self.OLD, two="1", stock="0" * 32)
+        self.assertEqual(self.boot_build(), ("", self.OLD, None))
+        self.assertIsNone(self.get("builds"))
+
+    def test_a_failed_build_leaves_what_was_there(self):
+        wont_load = self.hal(self.remotes_md5, "Segmentation fault")
+        for name, body, why in (
+            ("junk", 'echo junk > "$3"', "it failed its checks"),
+            ("won't load", f"cat > \"$3\" <<'EOF'\n{wont_load}EOF\nchmod 755 \"$3\"", "it failed its checks"),
+            ("killed while writing", 'echo half > "$3"; exit 137', ""),
+            ("low flash", 'echo "106 KB of flash free, 483 KB needed" >&2; exit 1', "106 KB of flash free, 483 KB needed"),
+            ("older codex_usbeth", "echo \"codex_usbeth: unknown subcommand '$1'\" >&2; exit 2", "unknown subcommand 'hal-copy'"),
+            ("no codex_usbeth", None, ""),
+        ):
+            for copy, two, want in (("", "", ("", None, None)), (self.OLD, "1", ("hal_remotes", self.OLD, "1001\n"))):
+                with self.subTest(name, copy=copy):
+                    self.setup_build(copy=copy, two=two)
+                    self.put_builder(body or "")
+                    if body is None:
+                        (self.root / "data/codex/bin/codex_usbeth").unlink()
+                    self.assertEqual(self.boot_build(), want)
+                    log = self.get("var/volatile/codex-init.log")
+                    self.assertIn(self.FAIL_LOG, log)
+                    self.assertIn(why, log)
+
+    def test_building_the_copy_does_not_reset_the_boot_counter(self):
+        self.setup_build(copy=self.OLD, two="1")
+        self.put("hal_remotes.tries", "3\n")
+        self.assertEqual(self.boot_build(), ("", self.remotes_md5, None))
+        self.assertEqual(self.get("data/codex/hal_remotes.tries"), "3\n")
+
+    def test_the_copy_stays_while_it_is_all_that_carries_multi_remote(self):
+        """USB Ethernet switched off after multi-remote went on inside the copy."""
+        self.put("bin/hal_remotes", "copy")
+        self.put("multi_remote.conf", "1\n")
+        self.put("usb_eth.conf", "ENABLED=0\n")
+        self.assertEqual(self.boot(), "hal_remotes")
+        self.assertEqual(self.get("run/codex_hal_gates"), "010\n")
+        self.put("bin/hal_multiremote", "copy")
+        self.assertEqual(self.boot(), "hal_multiremote")
+        self.assertIsNone(self.get("data/codex/bin/hal_remotes"))
+
 
 @unittest.skipUnless(os.path.exists("/bin/dash"), "no /bin/dash")
 class RcsLocalHalBootDash(RcsLocalHalBoot):
@@ -5901,12 +6189,16 @@ elif len(args) >= 2 and args[:2] == ["del", "default"]:
         self.put("/proc/uptime", "540.20 500.00\n")
         self._write_shims()
 
+    keep_hal_remotes = False  # leave data/codex/bin/hal_remotes to the test and the boot
+
     def _refresh_hal_helpers(self) -> None:
         ltcp = self.root / "data/codex/bin/codex_hal_ltcp"
         ltcp.write_text(f"#!/bin/sh\ncat <<'EOF'\n{self.rf_reply}\nEOF\n")
         ltcp.chmod(0o755)
 
         hal_rem = self.root / "data/codex/bin/hal_remotes"
+        if self.keep_hal_remotes:
+            return
         if self.hal_loads:
             # Executable script when invoked with -h, whose md5 we match via patch mock in tests.
             hal_rem.write_text('#!/bin/sh\nprintf "Usage: hal [-f] [-s]" >&2\nexit 1\n')
@@ -5968,7 +6260,7 @@ sleep() {{ :; }}
 md5sum() {{
   case "$1" in
     */usr/bin/hal) echo "{self.STOCK_HAL_MD5}  $1" ;;
-    */hal_remotes) echo "{real_remotes_md5}  $1" ;;
+    */hal_remotes | */hal_remotes.codex-new) [ -f "$1" ] && echo "{real_remotes_md5}  $1" ;;
     */hal_multiremote) echo "{real_multi_md5}  $1" ;;
   esac
 }}
@@ -6476,7 +6768,30 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
         self.assertEqual(kv_value(out_on, "active_on"), "yes")
         self.assertIn("Melodious is back on (hal: two-screen).", out_on)
 
-        # 4. Already on -> no-op.
+        # 4. No copy when --turn-on looks: the restart builds it for USB Ethernet.
+        for two, multi, want in (("0", "0", "stock"), ("0", "1", "multi-remote"), ("1", "0", "stock")):
+            with self.subTest(two=two, multi=multi):
+                code_off, out_off, err_off = self.run_cli("--turn-off", "--no-prompt", "--i-understand-experimental")
+                self.assertEqual(code_off, 0, err_off or out_off)
+                self.tree.put("/data/codex/two_screen.conf", two + "\n")
+                self.tree.put("/data/codex/multi_remote.conf", multi + "\n")
+                self.tree.put("/data/codex/bin/hal_multiremote", fake_patched_hal(), 0o755)
+                copy = self.tree.root / "data/codex/bin/hal_remotes"
+                self.tree.put(
+                    "/data/codex/bin/codex_usbeth",
+                    f"#!/bin/sh\n[ \"$1\" = hal-copy ] || exit 0\ncat > \"$3\" <<'EOF'\n{copy.read_text()}EOF\nchmod 755 \"$3\"\n",
+                    0o755,
+                )
+                copy.unlink()
+                self.tree.keep_hal_remotes = True
+                code_on, out_on, err_on = self.run_cli("--turn-on", "--no-prompt", "--i-understand-experimental")
+                self.assertEqual(code_on, 0, err_on or out_on)
+                self.assertEqual(kv_value(out_on, "expected_hal"), want)
+                self.assertEqual(kv_value(out_on, "hal_mount"), "bound")
+                self.assertEqual(self.tree.read("/var/run/codex_hal_gates").decode()[3:], "1\n")
+                self.tree.keep_hal_remotes = False
+
+        # 5. Already on -> no-op.
         self.ports_waited.clear()
         code_again, out_again, err_again = self.run_cli("--turn-on", "--no-prompt", "--i-understand-experimental")
         self.assertEqual(code_again, 0, err_again or out_again)
@@ -7480,7 +7795,7 @@ $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
 if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }
 # The installer's own functions, unmodified, taken from the script.
-$want = @("Get-FlashMargin", "Measure-StepFlash", "Write-NewCopy", "Invoke-PruneForStep", "Clear-OldCopy", "Install-FilesSequentially")
+$want = @("Get-FlashMargin", "Measure-StepFlash", "Get-ClearTempCommand", "Invoke-TempWrite", "Write-NewCopy", "Invoke-PruneForStep", "Clear-OldCopy", "Install-FilesSequentially")
 $found = @{}
 foreach ($fn in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
     if ($want -contains $fn.Name) { $found[$fn.Name] = $fn.Extent.Text }
@@ -7519,7 +7834,9 @@ function Remove-PruneToOne() {
     $Hub.Events.Add("prune") | Out-Null
 }
 function Invoke-RemoteRc($Command, $InputBytes, $Timeout) {
-    $c = [string]$Command
+    # No scenario here leaves anything odd at a temporary name, so clearing it
+    # is a no-op (InterruptedInstallRetry covers what else can be there).
+    $c = [string]$Command -creplace '^if \[ -L \S+ \] .*?; fi; rm -f \S+ && ', ''
     $ok = @{ Code = 0; Out = ""; Err = "" }
     if ($c -eq $TrimBreadcrumbCommand) {
         # #575: the installer's first hub command trims an oversized
@@ -7688,6 +8005,591 @@ class PowerShellRuntimeSequential452(unittest.TestCase):
         self.assertEqual(r["events"], [f"nospace {self.N}", f"rm {self.N}.codex-new", "prune",
                                        f"cp {self.N}", f"mv {self.N}"])
         self.assertEqual(r["tier2"], [])
+
+
+# ha-melodious#60: an install cut off while it writes <dest>.codex-new beside a
+# file under /usr, /etc, /opt or /pkg left a file its own cleanup then refused
+# to remove, so every retry stopped there. The scenarios in
+# InterruptedInstallRetry run on both installers against the same FakeHub.
+SSH_WRAPPER = "/usr/sbin/dropbear"
+USER_FILE = "/data/resources/DeviceList.json"
+PS1_MAIN = "# ------------------------------------------------------------------ main"
+PS1_SEAMS = r"""
+$ErrorView = "NormalView"
+$Payload = '__PAYLOAD__'
+$HubSocket = [Net.Sockets.TcpClient]::new('127.0.0.1', __PORT__)
+$HubReader = [IO.StreamReader]::new($HubSocket.GetStream())
+$HubWriter = [IO.StreamWriter]::new($HubSocket.GetStream())
+$HubWriter.AutoFlush = $true
+function Invoke-RemoteRc([string]$Command, [byte[]]$InputBytes = $null, [int]$TimeoutMs = 90000) {
+    $body = ""
+    if ($null -ne $InputBytes) { $body = [Convert]::ToBase64String($InputBytes) }
+    $HubWriter.WriteLine([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Command)) + " " + $body)
+    $reply = $HubReader.ReadLine().Split(" ")
+    if ($reply[0] -eq "timeout") { throw "ssh timed out after $TimeoutMs ms running: $Command" }
+    $text = @($reply[1..2] | ForEach-Object { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($_)) })
+    return @{ Code = [int]$reply[0]; Out = $text[0]; Err = $text[1] }
+}
+# Quotes only what shlex.quote does, so both installers send FakeHub the same
+# text; PowerShellRemoteQuote runs the script's own through a real sh.
+function Remote-Quote([string]$Value) {
+    if ($Value -cmatch '^[A-Za-z0-9_@%+=:,./-]+$') { return $Value }
+    return "'" + $Value.Replace("'", "'\''") + "'"
+}
+function Get-KnownHubsByHost { return @{} }
+function New-StageSuffix() { return "fake01" }
+function Wait-TcpPort([string]$TargetHost, [int]$TargetPort, [int]$Seconds, [string]$Label) { }
+function Start-Sleep { }
+
+"""
+# Hands each [class, path] to the real cleanup, as a scan result would.
+PS1_GUARD_MAIN = r"""
+Build-Inventory
+Invoke-DestinationProbe
+foreach ($item in (Get-Content -Raw -LiteralPath '__ITEMS__' | ConvertFrom-Json)) {
+    $LegacyItems.Clear()
+    $LegacyItems.Add(@{ Class = $item[0]; Path = $item[1]; Bytes = [long]1; Files = [long]1 }) | Out-Null
+    $said = ""
+    try { Remove-LegacyData } catch { $said = $_.Exception.Message }
+    KV "guard=$said"
+}
+"""
+
+
+class PwshInstallerHarness(InstallerHarness):
+    """Runs the whole install_webui.ps1 under PowerShell against a FakeHub.
+
+    The script is the shipped one with PS1_SEAMS added just before its main
+    flow. That replaces only the seams InstallerHarness patches: the ssh
+    transport (a local socket to FakeHub.dispatch), the port wait, sleep, the
+    staging suffix and this computer's saved hub records. It also quotes names
+    as Python does, because FakeHub matches commands as text.
+    """
+
+    SHELL = "pwsh"
+
+    def run(self, argv: list[str]) -> tuple[int, str, str]:
+        flags = ["-" + "".join(part.capitalize() for part in arg[2:].split("-")) if arg.startswith("--") else arg
+                 for arg in argv]
+        return self.run_script([*flags, "-DropbearMulti", str(INST.PAYLOAD / "bin" / "dropbearmulti")])
+
+    def run_script(self, flags: list[str], main: str | None = None) -> tuple[int, str, str]:
+        """`main`, when given, runs in place of the script's own main flow."""
+        functions, marker, own_main = INSTALLER_PS1.read_bytes().decode("utf-8").partition(PS1_MAIN)
+        assert marker, "install_webui.ps1 has no main marker"
+        broken: list[Exception] = []
+
+        def answer(line: bytes) -> str:
+            command, body = (base64.b64decode(part) for part in line.rstrip(b"\r\n").split(b" "))
+            text = command.decode("utf-8").replace("\r\n", "\n")
+            try:
+                if text == f"cat {INST.USB_ETH_CONF} 2>/dev/null":  # run_remote_raw's, in Python
+                    return "1  "
+                code, out, err = self.hub.dispatch(text, body or None)
+            except subprocess.TimeoutExpired:
+                return "timeout"
+            except Exception as exc:  # raised again below, in the test
+                broken.append(exc)
+                return "97  "
+            return " ".join([str(code), *(base64.b64encode(t.encode("utf-8")).decode() for t in (out, err))])
+
+        def serve() -> None:
+            try:
+                conn, _addr = server.accept()
+                with conn, conn.makefile("rwb") as stream:
+                    for line in stream:
+                        stream.write(answer(line).encode("ascii") + b"\n")
+                        stream.flush()
+            except OSError:
+                pass  # the script ended, or never connected
+
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            server.settimeout(120)
+            seams = PS1_SEAMS.replace("__PAYLOAD__", str(INST.PAYLOAD)).replace("__PORT__", str(server.getsockname()[1]))
+            script = Path(self._tmpdir) / "install_webui.ps1"
+            script.write_bytes((functions + seams + (marker + own_main if main is None else main)).encode("utf-8"))
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            proc = subprocess.run(
+                [self.SHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script), *flags],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300, check=False,
+            )
+            thread.join(10)
+        if broken:
+            raise broken[0]
+        return proc.returncode, proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace")
+
+
+def protected_destinations() -> list[str]:
+    """Every installer destination under a never-remove prefix, from the inventory."""
+    inst = INST.Installer.__new__(INST.Installer)
+    inst.args = INST.parse_args(["--hub-host", FAKE_HUB_HOST])
+    inst.hub_id = FAKE_HUB_ID
+    inst.build_inventory()
+    prefixes = tuple(prefix + "/" for prefix in INST.NEVER_REMOVE_PREFIXES)
+    return [cand.dest for cand in inst.candidates if cand.dest.startswith(prefixes)]
+
+
+def before_command(hub: FakeHub, matches, action) -> None:
+    """Run `action` once, just before the first command `matches` accepts."""
+    dispatch, todo = hub.dispatch, [action]
+
+    def hooked(command: str, input_bytes: bytes | None = None):
+        if todo and matches(command):
+            todo.pop()()
+        return dispatch(command, input_bytes)
+
+    hub.dispatch = hooked
+
+
+def put_link(hub: FakeHub, path: str, target: str) -> None:
+    hub.symlinks.add(path)
+    hub.link_targets[path] = target
+
+
+def files(hub: FakeHub) -> dict[str, tuple[bytes, str]]:
+    """Every persistent file's bytes and mode."""
+    return {path: (entry["data"], entry["mode"]) for path, entry in hub.fs.items() if not hub.is_staged(path)}
+
+
+class InterruptedInstallRetry:
+    """ha-melodious#60, for one installer. A PowerShell run takes seconds, so
+    those subclasses group the leftovers and run every STEPth case."""
+
+    harness_class: type[InstallerHarness] = InstallerHarness
+    STEP = 1
+
+    @classmethod
+    def runtime(cls) -> str:
+        return f"Python {platform.python_version()}"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        print(f"[{cls.__name__}] {cls.runtime()} on {platform.platform()}", file=sys.stderr)
+
+    def install(self, hub: FakeHub, *flags: str) -> tuple[int, str, str]:
+        harness = self.harness_class(hub)
+        self.addCleanup(harness.close)
+        return harness.run(["--key-path", harness.key_path, *flags])
+
+    def assert_error(self, text: str, stderr: str) -> None:
+        """`text` is in the error, however PowerShell wrapped and coloured it."""
+        said, wanted = (re.sub(r"\x1b\[[0-9;]*m|\s+", "", value) for value in (stderr, text))
+        self.assertIn(wanted, said, stderr)
+
+    def upgrade(self, hub: FakeHub, *flags: str) -> tuple[int, str, str]:
+        return self.install(hub, "--hub-host", FAKE_HUB_HOST, "--no-prompt", "--no-apply-cloud-restart", *flags)
+
+    def wizard_install(self, hub: FakeHub) -> tuple[int, str, str]:
+        """The Setup Wizard's arguments (desktop/src/wizard/installer.js, buildInstallerArgs)."""
+        return self.install(hub, "--hub-host", FAKE_HUB_HOST, "--hub-id", FAKE_HUB_ID, "--no-prompt", "--mqtt-disabled",
+                            "--remove-root-tool-leftovers", "--dropbear-release", "v2.6.0")
+
+    def wizard_hub(self) -> FakeHub:
+        """The reporter's hub: SSH runs through the root tool's wrapper, and
+        nothing of ours is in /data/codex, hub_id included."""
+        hub = FakeHub()
+        for path, data, mode in (
+            (INST.ROOT_TOOL_DROPBEAR, PythonInstallerFlash.DROPBEAR, "755"),
+            (SSH_WRAPPER, ROOT_TOOL_WRAPPER, "755"),
+            ("/usr/sbin/dropbearkey", b'#!/bin/sh\nexec /data/rootssh/bin/dropbearkey "$@"\n', "755"),
+            ("/etc/init.d/rcS.local", b"stock rcS.local\n", "755"),
+            ("/opt/luaworks/tasks/connectserver/netservicestarter.lua", b"-- stock netservicestarter\n", "644"),
+            ("/etc/tdeenable", b"1\n", "644"),
+        ):
+            hub.fs[path] = {"data": data, "mode": mode}
+        return hub
+
+    def installed_hub(self) -> FakeHub:
+        """An installed hub with a live regular file at every destination."""
+        hub = FakeHub()
+        prime_upgrade_hub(hub)
+        for dest in protected_destinations():
+            hub.fs.setdefault(dest, {"data": f"fake-original {dest}\n".encode(), "mode": "644"})
+        hub.fs[USER_FILE] = {"data": b'{"devices":[]}', "mode": "644"}
+        return hub
+
+    def low_flash_hub(self) -> FakeHub:
+        """A nearly full hub: files are replaced one at a time, and
+        codexactivity.lua only after its old copy is freed (tier 2)."""
+        low = PythonInstallerLowFlash452("test_his_nine_files_install_where_rc2_ran_out_of_flash")
+        low.hub = FakeHub()
+        low.seed_rc1_hub(low._failed_at_avail())
+        low.hub.fs[USER_FILE] = {"data": b'{"devices":[]}', "mode": "644"}
+        return low.hub
+
+    def assert_only_renamed_over(self, hub: FakeHub, dest: str) -> None:
+        """Nothing removed, emptied or wrote the live file but the verified rename."""
+        kinds = ("rm", "rm_rf", "emptied", "persistent_write", "install_file")
+        touched = [event for event in hub.events if event[0] in kinds and event[1] == dest]
+        self.assertIn(touched, ([], [("persistent_write", dest), ("install_file", dest, False)]))
+
+    def assert_first_install_finished(self, hub: FakeHub, code: int, stdout: str, stderr: str) -> None:
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ALLOWED)
+        self.assertEqual(hub.fs["/data/codex/hub_id"]["data"], (FAKE_HUB_ID + "\n").encode())
+        self.assertEqual(hub.fs[INST.WEBUI_DEST]["data"], (INST.PAYLOAD / "bin" / "codex_webui").read_bytes())
+        self.assertEqual(hub.fs[SSH_WRAPPER]["data"], (INST.PAYLOAD / "scripts" / "dropbear").read_bytes())
+        self.assertEqual(hub.fs[INST.ROOT_TOOL_DROPBEAR]["data"], PythonInstallerFlash.DROPBEAR)
+        self.assertIs(hub.fs[INST.DROPBEAR_DEST], hub.fs[INST.ROOT_TOOL_DROPBEAR])  # one file, two names
+        self.assertEqual(hub.leftovers(), [])
+        self.assert_only_renamed_over(hub, SSH_WRAPPER)
+
+    def test_a_first_install_cut_off_in_phase_one_finishes_on_one_retry(self):
+        """The reported case: the link dies as soon as dropbear.codex-new is
+        written. Then at the last file, when every new copy is a leftover, the
+        one hard-linked to the running Dropbear too. One retry finishes, and
+        the wrapper SSH runs through is only replaced by the verified rename."""
+        hub = self.wizard_hub()
+        self.assert_first_install_finished(hub, *self.wizard_install(hub))
+
+        size = len((INST.PAYLOAD / "scripts" / "dropbear").read_bytes())
+        for cut_at in (SSH_WRAPPER, INST.WEBUI_DEST)[::self.STEP]:
+            with self.subTest(cut_at=cut_at):
+                hub, last = self.wizard_hub(), cut_at + INST.NEW_SUFFIX
+                dispatch = hub.dispatch
+
+                def dying_link(command: str, input_bytes: bytes | None = None):
+                    if last not in hub.fs:
+                        reply = dispatch(command, input_bytes)
+                        if last not in hub.fs:
+                            return reply
+                    raise subprocess.TimeoutExpired(command, 90)
+
+                hub.dispatch = dying_link
+                code, stdout, stderr = self.wizard_install(hub)
+                self.assertNotEqual(code, 0, stdout)
+                self.assertIn(last, hub.leftovers())
+                self.assertEqual(hub.fs[SSH_WRAPPER]["data"], ROOT_TOOL_WRAPPER)
+
+                # The hub is restarted (its RAM staging goes) and setup is run again.
+                hub.dispatch = dispatch
+                for path in hub.paths_under_stage():
+                    del hub.fs[path]
+                hub.events.clear()
+                code, stdout, stderr = self.wizard_install(hub)
+                self.assert_first_install_finished(hub, code, stdout, stderr)
+                new = SSH_WRAPPER + INST.NEW_SUFFIX
+                self.assertIn(f"removed_legacy class=install_temp bytes={size} files=1 path={new}", stdout)
+
+    def test_leftovers_beside_every_protected_destination_are_cleaned(self):
+        """Both suffixes at every destination under a never-remove prefix, each
+        beside its live file. Files that only look alike stay."""
+        dests = protected_destinations()
+        self.assertGreaterEqual(len(dests), 9, dests)
+        leftovers = [dest + suffix for dest in dests for suffix in (INST.NEW_SUFFIX, INST.RESTORE_SUFFIX)]
+        lookalikes = ["/usr/sbin/other.codex-new", "/usr/sbin/DROPBEAR.codex-new", "/usr/sbin/dropbear.CODEX-NEW",
+                      "/etc/passwd.codex-rb", "/data/codex/other.codex-new", USER_FILE + ".codex-new"]
+        for group in [[path] for path in leftovers] if self.STEP == 1 else [leftovers]:
+            with self.subTest(leftovers=group):
+                hub = self.installed_hub()
+                hub.fs.update({path: {"data": b"cut off", "mode": "644"} for path in group})
+                hub.fs.update({path: {"data": b"not ours", "mode": "644"} for path in lookalikes})
+                code, stdout, stderr = self.upgrade(hub)
+                self.assertEqual(code, 0, stderr or stdout)
+                for path in group:
+                    self.assertIn(f"removed_legacy class=install_temp bytes=7 files=1 path={path}", stdout)
+                for path in lookalikes:
+                    self.assertEqual(hub.fs.pop(path)["data"], b"not ours", path)
+                self.assertEqual(hub.leftovers(), [])
+                for dest in dests:
+                    self.assert_only_renamed_over(hub, dest)
+
+    def guard_says(self, hub: FakeHub, items: list[tuple[str, str]]) -> list[str]:
+        """After a real probe, hand each (class, path) to the real cleanup as a
+        scan result: "" when it was removed, or the refusal."""
+        installer = INST.Installer(INST.parse_args(["--hub-host", FAKE_HUB_HOST, "--key-path", "unused"]))
+        installer.hub_id = FAKE_HUB_ID
+        installer.run_remote_rc = lambda command, input_bytes=None, timeout=90: hub.dispatch(command, input_bytes)
+        said = []
+        with contextlib.redirect_stdout(io.StringIO()):
+            installer.build_inventory()
+            installer.probe_destinations()
+            for kind, path in items:
+                installer.legacy_items = [{"class": kind, "path": path, "bytes": 1, "files": 1}]
+                try:
+                    installer.clean_legacy_data()
+                    said.append("")
+                except RuntimeError as exc:
+                    said.append(str(exc))
+        return said
+
+    def test_the_guard_lets_only_this_runs_own_leftovers_go(self):
+        """Neither the suffix, the folder nor being in a scan result is enough:
+        only install_temp, at the exact name the probe found a regular file."""
+        hub = self.installed_hub()
+        ours = SSH_WRAPPER + INST.NEW_SUFFIX
+        sole_copy = "/etc/init.d/rcS.local" + INST.RESTORE_SUFFIX
+        del hub.fs["/etc/init.d/rcS.local"]
+        handoff = "/data/codex-backups/.incomplete-webui-handoff-20260101-000000"
+        refused = [("install_temp", path) for path in (
+            SSH_WRAPPER, INST.WEBUI_DEST, USER_FILE, "/usr/bin/hal", "/usr",
+            "/usr/sbin/other.codex-new", "/etc/passwd.codex-new", "/pkg/moosehead/x.codex-new", USER_FILE + ".codex-new",
+            "/data/codex/other.codex-new", "/data/codex/bin/other.codex-rb",
+            "/usr/sbin/DROPBEAR.codex-new", "/usr/sbin/dropbear.CODEX-NEW", "/data/codex/INIT.SH.codex-new",
+            "/usr/sbin/../sbin/dropbear.codex-new", ours + "/", "/usr/sbin/dropbearkey.codex-new", sole_copy,
+        )] + [(kind, ours) for kind in ("root_tool_stage", "root_tool_dropbear", "stale_binary", "old_backup")]
+        for path in {path for _kind, path in refused} | {ours, handoff + "/part"}:
+            if path not in ("/usr", "/usr/sbin/dropbearkey.codex-new"):  # a folder, and a name with nothing there
+                hub.fs.setdefault(path, {"data": b"keep me", "mode": "644"})
+        before = files(hub)
+        said = self.guard_says(hub, refused)
+        for item, refusal in zip(refused, said, strict=True):
+            self.assertIn("refusing to remove", refusal, item)
+        self.assertEqual(files(hub), before)
+        self.assertEqual(self.guard_says(hub, [("install_temp", ours), ("install_temp", handoff)]), ["", ""])
+        self.assertEqual(set(before) - set(files(hub)), {ours, handoff + "/part"})
+
+    def test_a_rollback_copy_whose_original_is_gone_is_kept(self):
+        """It may be the only copy of that file: the retry finishes beside it
+        and counts no flash for it, and neither a later cleanup pass nor a
+        rollback touches it."""
+        gone = {SSH_WRAPPER: b"the only wrapper left", "/data/codex/init.sh": b"the only init.sh left"}
+
+        def run(hub: FakeHub, *flags: str) -> tuple[int, str, str]:
+            for dest, data in gone.items():
+                del hub.fs[dest]
+                hub.fs[dest + INST.RESTORE_SUFFIX] = {"data": data, "mode": "600"}
+            result = self.upgrade(hub, *flags)
+            for dest, data in gone.items():
+                copy = dest + INST.RESTORE_SUFFIX
+                self.assertEqual(hub.fs.get(copy), {"data": data, "mode": "600"})
+                self.assertIn(f"kept {copy}", result[1])
+                self.assertFalse([event for event in hub.events if event[0] != "cmd" and event[1:2] == (copy,)])
+            self.assertNotIn("class=install_temp", result[1])
+            return result
+
+        hub = self.installed_hub()
+        code, stdout, stderr = run(hub)
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(kv_value(stdout, "legacy_credit_bytes"), "0")
+        self.assertEqual(hub.fs[SSH_WRAPPER]["data"], (INST.PAYLOAD / "scripts" / "dropbear").read_bytes())
+
+        hub = self.installed_hub()
+        hub.fail_rename_dest = INST.WEBUI_DEST
+        code, stdout, stderr = run(hub)
+        self.assertEqual(code, 1, stdout)
+        self.assert_error("install failed and was rolled back", stderr)
+        for dest in gone:
+            self.assertNotIn(dest, hub.fs)
+
+        # Low flash: a second cleanup pass prunes backups before the install.
+        low = PythonInstallerLowFlash("test_516k_installs_pruning_backups_to_newest")
+        low.hub = hub = FakeHub()
+        low._seed_for_prune()
+        code, stdout, stderr = run(hub, "--hub-id", FAKE_HUB_ID)
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(kv_value(stdout, "low_flash_prune_to_one"), "1")
+
+    def test_anything_but_a_file_at_a_temporary_name_is_refused(self):
+        """Links (to the SSH wrapper, to a user file, to nothing), folders and
+        special files stop the preflight and the install before any cleanup or
+        write. They, and what they point at, stay as they were."""
+        kinds = {"link to the wrapper": SSH_WRAPPER, "link to a user file": USER_FILE, "dangling link": "/nowhere",
+                 "folder or special file": None}
+        cases = [(dest + suffix, kind, flags) for dest in (SSH_WRAPPER, "/data/codex/init.sh")
+                 for suffix in (INST.NEW_SUFFIX, INST.RESTORE_SUFFIX)
+                 for kind in kinds for flags in (["--preflight-only"], [])]
+        # A step of 3 still pairs each kind with both suffixes and both modes.
+        for path, kind, flags in cases[::self.STEP]:
+            with self.subTest(path=path, kind=kind, flags=flags):
+                hub = self.installed_hub()
+                hub.fs[INST.WEBUI_DEST + INST.NEW_SUFFIX] = {"data": b"cut off", "mode": "644"}  # nor is this cleaned
+                if kinds[kind]:
+                    put_link(hub, path, kinds[kind])
+                else:
+                    hub.other_paths.add(path)
+                before = files(hub)
+                code, stdout, stderr = self.upgrade(hub, *flags)
+                self.assertEqual(code, 1, stdout)
+                self.assert_error(f"{path} is a {'symlink' if kinds[kind] else 'folder or special file'}, not a regular file", stderr)
+                self.assertEqual(files(hub), before)
+                self.assertIn(path, hub.symlinks | hub.other_paths)
+                self.assertFalse([e for e in hub.events if e[0] in ("rm", "persistent_write", "link", "staged_upload")
+                                  and INST.FLASH_HELPER_NAME not in e[1]])
+
+    def test_a_leftover_that_cannot_be_removed_is_never_written_through(self):
+        """rm fails on the leftover: the run stops there, before anything is
+        installed, whichever way the files would have been replaced."""
+        hubs = (self.installed_hub, self.low_flash_hub)
+        cases = [(hub, suffix) for hub in hubs for suffix in (INST.NEW_SUFFIX, INST.RESTORE_SUFFIX)]
+        for make_hub, suffix in cases[::self.STEP]:
+            with self.subTest(hub=make_hub.__name__, suffix=suffix):
+                hub, path = make_hub(), "/data/codex/init.sh" + suffix
+                hub.fs[path] = {"data": b"cut off", "mode": "644"}
+                hub.unremovable.add(path)
+                before = files(hub)
+                code, stdout, stderr = self.upgrade(hub)
+                self.assertEqual(code, 1, stdout)
+                self.assert_error(f"could not remove {path}", stderr)
+                self.assertEqual(files(hub), before)
+                self.assertFalse([event for event in hub.events if event[0] in ("handoff", "new_copy", "install_file")])
+
+    def test_a_link_that_appears_after_the_probe_is_never_followed(self):
+        """The write itself checks the name again: cp in the normal and the
+        low-flash install, and ln for the Dropbear the hub already has. The
+        link and its target stay, and every file already replaced
+        (codexactivity.lua's old copy, freed first on a full hub) goes back."""
+        lua = "/pkg/codexactivity/codexactivity.lua"
+        for make_hub, run, dest in (
+            (self.installed_hub, self.upgrade, lua),
+            (self.low_flash_hub, self.upgrade, lua),
+            (self.wizard_hub, self.wizard_install, INST.DROPBEAR_DEST),
+        ):
+            with self.subTest(hub=make_hub.__name__):
+                hub, new = make_hub(), dest + INST.NEW_SUFFIX
+                before = files(hub)
+                before_command(hub, lambda c: c.startswith("mkdir -p"), lambda: put_link(hub, new, USER_FILE))
+                code, stdout, stderr = run(hub)
+                self.assertEqual(code, 1, stdout)
+                self.assertEqual(files(hub), before)
+                self.assertIn(new, hub.symlinks)
+                self.assert_error(f"install failed and was rolled back: could not write {new}", stderr)
+
+    def test_a_link_that_appears_before_a_rollback_is_never_followed(self):
+        """The same for .codex-rb. That one file can't go back, so the
+        rollback says so and keeps its copies; every other file is restored."""
+        dest = "/pkg/codexactivity/codexactivity.lua"
+        copy = dest + INST.RESTORE_SUFFIX
+        hub = self.installed_hub()
+        before = files(hub)
+        hub.fail_rename_dest = INST.WEBUI_DEST
+        before_command(hub, lambda c: c.startswith("mv -f") and c.endswith(INST.WEBUI_DEST),
+                       lambda: put_link(hub, copy, USER_FILE))
+        code, stdout, stderr = self.upgrade(hub)
+        self.assertEqual(code, 1, stdout)
+        self.assert_error("rollback incomplete", stderr)
+        self.assertIn(f"ROLLBACK FAILED restore {dest}", stdout)
+        self.assertIn(copy, hub.symlinks)
+        self.assertTrue(hub.paths_under_stage())
+        after = files(hub)
+        self.assertNotEqual(after.pop(dest), before.pop(dest))
+        self.assertEqual({path: after.get(path) for path in before}, before)
+
+    def test_a_link_that_appears_in_a_low_flash_restore_is_never_followed(self):
+        """No room beside the new copy, so the restore frees it first and
+        writes again: that second write checks the name too, before it removes
+        the new copy."""
+        low = PythonInstallerLowFlash452("test_his_nine_files_install_where_rc2_ran_out_of_flash")
+        low.hub = hub = FakeHub()
+        changed = low.HIS_FILES + [low.FAILED_ON, "/pkg/codexmqtt/codexmqtt.lua"]
+        costs = low._rc1_costs(changed)
+        low.seed_rc1_hub(low._held_before(costs) + low.HUB1_WRITE_FLOOR + costs[low.FAILED_ON]["nc"] - 20_000, changed=changed)
+        hub.fail_new_copy_dest = "/pkg/codexmqtt/codexmqtt.lua"
+        hub.fs[USER_FILE] = {"data": b'{"devices":[]}', "mode": "644"}
+        copy = low.FAILED_ON + INST.RESTORE_SUFFIX
+        before_command(hub, lambda c: "set -- $(md5sum" in c and copy in c, lambda: put_link(hub, copy, USER_FILE))
+        code, stdout, stderr = self.upgrade(hub, "--hub-id", FAKE_HUB_ID, "--skip-flash-check")
+        self.assertEqual(code, 1, stdout)
+        self.assertIn(f"{low.FAILED_ON}: no room to write the original beside the new copy", stdout)
+        self.assertIn(f"ROLLBACK FAILED restore {low.FAILED_ON}", stdout)
+        self.assertIn(copy, hub.symlinks)
+        self.assertIn(low.FAILED_ON, hub.fs)
+        self.assertEqual(hub.fs[USER_FILE]["data"], b'{"devices":[]}')
+
+
+class PythonInterruptedInstallRetry(InterruptedInstallRetry, unittest.TestCase):
+    """[PYTHON BEHAVIORAL] install_webui.py."""
+
+
+@unittest.skipUnless(shutil.which("pwsh"), "[PS1 RUNTIME-OPTIONAL] pwsh not installed; left to Main")
+class PowerShellInterruptedInstallRetry(InterruptedInstallRetry, unittest.TestCase):
+    """[PS1 RUNTIME-OPTIONAL] install_webui.ps1, run whole under pwsh."""
+
+    harness_class = PwshInstallerHarness
+    STEP = 3
+
+    @classmethod
+    def runtime(cls) -> str:
+        shell = [cls.harness_class.SHELL, "-NoProfile", "-Command"]
+        version = "'PowerShell ' + $PSVersionTable.PSVersion + ' (' + $PSVersionTable.PSEdition + ')'"
+        return subprocess.run([*shell, version], capture_output=True, text=True, timeout=120, check=True).stdout.strip()
+
+    def run_functions(self, hub: FakeHub, main: str) -> str:
+        harness = self.harness_class(hub)
+        self.addCleanup(harness.close)
+        code, stdout, stderr = harness.run_script(["-HubHost", FAKE_HUB_HOST, "-NoPrompt"], main)
+        self.assertEqual(code, 0, stderr or stdout)
+        return stdout
+
+    def guard_says(self, hub: FakeHub, items: list[tuple[str, str]]) -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "items.json"
+            path.write_text(json.dumps(items), encoding="utf-8")
+            return kv_values(self.run_functions(hub, PS1_GUARD_MAIN.replace("__ITEMS__", str(path))), "guard")
+
+    def test_the_clearing_command_is_pythons(self):
+        """The same text, so TempNameRealSh covers both installers."""
+        path = SSH_WRAPPER + INST.NEW_SUFFIX
+        stdout = self.run_functions(FakeHub(), f"KV ('clear=' + (Get-ClearTempCommand '{path}'))\n")
+        self.assertEqual(kv_value(stdout, "clear"), INST.clear_temp_command(path))
+
+
+@unittest.skipUnless(os.name == "nt" and shutil.which("powershell"), "[PS1 RUNTIME-OPTIONAL] needs Windows PowerShell 5.1")
+class WindowsPowerShellInterruptedInstallRetry(PowerShellInterruptedInstallRetry):
+    """[PS1 RUNTIME-OPTIONAL] the same under Windows PowerShell 5.1, which
+    Install_Harmony_Control.cmd starts."""
+
+    harness_class = type("WindowsPowerShellHarness", (PwshInstallerHarness,), {"SHELL": "powershell"})
+    STEP = 11
+
+
+@POSIX_HUB_SHELL
+class TempNameRealSh(unittest.TestCase):
+    """[REAL SH] clear_temp_command and the copy that follows it, under a real
+    /bin/sh on real files: FakeHub only models what this proves."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="temp-name-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.live, self.staged, self.folder = (self.root / name for name in ("dropbear", "staged", "folder"))
+        self.temp = self.root / "sbin" / "dropbear.codex-new"
+        self.live.write_bytes(b"live wrapper")
+        self.staged.write_bytes(b"new wrapper")
+        self.folder.mkdir()
+        self.temp.parent.mkdir()
+
+    def write(self) -> int:
+        copy = f"cp {shlex.quote(str(self.staged))} {shlex.quote(str(self.temp))}"
+        command = f"{INST.clear_temp_command(str(self.temp))} && {copy}"
+        return subprocess.run(["/bin/sh", "-c", command], capture_output=True, timeout=30).returncode
+
+    def test_a_missing_name_or_a_leftover_file_is_written(self):
+        for name, leave in (("nothing", lambda: None), ("file", lambda: self.temp.write_bytes(b"cut off")),
+                            ("hard link to the live file", lambda: os.link(self.live, self.temp))):
+            with self.subTest(name):
+                self.temp.unlink(missing_ok=True)
+                leave()
+                self.assertEqual(self.write(), 0)
+                self.assertEqual(self.temp.read_bytes(), b"new wrapper")
+                self.assertEqual(self.live.read_bytes(), b"live wrapper")
+
+    def test_anything_else_is_refused_and_left_alone(self):
+        for name, leave in (("link", lambda: self.temp.symlink_to(self.live)),
+                            ("dangling link", lambda: self.temp.symlink_to(self.root / "nowhere")),
+                            ("link to a folder", lambda: self.temp.symlink_to(self.folder)),
+                            ("FIFO", lambda: os.mkfifo(self.temp)), ("folder", self.temp.mkdir)):
+            with self.subTest(name):
+                self.temp.unlink(missing_ok=True)
+                leave()
+                before = os.lstat(self.temp)
+                self.assertEqual(self.write(), INST.TEMP_NAME_TAKEN)
+                after = os.lstat(self.temp)
+                self.assertEqual((after.st_ino, after.st_mode, after.st_mtime_ns),
+                                 (before.st_ino, before.st_mode, before.st_mtime_ns))
+                self.assertEqual(self.live.read_bytes(), b"live wrapper")
+                self.assertFalse((self.root / "nowhere").exists())
+                self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_nothing_is_copied_through_a_leftover_rm_cannot_remove(self):
+        if os.geteuid() == 0:  # type: ignore[attr-defined]
+            self.skipTest("root removes files from a read-only folder")
+        os.link(self.live, self.temp)
+        self.temp.parent.chmod(0o555)
+        self.addCleanup(self.temp.parent.chmod, 0o755)
+        self.assertNotIn(self.write(), (0, INST.TEMP_NAME_TAKEN))
+        self.assertEqual(self.live.read_bytes(), b"live wrapper")
 
 
 HUB_UPDATE_JS = REPO_ROOT / "desktop/src/hub-update.js"

@@ -377,6 +377,9 @@ These two look like a dead hub and usually aren't.
   the blocker is on, by design. The hub's clock sync has the same
   shape: point it at a time server on your own network in
   **System → Custom NTP server** if the defaults can't be reached.
+  VPN clients on the hub's own network, or on `10.x`, `172.16-31.x`,
+  `192.168.x` or `100.64-127.x` addresses, reach the hub with the blocker
+  on; clients on any other address can't.
 
 ## Power the hub from its own adapter
 

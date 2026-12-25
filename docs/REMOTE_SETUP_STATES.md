@@ -58,13 +58,79 @@ was set up with. The paths there:
 
 | Path | Cause | Verdict | Fix |
 |---|---|---|---|
-| A | The remote was set up with another hub or account (a second-hand remote, a hub that was factory reset, as in #380) | `account_conflict`, from the digest the hub sent | Lift it off the cradle, wait 5 s, set it back: on charger power it adopts this hub (step 2 above) with no cloud. Factory reset only if that fails. |
+| A | The remote was set up with another hub or account (a second-hand remote or a hub that was factory reset) | `account_conflict`, from the digest the hub sent | Wake it and keep it near the hub, then use **Send hub account to remote** in Remote setup diagnostics; no cradle is needed and a running check does not block it. The remote may clear its local setup data and sync again. Restart it if the conflict remains. A working cradle remains a stock alternative, not a required cable or charger workaround. |
 | B | The hub has no account id | was `account_conflict` with factory-reset advice (wrong) | Hub doctor rule `account`; the check says `hub_state_invalid` and offers Repair hub setup. |
 | C | The hub's mode is not the number 3 | the remote stops before any digest ("not in hub mode") | Hub doctor rule `mode`. |
 | D | The hub's discovery server is custom or missing | was `account_conflict` from the hub's file alone (wrong: the remote takes the hub's address in step 2, and the VM synced) | No verdict from the file alone; a digest the remote was sent that differs is still path A. |
 | E | A 304 or a refused digest | never a conflict (#525, #532) | unchanged |
 
-`remote_diag.c` `rd_finish_conflict` now gives path A's steps in that order.
+`remote_diag.c` `rd_finish_conflict` offers the explicit send first and warns
+that the stock handler can clear local setup data.
+
+### Send the hub account without a cradle
+
+**Send hub account to remote** in Settings, Remotes, Remote setup diagnostics
+is the no-cradle path for path A. It is only a button action: boot, sync and
+statedigest paths never send it. The confirmation says that the hub sends its
+account to the chosen remote, the remote may clear its local setup data and
+sync again, the remote must be awake and near the hub, and no cradle is needed.
+
+The implementation and firmware evidence line up as follows:
+
+1. The route reads the current radio table and requires the selected slot to
+   contain `EquadID` 16417. It refuses an invalid or unpaired slot, another
+   kind of remote, an unreadable table or a pairing window. A running 5-minute
+   check does not stop it: the capture only follows the log, so the button
+   works in the session the check leaves the person in.
+2. It asks the hub engine for `setup.account?getProvisionInfo` with `{}`. The
+   live answer must be successful, have the number 3 as `mode`, and contain
+   `accountId` and `activeRemoteId`; saved files alone are not enough.
+3. It makes one direct in-process hal LTCP call to that slot only:
+   `hot.1N.setup.account?provision`, where `N` is the slot number. For example,
+   slot 2 uses `hot.12.setup.account?provision`. The data shape is
+   `{"provisionInfo":{...}}`: the live answer's data object is preserved field
+   for field, its `mode` changes from 3 to the number 4, and `errorCode` is
+   omitted. This is what `autoProvisionFromHub` does in
+   `re/touch-fw/luaworks-dec/luaworks/tasks/setup/apihandler/account.lua`
+   (`response.data.mode = 4`, `response.data.errorCode = nil`, then
+   `{provisionInfo = provisionInfo}`). The same file's `handleProvision`
+   accepts that object and `handleJuniperProvision` saves mode 4 and broadcasts
+   the provision event. `tasks/apilistener.lua` registers
+   `setup.account?provision` to that handler.
+4. Slot addressing comes from `payload/source/hal_remotes/hal_remotes.c`
+   `explicit_slot`: with the two-screen gate active, `hot.<n>.<cmd>` means slot
+   `n - 10` and each screen slot has its own context. Stock hal keeps one screen
+   remote, so its single target is the selected one; multiple screen remotes use
+   the per-slot path. Direct in-process hal LTCP is intentional and keeps the
+   account fields out of fallback shell arguments: the hub engine's
+   `tasks/hal/core/hbus.lua` `canForwardToHal` whitelist covers
+   only `bthid.`, `ir.`, `rf.`, `sys.`, `wifi.` and `hid.`, and would reject this
+   `setup.account` command before hal saw it. No Logitech runtime file changes.
+5. Both the transport code and the remote handler's `data.errorCode` must be
+   200 before the route says the account was sent. Failures and timeouts say
+   that sending failed or was not confirmed. Account ids, email addresses,
+   tokens, full provision data and raw replies are not logged or returned.
+6. After a confirmed send the hub asks its engine for
+   `connect.statedigest?update` with `{"digest":{}}`. The engine raises its
+   state version and broadcasts `connect.stateDigest?notify` with its digest
+   (`re/luaworks/tasks/connectserver/apihandler/statedigest.lua`
+   `processCmdUpdate`, registered at `re/luaworks/tasks/apilistener.lua:353`),
+   and hal sends that notify to every linked screen remote. The remote's UI
+   takes it in `resyncNotifyCallback` (`appscommon/harmony.lua:4582`): it drops
+   the notify while it is not in surface mode or a USB cable is attached, and
+   otherwise runs `resync("auto")` when its versions differ from the hub's,
+   which a provision resets (`juniper/statedigest.lua:133-136`). Its account
+   check then passes and it pulls the hub's setup. The conflict screen itself
+   stays up until the remote restarts, or until its UI rebuilds its screens
+   when a USB cable is unplugged (`juniper/init.lua:1168-1170`, `:231-245`,
+   `draws/widgets/carousel.lua:200-201`): the remote's own handler that closes
+   it on a provision runs only on cradle or wall adapter power
+   (`juniper/init.lua:1530-1549`), and after this send its charger pickup finds
+   nothing to change (`account.lua:320-322`). The hub never restarts the
+   remote. The result message says that the hub asked the remote to sync
+   again, that the remote does that while it is awake and not charging over
+   USB, and to restart the remote with a 15-second Off hold if the conflict
+   remains. When the hub could not ask for the notify, the message says so.
 
 ## The hub doctor
 
@@ -158,3 +224,8 @@ screen, and Android (Settings, Remotes help). One text in all three
   screen are not run; the replay starts where hal hands the engine a request.
 - The remote's firmware: its decision rules are applied by `remote_replay.py`
   from the code above, not run.
+- The explicit hub-account send still needs a real awake screen remote to prove
+  radio delivery, account pickup, any local setup clearing and resync, and that
+  the conflict screen clears or needs the documented restart. Stubbed tests
+  verify the command, selected slot, fields and refusals, not those physical
+  outcomes.

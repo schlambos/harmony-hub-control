@@ -87,7 +87,7 @@ ssh_run() {
 }
 
 web_code() {
-    curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:$WEB_PORT/" 2>/dev/null || echo 000
+    curl -s -o /dev/null -w '%{http_code}' --max-time 3 -H 'Accept-Encoding: gzip' "http://127.0.0.1:$WEB_PORT/" 2>/dev/null || echo 000
 }
 
 wait_web() { # $1 seconds

@@ -113,8 +113,14 @@ class BluetoothRequestParityTest {
             val msg = client.saveBtDevice(stub.endpoint, " Living room TV ", "wii", " aa:bb:cc:dd:ee:ff ")
             assertEquals("Saved.", msg)
             assertEquals(
-                mapOf("name" to "Living room TV", "type" to "wii", "bdaddr" to "AA:BB:CC:DD:EE:FF"),
+                mapOf("name" to "Living room TV", "type" to "wii", "bdaddr" to "AA:BB:CC:DD:EE:FF", "pressMs" to "5"),
                 fields(stub, "/bt/device"),
+            )
+
+            client.saveBtDevice(stub.endpoint, "Projector", "btkeyboard", "AA:BB:CC:DD:EE:FF", pressMs = 120)
+            assertEquals(
+                mapOf("name" to "Projector", "type" to "btkeyboard", "bdaddr" to "AA:BB:CC:DD:EE:FF", "pressMs" to "120"),
+                stub.requests.last().second,
             )
 
             client.saveBtCommand(stub.endpoint, "bt_1", "Open YouTube", "TEXT youtube\nKEY enter", 1)

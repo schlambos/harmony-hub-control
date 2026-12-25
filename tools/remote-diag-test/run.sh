@@ -49,6 +49,30 @@ ${CC:-cc} -std=gnu99 -O1 -g $SAN -Wall -Wextra -Wno-unused-function -Wno-unused-
     "$ROOT/payload/source/common/hub_http_parse.c"
 FAKE_LOGREAD_DIR="$dir/fixtures" FAKE_LOGREAD_PID="$dir/logread.pid" "$dir/test_capture"
 
+# shellcheck disable=SC2086
+${CC:-cc} -std=gnu99 -O1 -g $SAN -Wall -Wextra -Wno-unused-function -Wno-unused-parameter $INC \
+    -DREMOTE_DIAG_LOG="\"$dir/capture.log\"" \
+    -DREMOTE_DIAG_STATE="\"$dir/capture.state\"" \
+    -DREMOTE_DIAG_LOCK="\"$dir/capture.lock\"" \
+    -DREMOTE_DIAG_PID="\"$dir/capture.pid\"" \
+    -DREMOTE_DIAG_MAX_SECONDS=4 \
+    -DREMOTE_DIAG_DONE_GRACE_MS=600 \
+    -DREMOTE_DIAG_LOGREAD="\"$dir/fake_logread\"" \
+    -DREMOTE_DIAG_NO_SYSLOG \
+    -DREMOTE_DIAG_REBOOT_CMD="\"echo restarted > $dir/reboot.marker\"" \
+    -DTEST_REBOOT_MARKER="\"$dir/reboot.marker\"" \
+    -DRESOURCES_DIR="\"$dir/resources\"" \
+    -DACCOUNT_PREFERENCES_FILE="\"$dir/preferences\"" \
+    -DACCOUNT_STATEDIGEST_FILE="\"$dir/statedigest\"" \
+    -DBACKUP_TWO_SCREEN_CONF="\"$dir/two_screen.conf\"" \
+    -DHUB_DOCTOR_LOG="\"$dir/hub-doctor.log\"" \
+    -DHUB_DOCTOR_REBOOT_FILE="\"$dir/hub-doctor-reboot\"" \
+    -o "$dir/test_send" "$ROOT/tools/remote-diag-test/test_remote_diag_send.c" \
+    "$W/remote_diag.c" "$W/routes_remote_diag.c" "$W/http.c" "$W/auth.c" "$W/io.c" "$W/json.c" \
+    "$ROOT/tools/fuzz/fuzz_stubs.c" "$ROOT/payload/source/common/hub_io.c" \
+    "$ROOT/payload/source/common/hub_http_parse.c"
+"$dir/test_send"
+
 # Whatever the tests started must be gone: no capture and no logread.
 sleep 1
 if [ -f "$dir/capture.pid" ] && kill -0 "$(cat "$dir/capture.pid")" 2>/dev/null; then

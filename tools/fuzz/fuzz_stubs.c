@@ -8,6 +8,7 @@
 #include "html_legacy.h"
 #include "hub_broker.h"
 #include "http.h"
+#include "hub_ltcp.h"
 #include "io.h"
 #include "json.h"
 #include "proc.h"
@@ -65,8 +66,8 @@ FUZZ_WEAK int spawn_detached(const char *cmd) { (void)cmd; return -1; }
 FUZZ_WEAK int run_hal_json(const char *cmd_name, const char *params_json, int timeout, char *out, size_t outlen) {
     (void)cmd_name; (void)params_json; (void)timeout; if (out && outlen) out[0] = 0; return -1;
 }
-FUZZ_WEAK int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, const char *sequence, int timeout, int gap_ms, char *out, size_t outlen) {
-    (void)cmd_name; (void)params_json; (void)sequence; (void)timeout; (void)gap_ms;
+FUZZ_WEAK int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, const char *sequence, int timeout, int gap_ms, int press_ms, char *out, size_t outlen) {
+    (void)cmd_name; (void)params_json; (void)sequence; (void)timeout; (void)gap_ms; (void)press_ms;
     if (out && outlen) out[0] = 0; return -1;
 }
 FUZZ_WEAK int run_hal_long_call(const char *cmd_name, const char *params_json,
@@ -75,6 +76,12 @@ FUZZ_WEAK int run_hal_long_call(const char *cmd_name, const char *params_json,
     if (out && outlen) out[0] = 0;
     return -1;
 }
+FUZZ_WEAK int hub_ltcp_once(const char *cmd, const char *data, int timeout,
+        const char *payload_hex, char *response, size_t response_len, int bin_hex, long long deadline_ms) {
+    (void)cmd; (void)data; (void)timeout; (void)payload_hex; (void)bin_hex; (void)deadline_ms;
+    if (response && response_len) response[0] = 0;
+    return HUB_LTCP_CONNECT_FAILED;
+}
 FUZZ_WEAK int file_md5(const char *path, char *out, size_t outlen) {
     (void)path; if (out && outlen) out[0] = 0; return -1;
 }
@@ -82,9 +89,9 @@ FUZZ_WEAK int file_md5(const char *path, char *out, size_t outlen) {
 /* hub_broker.h: no broker socket in a fuzz target. */
 FUZZ_WEAK int hub_broker_call(unsigned op, unsigned flags, const char *hub_id,
                               const char *cmd, const char *data, const char *aux,
-                              int timeout_ms, int gap_ms, char *out, size_t outlen) {
+                              int timeout_ms, int gap_ms, int press_ms, char *out, size_t outlen) {
     (void)op; (void)flags; (void)hub_id; (void)cmd; (void)data; (void)aux;
-    (void)timeout_ms; (void)gap_ms;
+    (void)timeout_ms; (void)gap_ms; (void)press_ms;
     if (out && outlen) out[0] = 0;
     return HUBD_UNAVAILABLE;
 }
@@ -238,7 +245,7 @@ FUZZ_WEAK int bt_native_code(const char *r) { (void)r; return 0; }
 FUZZ_WEAK int bt_native_reply_ok(const char *r) { (void)r; return 0; }
 
 FUZZ_WEAK const struct builtin_protocol BUILTIN_PROTOCOLS[BUILTIN_PROTOCOL_COUNT] = {
-    {0, "", ""}, {0, "", ""}, {0, "", ""}, {0, "", ""}, {0, "", ""}, {0, "", ""}
+    {0, "", ""}, {0, "", ""}, {0, "", ""}, {0, "", ""}, {0, "", ""}, {0, "", ""}, {0, "", ""}
 };
 FUZZ_WEAK char *protocol_list_cache = NULL;
 FUZZ_WEAK void scan_command_array(const char *a, const char *ae, int *c, long *m) { (void)a; (void)ae; if (c) *c = 0; if (m) *m = 0; }

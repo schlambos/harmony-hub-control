@@ -314,12 +314,12 @@ describe("the favorites page", () => {
 
 describe("favorite logos", () => {
   it("fits a picture into the logo square without cropping", () => {
-    assert.equal(LOGO_SIZE, 108);
-    assert.deepEqual(fitRect(200, 80), { x: 0, y: 33, width: 108, height: 43 });
-    assert.deepEqual(fitRect(80, 200), { x: 33, y: 0, width: 43, height: 108 });
-    assert.deepEqual(fitRect(54, 54), { x: 0, y: 0, width: 108, height: 108 });
-    assert.deepEqual(fitRect(1000, 1), { x: 0, y: 54, width: 108, height: 1 });
-    assert.deepEqual(fitRect(0, 0), { x: 0, y: 0, width: 108, height: 108 });
+    assert.equal(LOGO_SIZE, 54);
+    assert.deepEqual(fitRect(200, 80), { x: 0, y: 16, width: 54, height: 22 });
+    assert.deepEqual(fitRect(80, 200), { x: 16, y: 0, width: 22, height: 54 });
+    assert.deepEqual(fitRect(54, 54), { x: 0, y: 0, width: 54, height: 54 });
+    assert.deepEqual(fitRect(1000, 1), { x: 0, y: 27, width: 54, height: 1 });
+    assert.deepEqual(fitRect(0, 0), { x: 0, y: 0, width: 54, height: 54 });
     assert.deepEqual(fitRect(100, 50, 50), { x: 0, y: 13, width: 50, height: 25 });
   });
 });

@@ -505,8 +505,10 @@ static void hal_run(struct hubd_lane *l, int which, struct hubd_slot *slot) {
 
     if (slot->hdr.op == HUBD_OP_LTCP_SEQ) {
         int sent = 0;
+        int seq_timeout = timeout > 30 ? 30 : timeout;
         rc = hub_ltcp_sequence_conn(conn, slot->cmd, l->data[0] ? l->data : "{}",
-                                    timeout, l->aux, (int)slot->hdr.gap_ms,
+                                    seq_timeout, l->aux, (int)slot->hdr.gap_ms,
+                                    (int)slot->hdr.press_ms,
                                     hal_reply[which],
                                     sizeof(hal_reply[which]), &sent,
                                     slot->deadline_ms);

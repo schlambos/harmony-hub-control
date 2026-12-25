@@ -101,6 +101,38 @@ class CatalogHttpTest {
     }
 
     @Test
+    fun `userinfo and changeclaims on accounts dot logi dot com are allowed, lookalikes are not`(): Unit = runBlocking {
+        val seen = mutableListOf<Request>()
+        val fake = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val request = chain.request()
+                seen.add(request)
+                Response.Builder()
+                    .request(request)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("{}".toResponseBody("application/json".toMediaType()))
+                    .build()
+            })
+            .build()
+        val http = OkHttpCatalogHttp(fake)
+        http.get("$USERINFO_URL?client_id=$DEFAULT_CLIENT_ID", bearer = "fixture-bearer", authenticated = true)
+        assertEquals("Bearer fixture-bearer", seen[0].header("Authorization"))
+        http.postJson(CHANGECLAIMS_URL, buildJsonObject { put("harmony_tou_accepted", true) }, bearer = "fixture-bearer")
+        assertEquals(CHANGECLAIMS_URL, seen[1].url.toString())
+        assertThrows(CatalogError::class.java) {
+            runBlocking { http.get("$USERINFO_URL?client_id=$DEFAULT_CLIENT_ID", bearer = "fixture-bearer") }
+        }
+        assertThrows(CatalogError::class.java) {
+            runBlocking { http.get("https://untrusted.example/identity/userinfo?client_id=$DEFAULT_CLIENT_ID", bearer = "fixture-bearer", authenticated = true) }
+        }
+        assertThrows(CatalogError::class.java) {
+            runBlocking { http.postJson("https://untrusted.example/identity/changeclaims", buildJsonObject { }, bearer = "fixture") }
+        }
+    }
+
+    @Test
     fun `forms encode, cookies stay scoped, and model check sends none`(): Unit = runBlocking {
         val seen = mutableListOf<Request>()
         val fake = OkHttpClient.Builder()

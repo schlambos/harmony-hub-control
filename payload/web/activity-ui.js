@@ -497,10 +497,9 @@
     return !isSequenceAction(action) || !!findSequence(map, action.SequenceId);
   }
 
-  // Sequences are per map: the stock engine looks a ButtonSequenceAction up in
-  // its own map's Sequences only and drops the button when it isn't there, and
-  // the Hub refuses to save the map (#201). An action copied into another map
-  // takes its sequence along. Returns false when the source has none to give.
+  // The stock engine looks up a ButtonSequenceAction only in its own map; a
+  // missing sequence drops the button and blocks the save (#201). Copying an
+  // action must carry its sequence too.
   function carrySequence(sourceMap, targetMap, action) {
     if (resolvesInMap(targetMap, action)) return true;
     const sequence = findSequence(sourceMap, action.SequenceId);
@@ -530,10 +529,9 @@
     return null;
   }
 
-  // A sequence press whose sequence isn't in its own map (or a sibling map of
-  // the same activity or device to copy it from) does nothing on the Hub, but
-  // blocks every save. Such data comes from outside the editor, so clear it
-  // and say which button lost it rather than leave the user unable to save.
+  // A sequence absent from its map and siblings of the same activity or device
+  // does nothing on the Hub but blocks every save. Clear it and name the button
+  // rather than leave the user unable to save.
   function repairDanglingSequenceActions() {
     const cleared = [];
     let carried = 0;
@@ -805,13 +803,10 @@
     return cleared;
   }
 
-  // A role (or a button's device command) that names a device missing from
-  // DeviceList can never run, so it blocks every Save (#560). But the device
-  // may only be temporarily missing — a hub re-add that pushed an empty set,
-  // a list read mid-push, an engine reload — so reconcile must NEVER delete
-  // these references on its own. Save instead lists them (see
-  // findUnavailableDeviceReferences) and only the explicit "Remove these
-  // references and save" confirmation runs removeUnavailableDeviceReferences.
+  // A reference to a device missing from DeviceList blocks Save (#560), but the
+  // device may only be temporarily missing (a re-add, mid-push read, or engine
+  // reload). Never delete it during reconcile: Save lists the references and
+  // only the explicit "Remove these references and save" confirmation removes them.
   function findUnavailableDeviceReferences() {
     const currentDeviceIds = new Set(devices().map((device) => device.id));
     const missing = (deviceId) => Boolean(deviceId) && !currentDeviceIds.has(deviceId);
@@ -1609,7 +1604,6 @@
     return `Unavailable device ${text(action["DeviceId-"] ?? action.DeviceId)} — ${text(action.CommandName || "saved command")}`;
   }
 
-  // Everything a field offers, in the order the list shows it.
   function actionChoiceLabels(map) {
     return [
       UNASSIGNED_LABEL,
@@ -1719,12 +1713,10 @@
     }
   }
 
-  // Activity icon on the remote (docs/REMOTE_IMAGES.md). The remote shows
-  // the image at <BaseImageUri><ImageKey>; the hub stores it and answers
-  // that fetch. A new icon is drawn (a Material symbol on a colored tile) or
-  // taken from an uploaded image, sent to /api/activity-icon as a 70x70 PNG
-  // and its 38x38 thumbnail, and its ImageKey goes into the activity with the
-  // next save. The firmware Icon number is left alone.
+  // Activity icons use <BaseImageUri><ImageKey> on the remote
+  // (docs/REMOTE_IMAGES.md); the hub stores and serves the image. New icons are
+  // drawn or uploaded to /api/activity-icon as 70x70 PNGs and 38x38 thumbnails;
+  // Save stores ImageKey. Leave the firmware Icon number unchanged.
   //
   // Material Icons by Google, Apache License 2.0 (third_party/material-icons);
   // the same path data as the shell's icons.js.
@@ -1765,7 +1757,6 @@
     return match && !match[1].endsWith("_small") ? match[1] : "";
   }
 
-  // The square of a width x height image that fills a tile (centered).
   function coverRect(width, height) {
     const side = Math.min(width, height);
     return { x: Math.round((width - side) / 2), y: Math.round((height - side) / 2), side };
@@ -1825,11 +1816,9 @@
     });
   }
 
-  // Images the hub's activities and favorites use (GET /api/remote-images).
-  // The editor only reports what's missing; syncing them from Logitech is in
-  // the desktop app's Settings (connect/images.js), because only the desktop
-  // app can reach Logitech. A hub without the route (404) runs software older
-  // than this editor, and can't store icons yet.
+  // The editor reports images missing from GET /api/remote-images; only the
+  // desktop app can sync them from Logitech (Settings, connect/images.js).
+  // A 404 means the hub is too old to store icons.
   const imageStatus = { checked: false, checking: false, oldHub: false, missing: 0, total: 0 };
 
   function inDesktopApp() {
@@ -2128,7 +2117,6 @@
       text(b && b.__type).includes("HardRemoteButton") && text(b && b.ButtonKey) === touchKey);
     const hasAction = sourceButton && (sourceButton.ButtonAction || sourceButton.ButtonLongPressAction || sourceButton.ButtonDoublePressAction);
     if (!hasAction) {
-      // Dropping a key on 16414 drops it on the Touch too (explicit remove).
       if (existing) {
         touchMap.Buttons = touchMap.Buttons.filter((b) => b !== existing);
         if (Object.prototype.hasOwnProperty.call(touchMap, "DateModified")) touchMap.DateModified = harmonyDate();
@@ -2217,7 +2205,6 @@
       mirrorHardKeyToTouch(objectId(activity), text(button.ButtonKey), button, map);
     }
     touch(activity);
-    // The field shows the action's own label (and the sequence's, in full).
     const list = byId("activityButtonList");
     const scrolled = list ? list.scrollTop : 0;
     renderMappings(activity);
@@ -3053,10 +3040,9 @@
       const activity = selectedActivity();
       if (activity) renderMappings(activity);
     });
-    // A field with an assignment in it only suggests what contains that text,
-    // so the list would show one entry (or none). Focusing a field empties it
-    // (the assignment stays readable as its placeholder and under the field)
-    // so the whole list shows; leaving it untouched puts the text back.
+    // Focus empties an assigned field so suggestions are not filtered to its
+    // current text; the assignment stays visible as placeholder and below the field.
+    // Leaving it untouched restores the text.
     const buttonList = byId("activityButtonList");
     buttonList?.addEventListener("focusin", (event) => {
       const input = event.target;

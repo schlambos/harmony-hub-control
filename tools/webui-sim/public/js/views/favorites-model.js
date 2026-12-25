@@ -8,8 +8,9 @@
    channel uses, from ACTION_NUMBER_START up. */
 
 /** Side of the square an uploaded logo is drawn into, in pixels. The remote
-    asks for at most 54x54; twice that keeps it sharp in the web and apps. */
-export const LOGO_SIZE = 108;
+    asks for at most 54x54 and draws what it gets without scaling it, so a
+    bigger picture would be cropped. */
+export const LOGO_SIZE = 54;
 
 export const NAME_MAX_BYTES = 64;
 export const NUMBER_MAX = 8;

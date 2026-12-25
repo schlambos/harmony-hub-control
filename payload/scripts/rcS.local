@@ -97,7 +97,9 @@ else
 # radio slot is bind-mounted over /usr/bin/hal. The copy carries the
 # multi-remote changes below as well and takes both settings from
 # /var/run/codex_hal_gates, written here: 1 or 0 for two-screen, multi-remote
-# and serial mode. hal reads nothing else; without that file it behaves as the
+# and serial mode, and a fourth 1 when USB Ethernet is on: the copy then also
+# answers wifi.status for the cable while Wi-Fi is off (issue #705). hal reads
+# nothing else; without that file it behaves as the
 # stock hal. "once" (and "serial-once") is for one boot: the setting is cleared
 # before the copy is bound, so the next boot of any kind starts the stock hal.
 # hal is watched by the watchdog, so a copy that died at start would restart
@@ -108,11 +110,42 @@ case "$codex_two" in
 1 | once | serial | serial-once) ;;
 *) codex_two= ;;
 esac
-if [ -z "$codex_two" ] && [ -f /data/codex/bin/hal_remotes ]; then
+codex_eth=
+grep '^ENABLED=1$' /data/codex/usb_eth.conf >/dev/null 2>&1 && codex_eth=1
+# The copy is wanted for two-screen, for USB Ethernet, and for multi-remote when
+# nothing else on flash carries it.
+codex_need=$codex_two$codex_eth
+if [ "$(cat /data/codex/multi_remote.conf 2>/dev/null)" = "1" ] && [ ! -f /data/codex/bin/hal_multiremote ]; then
+	codex_need=1
+fi
+# USB Ethernet needs the current copy, and an update doesn't bring it: build it
+# from the stock hal, before anything is bound over that. Only a whole, checked
+# copy replaces what is there; if this fails, the block below goes on as before.
+if [ -n "$codex_eth" ]; then
+	codex_hal_md5=$(md5sum /usr/bin/hal)
+	codex_hal_remotes_md5=$(md5sum /data/codex/bin/hal_remotes 2>/dev/null)
+	if [ "${codex_hal_md5%% *}" = "a3fdd823440c43f36e235fe51c45f008" ] &&
+		[ "${codex_hal_remotes_md5%% *}" != "81faddb4cd088d3e1b25bd43f70bda38" ]; then
+		codex_new=/data/codex/bin/hal_remotes.codex-new
+		codex_why=$(/data/codex/bin/codex_usbeth hal-copy /usr/bin/hal $codex_new 2>&1)
+		codex_hal_remotes_md5=$(md5sum $codex_new 2>/dev/null)
+		if [ "${codex_hal_remotes_md5%% *}" = "81faddb4cd088d3e1b25bd43f70bda38" ] &&
+			$codex_new -h 2>&1 | grep 'Usage:' >/dev/null &&
+			mv -f $codex_new /data/codex/bin/hal_remotes; then
+			echo "$(date) codex hal copy for USB Ethernet built" >> /var/volatile/codex-init.log
+		else
+			rm -f $codex_new
+			echo "$(date) codex hal copy for USB Ethernet not built (${codex_why:-it failed its checks})" >> /var/volatile/codex-init.log
+		fi
+		unset codex_new codex_why
+	fi
+	unset codex_hal_md5 codex_hal_remotes_md5
+fi
+if [ -z "$codex_need" ] && [ -f /data/codex/bin/hal_remotes ]; then
 	# Switched off: the copy is no longer needed (it can't be deleted while it is bound).
 	rm -f /data/codex/bin/hal_remotes /data/codex/hal_remotes.tries
 	echo "$(date) codex two-screen off: removed /data/codex/bin/hal_remotes" >> /var/volatile/codex-init.log
-elif [ -n "$codex_two" ] && [ -f /data/codex/bin/hal_remotes ]; then
+elif [ -n "$codex_need" ] && [ -f /data/codex/bin/hal_remotes ]; then
 	codex_hal_md5=$(md5sum /usr/bin/hal)
 	codex_hal_remotes_md5=$(md5sum /data/codex/bin/hal_remotes)
 	codex_tries=$(cat /data/codex/hal_remotes.tries 2>/dev/null)
@@ -123,12 +156,19 @@ elif [ -n "$codex_two" ] && [ -f /data/codex/bin/hal_remotes ]; then
 	if [ "$(cat /data/codex/multi_remote.conf 2>/dev/null)" = "1" ]; then
 		codex_gates=11
 	fi
+	[ -n "$codex_two" ] || codex_gates=0${codex_gates#1}
 	case "$codex_two" in
 	serial*) codex_gates=${codex_gates}1 ;;
 	*) codex_gates=${codex_gates}0 ;;
 	esac
+	[ -z "$codex_eth" ] || codex_gates=${codex_gates}1
 	if [ "${codex_hal_md5%% *}" != "a3fdd823440c43f36e235fe51c45f008" ] ||
-		[ "${codex_hal_remotes_md5%% *}" != "b23827aa94da1240f1442bd4821be144" ]; then
+		{ [ "${codex_hal_remotes_md5%% *}" != "81faddb4cd088d3e1b25bd43f70bda38" ] &&
+			# older copies (3.0 pre-wifi.status, 2.6.1 pre-identity, and pre-wifi.status):
+			# two-screen keeps working until an installer replaces them
+			[ "${codex_hal_remotes_md5%% *}" != "b23827aa94da1240f1442bd4821be144" ] &&
+			[ "${codex_hal_remotes_md5%% *}" != "a9105d66f3e7c683ce670541629b831c" ] &&
+			[ "${codex_hal_remotes_md5%% *}" != "904560dfaa3dc84a175524c2a80ec240" ]; }; then
 		echo "$(date) codex two-screen hal skipped (unexpected hal build)" >> /var/volatile/codex-init.log
 	elif [ "$codex_tries" -ge 3 ]; then
 		echo "$(date) codex two-screen hal skipped (the last 3 boots with it didn't stay up; save the setting again to retry)" >> /var/volatile/codex-init.log
@@ -153,7 +193,7 @@ elif [ -n "$codex_two" ] && [ -f /data/codex/bin/hal_remotes ]; then
 	fi
 	unset codex_hal_md5 codex_hal_remotes_md5 codex_tries codex_gates
 fi
-unset codex_two
+unset codex_two codex_eth codex_need
 
 # Multiple remotes of one model (optional, see docs/MULTI_REMOTE.md). rcS
 # starts /usr/bin/hal after sourcing this file; when the owner switched it on

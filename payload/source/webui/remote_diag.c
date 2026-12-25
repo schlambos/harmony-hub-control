@@ -904,14 +904,22 @@ static void rd_scan_line(const char *line, int lineno, struct rdiag_events *e) {
                 rd_note_failure(e, lineno, cmd, strlen(cmd));
             }
         } else if (rd_ci_str(cmd, "setup.firmware?") || rd_ci_str(cmd, "setup.sync")) {
-            if (res && code >= 400) rd_note_failure(e, lineno, cmd, strlen(cmd));
+            /* 506 on a firmware check is the hub's own answer (a screen
+               remote has no Wi-Fi): it is not a failed fetch. */
+            if (res && code >= 400 &&
+                    !(code == 506 && rd_ci_str(cmd, "setup.firmware?check")))
+                rd_note_failure(e, lineno, cmd, strlen(cmd));
         }
     }
 
     /* The hub's offline guard: what it served and what it could not. */
-    if (rd_ci_str(line, "served local resource")) {
+    if (rd_ci_str(line, "served local resource") ||
+            rd_ci_str(line, "served empty user content") ||
+            rd_ci_str(line, "served empty device content") ||
+            rd_ci_str(line, "served empty service content")) {
         e->sync_started = 1;
         e->sync_at = lineno;
+        if (rd_ci_str(line, "served local resource CapabilityList")) e->capability_at = lineno;
     }
     {
         const char *miss = rd_ci_str(line, "could not serve local resource");
@@ -930,7 +938,27 @@ static void rd_scan_line(const char *line, int lineno, struct rdiag_events *e) {
         e->end_at = lineno;
     }
     if (rd_ci_str(line, "Link Established")) e->link_established++;
-    if (rd_ci_str(line, "Link Loss")) e->link_loss++;
+    /* A screen remote ends its sync on its own luaworks, so setup.sync?end
+       never reaches the hub. getTime runs right after CapabilityList before
+       ContentUser, CD_* and contentChanged, so only contentChanged,
+       getbtsettings 200 or a later 304 after CapabilityList ends the pull. */
+    if (e->capability_at && lineno > e->capability_at && !e->sync_end &&
+            (rd_ci_str(line, "acknowledged local-only sync setup.sync?contentChanged") ||
+             (ltcp && res &&
+              (rd_ci_str(cmd, "setup.sync?contentChanged") ||
+               rd_ci_str(cmd, "setup.content?getbtsettings")) &&
+              rd_error_code(line) == 200) ||
+             e->digest_unchanged_at == lineno)) {
+        e->sync_end = 1;
+        e->end_at = lineno;
+    }
+    /* One loss is logged twice over: the callback line and the hot_inc_stat
+       dump after it. Count the callback only, and only once the sync has
+       started; a loss while the remote sleeps is not the sync's. */
+    if (rd_ci_str(line, "Link Loss") && !rd_ci_str(line, "hot_inc_stat")) {
+        if (e->sync_started) e->link_loss++;
+        else e->link_loss_before_sync++;
+    }
     if (rd_ci_str(line, "Pairing Completed")) e->pairing_completed++;
     if (rd_ci_str(line, "Pairing Failed")) e->pairing_failed++;
 }
@@ -952,6 +980,11 @@ void rdiag_scan_capture(const char *text, struct rdiag_events *e) {
         }
         p += n;
         if (*p == '\n') p++;
+    }
+    /* Losses logged before any sync still explain a remote that never asked. */
+    if (!e->sync_started) {
+        e->link_loss += e->link_loss_before_sync;
+        e->link_loss_before_sync = 0;
     }
 }
 
@@ -1046,15 +1079,13 @@ static int rd_account_problems(int mode, int account, int discovery, struct rd_d
     return n;
 }
 
-/* #380: a remote compares the digest with the account and discovery server it
-   was set up with. Its own firmware takes this hub's setup on charger power:
-   about 5 seconds after power arrives it asks the hub for its setup
-   (autoProvisionFromHub) and, when it differs, adopts it with no cloud. That
-   clears the conflict without erasing anything a reset would, so it comes
-   first; a factory reset only if it fails. */
+/* A remote compares the digest with the account and discovery server it was
+   set up with. The explicit send uses the same stock provision handler as its
+   charger pickup, but only after the person confirms that local setup data may
+   be cleared. */
 static void rd_finish_conflict(struct rdiag_verdict *v, struct rd_dwriter *d) {
     rd_set_verdict(v, RDIAG_V_ACCOUNT_CONFLICT, "The remote and the hub disagree about the account");
-    rd_dw_add(d, " A remote with a screen that was set up with another hub or account shows \"An account conflict between your Harmony Remote and hub has been detected.\" Lift the remote off its charging cradle, wait 5 seconds, and set it back on, close to the hub: about 5 seconds after it feels power it takes this hub's setup and syncs. Only if it still shows the conflict after a few minutes, factory reset the remote (hold Off and Menu for about 20 seconds), pair it again, and set it on the cradle.");
+    rd_dw_add(d, " A remote with a screen that was set up with another hub or account shows \"An account conflict between your Harmony Remote and hub has been detected.\" Wake the remote and keep it near the hub, then press Send hub account to remote below; no cradle is needed. The hub sends its account to the chosen remote, which may clear its local setup data and sync again. If the conflict remains, restart the remote with a 15-second Off hold. Do not factory reset before trying the explicit send.");
 }
 
 void rdiag_classify(const struct rdiag_static *s, const struct rdiag_events *e,
@@ -1247,6 +1278,7 @@ int rdiag_parse_request(const char *body, int *action, int *restart) {
     if (strcmp(word, "start") == 0) *action = 1;
     else if (strcmp(word, "stop") == 0) *action = 2;
     else if (strcmp(word, "repair_hub_setup") == 0) *action = 3;
+    else if (strcmp(word, "send_hub_account") == 0) *action = 4;
     else return -1;
     r = json_top_bool(body, "restart", 0);
     if (restart) *restart = r == 1;

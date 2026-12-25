@@ -6,11 +6,11 @@
 
 import * as api from "../api.js";
 import * as hub from "../state.js";
-import { ACTIVITY_TYPES, ROLE_TYPES, parseActivityActions } from "../wizard-model.js";
+import { ACTIVITY_TYPES, ROLE_TYPES, offerSwapRetarget, parseActivityActions, retargetActivitySlices, showSwapLeftovers } from "../wizard-model.js";
 import { buttonPickerSheet, showCurrentRow } from "./button-picker.js";
 import { inputNames } from "./device-settings-model.js";
 import { confirmDialog, escapeHtml as esc, icon, imageTile, openMenu, openSheet, snackbar, spinner } from "../ui/shell.js";
-import { ACTION_FIELDS, activityName, composeFunctionMap, deviceLabel, isActivityMap, remotePrefix, text, typeOf } from "./advanced-editor-rules.js";
+import { ACTION_FIELDS, activityName, autoMapMissingSurfaces, composeFunctionMap, deviceLabel, isActivityMap, remotePrefix, text, typeOf } from "./advanced-editor-rules.js";
 import { PANES, createJsonState } from "./advanced-editor-json.js";
 import { KIND_GROUPS, NEW_ID, actionLabel, clearSurface, createModel, moveRole, nextOrder, pickerRows, rolePositions, samePick, setAction, surfaceName, waitMessage } from "./advanced-editor-model.js";
 import { favoritesRole, tuningDefaultNotice } from "./favorites-model.js";
@@ -18,7 +18,7 @@ import { favoritesRole, tuningDefaultNotice } from "./favorites-model.js";
 const TABS = [["setup", "Setup"], ["buttons", "Buttons"], ["groups", "Control groups"], ["json", "JSON (expert)"]];
 const PRESSES = [["ButtonAction", "Press"], ["ButtonLongPressAction", "Hold"], ["ButtonDoublePressAction", "Double press"]];
 const ICON_GLYPHS = ["tv", "movie", "sports_esports", "music_note", "speaker", "computer", "cast", "videocam", "settings_input_hdmi", "home", "settings_remote", "play_arrow", "bluetooth", "wifi", "schedule"];
-const ICON_COLORS = ["#f26e21", "#1e88e5", "#43a047", "#8e24aa", "#e53935", "#455a64"];
+const ICON_COLORS = ["#f26e21", "#1e88e5", "#43a047", "#8e24aa", "#e53935", "#455a64", "#000000", "none"];
 // The remote fetches <BaseImageUri><ImageKey> and the hub answers it for any
 // host; a new activity gets this one. Data for the remote, never fetched by
 // the browser (.invalid can't resolve), so not written as a URL literal.
@@ -34,6 +34,12 @@ function ensureStylesheet() {
   document.head.appendChild(link);
 }
 
+function iconColorHtml(color, selected) {
+  const none = color === "none";
+  const label = none ? "No background (transparent)" : `Colour ${color}`;
+  return `<button type="button" class="ae-swatch" data-color="${color}" aria-pressed="${selected}" aria-label="${label}" style="--swatch:${none ? "transparent" : color}${none ? ";width:auto;padding:0 8px;border-radius:var(--shape-md)" : ""}">${none ? "None" : ""}</button>`;
+}
+
 const hubAdapter = {
   config: () => hub.state.config,
   refresh: () => hub.refreshConfig(),
@@ -47,8 +53,10 @@ export function createAdvancedEditorView(section) {
   let surface = 0;
   let status = { kind: "idle" };
   let saving = false;
+  let loading = false;
   let busyTimer = null;
   let unsubscribe = null;
+  let pendingSwaps = [];
   const icon$ = { glyph: ICON_GLYPHS[0], color: ICON_COLORS[0], busy: false };
 
   section.innerHTML = `<div class="ae" data-ae>
@@ -194,7 +202,7 @@ export function createAdvancedEditorView(section) {
         <span class="ae-icon-preview">${name ? imageTile(`/api/remote-images/image?name=${encodeURIComponent(name)}`, "tv", { size: 56 }) : "No icon"}</span>
         <div class="ae-icon-tools">
           <div class="ae-swatches" role="group" aria-label="Symbol">${ICON_GLYPHS.map((g) => `<button type="button" class="icon-btn" data-glyph="${g}" aria-pressed="${g === icon$.glyph}" aria-label="${g.replace(/_/g, " ")}">${icon(g, { size: 20 })}</button>`).join("")}</div>
-          <div class="ae-swatches" role="group" aria-label="Tile colour">${ICON_COLORS.map((c) => `<button type="button" class="ae-swatch" data-color="${c}" aria-pressed="${c === icon$.color}" aria-label="Colour ${c}" style="--swatch:${c}"></button>`).join("")}</div>
+          <div class="ae-swatches" role="group" aria-label="Tile colour">${ICON_COLORS.map((c) => iconColorHtml(c, c === icon$.color)).join("")}</div>
           <div class="ae-row-actions">
             <button type="button" class="btn btn-tonal btn-sm" data-act="iconuse"${icon$.busy ? " disabled" : ""}>Use this symbol</button>
             <label class="btn btn-tonal btn-sm ae-upload">Upload image…<input type="file" accept="image/*" data-upload hidden${icon$.busy ? " disabled" : ""}></label>
@@ -387,7 +395,7 @@ export function createAdvancedEditorView(section) {
     let line;
     let actions = "";
     if (s.kind === "saving") line = `${spinner()}Saving… this can take 20 seconds. ${s.elapsed ?? 0} s`;
-    else if (s.kind === "saved") line = `${s.message && s.unknown ? esc(s.message) : `Saved at ${esc(s.at)}.`}`;
+    else if (s.kind === "saved") line = `${s.message && (s.unknown || s.unchanged) ? esc(s.message) : `Saved at ${esc(s.at)}.`}`;
     else if (s.kind === "blocked") {
       line = `Can't save yet: ${esc(s.reason)}`;
       if (s.plans?.length) actions = `<button type="button" class="btn btn-filled btn-sm" data-act="fixsave">Fix and save…</button>`;
@@ -433,7 +441,7 @@ export function createAdvancedEditorView(section) {
       json.load({ force: true });
       renderRoster();
       renderWork();
-      snackbar(result.unknown ? result.message : "Saved.");
+      snackbar(result.unknown || result.unchanged ? result.message : "Saved.");
     } else if (result.kind === "busy") {
       clearTimeout(busyTimer);
       let left = result.retryAfter;
@@ -446,6 +454,7 @@ export function createAdvancedEditorView(section) {
     }
     setStatus(result);
     renderIssues();
+    if (result.kind === "saved") await showSwapLeftovers(confirmDialog, activityName(draft()?.activity), pendingSwaps.splice(0), draft());
     return result;
   }
 
@@ -487,15 +496,36 @@ export function createAdvancedEditorView(section) {
     });
     if (discard) {
       model.discard();
+      pendingSwaps = [];
       markDirty();
     }
     return discard;
   }
 
+  function autoMapDraft() {
+    const { created, donor } = autoMapMissingSurfaces(config(), model.id, model.alloc);
+    if (!created.length) return;
+    model.apply((d) => { d.maps.push(...created); });
+    const names = [...new Set(created.map(surfaceName))];
+    const remotes = names.length <= 2 ? names.join(" and ") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+    const act = activityName(draft().activity);
+    const from = surfaceName(donor);
+    snackbar(created.length === 1
+      ? `Added a ${remotes} button map to ${act}, copied from your ${from} map. Review it in On-screen buttons.`
+      : `Added ${remotes} button maps to ${act}, copied from your ${from} map. Review them in On-screen buttons.`);
+  }
+
+  function openActivity(id) {
+    if (!model.open(id)) return false;
+    pendingSwaps = [];
+    autoMapDraft();
+    return true;
+  }
+
   async function select(id) {
     if (text(id) === model.id && !model.isNew) return;
     if (!(await askDiscard())) return;
-    model.open(id);
+    openActivity(id);
     status = { kind: "idle" };
     surface = 0;
     json.load({ force: true });
@@ -536,12 +566,18 @@ export function createAdvancedEditorView(section) {
     const rf = t.dataset.roleField;
     if (rf && rf !== "delay") {
       const i = Number(t.closest("[data-role]").dataset.role);
+      const fromId = rf === "device" && text(draft()?.activity.Roles[i]?.["DeviceId-"]);
       edit((d) => {
         const role = d.activity.Roles[i];
         if (rf === "device") { role["DeviceId-"] = Number(t.value); role.SelectedInput = null; }
         if (rf === "type") role.__type = t.value;
         if (rf === "input") role.SelectedInput = t.value ? { ChannelNumber: null, "Id-": role.SelectedInput?.["Id-"] ?? 0, Name: t.value } : null;
       }, { redraw: rf === "device" });
+      if (fromId && t.value && fromId !== t.value) {
+        offerSwapRetarget(openSheet, esc, draft(), fromId, deviceLabel(config(), fromId), hub.deviceById(t.value), (swap) => edit((d) => {
+          pendingSwaps.push(retargetActivitySlices({ ...d, ...swap }));
+        }, { redraw: true }));
+      }
     }
     if (t.matches("[data-upload]") && t.files?.[0]) {
       try {
@@ -630,7 +666,7 @@ export function createAdvancedEditorView(section) {
       case "more": return moreMenu(t);
       case "diff": return showDiff();
       case "keepmine": model.keepMine(); return setStatus({ kind: "idle" });
-      case "usehub": model.useHub(); json.load({ force: true }); status = { kind: "idle" }; renderRoster(); return renderWork();
+      case "usehub": if (model.useHub()) { pendingSwaps = []; autoMapDraft(); } json.load({ force: true }); status = { kind: "idle" }; renderRoster(); return renderWork();
       default:
     }
   });
@@ -715,10 +751,12 @@ export function createAdvancedEditorView(section) {
     canvas.width = canvas.height = size;
     const g = canvas.getContext("2d");
     const r = size * 0.22;
-    g.beginPath();
-    g.roundRect(0, 0, size, size, r);
-    g.fillStyle = icon$.color;
-    g.fill();
+    if (icon$.color !== "none") {
+      g.beginPath();
+      g.roundRect(0, 0, size, size, r);
+      g.fillStyle = icon$.color;
+      g.fill();
+    }
     draw(g);
     return canvas.toDataURL("image/png");
   }
@@ -780,7 +818,7 @@ export function createAdvancedEditorView(section) {
   /* -- view lifecycle ------------------------------------------------------------- */
 
   function onHub() {
-    if (section.hidden) return;
+    if (section.hidden || loading) return;
     renderNow();
     if (!saving) renderRoster();
     if (!model.draft && model.ready() && !saving) openFirst();
@@ -789,18 +827,21 @@ export function createAdvancedEditorView(section) {
 
   function openFirst() {
     const first = sortedActivities()[0];
-    if (first && model.open(first["Id-"])) {
+    if (first && openActivity(first["Id-"])) {
       json.load({ force: true });
       renderWork();
     }
   }
 
   return {
-    async onShow() {
+    async onShow({ args = [] } = {}) {
+      let activityId = "";
+      try { activityId = decodeURIComponent(args[0] ?? ""); } catch (_) {}
       ensureStylesheet();
       unsubscribe ??= hub.subscribe(onHub);
       if (!model.draft) work.innerHTML = `<div class="m-center">${spinner("Loading")}</div>`;
-      await hub.ensureFreshConfig();
+      loading = true;
+      try { await hub.ensureFreshConfig(); } finally { loading = false; }
       if (section.hidden) return;
       if (hub.state.configError) {
         work.innerHTML = `<div class="notice notice-error" role="alert">Couldn't read the hub: ${esc(hub.state.configError.message)}</div>`;
@@ -808,7 +849,8 @@ export function createAdvancedEditorView(section) {
       }
       renderNow();
       if (model.draft && !model.isNew && !hub.activityById(model.id)) model.close();
-      if (!model.draft) openFirst();
+      if (activityId && hub.activityById(activityId)) await select(activityId);
+      else if (!model.draft) openFirst();
       renderRoster();
       renderWork();
     },

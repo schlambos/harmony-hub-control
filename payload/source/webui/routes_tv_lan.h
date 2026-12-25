@@ -26,6 +26,8 @@ void render_home_control_devices_json(int fd);
 void render_home_control_remove_json(int fd, const struct request *req);
 void render_home_control_restore_json(int fd, const struct request *req);
 void render_switch2_cmd_json(int fd, const struct request *req);
+void render_wol_devices_json(int fd, const struct request *req);
+void render_wol_cmd_json(int fd, const struct request *req);
 void render_androidtv_proxy(int fd, const struct request *req, const char *method, const char *path);
 void render_androidtv_inputs_get(int fd, const struct request *req);
 void render_androidtv_inputs_set(int fd, const struct request *req);

@@ -63,7 +63,7 @@ if [ "${MODE2:-0}" = 1 ]; then
   chmod 755 "$HUB"/sbin/reboot
 fi
 
-export READY_TIMEOUT SETTLE_SECONDS HUB WEBUI BASELINE FW203 WEDGE WEDGE_PROBE_SECONDS CLOUD REMOTE_IMAGE MODE2
+export READY_TIMEOUT SETTLE_SECONDS HUB WEBUI BASELINE FW203 WEDGE WEDGE_PROBE_SECONDS CLOUD REMOTE_IMAGE MODE2 ROUTE_CHECKS
 exec unshare --user --map-root-user --mount --pid --net --fork sh -c '
 fail() { echo "FAIL $*" >> /out/verdict; }
 
@@ -90,6 +90,55 @@ ip link set eth0p up
 # A default route, as on a hub: the stock SSDP task needs one to join its
 # multicast group. Nothing answers at the gateway.
 ip route add default via 192.168.77.1 dev eth0
+if [ "${ROUTE_CHECKS:-0}" = 1 ]; then
+  # Show PIDs from this namespace so nsenter can address the client below.
+  mount -t proc proc /proc
+  # Put the client in its own network namespace. Otherwise both veth addresses
+  # are local to one stack and HTTP could answer over loopback without using
+  # the hub routing table at all.
+  rm -f /out/route-client.pid
+  unshare --net --fork sh -c "echo \$\$ > /out/route-client.pid; exec sleep 300" &
+  _wait=0
+  while [ ! -s /out/route-client.pid ] && [ "$_wait" -lt 100 ]; do
+    sleep 0.1
+    _wait=$((_wait + 1))
+  done
+  [ -s /out/route-client.pid ] || { echo "cannot start the route client namespace" >&2; exit 93; }
+  CLIENT_PID=$(cat /out/route-client.pid)
+  ip link set eth0p netns "$CLIENT_PID" || { echo "cannot move the route client veth" >&2; exit 94; }
+  nsenter -t "$CLIENT_PID" -n ip link set lo up
+  nsenter -t "$CLIENT_PID" -n ip link set eth0p up
+  nsenter -t "$CLIENT_PID" -n ip addr add 192.168.77.1/24 dev eth0p
+  for _source in 192.168.77.50 203.0.113.10 100.128.0.10 100.64.0.10; do
+    nsenter -t "$CLIENT_PID" -n ip addr add "$_source/32" dev eth0p || exit 95
+  done
+  export ROUTE_CLIENT_PID="$CLIENT_PID"
+
+  # Run the real guard on the hub side. The temporary worker only satisfies
+  # the lan_dev() USB-Ethernet liveness check for the eth0 test interface.
+  printf "1\n" > /out/route-blocker
+  printf "eth0\n" > /out/route-lan-dev
+  printf "nameserver 192.168.77.1\n" > /out/route-resolv.conf
+  mkdir -p /out/route-sys/class/net/eth0
+  sleep 300 &
+  echo $! > /out/route-guard-worker.pid
+  env GUARD_PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+    GUARD_BLOCKER=/out/route-blocker \
+    GUARD_GATEWAY_STATE=/out/route-gateway \
+    GUARD_PID_FILE=/out/route-guard.pid \
+    GUARD_CAPS_FILE=/out/route-guard.caps \
+    GUARD_LAN_DEV_FILE=/out/route-lan-dev \
+    GUARD_SYS=/out/route-sys \
+    GUARD_USBETH_WIFI_OFF=/out/route-no-wifi-off \
+    GUARD_USBETH_PID=/out/route-guard-worker.pid \
+    GUARD_USBETH_SERVICE=/out/route-no-service \
+    GUARD_RESOLV=/out/route-resolv.conf \
+    GUARD_DNS_STATE=/out/route-dns-routes \
+    GUARD_LOG=/out/guard.log \
+    GUARD_LINK_STATE=/out/route-link-state \
+    sh /src/offline_egress_guard.sh tick
+  route -n > /out/route-table.txt 2>&1
+fi
 if [ "${FW203:-0}" = 1 ]; then
   # Fake hal (wifi.status/rf.info over the stock LTCP hal channel; Wi-Fi
   # "joins" 20 s in, so the boot check settles offline first) and a fake
@@ -121,12 +170,27 @@ if [ -n "${CLOUD:-}" ]; then
   # this run exists to exercise. Every cloud name therefore has to go to the
   # fake resolver: hang never answers, refuse says NXDOMAIN at once. The
   # gateway still listens on the cloud ports for anything that connects by
-  # address.
-  ip addr add 192.168.77.1/24 dev eth0p
+  # address. Keep that gateway in a peer namespace so the engine has only one
+  # non-loopback address and cannot start on the fake cloud by accident.
+  mount -t proc proc /proc
+  rm -f /out/cloud-peer.pid
+  unshare --net --fork sh -c "echo \$\$ > /out/cloud-peer.pid; exec sleep 900" &
+  _wait=0
+  while [ ! -s /out/cloud-peer.pid ] && [ "$_wait" -lt 100 ]; do
+    sleep 0.1
+    _wait=$((_wait + 1))
+  done
+  [ -s /out/cloud-peer.pid ] || { echo "cannot start the cloud peer namespace" >&2; exit 96; }
+  CLOUD_PEER_PID=$(cat /out/cloud-peer.pid)
+  ip link set eth0p netns "$CLOUD_PEER_PID" || { echo "cannot move the cloud peer veth" >&2; exit 97; }
+  nsenter -t "$CLOUD_PEER_PID" -n ip link set lo up
+  nsenter -t "$CLOUD_PEER_PID" -n ip link set eth0p up
+  nsenter -t "$CLOUD_PEER_PID" -n ip addr add 192.168.77.1/24 dev eth0p
   printf "nameserver 192.168.77.1\n" > "$HUB"/etc/resolv.conf
-  python3 /src/fake_cloud.py "$CLOUD" > /out/fake-cloud.log 2>&1 &
+  nsenter -t "$CLOUD_PEER_PID" -n python3 /src/fake_cloud.py "$CLOUD" > /out/fake-cloud.log 2>&1 &
   # hal answers wifi.status straight away, so isInternetAvailable() gets past
-  # its Wi-Fi checks and reaches the DNS lookup the run is about.
+  # its Wi-Fi checks and reaches the DNS lookup the run is about. It stays on
+  # hub loopback, where the engine connects to it.
   FAKE_WIFI_DELAY_S=0 python3 /src/fake_hal.py > /out/fake-hal.log 2>&1 &
 fi
 
@@ -155,7 +219,18 @@ while [ "$waited" -lt "$READY_TIMEOUT" ]; do
   sleep 1
   waited=$((waited + 1))
 done
-echo "ready=$ready after ${waited}s" >> /out/verdict
+# Some stock builds buffer the startup marker until after the first request.
+# Accept a real HBUS answer when the marker has not flushed; do not add a
+# probe to runs whose marker is already present.
+ready_note=""
+if [ "$ready" -ne 1 ]; then
+  timeout "$READY_TIMEOUT" chroot "$HUB" /data/codex/bin/codex_hbus "$HUB_ID" "harmony.engine?getCurrentActivity" "{}" > /out/readiness-probe.log 2>&1 || true
+  if grep -q "\"code\":200" /out/readiness-probe.log 2>/dev/null; then
+    ready=1
+    ready_note=" (direct hbus probe)"
+  fi
+fi
+echo "ready=$ready after ${waited}s${ready_note}" >> /out/verdict
 if [ "$ready" -ne 1 ]; then
   if kill -0 "$ENGINE" 2>/dev/null; then
     fail "the engine did not open its local API port (8088); waited ${waited}s of ${READY_TIMEOUT}s"

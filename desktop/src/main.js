@@ -47,9 +47,8 @@ const {
   prepareUpdate,
   swapInto,
 } = require("./self-update");
-const { findHubKey, readLocalHubZip, updateHub } = require("./hub-update");
-const { plainErrorDetail } = require("./plain-errors");
-const { reinstallHub } = require("./hub-reinstall");
+const { findHubKey, importHubKey, readLocalHubZip, updateHub } = require("./hub-update");
+const { ensureHubKey, reinstallHub, updateHubWithSource } = require("./hub-reinstall");
 const {
   classifyHubSignals,
   detectAndClassify,
@@ -314,19 +313,38 @@ function sendHubStep(text) {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("desktop:hub-update-step", { text });
 }
 
-/** The installer's hub SSH key, or null after telling the user where it belongs. */
+async function pickHubZipDialog() {
+  const options = {
+    title: "Choose a hub zip",
+    buttonLabel: "Choose",
+    properties: ["openFile"],
+    filters: [{ name: "Melodious hub zip", extensions: ["zip"] }],
+  };
+  const parent = updateDialogParent();
+  const picked = await (parent ? dialog.showOpenDialog(parent, options) : dialog.showOpenDialog(options));
+  return picked.canceled ? null : picked.filePaths[0] || null;
+}
+
+async function pickSshKeyDialog() {
+  const options = {
+    title: "Choose your hub's SSH key",
+    buttonLabel: "Choose",
+    properties: ["openFile", "showHiddenFiles"],
+  };
+  const parent = updateDialogParent();
+  const picked = await (parent ? dialog.showOpenDialog(parent, options) : dialog.showOpenDialog(options));
+  return picked.canceled ? null : picked.filePaths[0] || null;
+}
+
+/** The installer's hub SSH key, or null after offering to import it from the rooting PC. */
 async function hubKeyOrExplain() {
-  const keyPath = findHubKey();
-  if (!keyPath) {
-    await showMessage({
-      type: "warning",
-      message: "Melodious needs your hub's SSH key",
-      detail:
-        "Updating the hub uses the same SSH key as the installer: ~/.ssh/harmony_owner_…, created when the hub was rooted. " +
-        `Put it in ${path.join(os.homedir(), ".ssh")} on this computer, or run the installer from the release page instead.`,
-    });
-  }
-  return keyPath;
+  return ensureHubKey({
+    findKey: () => findHubKey(),
+    pickKey: pickSshKeyDialog,
+    importKey: (filePath) => importHubKey(filePath),
+    showMessage,
+    sshDir: path.join(os.homedir(), ".ssh"),
+  });
 }
 
 /** Update the hub over SSH with the installer's key; explains every outcome in a dialog. */
@@ -334,45 +352,32 @@ async function updateHubFlow(release) {
   if (updatingHub || !release) return { ok: false };
   const hub = settingsStore.getHub();
   if (!hub) return { ok: false, error: "No hub is set up in this app." };
-  const keyPath = await hubKeyOrExplain();
-  if (!keyPath) return { ok: false, error: "no key" };
-  const { response } = await showMessage({
-    type: "question",
-    message: `Update the hub to Melodious ${releaseVersionLabel(release)}?`,
-    detail:
-      `Melodious downloads the hub software from GitHub, checks it, and installs it on ${hub.host} over SSH with ` +
-      `${keyPath.replace(os.homedir(), "~")}, the way the installer does. Remotes and activities ` +
-      "pause for about a minute while the hub restarts. If anything goes wrong, the hub keeps its current software. " +
-      "Keep the hub plugged in.",
-    buttons: ["Update Hub", "Cancel"],
-    defaultId: 0,
-    cancelId: 1,
-  });
-  if (response !== 0) return { ok: false, cancelled: true };
   updatingHub = true;
-  setDockProgress(2);
   try {
-    const result = await updateHub({
+    const existingKey = findHubKey();
+    return await updateHubWithSource({
+      hub,
       release,
-      host: hub.host,
-      httpPort: hub.port,
-      authHeader: settingsStore.getHubAuthHeader(),
-      keyPath,
-      userAgent: `Melodious/${app.getVersion()} (${osLabel()})`,
-      onStep: sendHubStep,
+      keyPath: existingKey,
+      keyLabel: existingKey ? existingKey.replace(os.homedir(), "~") : null,
+      ensureKey: hubKeyOrExplain,
+      pickZip: pickHubZipDialog,
+      readZip: readLocalHubZip,
+      update: (options) =>
+        updateHub({
+          ...options,
+          host: hub.host,
+          httpPort: hub.port,
+          authHeader: settingsStore.getHubAuthHeader(),
+          keyPath: options.keyPath || existingKey,
+          userAgent: `Melodious/${app.getVersion()} (${osLabel()})`,
+          onStep: sendHubStep,
+        }),
+      showMessage,
+      onStart: () => setDockProgress(2),
     });
-    sendHubStep("");
-    await showMessage({
-      type: result.ok ? "info" : "warning",
-      message: result.ok ? (result.alreadyCurrent ? "The hub is up to date" : "The hub was updated") : "Check the hub",
-      detail: plainErrorDetail(result.message),
-    });
-    return result;
-  } catch (err) {
-    sendHubStep("");
-    await showMessage({ type: "warning", message: "The hub wasn't updated", detail: plainErrorDetail(err?.message || String(err)) });
-    return { ok: false, error: err?.message || String(err) };
   } finally {
+    sendHubStep("");
     updatingHub = false;
     setDockProgress(-1);
   }
@@ -388,14 +393,14 @@ async function reinstallHubFlow() {
   }
   updatingHub = true;
   try {
-    const keyPath = await hubKeyOrExplain();
-    if (!keyPath) return { ok: false, error: "no key" };
+    const existingKey = findHubKey();
     const authHeader = settingsStore.getHubAuthHeader();
     return await reinstallHub({
       hub,
       appVersion: app.getVersion(),
-      keyPath,
-      keyLabel: keyPath.replace(os.homedir(), "~"),
+      keyPath: existingKey,
+      keyLabel: existingKey ? existingKey.replace(os.homedir(), "~") : null,
+      ensureKey: hubKeyOrExplain,
       getHubVersion: () => fetchHubVersion({ host: hub.host, port: hub.port, authHeader }),
       getLatestRelease: async () => {
         const checked = await updateChecker.check();
@@ -404,17 +409,7 @@ async function reinstallHubFlow() {
           : checked.state === "error" ? checked.error : "";
         return { release: checked.latestHub, error };
       },
-      pickZip: async () => {
-        const options = {
-          title: "Choose a hub zip",
-          buttonLabel: "Choose",
-          properties: ["openFile"],
-          filters: [{ name: "Melodious hub zip", extensions: ["zip"] }],
-        };
-        const parent = updateDialogParent();
-        const picked = await (parent ? dialog.showOpenDialog(parent, options) : dialog.showOpenDialog(options));
-        return picked.canceled ? null : picked.filePaths[0] || null;
-      },
+      pickZip: pickHubZipDialog,
       readZip: readLocalHubZip,
       update: (options) =>
         updateHub({
@@ -422,7 +417,7 @@ async function reinstallHubFlow() {
           host: hub.host,
           httpPort: hub.port,
           authHeader,
-          keyPath,
+          keyPath: options.keyPath || existingKey,
           userAgent: `Melodious/${app.getVersion()} (${osLabel()})`,
           onStep: sendHubStep,
         }),
@@ -1004,6 +999,26 @@ app.whenReady().then(() => {
           `Logitech account as "${deviceName}" and then remove it. Nothing else in your account changes.`,
       });
       return response === 0;
+    },
+    confirmTouAccept: async ({ touUrl }) => {
+      // Mirror Logitech's app: offer the terms to read, Continue accepts.
+      for (;;) {
+        const { response } = await showMessage({
+          type: "question",
+          buttons: ["Continue", "Read the terms", "Cancel"],
+          defaultId: 0,
+          cancelId: 2,
+          message: "Accept Logitech's Harmony Terms of Use and Privacy Policy?",
+          detail:
+            "Logitech's Harmony terms need accepting before device codes can be downloaded. " +
+            `You can read the terms at ${touUrl} and the Privacy Policy at ` +
+            "https://www.logitech.com/en-us/legal/product-privacy-policy.html. " +
+            "Continue accepts the Terms of Use and Privacy Policy.",
+        });
+        if (response === 0) return true;
+        if (response === 2) return false;
+        shell.openExternal(touUrl);
+      }
     },
   });
 

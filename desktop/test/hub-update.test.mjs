@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { createFakeHubEnv } from "./helpers/fake-ssh.mjs";
 
 const require = createRequire(import.meta.url);
-const { DROPBEAR_BUILDS, DROPBEAR_DEST, DROPBEAR_SHA256, FLASH_PROBE, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HubUpdateError, changedFiles, defaultSshPath, fetchDropbear, findHubKey, flashEstimate, planBatches, readHubPayload, readLocalHubZip, unzipCommand, updateHub: realUpdateHub } = require("../src/hub-update.js");
+const { DROPBEAR_BUILDS, DROPBEAR_DEST, DROPBEAR_SHA256, FLASH_PROBE, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HubUpdateError, changedFiles, defaultSshPath, fetchDropbear, findHubKey, flashEstimate, importHubKey, planBatches, readHubPayload, readLocalHubZip, unzipCommand, updateHub: realUpdateHub } = require("../src/hub-update.js");
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const mac = process.platform === "darwin";
 const win = process.platform === "win32";
@@ -257,6 +257,85 @@ test("finds the installer's key: newest harmony_owner_* that isn't .pub", () => 
     assert.equal(findHubKey(home), path.join(home, ".ssh", "harmony_owner_ed25519"));
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("imports a valid owner SSH key into ~/.ssh with SSH-safe permissions and finds it", async () => {
+  const dir = tmp();
+  try {
+    const home = path.join(dir, "home");
+    const usb = path.join(dir, "usb");
+    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(usb, { recursive: true });
+    const fakeKey = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\n-----END OPENSSH PRIVATE KEY-----\n";
+    const src = path.join(usb, "harmony_owner_ed25519");
+    fs.writeFileSync(src, fakeKey, { mode: 0o644 });
+
+    assert.equal(findHubKey(home), null);
+    const dest = await importHubKey(src, { home });
+    assert.equal(dest, path.join(home, ".ssh", "harmony_owner_ed25519"));
+    assert.equal(fs.readFileSync(dest, "utf8"), fakeKey);
+    if (!win) assert.equal(fs.statSync(dest).mode & 0o777, 0o600);
+    assert.equal(findHubKey(home), dest);
+
+    // A renamed copy is stored under a harmony_owner_* name so findHubKey() finds it.
+    const renamed = path.join(usb, "my-hub-key");
+    fs.writeFileSync(renamed, fakeKey);
+    const destRenamed = await importHubKey(renamed, { home });
+    assert.equal(destRenamed, path.join(home, ".ssh", "harmony_owner_imported"));
+
+    // Windows restricts the imported key ACL via icacls.exe.
+    const calls = [];
+    const winHome = path.join(dir, "winhome");
+    fs.mkdirSync(winHome, { recursive: true });
+    await importHubKey(src, {
+      home: winHome,
+      platform: "win32",
+      env: { SystemRoot: "D:\\Windows", USERNAME: "alice" },
+      runCmd: async (cmd, args) => { calls.push([cmd, args]); return ""; },
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], "D:\\Windows\\System32\\icacls.exe");
+    assert.deepEqual(calls[0][1].slice(1), ["/inheritance:r", "/grant:r", "alice:(R,W)"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("refuses non-key and public key files without copying or leaking file contents", async () => {
+  const dir = tmp();
+  try {
+    const home = path.join(dir, "home");
+    const usb = path.join(dir, "usb");
+    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(usb, { recursive: true });
+
+    const pub = path.join(usb, "harmony_owner_ed25519.pub");
+    fs.writeFileSync(pub, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISECRET_PUB_MARKER\n");
+    await assert.rejects(
+      importHubKey(pub, { home }),
+      (err) => /public key/i.test(err.message) && !err.message.includes("SECRET_PUB_MARKER"),
+    );
+
+    const notKey = path.join(usb, "harmony_owner_ed25519");
+    fs.writeFileSync(notKey, "SUPER_SECRET_NOTES_12345\n");
+    await assert.rejects(
+      importHubKey(notKey, { home }),
+      (err) => /isn't an SSH private key/i.test(err.message) && !err.message.includes("SUPER_SECRET_NOTES_12345"),
+    );
+
+    const empty = path.join(usb, "harmony_owner_empty");
+    fs.writeFileSync(empty, "");
+    await assert.rejects(importHubKey(empty, { home }), /isn't an SSH private key/i);
+
+    const huge = path.join(usb, "harmony_owner_huge");
+    fs.writeFileSync(huge, Buffer.alloc(70000, 0x41));
+    await assert.rejects(importHubKey(huge, { home }), /isn't an SSH private key/i);
+
+    assert.equal(findHubKey(home), null);
+    assert.equal(fs.existsSync(path.join(home, ".ssh")), false, "bad key must not create or copy into ~/.ssh");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -745,6 +824,7 @@ test("hub_update.sh cleanup removes dead legacy data and keeps the protected lis
     put("data/codex-backups/.incomplete-webui-handoff-20260101-000000/part", "p");
     put("data/codex/bin/codex_webui.codex-new", "partial");
     put("data/codex/bin/codex_webui.codex-rb", "partial");
+    put("usr/sbin/dropbear.codex-new", "partial");
     // Protected: user resources, the running SSH Dropbear, current files.
     put("data/resources/DeviceList.json", "{}");
     put("data/codex/bin/dropbearmulti", "installed dropbear");
@@ -753,7 +833,8 @@ test("hub_update.sh cleanup removes dead legacy data and keeps the protected lis
     put("usr/sbin/dropbear", "exec /data/codex/bin/dropbear\n");
     put("data/rootssh/bin/dropbearmulti", "root tool copy");
     fs.mkdirSync(stage, { recursive: true });
-    fs.writeFileSync(path.join(stage, "plan"), `${"0".repeat(32)} 755 0 payload_bin_codex_webui /data/codex/bin/codex_webui\n`);
+    fs.writeFileSync(path.join(stage, "plan"), `${"0".repeat(32)} 755 0 payload_bin_codex_webui /data/codex/bin/codex_webui\n` +
+      `${"0".repeat(32)} 755 0 payload_scripts_dropbear /usr/sbin/dropbear\n`);
     execFileSync("/bin/sh", [path.join(ROOT, "desktop/src/hub-update/hub_update.sh"), "cleanup", stage], {
       env: { ...process.env, HUB_UPDATE_ROOT: fakeRoot },
       encoding: "utf8",
@@ -765,6 +846,9 @@ test("hub_update.sh cleanup removes dead legacy data and keeps the protected lis
     for (let i = 3; i <= 5; i++) assert.equal(fs.existsSync(path.join(fakeRoot, `data/codex/resource-backups/2026010${i}_000000`)), true);
     assert.equal(fs.existsSync(path.join(fakeRoot, "data/codex-backups/.incomplete-webui-handoff-20260101-000000")), false);
     assert.equal(fs.existsSync(path.join(fakeRoot, "data/codex/bin/codex_webui.codex-new")), false);
+    // ha-melodious#60: outside /data too, and the live wrapper beside it stays.
+    assert.equal(fs.existsSync(path.join(fakeRoot, "usr/sbin/dropbear.codex-new")), false);
+    assert.equal(fs.readFileSync(path.join(fakeRoot, "usr/sbin/dropbear"), "utf8"), "exec /data/codex/bin/dropbear\n");
     assert.equal(fs.existsSync(path.join(fakeRoot, "data/resources/DeviceList.json")), true);
     assert.equal(fs.existsSync(path.join(fakeRoot, "data/codex/bin/dropbearmulti")), true);
     // The root tool copy goes only when it has no second name (link count 1).

@@ -288,37 +288,54 @@ function M.newActivityFixture(opts)
     stubs["tasks.harmonywebservices.core.resourcemanager"] = function()
       return {
         isAnySyncInProgress = function() return false end,
-        -- As the stock store answers: JSON as a table, an image as its
-        -- file path, and a deleted image's index entry as "file not found".
+        -- As the stock store answers: JSON as a table, an image as its file path,
+        -- a deleted file's index entry as "not found", a damaged file as a failed
+        -- decode, and a file with no index entry (orphan) as not there.
         getResource = function(name)
           local file = F.hub.files[name]
-          if not file then return nil, "indexInfo not available for the resource " .. name end
+          if not file or file.orphan then return nil, "indexInfo not available for the resource " .. name end
+          if file.locked or F.hub.onGet and F.hub.onGet(name) then return nil, "Input/output error" end
+          if file.gone then return nil, "file [" .. name .. (file.image and ".png" or ".json") .. "] not found" end
           if file.image then
-            if file.gone then return nil, "file [" .. name .. ".png] not found" end
             return 200, file.etag, "resources/" .. name .. ".png"
           end
-          return "200", file.etag, decodeJson(file.text)
+          local ok, value = pcall(decodeJson, file.text)
+          if not ok then return nil, "Failed to decode json file" end
+          return "200", file.etag, value
         end,
         getHubEtag = function(name) return F.hub.files[name] and F.hub.files[name].hetag end,
         saveResource = function(contentType, etag, value, name, _, hetag)
+          if F.hub.onSave then F.hub.onSave(name) end
+          F.hub.saves[#F.hub.saves + 1] = name
           if F.hub.failSave == name then
             F.hub.failSave = nil -- one failed write; the restore after it succeeds
             return nil, "disk full"
           end
+          if F.hub.lostSave == name then
+            F.hub.lostSave = nil
+            F.hub.files[name].etag, F.hub.files[name].hetag = etag, hetag -- only its index entry is written
+            return true
+          end
           if contentType == "image/png" then
             F.hub.files[name] = { bytes = value, etag = etag, hetag = hetag, image = true }
           else
+            local text = type(value) == "string" and value or encodeJson(value)
+            if F.hub.cutSave == name then
+              F.hub.cutSave = nil
+              text = text:sub(1, math.floor(#text / 2))
+            end
             F.hub.files[name] = {
-              text = type(value) == "string" and value or encodeJson(value),
+              text = text,
               etag = etag,
               hetag = hetag,
             }
           end
+          if F.hub.afterSave then F.hub.afterSave(name) end
           return true
         end,
         deleteResource = function(_, name)
           F.hub.deleted[#F.hub.deleted + 1] = name
-          if F.hub.files[name] then F.hub.files[name].gone = true end
+          if F.hub.files[name] and F.hub.stuck ~= name then F.hub.files[name].gone = true end
         end,
       }
     end
@@ -380,8 +397,18 @@ function M.newActivityFixture(opts)
         text = F.hub.discovery
       elseif path == "/data/resources/index.json" then
         local index = {}
-        for name in pairs(F.hub.files) do index[name] = '{"type":"application/json"}' end
+        for name, file in pairs(F.hub.files) do
+          if not file.orphan then index[name] = '{"type":"application/json"}' end
+        end
         text = encodeJson(index)
+      elseif path:find("^/data/resources/") then
+        local broken = F.hub.onOpen and F.hub.onOpen(path:match("([^/]+)%.json$"))
+        if broken == "open" then return nil, path .. ": Too many open files", 24 end
+        if broken == "read" then return { read = function() return nil, "Input/output error", 5 end, close = noop } end
+        local file = F.hub.files[path:match("([^/]+)%.json$") or ""]
+        if not file or file.gone or file.image then return nil, path .. ": No such file or directory", 2 end
+        if file.locked then return nil, path .. ": Input/output error", 5 end
+        text = file.text
       elseif F.hub.staged[path] ~= nil or path:find("^/var/volatile/") then
         text = F.hub.staged[path]
       else
@@ -397,6 +424,8 @@ function M.newActivityFixture(opts)
         text = F.hub.files.DeviceList and F.hub.files.DeviceList.text
       elseif path == "/data/codex/cloud_blocker.conf" then
         text = F.hub.blocker
+      elseif F.hub.openList and path:find("^/data/resources/CD_") then
+        return F.hub.openList(path)
       else
         return realOpen(path, mode)
       end

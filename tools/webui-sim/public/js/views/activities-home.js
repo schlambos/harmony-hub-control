@@ -6,9 +6,9 @@
    restrictions, the advanced editor, reorder, delete). Setup goes through
    the wizard (#wizard). */
 
-import { getActivityRestrictions } from "../api.js";
+import { getActivityRestrictions, saveActivity } from "../api.js";
 import * as hub from "../state.js";
-import { deleteActivityGraph, reorderActivityGraph } from "../wizard-model.js";
+import { cloneJsonResource, deleteActivityGraph } from "../wizard-model.js";
 import {
   confirmDialog,
   escapeHtml,
@@ -37,6 +37,7 @@ export function createActivitiesHomeView(section) {
   let counted = null; // the config the button counts below were made from
   let counts = new Map();
   let restrictions = {}; // activity id -> its time restrictions, from the hub
+  let draft = null; // activity ids in the order shown, while it differs from the hub's
 
   section.innerHTML = `<div class="page" id="activitiesRoot"></div>`;
   const root = section.querySelector("#activitiesRoot");
@@ -86,6 +87,7 @@ export function createActivitiesHomeView(section) {
           <a class="icon-btn" href="#touch/${encodeURIComponent(id)}" aria-label="On-screen buttons for ${escapeHtml(name)}" title="On-screen buttons">${icon("tune_outlined")}</a>
           ${channelDeviceId(a) ? `<a class="icon-btn" href="#favorites/${encodeURIComponent(id)}" aria-label="Favorite channels for ${escapeHtml(name)}" title="Favorite channels">${icon("star_outlined")}</a>` : ""}
           <a class="icon-btn" href="#wizard/${encodeURIComponent(id)}" aria-label="Edit ${escapeHtml(name)}" title="Edit">${icon("edit_outlined")}</a>
+          <button type="button" class="icon-btn" data-menu-for="${escapeHtml(id)}" aria-haspopup="menu" aria-expanded="false" aria-label="More options for ${escapeHtml(name)}"${busy ? " disabled" : ""}>${icon("more_vert")}</button>
         </div>
         <div class="run-card-actions">
           <a class="btn btn-filled" href="#remote">${icon("settings_remote", { size: 20 })}Open remote</a>
@@ -122,6 +124,30 @@ export function createActivitiesHomeView(section) {
       </div>`;
   }
 
+  /* The order on screen: the hub's, unless moves are waiting for Apply. */
+  function byDraftOrder(list) {
+    const rank = new Map((draft ?? []).map((id, i) => [id, i]));
+    return (a, b) =>
+      (rank.get(String(a["Id-"])) ?? list.length) - (rank.get(String(b["Id-"])) ?? list.length)
+      || (a.ActivityOrder ?? 0) - (b.ActivityOrder ?? 0);
+  }
+
+  function shownActivities() {
+    const acts = hub.activities();
+    return draft ? [...acts].sort(byDraftOrder(acts)) : acts;
+  }
+
+  function orderDirty() {
+    if (!draft) return false;
+    const hubIds = hub.activities().map((a) => String(a["Id-"]));
+    const draftIds = draft.filter((id) => hubIds.includes(id));
+    return draftIds.length !== hubIds.length || draftIds.some((id, i) => id !== hubIds[i]);
+  }
+
+  function orderBar() {
+    return `<div class="act-note"><span>Order not saved yet</span><button type="button" class="btn btn-filled" data-act="apply-order"${busy ? " disabled" : ""}>Apply</button><button type="button" class="btn btn-text" data-act="discard-order"${busy ? " disabled" : ""}>Discard</button></div>`;
+  }
+
   function markup() {
     const s = hub.state;
     if (!s.configLoaded) return `${titleMarkup()}<div class="m-center">${spinner("Loading activities")}</div>`;
@@ -133,7 +159,7 @@ export function createActivitiesHomeView(section) {
           <button type="button" class="btn btn-filled" data-act="retry">Try again</button>
         </div>`;
     }
-    const acts = hub.activities();
+    const acts = shownActivities();
     if (!acts.length) {
       return `${titleMarkup()}<div class="m-empty">
           ${iconTile("play_arrow", { size: 64, tone: "activity" })}
@@ -150,6 +176,7 @@ export function createActivitiesHomeView(section) {
       : "";
     return `${titleMarkup()}
       ${stateNote}
+      ${orderDirty() ? orderBar() : ""}
       <div class="acts">
         ${running ? runningCard(running, devices) : ""}
         ${running && others.length ? sectionLabel("Start something else", { muted: true }) : ""}
@@ -209,7 +236,7 @@ export function createActivitiesHomeView(section) {
      so the neighbour may be two places away in the hub's order. The two
      activities swap; the running one keeps its place. */
   function neighbour(id, step) {
-    const acts = hub.activities();
+    const acts = shownActivities();
     const index = acts.findIndex((a) => String(a["Id-"]) === id);
     for (let i = index + step; i >= 0 && i < acts.length; i += step) {
       if (String(acts[i]["Id-"]) !== hub.state.currentId) return i - index;
@@ -217,10 +244,49 @@ export function createActivitiesHomeView(section) {
     return 0;
   }
 
+  /* A move only changes the order on screen; Apply saves it. */
   function move(id, step) {
     const direction = neighbour(id, step);
     if (!direction) return;
-    mutate((ctx) => reorderActivityGraph({ ...ctx, id, direction }), { failed: "Couldn't save the new order" });
+    const ids = shownActivities().map((a) => String(a["Id-"]));
+    const index = ids.indexOf(id);
+    [ids[index], ids[index + direction]] = [ids[index + direction], ids[index]];
+    draft = ids;
+    if (!orderDirty()) draft = null;
+    shown = "";
+    render();
+  }
+
+  /* Apply saves the shown order once, ActivityList only. A failed save
+     keeps the order on screen, so Apply can simply be tried again. */
+  async function applyOrder() {
+    busy = true;
+    render();
+    try {
+      await hub.ensureFreshConfig();
+      const config = hub.state.config;
+      const activityList = cloneJsonResource(config.activityList ?? { Activities: [] });
+      const list = activityList.Activities ?? [];
+      list.sort(byDraftOrder(list));
+      list.forEach((a, i) => { a.ActivityOrder = i; });
+      await saveActivity({ baseRevision: config?.revision, activityList });
+      draft = null;
+    } catch (error) {
+      snackbar(`Couldn't save the new order: ${error.message || "hub error"}. Try Apply again.`, { error: true });
+    }
+    busy = false;
+    if (draft) {
+      shown = "";
+      render();
+    } else {
+      await hub.reloadConfig();
+    }
+  }
+
+  function discardOrder() {
+    draft = null;
+    shown = "";
+    render();
   }
 
   async function remove(id) {
@@ -268,6 +334,7 @@ export function createActivitiesHomeView(section) {
     const id = anchor.dataset.menuFor;
     const name = hub.activityName(hub.activityById(id));
     const path = encodeURIComponent(id);
+    const running = id === hub.state.currentId;
     openMenu({
       anchor,
       label: `Options for ${name}`,
@@ -282,7 +349,7 @@ export function createActivitiesHomeView(section) {
         { id: "editor", label: "Advanced editor", icon: "build_outlined" },
         { id: "up", label: "Move up", icon: "keyboard_arrow_up", disabled: !neighbour(id, -1) },
         { id: "down", label: "Move down", icon: "keyboard_arrow_down", disabled: !neighbour(id, 1) },
-        { id: "delete", label: "Delete", icon: "delete_outlined", destructive: true },
+        { id: "delete", label: running ? "Delete (stop it first)" : "Delete", icon: "delete_outlined", destructive: true, disabled: running },
       ],
       onSelect: (choice) => {
         if (choice === "edit") location.hash = `#wizard/${path}`;
@@ -291,7 +358,7 @@ export function createActivitiesHomeView(section) {
         else if (choice === "favorites") location.hash = `#favorites/${path}`;
         else if (choice === "try") location.hash = `#remote/${path}`;
         else if (choice === "restrictions") editRestrictions(id, name);
-        else if (choice === "editor") location.hash = "#editor";
+        else if (choice === "editor") location.hash = `#editor/${path}`;
         else if (choice === "up") move(id, -1);
         else if (choice === "down") move(id, 1);
         else if (choice === "delete") remove(id);
@@ -314,6 +381,8 @@ export function createActivitiesHomeView(section) {
     }
     const act = event.target.closest("[data-act]")?.dataset.act;
     if (act === "off") turnOff();
+    else if (act === "apply-order") applyOrder();
+    else if (act === "discard-order") discardOrder();
     else if (act === "retry") hub.reloadConfig();
   });
 
@@ -328,6 +397,21 @@ export function createActivitiesHomeView(section) {
     },
     onHide() {
       shown = "";
+    },
+    async confirmLeave() {
+      if (busy) {
+        snackbar("Saving to the hub… one moment");
+        return false;
+      }
+      if (!orderDirty()) return true;
+      const leave = await confirmDialog({
+        title: "Discard your changes?",
+        text: "The new order isn't saved.",
+        confirmLabel: "Discard",
+        destructive: true,
+      });
+      if (leave) draft = null;
+      return leave;
     },
   };
 }

@@ -4,9 +4,40 @@
  * Built and driven by tools/bt_harmony_webui_smoke.py.
  */
 #define BT_HARMONY_TEST_HOOKS 1
+#ifdef BT_WEBHOOK_TEST_HOOKS
+#include <stddef.h>
+static int test_ensure_bt_address_connection(const char *label, const char *address,
+    const char *profile_in, char *detail, size_t detail_len);
+#endif
 #define main codex_webui_main
 #include "webui_test_unity.c"
 #undef main
+
+#ifdef BT_WEBHOOK_TEST_HOOKS
+static int test_ensure_bt_address_connection(const char *label, const char *address,
+    const char *profile_in, char *detail, size_t detail_len) {
+    char path[512];
+    int fd;
+    (void)label;
+    (void)profile_in;
+    (void)detail;
+    (void)detail_len;
+    if (strcmp(address, "AA:BB:CC:DD:EE:22") == 0) {
+        usleep(300000);
+        snprintf(path, sizeof(path), "%s/reconnected-ee22", TEST_DIR);
+        fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) close(fd);
+        return 1;
+    }
+    if (strcmp(address, "AA:BB:CC:DD:EE:10") != 0) return 0;
+    snprintf(path, sizeof(path), "%s/queue-reconnect.started", TEST_DIR);
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) close(fd);
+    snprintf(path, sizeof(path), "%s/queue-reconnect.release", TEST_DIR);
+    while (access(path, F_OK) != 0) usleep(10000);
+    return 1;
+}
+#endif
 
 static void report(const char *key) {
     char press[96], release[32], err[256];
@@ -194,10 +225,34 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "sync-device-check") == 0) {
         char msg[512];
         int rc = upsert_bt_device("bt_1730000000_42", "Work Laptop", "btkeyboard",
-            "AA:BB:CC:DD:EE:FF", msg, sizeof(msg));
+            "AA:BB:CC:DD:EE:FF", 5, msg, sizeof(msg));
         load_bt_inventory(&inv);
         printf("sync rc=%d count=%d message=%s\n", rc,
             inv.device_count > 0 ? inv.devices[0].command_count : 0, msg);
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "press-check") == 0) {
+        char msg[512];
+        int i, rc;
+        load_bt_inventory(&inv);
+        for (i = 0; i < inv.device_count; i++) {
+            printf("loaded %s press=%d\n", inv.devices[i].id, inv.devices[i].press_ms);
+        }
+        rc = upsert_bt_device("bt_press_1", "Projector", "btkeyboard",
+            "AA:BB:CC:DD:EE:01", 9999, msg, sizeof(msg));
+        load_bt_inventory(&inv);
+        printf("clamp rc=%d press=%d\n", rc,
+            inv.device_count > 0 ? inv.devices[0].press_ms : -1);
+        rc = upsert_bt_device("bt_press_1", "Projector", "btkeyboard",
+            "AA:BB:CC:DD:EE:01", -1, msg, sizeof(msg));
+        load_bt_inventory(&inv);
+        printf("keep rc=%d press=%d\n", rc,
+            inv.device_count > 0 ? inv.devices[0].press_ms : -1);
+        rc = upsert_bt_device("bt_press_2", "Old device", "btkeyboard",
+            "AA:BB:CC:DD:EE:02", 3, msg, sizeof(msg));
+        load_bt_inventory(&inv);
+        printf("floor rc=%d press=%d\n", rc,
+            inv.device_count > 1 ? inv.devices[1].press_ms : -1);
         return 0;
     }
     if (argc > 1 && strcmp(argv[1], "current-set") == 0) {

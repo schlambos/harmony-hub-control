@@ -60,6 +60,10 @@ DISCOVERY_URL = "https://cf-svcs.myharmony.com/Discovery/Discovery.svc/json/GetJ
 DISCOVERY_CLIENT_TYPE = "Redbull 1.0"
 OAUTH_AUTHORIZE_URL = "https://accounts.logi.com/identity/oauth2/authorize"
 OAUTH_TOKEN_URL = "https://accounts.logi.com/identity/oauth2/token"
+USERINFO_URL = "https://accounts.logi.com/identity/userinfo"
+CHANGECLAIMS_URL = "https://accounts.logi.com/identity/changeclaims"
+# Where Logitech's app sends the reader of its Harmony terms page.
+HARMONY_TOU_URL = "https://files.myharmony.com/Assets/legal/en/termsofuse.html"
 OAUTH_REDIRECT_URI = "com.logitech.harmony://lidsoauth"
 # Logitech's Harmony desktop app: the LIP client its publicly served web
 # bundle (sl.dhg.myharmony.com/desktop/...en.desktop-app-main) selects when
@@ -91,7 +95,7 @@ HOUSEHOLD_OPERATION = "AccountManager/GetMyHousehold"
 # Protocols a Melodious hub adds by itself (BUILTIN_PROTOCOLS in
 # codex_webui.c): never worth an account write.
 BUILTIN_HUB_PROTOCOLS = frozenset({
-    "Toshiba 32 Bit", "Sony 15 Bit", "Sony 20 Bit", "Saitek 11 Bit", "MemorexO1 32 Bit", "Samsung 16 and 20 Bit",
+    "Toshiba 32 Bit", "Sony 15 Bit", "Sony 20 Bit", "Cambridge 32 Bit Dual", "Saitek 11 Bit", "MemorexO1 32 Bit", "Samsung 16 and 20 Bit",
 })
 TEMP_DEVICE_PREFIX = "Melodious temp"
 PROTOCOL_LIST_TRIES = 3
@@ -138,14 +142,24 @@ class JsonClient:
         for candidate in candidates:
             try:
                 with self._opener.open(build(candidate), timeout=self._timeout) as response:
-                    return response.status, _decode(response.read())
+                    return self._reply(response.status, response, candidate)
             except urllib.error.HTTPError as error:
-                return error.code, _decode(error.read())
+                return self._reply(error.code, error, candidate)
             except (urllib.error.URLError, OSError):
                 continue
         if len(candidates) > 1:
             raise CatalogError(SERVICE_GONE_MESSAGE)
         raise CatalogError(f"could not reach {urllib.parse.urlsplit(url).netloc}") from None
+
+    def _reply(self, status: int, response, candidate: str) -> tuple[int, object]:
+        body = response.read()
+        payload = _decode(body)
+        if status != 200:
+            try:
+                self.refusal_clues = _refusal_clues(response, candidate, body, payload)
+            except Exception:  # odd metadata must not hide the refusal, or leave an older reply's clues
+                self.refusal_clues = None
+        return status, payload
 
     def get(self, url: str, *, token: str | None = None,
             headers: dict[str, str] | None = None) -> tuple[int, object]:
@@ -196,6 +210,31 @@ def _decode(body: bytes) -> object:
         return json.loads(body.decode("utf-8", errors="replace"))
     except ValueError:
         return None
+
+
+# How known Server headers start, and the only words printed about them.
+SERVER_FAMILIES = ("microsoft-iis", "microsoft-httpapi", "awselb", "cloudfront", "cloudflare", "akamai", "nginx", "apache")
+
+
+def _refusal_clues(response, candidate: str, body: bytes, payload: object) -> str:
+    """What kind of reply this non-200 was, in fixed words that are safe to
+    paste in a public issue. Clues, not a diagnosis (#738)."""
+    # After a redirect urllib won't follow, an HTTPError's url is the target; its fp is the reply itself.
+    url = getattr(response.fp, "url", None) or response.url
+    host = urllib.parse.urlsplit(url or "").hostname
+    headers = response.headers or {}
+    server = (headers.get("Server") or "").lower()
+    kind = ("empty" if not body.strip()
+            else "json" if payload is not None or body.strip() == b"null"
+            else "html" if "html" in (headers.get("Content-Type") or "").lower()
+            or re.search(rb"<(!doctype\s+)?html", body[:1024], re.IGNORECASE)
+            else "other")
+    # The error field stock Harmony reads from these services (harmonywebservices/core/common.lua:263).
+    code = payload.get("ErrorCode") if isinstance(payload, dict) else None
+    return (f"host={host if host in CATALOG_HOSTS else 'other' if host else 'unknown'}, "
+            f"url_changed={'unknown' if not url else 'no' if url == candidate else 'yes'}, "
+            f"server={next((s for s in SERVER_FAMILIES if server.startswith(s)), 'other') if server else 'unknown'}, "
+            f"body={kind}" + (f", error_code={code}" if type(code) is int and 0 <= code < 100000 else ""))
 
 
 def client_id() -> str:
@@ -497,19 +536,35 @@ def _rejected(what: str, status: int) -> str:
     return f"{what}: HTTP {status}{hint}"
 
 
+# After the browser sign-in already ran: refuse to promise it will run
+# next. Say it is on Logitech's side or the account's instead.
+def _refused_after_browser(status: int) -> str:
+    return ("Logitech refused the sign-in; this is on Logitech's side or your account. "
+            f"Check you can sign in at https://www.logitech.com/my-account, then try again later (HTTP {status})")
+
+
+TOU_REFUSAL_MESSAGE = ("Logitech's Harmony terms need accepting before device codes can be downloaded. "
+                       "You can accept them here or in Logitech's Harmony app.")
+
+
 @dataclass(frozen=True)
 class HarmonySession:
     account_id: str
     tokens: LipTokens
 
 
-def harmony_signin(client: JsonClient, tokens: LipTokens) -> HarmonySession:
-    status, payload = client.post(
-        HARMONY_SIGNIN_URL,
-        {"access_token": tokens.access_token, "id_token": tokens.id_token},
-        token=tokens.access_token)
+def harmony_signin(client: JsonClient, tokens: LipTokens, *, after_browser_signin: bool = False) -> HarmonySession:
+    body: dict[str, str] = {"access_token": tokens.access_token}
+    if tokens.id_token:
+        body["id_token"] = tokens.id_token
+    status, payload = client.post(HARMONY_SIGNIN_URL, body, token=tokens.access_token)
     if status != 200:
-        raise CatalogError(_rejected("Harmony rejected the bootstrap", status))
+        if after_browser_signin:
+            clues = (getattr(client, "refusal_clues", None)
+                     or "host=unknown, url_changed=unknown, server=unknown, body=unknown")
+            print(f"harmony_catalog: final sign-in reply: HTTP {status}, {clues}", file=sys.stderr)
+        raise CatalogError(_refused_after_browser(status) if after_browser_signin
+                           else _rejected("Harmony rejected the bootstrap", status))
     if not isinstance(payload, dict):
         raise CatalogError("Harmony's signin did not return an object")
     account_id = payload.get("AccountId")
@@ -520,10 +575,54 @@ def harmony_signin(client: JsonClient, tokens: LipTokens) -> HarmonySession:
     return HarmonySession(account_id=account_id, tokens=tokens)
 
 
-def ensure_session(client: JsonClient, token_file: Path, cid: str, *, signin=None) -> HarmonySession:
+def terminal_tou_confirm(tou_url: str, *, stdin=None, ask=input) -> bool:
+    """Ask in the terminal to accept Logitech's Harmony terms: print the
+    terms link and read a yes/no. Anything but an interactive yes is a no."""
+    stdin = stdin or sys.stdin
+    if not stdin.isatty():
+        return False
+    print("Logitech's Harmony Terms of Use and Privacy Policy need accepting before device codes can be downloaded.")
+    print(f"Read the terms at {tou_url}")
+    answer = ask("Accept Logitech's Harmony Terms of Use and Privacy Policy? [y/N] ")
+    return answer.strip().lower() in ("y", "yes")
+
+
+def ensure_tou_accepted(client: JsonClient, tokens: LipTokens, cid: str, *, confirm_tou=None) -> LipTokens:
+    """Mirror Logitech's app after the token exchange: read
+    harmony_tou_accepted from identity/userinfo; if it is not accepted, ask,
+    post the acceptance to identity/changeclaims, then sign in with the
+    access token only. A failed userinfo call falls back to the tokens as
+    exchanged, exactly as before this check."""
+    try:
+        status, payload = client.get(f"{USERINFO_URL}?client_id={urllib.parse.quote(cid, safe='')}",
+                                     token=tokens.access_token)
+    except Exception:
+        print("harmony_catalog: terms check: userinfo failed, harmony_tou_accepted=absent", file=sys.stderr)
+        return tokens
+    if status != 200 or not isinstance(payload, dict) or "harmony_tou_accepted" not in payload:
+        print(f"harmony_catalog: terms check: userinfo HTTP {status}, harmony_tou_accepted=absent", file=sys.stderr)
+        return tokens
+    print(f"harmony_catalog: terms check: userinfo HTTP {status}, "
+          f"harmony_tou_accepted={'true' if payload['harmony_tou_accepted'] is True else 'false'}", file=sys.stderr)
+    if payload["harmony_tou_accepted"] is True:
+        return tokens
+    if confirm_tou is None or not confirm_tou(HARMONY_TOU_URL):
+        raise CatalogError(TOU_REFUSAL_MESSAGE)
+    status, _payload = client.post(CHANGECLAIMS_URL, {
+        "harmony_data_consent": False,
+        "harmony_optin_accepted": False,
+        "harmony_tou_accepted": True,
+        "client_id": cid,
+    }, token=tokens.access_token)
+    if status != 200:
+        raise CatalogError(f"Logitech did not accept the Harmony terms; try again later (HTTP {status})")
+    return LipTokens(tokens.access_token, "", tokens.refresh_token)
+
+
+def ensure_session(client: JsonClient, token_file: Path, cid: str, *, signin=None, confirm_tou=None) -> HarmonySession:
     """A signed-in Harmony session: saved tokens first, then a silent
-    refresh, and only then the browser sign-in (injectable for tests, so
-    it never prompts on its own)."""
+    refresh, and only then the browser sign-in and the Harmony terms
+    check (injectable for tests, so it never prompts on its own)."""
     tokens = load_tokens(token_file)
     if tokens is not None:
         try:
@@ -538,7 +637,9 @@ def ensure_session(client: JsonClient, token_file: Path, cid: str, *, signin=Non
             pass
     fresh = (signin or (lambda: browser_signin(client, cid)))()
     save_tokens(fresh, token_file)
-    return harmony_signin(client, fresh)
+    signin_tokens = ensure_tou_accepted(client, fresh, cid,
+                                        confirm_tou=terminal_tou_confirm if confirm_tou is None else confirm_tou)
+    return harmony_signin(client, signin_tokens, after_browser_signin=True)
 
 
 # --------------------------------------------------------------------------

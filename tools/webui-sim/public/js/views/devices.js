@@ -9,7 +9,7 @@
    command's ⋮ edits or deletes it. The remote sends straight to the device,
    outside any activity. */
 
-import { forgetRoku, forgetSamsungTv, forgetSonos, forgetSony, forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getPluginHealth, getRemotes, getRokuStatus, getSamsungStatus, getSonosStatus, getSonyStatus, getWebOsStatus, postApiForm, postHubForm, refreshRokuApps, refreshSamsungTv, refreshSonosFavourites, refreshSonyTv, refreshWebOsTv, removeHomeControlDevice, restoreHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveRokuDevices, saveSonosDevices, saveSonyDevices, saveSwitch2Devices, saveWebOsDevices, forgetDenon, getDenonStatus, refreshDenon, saveDenonDevices, saveHeosDevices } from "../api.js";
+import { forgetRoku, forgetSamsungTv, forgetSonos, forgetSony, forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getPluginHealth, getRemotes, getRokuStatus, getSamsungStatus, getSonosStatus, getSonyStatus, getWebOsStatus, postApiForm, postHubForm, refreshRokuApps, refreshSamsungTv, refreshSonosFavourites, refreshSonyTv, refreshWebOsTv, removeHomeControlDevice, restoreHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveRokuDevices, saveSonosDevices, saveSonyDevices, saveSwitch2Devices, saveWebOsDevices, saveWolDevices, forgetDenon, getDenonStatus, refreshDenon, saveDenonDevices, saveHeosDevices } from "../api.js";
 import { onPairingProblems, pairingProblemsFor } from "../pairing-problems.js";
 import * as hub from "../state.js";
 import {
@@ -43,6 +43,8 @@ import { createIrLab, labNote } from "./ir-lab.js";
 import { androidTvDeviceSet, androidTvIdOf, isAndroidTvDevice, strandedTvs, tvStatusText } from "./androidtv-model.js";
 import { controllerTypeLabel, isSwitch2Device, switch2ConfigOf, switch2DeviceSet, switch2IdOf } from "./switch2-model.js";
 import { openSwitch2Sheet } from "./switch2-sheet.js";
+import { isWolDevice, wolConfigOf, wolDeviceSet, wolIdOf } from "./wol-model.js";
+import { openWolSheet } from "./wol-sheet.js";
 import { isWebOsDevice, webOsAppsFromTv, webOsConfigOf, webOsDeviceSet, webOsIdOf, webOsInputsFromTv, webOsStatusText } from "./webos-model.js";
 import { denonAvrDeviceSet, denonConfigOf, denonFavouritesFromDevice, denonHeosDeviceSet, denonIdOf, denonInputsFromDevice, denonStatusText, isDenonDevice } from "./denon-model.js";
 import { openWebOsSheet } from "./webos-sheet.js";
@@ -429,7 +431,7 @@ export function createDevicesView(section) {
     // Network TV, Switch 2 wake, hub Bluetooth keyboard and Home Assistant
     // commands are owned by their writers: no per-command Edit or Delete
     // (those go through the IR endpoints).
-    const editable = !isAndroidTvDevice(device) && !isSwitch2Device(device) && !isWebOsDevice(device) && !isRokuDevice(device) && !isDenonDevice(device) && !isSamsungDevice(device) && !isSonyDevice(device) && !isSonosDevice(device) &&
+    const editable = !isAndroidTvDevice(device) && !isSwitch2Device(device) && !isWolDevice(device) && !isWebOsDevice(device) && !isRokuDevice(device) && !isDenonDevice(device) && !isSamsungDevice(device) && !isSonyDevice(device) && !isSonosDevice(device) &&
       !pluginIdentity(device) && !isHubBtEntry(device.entry) && !isHaDevice(device);
     const list = device.commands
       .map((c, i) => ({ c, i }))
@@ -496,8 +498,10 @@ export function createDevicesView(section) {
     const sonos = isSonosDevice(device);
     const sony = isSonyDevice(device);
     const switch2 = isSwitch2Device(device);
+    const wol = isWolDevice(device);
     const ha = isHaDevice(device);
     const s2cfg = switch2 ? switch2ConfigOf(device) : null;
+    const wolCfg = wol ? wolConfigOf(device) : null;
     const webosCfg = webos ? webOsConfigOf(device) : null;
     const rokuCfg = roku ? rokuConfigOf(device) : null;
     const denonCfg = denon ? denonConfigOf(device) : null;
@@ -522,9 +526,11 @@ export function createDevicesView(section) {
           ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-plugin-status>Plugin · checking the last outcome…</p></div>`
         : switch2
           ? `<p class="list-note s2-status">Switch 2 wake · ${escapeHtml(controllerTypeLabel(s2cfg?.pid))} · Wake only (2 s BLE beacon). Power Off is a no-op — sleep is handled by TV HDMI-CEC standby or the console itself.</p>`
-          : pairKind
-            ? `<div class="webos-status-bar"><p class="list-note pairing-status" data-pairing-status>${escapeHtml(PAIRING_KINDS[pairKind].label)} · checking whether it's paired…</p>${PAIRING_KINDS[pairKind].canPair ? `<div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="pair-again" aria-haspopup="dialog">Pair again…</button></div>` : ""}</div>`
-            : "";
+          : wol
+            ? `<p class="list-note wol-status">Wake on LAN · wakes ${escapeHtml(wolCfg?.mac ?? "")} over your network. There is no Off — the device sleeps on its own.</p>`
+            : pairKind
+              ? `<div class="webos-status-bar"><p class="list-note pairing-status" data-pairing-status>${escapeHtml(PAIRING_KINDS[pairKind].label)} · checking whether it's paired…</p>${PAIRING_KINDS[pairKind].canPair ? `<div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="pair-again" aria-haspopup="dialog">Pair again…</button></div>` : ""}</div>`
+              : "";
     const cmdTools = androidtv
       ? `<p class="list-note">A network TV's commands come with it; the hub sends them over the network.</p>`
       : isHubBtEntry(device.entry)
@@ -545,9 +551,11 @@ export function createDevicesView(section) {
           ? `<p class="list-note">Commands come from this plugin. Tap one to send it directly, outside an activity; the latest result appears above.</p>`
         : switch2
           ? `<p class="list-note">Tap <strong>Wake</strong> below to send the 2-second Bluetooth wake burst. Power Off is a no-op — sleep is handled by TV HDMI-CEC standby or the console itself.</p>`
-          : ha
-            ? `<p class="list-note">Commands for this device come from Home Assistant. Rename them there.</p>`
-            : `<div class="cmd-tools">
+          : wol
+            ? `<p class="list-note">Tap <strong>Wake</strong> below to wake this device over your network. There is no Off — the device sleeps on its own.</p>`
+            : ha
+              ? `<p class="list-note">Commands for this device come from Home Assistant. Rename them there.</p>`
+              : `<div class="cmd-tools">
               <button type="button" class="btn btn-outlined" data-act="learn" aria-haspopup="dialog">${icon("settings_remote_outlined", { size: 18 })}Learn a button</button>
               <button type="button" class="btn btn-outlined" data-act="import" aria-haspopup="dialog">${icon("content_paste_outlined", { size: 18 })}Import codes</button>
             </div>`;
@@ -1158,6 +1166,8 @@ export function createDevicesView(section) {
           await saveRokuDevices(rokuDeviceSet(config, { remove: rokuIdOf(d) }));
         } else if (isSwitch2Device(d)) {
           await saveSwitch2Devices(switch2DeviceSet(config, { remove: switch2IdOf(d) }));
+        } else if (isWolDevice(d)) {
+          await saveWolDevices(wolDeviceSet(config, { remove: wolIdOf(d) }));
         } else if (isHubBtEntry(d.entry)) {
           // The writer owns it too; the saved Bluetooth target stays.
           await postApiForm("/api/bt-harmony-device", { deviceId: hubBtIdOf(d), publish: "0" });
@@ -1551,19 +1561,21 @@ export function createDevicesView(section) {
     const screen = touchScreenState(hub.state.config, d.id, { screenRemotePaired });
     if (screen === "none") return [{ id: "screen-make", label: "Make remote screen", icon: "settings_remote_outlined" }];
     /* A managed device (Home Assistant and friends) keeps its screen from
-       the integration push, but the hub accepts row edits for it (#310):
+       the integration push, but the hub accepts row and key edits for it (#310):
        offer them whenever the device has a screen with rows. */
     if (screen === "managed" && deviceScreenRows(hub.state.config, d.id).length) {
-      return [{ id: "screen-rows", label: "Remote screen rows", icon: "menu" }];
+      return [
+        { id: "screen-rows", label: "Remote screen rows", icon: "menu" },
+        { id: "screen-keys", label: "Remote screen keys", icon: "settings_remote_outlined" },
+        { id: "screen-reset-keys", label: "Reset keys to default", icon: "refresh" },
+      ];
     }
     if (screen === "made") {
       return [
         { id: "screen-make", label: "Rebuild remote screen", icon: "refresh" },
         { id: "screen-rows", label: "Remote screen rows", icon: "menu" },
-        ...(!isHaDevice(d) ? [
-          { id: "screen-keys", label: "Remote screen keys", icon: "settings_remote_outlined" },
-          { id: "screen-reset-keys", label: "Reset keys to default", icon: "refresh" },
-        ] : []),
+        { id: "screen-keys", label: "Remote screen keys", icon: "settings_remote_outlined" },
+        { id: "screen-reset-keys", label: "Reset keys to default", icon: "refresh" },
         { id: "screen-remove", label: "Remove remote screen", icon: "remove" },
       ];
     }
@@ -1595,16 +1607,18 @@ export function createDevicesView(section) {
           track(
             isSwitch2Device(d)
               ? openSwitch2Sheet({ device: d })
-              : isWebOsDevice(d)
-                ? openWebOsSheet({ device: d })
-                : isRokuDevice(d)
-                  ? openRokuSheet({ device: d })
-                : isSonyDevice(d)
-                  ? openSonySheet({ device: d })
-                : isSamsungDevice(d)
-                  ? openSamsungSheet({ device: d })
-                  : isSonosDevice(d)
-                    ? openSonosSheet({ device: d })
+              : isWolDevice(d)
+                ? openWolSheet({ device: d })
+                : isWebOsDevice(d)
+                  ? openWebOsSheet({ device: d })
+                  : isRokuDevice(d)
+                    ? openRokuSheet({ device: d })
+                  : isSonyDevice(d)
+                    ? openSonySheet({ device: d })
+                  : isSamsungDevice(d)
+                    ? openSamsungSheet({ device: d })
+                    : isSonosDevice(d)
+                      ? openSonosSheet({ device: d })
                   : openDeviceSheet({ device: d }),
             "[data-act='device-menu']",
           );
@@ -1698,7 +1712,7 @@ export function createDevicesView(section) {
     }
     const menuBtn = event.target.closest("[data-cmd-menu]");
     if (menuBtn) {
-      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWebOsDevice(device) || isRokuDevice(device) || isDenonDevice(device) || isSamsungDevice(device) || isSonyDevice(device) || isSonosDevice(device) || pluginIdentity(device) || isHubBtEntry(device.entry) || isHaDevice(device)) return;
+      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWolDevice(device) || isWebOsDevice(device) || isRokuDevice(device) || isDenonDevice(device) || isSamsungDevice(device) || isSonyDevice(device) || isSonosDevice(device) || pluginIdentity(device) || isHubBtEntry(device.entry) || isHaDevice(device)) return;
       const c = device.commands[Number(menuBtn.dataset.cmdMenu)];
       if (c) openCommandMenu(menuBtn, c);
       return;

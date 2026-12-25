@@ -2,8 +2,10 @@
 #include "routes_remote_diag.h"
 #include "remote_diag.h"
 #include "http.h"
+#include "hub_ltcp.h"
 #include "io.h"
 #include "json.h"
+#include "proc.h"
 #include "routes_remotes.h"
 #include "sysconfig.h"
 #ifndef REMOTE_DIAG_NO_SYSLOG
@@ -18,6 +20,7 @@
  *                                 (?lines=1 adds the captured lines)
  * POST /api/remotes/diagnostics   {"action":"start"|"stop","restart":bool}
  *                                 {"action":"repair_hub_setup","confirm":true}
+ *                                 {"action":"send_hub_account","slot":N,"confirm":true}
  *
  * repair_hub_setup (#278): a hub that Logitech's cloud activated in mode 2
  * (Extender) and was rooted later keeps mode 2 in provision/preferences, so
@@ -823,6 +826,370 @@ static void diag_send_error(int fd, const char *status, const char *message) {
     fclose(f);
 }
 
+/* One explicit account send. The answer never includes the live provision
+ * data or the remote's reply, both of which can hold account credentials. */
+static void diag_account_response(int fd, const char *status, int slot, int sent, const char *message) {
+    FILE *f = send_json_start(fd, status);
+    if (!f) return;
+    fprintf(f, "{\"ok\":%s,\"action\":\"send_hub_account\",\"sent\":%s",
+        sent ? "true" : "false", sent ? "true" : "false");
+    if (slot > 0) fprintf(f, ",\"slot\":%d", slot);
+    fputs(sent ? ",\"message\":" : ",\"error\":", f);
+    json_write_string(f, message);
+    fputs("}\n", f);
+    fclose(f);
+}
+
+static int diag_member_count(const char *json, const char *key) {
+    const char *p = json;
+    size_t klen = strlen(key);
+    int depth = 0, count = 0;
+    if (!json || !key) return 0;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p != '{') return 0;
+    for (; *p; p++) {
+        if (*p == '"') {
+            const char *start = ++p;
+            while (*p && *p != '"') {
+                if (*p == '\\' && p[1]) p++;
+                p++;
+            }
+            if (!*p) return 0;
+            if (depth == 1 && (size_t)(p - start) == klen && strncmp(start, key, klen) == 0) {
+                const char *q = p + 1;
+                while (*q && isspace((unsigned char)*q)) q++;
+                if (*q == ':') count++;
+            }
+        } else if (*p == '{' || *p == '[') depth++;
+        else if (*p == '}' || *p == ']') {
+            if (--depth == 0) break;
+        }
+    }
+    return count;
+}
+
+/* A reply code as a JSON number or its stock string form; -1 when absent,
+ * duplicated or not one plain integer. */
+static int diag_code(const char *json, const char *key) {
+    const char *v;
+    char text[32], *end;
+    long code;
+    if (diag_member_count(json, key) != 1) return -1;
+    v = json_top_member(json, key);
+    if (!v) return -1;
+    if (*v != '"') return json_top_int(json, key, -1);
+    if (json_top_string(json, key, text, sizeof(text)) != 1) return -1;
+    errno = 0;
+    code = strtol(text, &end, 10);
+    if (errno || end == text || *end || code < INT_MIN || code > INT_MAX) return -1;
+    return (int)code;
+}
+
+static int diag_present(const char *json, const char *key) {
+    const char *v, *close;
+    char *end;
+    if (diag_member_count(json, key) != 1) return 0;
+    v = json_top_member(json, key);
+    if (!v) return 0;
+    if (*v == '"') {
+        close = json_string_close(v);
+        return close && close > v + 1;
+    }
+    if (*v != '-' && !isdigit((unsigned char)*v)) return 0;
+    (void)strtod(v, &end);
+    if (end == v) return 0;
+    while (*end && isspace((unsigned char)*end)) end++;
+    return *end == ',' || *end == '}';
+}
+
+static const char *diag_value_end(const char *value) {
+    const char *end;
+    if (*value == '"') {
+        end = json_string_close(value);
+        return end ? end + 1 : NULL;
+    }
+    if (*value == '{' || *value == '[') {
+        end = find_matching_json(value, *value, *value == '{' ? '}' : ']');
+        return end ? end + 1 : NULL;
+    }
+    end = value;
+    while (*end && *end != ',' && *end != '}' && !isspace((unsigned char)*end)) end++;
+    return end;
+}
+
+static const char *diag_member_start(const char *object, const char *value, const char *key) {
+    const char *p = value, *open, *close;
+    size_t klen = strlen(key);
+    while (p > object && isspace((unsigned char)p[-1])) p--;
+    if (p <= object || p[-1] != ':') return NULL;
+    p--;
+    while (p > object && isspace((unsigned char)p[-1])) p--;
+    if (p <= object || p[-1] != '"') return NULL;
+    close = p - 1;
+    if ((size_t)(close - object) < klen + 1) return NULL;
+    open = close - klen - 1;
+    if (*open != '"' || memcmp(open + 1, key, klen) != 0 || open[klen + 1] != '"') return NULL;
+    return open;
+}
+
+static int diag_remove_member(char *object, const char *key) {
+    const char *value = json_top_member(object, key);
+    const char *start = value ? diag_member_start(object, value, key) : NULL;
+    const char *end = value ? diag_value_end(value) : NULL;
+    const char *p, *remove = start;
+    if (!start || !end) return -1;
+    p = end;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p == ',') {
+        memmove((char *)start, p + 1, strlen(p + 1) + 1);
+        return 0;
+    }
+    p = start;
+    while (p > object && isspace((unsigned char)p[-1])) p--;
+    if (p > object && p[-1] == ',') remove = p - 1;
+    memmove((char *)remove, end, strlen(end) + 1);
+    return 0;
+}
+
+enum diag_live_result {
+    DIAG_LIVE_OK = 0,
+    DIAG_LIVE_INVALID,
+    DIAG_LIVE_MODE,
+    DIAG_LIVE_ACCOUNT,
+    DIAG_LIVE_REMOTE,
+    DIAG_LIVE_LARGE
+};
+
+/* The engine's live getProvisionInfo answer, shaped exactly like the remote's
+ * autoProvisionFromHub: its data object becomes provisionInfo, mode 3 becomes
+ * the number 4, and errorCode is omitted. Every other byte and field stays. */
+static int diag_build_provision(const char *reply, char *out, size_t outlen) {
+    const char *data, *end, *mode;
+    char *copy;
+    size_t len;
+    int n, result = DIAG_LIVE_INVALID;
+    if (outlen) out[0] = 0;
+    if (!reply || !out || !outlen || diag_code(reply, "code") != 200 ||
+            diag_member_count(reply, "data") != 1) return DIAG_LIVE_INVALID;
+    data = json_top_member(reply, "data");
+    if (!data || *data != '{') return DIAG_LIVE_INVALID;
+    end = find_matching_json(data, '{', '}');
+    if (!end) return DIAG_LIVE_INVALID;
+    len = (size_t)(end - data) + 1;
+    copy = malloc(len + 1);
+    if (!copy) return DIAG_LIVE_INVALID;
+    memcpy(copy, data, len);
+    copy[len] = 0;
+    if (diag_member_count(copy, "mode") != 1 || json_top_int(copy, "mode", -1) != 3) {
+        result = DIAG_LIVE_MODE;
+        goto out;
+    }
+    if (!diag_present(copy, "accountId")) {
+        result = DIAG_LIVE_ACCOUNT;
+        goto out;
+    }
+    if (!diag_present(copy, "activeRemoteId")) {
+        result = DIAG_LIVE_REMOTE;
+        goto out;
+    }
+    mode = json_top_member(copy, "mode");
+    if (!mode || *mode != '3') {
+        result = DIAG_LIVE_MODE;
+        goto out;
+    }
+    *((char *)mode) = '4';
+    while (json_top_member(copy, "errorCode")) {
+        if (diag_remove_member(copy, "errorCode") != 0) goto out;
+    }
+    if (json_top_int(copy, "mode", -1) != 4 || !diag_present(copy, "accountId") ||
+            !diag_present(copy, "activeRemoteId")) goto out;
+    n = snprintf(NULL, 0, "{\"provisionInfo\":%s}", copy);
+    if (n < 0 || (size_t)n >= outlen) {
+        result = DIAG_LIVE_LARGE;
+        goto out;
+    }
+    snprintf(out, outlen, "{\"provisionInfo\":%s}", copy);
+    result = DIAG_LIVE_OK;
+out:
+    memset(copy, 0, len);
+    free(copy);
+    if (result != DIAG_LIVE_OK && outlen) out[0] = 0;
+    return result;
+}
+
+enum diag_slot_result {
+    DIAG_SLOT_INVALID = -2,
+    DIAG_SLOT_MISSING = -1,
+    DIAG_SLOT_OTHER = 0,
+    DIAG_SLOT_SCREEN = 1
+};
+
+static long diag_range_long(const char *start, const char *end, const char *key) {
+    char text[32], *endptr;
+    long n;
+    if (!json_string_range(start, end, key, text, sizeof(text)))
+        return json_long_range(start, end, key, 0);
+    n = strtol(text, &endptr, 10);
+    return endptr != text && !*endptr ? n : 0;
+}
+
+/* The selected object in the current rf.info table, not a cached list and not
+ * another remote's slot. */
+static int diag_screen_slot(const char *reply, int slot) {
+    const char *devices, *end, *p;
+    int found = 0, result = DIAG_SLOT_MISSING;
+    if (diag_code(reply, "code") != 200) return DIAG_SLOT_INVALID;
+    devices = strstr(reply, "\"Devices\"");
+    devices = devices ? strchr(devices, '[') : NULL;
+    end = devices ? find_matching_json(devices, '[', ']') : NULL;
+    if (!devices || !end) return DIAG_SLOT_INVALID;
+    for (p = devices + 1; p < end; ) {
+        const char *object = strchr(p, '{'), *obj_end;
+        long device_slot, equad;
+        if (!object || object >= end) return DIAG_SLOT_INVALID;
+        obj_end = find_matching_json(object, '{', '}');
+        if (!obj_end || obj_end > end) return DIAG_SLOT_INVALID;
+        device_slot = diag_range_long(object, obj_end + 1, "DeviceIndex");
+        if (device_slot <= 0) return DIAG_SLOT_INVALID;
+        if (device_slot == slot) {
+            if (found) return DIAG_SLOT_INVALID;
+            equad = diag_range_long(object, obj_end + 1, "EquadID");
+            if (equad <= 0) return DIAG_SLOT_INVALID;
+            found = 1;
+            result = equad == 16417 ? DIAG_SLOT_SCREEN : DIAG_SLOT_OTHER;
+        }
+        p = obj_end + 1;
+    }
+    return found ? result : DIAG_SLOT_MISSING;
+}
+
+static void diag_send_hub_account(int fd, const struct request *req) {
+    char rf_reply[4096], command[64], message[256];
+    char *reply = NULL, *params = NULL;
+    int slot = json_top_int(req->body, "slot", 0);
+    int rc, result, top_code, handler_code, status = 200, sent = 0;
+    if (json_top_bool(req->body, "confirm", 0) != 1) {
+        diag_account_response(fd, "400 Bad Request", slot,
+            0, "Sending the hub account needs explicit confirmation with {\"confirm\":true}; nothing was sent.");
+        return;
+    }
+    if (slot < 1 || slot > 6) {
+        diag_account_response(fd, "400 Bad Request", slot,
+            0, "Give the paired screen remote's radio slot, 1 to 6; nothing was sent.");
+        return;
+    }
+    /* A running capture is not a reason to refuse: the capture only follows
+       the log, and the send writes nothing into its file. The check flow puts
+       the person in a capture, so refusing here left the conflict with no way
+       out in that session. */
+    rc = remotes_snapshot(rf_reply, sizeof(rf_reply));
+    if (rc == -2) {
+        diag_account_response(fd, "409 Conflict", slot,
+            0, "A pairing window is open, so the radio slot table was not read; nothing was sent.");
+        return;
+    }
+    if (rc != 0) {
+        diag_account_response(fd, "502 Bad Gateway", slot,
+            0, "The hub's radio slot table could not be read; nothing was sent.");
+        return;
+    }
+    result = diag_screen_slot(rf_reply, slot);
+    if (result == DIAG_SLOT_INVALID) {
+        diag_account_response(fd, "502 Bad Gateway", slot,
+            0, "The hub's radio slot table was not readable; nothing was sent.");
+        return;
+    }
+    if (result == DIAG_SLOT_MISSING) {
+        diag_account_response(fd, "404 Not Found", slot,
+            0, "No remote is paired in that slot; nothing was sent.");
+        return;
+    }
+    if (result != DIAG_SLOT_SCREEN) {
+        diag_account_response(fd, "409 Conflict", slot,
+            0, "The remote in that slot does not have a screen; nothing was sent.");
+        return;
+    }
+    reply = malloc(16384);
+    params = malloc(16384);
+    if (!reply || !params) {
+        if (reply) memset(reply, 0, 16384);
+        if (params) memset(params, 0, 16384);
+        free(reply);
+        free(params);
+        diag_account_response(fd, "500 Internal Server Error", slot,
+            0, "The hub didn't have enough free memory to read the account safely; nothing was sent.");
+        return;
+    }
+    rc = harmony_hbus_call("setup.account?getProvisionInfo", "{}", reply, 16384);
+    if (rc != 0) {
+        status = 502;
+        snprintf(message, sizeof(message), "The hub's live account data could not be read, so nothing was sent.");
+        goto out;
+    }
+    result = diag_build_provision(reply, params, 16384);
+    if (result != DIAG_LIVE_OK) {
+        status = result == DIAG_LIVE_MODE || result == DIAG_LIVE_ACCOUNT || result == DIAG_LIVE_REMOTE ? 409 : 502;
+        if (result == DIAG_LIVE_MODE)
+            snprintf(message, sizeof(message), "The hub's live setup mode is not the number 3, so nothing was sent.");
+        else if (result == DIAG_LIVE_ACCOUNT)
+            snprintf(message, sizeof(message), "The hub's live account id is missing or ambiguous, so nothing was sent.");
+        else if (result == DIAG_LIVE_REMOTE)
+            snprintf(message, sizeof(message), "The hub's live active remote id is missing or ambiguous, so nothing was sent.");
+        else if (result == DIAG_LIVE_LARGE)
+            snprintf(message, sizeof(message), "The hub's live account data is too large to send safely, so nothing was sent.");
+        else
+            snprintf(message, sizeof(message), "The hub's live account answer was not successful, so nothing was sent.");
+        goto out;
+    }
+    snprintf(command, sizeof(command), "hot.1%d.setup.account?provision", slot);
+    rc = hub_ltcp_once(command, params, HUB_LTCP_WAIT_SECONDS, NULL, reply, 16384, 0, 0);
+    if (rc == HUB_LTCP_TIMED_OUT) {
+        status = 504;
+        snprintf(message, sizeof(message), "The account send timed out, so the hub cannot confirm it was sent. Check the remote before retrying.");
+        goto out;
+    }
+    if (rc != 0) {
+        status = 502;
+        snprintf(message, sizeof(message), "The hub couldn't send the account to the remote, so nothing was confirmed as sent.");
+        goto out;
+    }
+    top_code = diag_code(reply, "code");
+    handler_code = -1;
+    {
+        const char *data = json_top_member(reply, "data");
+        if (data && *data == '{') handler_code = diag_code(data, "errorCode");
+    }
+    if (top_code != 200 || handler_code != 200) {
+        status = 502;
+        if (top_code < 0 || (top_code == 200 && handler_code < 0))
+            snprintf(message, sizeof(message), "The hub couldn't confirm the remote's account reply, so the account was not confirmed as sent.");
+        else
+            snprintf(message, sizeof(message), "The remote refused the account send (reply code %d), so the hub cannot confirm it was applied.",
+                handler_code >= 0 ? handler_code : top_code);
+        goto out;
+    }
+    sent = 1;
+    /* The remote has the hub's account now, but on battery or USB its screen
+       stays on the conflict until it looks at the hub again. Ask the engine
+       for its own statedigest notify (connect.statedigest?update bumps the
+       state version and broadcasts connect.stateDigest?notify), which is what
+       makes the remote resync without a cradle. */
+    rc = harmony_hbus_call("connect.statedigest?update", "{\"digest\":{}}", reply, 16384);
+    if (rc == 0 && diag_code(reply, "code") == 200)
+        snprintf(message, sizeof(message), "The hub account was sent to the remote in slot %d and the hub asked it to sync again. The remote does that while it is awake and not charging over USB. If it still shows Account Conflict, restart it with a 15-second Off hold.", slot);
+    else
+        snprintf(message, sizeof(message), "The hub account was sent to the remote in slot %d, but the hub could not ask it to sync again. If it still shows Account Conflict, restart it with a 15-second Off hold.", slot);
+out:
+    memset(reply, 0, 16384);
+    memset(params, 0, 16384);
+    free(reply);
+    free(params);
+    diag_account_response(fd, status == 200 && sent ? "200 OK" :
+        status == 404 ? "404 Not Found" : status == 409 ? "409 Conflict" :
+        status == 504 ? "504 Gateway Timeout" : status == 500 ? "500 Internal Server Error" :
+        "502 Bad Gateway", slot, sent, message);
+}
+
 /* The file's text again, to check what was written. 1 when it is the same. */
 static int diag_file_is(const char *path, const char *want, size_t want_len) {
     size_t n = 0;
@@ -954,7 +1321,11 @@ void render_remote_diag_set_json(int fd, const struct request *req) {
     FILE *f;
     if (rdiag_parse_request(req->body, &action, &restart) != 0) {
         diag_send_error(fd, "400 Bad Request",
-            "Send {\"action\":\"start\"} or {\"action\":\"stop\"} (and \"restart\": true to start over), or {\"action\":\"repair_hub_setup\",\"confirm\":true}.");
+            "Send {\"action\":\"start\"} or {\"action\":\"stop\"} (and \"restart\": true to start over), {\"action\":\"repair_hub_setup\",\"confirm\":true}, or {\"action\":\"send_hub_account\",\"slot\":N,\"confirm\":true}.");
+        return;
+    }
+    if (action == 4) {
+        diag_send_hub_account(fd, req);
         return;
     }
     if (action == 3) {

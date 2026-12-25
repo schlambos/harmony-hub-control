@@ -126,6 +126,8 @@ struct rdiag_events {
     int sync_at;
     int sync_end;                  /* the remote ended its sync */
     int end_at;
+    int capability_at;             /* line of the last resource served (CapabilityList) */
+    int link_loss_before_sync;     /* link losses logged before the sync started */
     int fetch_failed;              /* requests the hub could not serve or answered with an error */
     int fail_at;
     char failed_what[64];          /* the first thing that failed */
@@ -238,9 +240,11 @@ void rdiag_classify(const struct rdiag_static *s, const struct rdiag_events *e,
 void rdiag_diagnose_text(const char *capture, const struct rdiag_static *s,
         int capture_state, struct rdiag_events *e, struct rdiag_verdict *v);
 
-/* The requests this route takes: {"action":"start"|"stop","restart":bool} and
-   {"action":"repair_hub_setup","confirm":true}.
-   0 and *action set to 1 (start), 2 (stop) or 3 (repair_hub_setup), else -1. */
+/* The requests this route takes: {"action":"start"|"stop","restart":bool},
+   {"action":"repair_hub_setup","confirm":true} and
+   {"action":"send_hub_account","slot":N,"confirm":true}.
+   0 and *action set to 1 (start), 2 (stop), 3 (repair_hub_setup) or
+   4 (send_hub_account), else -1. */
 int rdiag_parse_request(const char *body, int *action, int *restart);
 
 #endif /* WEBUI_REMOTE_DIAG_H */

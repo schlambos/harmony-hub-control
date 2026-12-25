@@ -426,13 +426,73 @@ const stale = await req(
 );
 check("save with stale baseRevision -> 409 with current revision", stale.status === 409 && typeof stale.json?.revision === "string", `got ${stale.status}`);
 
+const partialMaps = structuredClone(configAfter.json.mapList);
+partialMaps.ButtonMaps[0].Buttons[0].ButtonKey = "QA_Partial_Key";
+const partialSave = await req(
+  API,
+  "/api/activity-save",
+  jsonBody({
+    baseRevision: configAfter.json.revision,
+    mapList: partialMaps,
+  }),
+);
+check(
+  "partial save (mapList alone) -> 200 with mapChanged=true and activity/function unchanged",
+  partialSave.status === 200 && partialSave.json?.saved === true &&
+    partialSave.json?.activityChanged === false &&
+    partialSave.json?.mapChanged === true &&
+    partialSave.json?.functionChanged === false,
+  partialSave.text.slice(0, 200),
+);
+const configPartial = await req(API, "/api/activity-config");
+check(
+  "partial save updated MapList and kept ActivityList/FunctionList unchanged",
+  configPartial.json?.mapList?.ButtonMaps?.[0]?.Buttons?.[0]?.ButtonKey === "QA_Partial_Key" &&
+    JSON.stringify(configPartial.json?.activityList) === JSON.stringify(configAfter.json?.activityList) &&
+    JSON.stringify(configPartial.json?.functionList) === JSON.stringify(configAfter.json?.functionList),
+);
+const partialStale = await req(
+  API,
+  "/api/activity-save",
+  jsonBody({
+    baseRevision: configAfter.json.revision, // stale after partialSave
+    mapList: config.json.mapList,
+  }),
+);
+check(
+  "partial save against changed base -> 409 with reload instruction",
+  partialStale.status === 409 && /reload/i.test(partialStale.json?.error ?? ""),
+  partialStale.text.slice(0, 200),
+);
+
+const largeConfig = structuredClone(configPartial.json);
+largeConfig.activityList.Activities[0].Name = "QA Large Save";
+largeConfig.activityList.Activities[0].Notes = "x".repeat(1100 * 1024);
+const largeBody = JSON.stringify({
+  baseRevision: configPartial.json.revision,
+  activityList: largeConfig.activityList,
+});
+check("the changed save is between 1 and 2 MiB", Buffer.byteLength(largeBody) > 1024 * 1024 && Buffer.byteLength(largeBody) < 2 * 1024 * 1024);
+const largeSave = await req(API, "/api/activity-save", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: largeBody,
+});
+check("changed save between 1 and 2 MiB -> 200 saved", largeSave.status === 200 && largeSave.json?.saved === true && largeSave.json?.activityChanged === true, largeSave.text.slice(0, 200));
+
 console.log("\n== box resource limits ==");
 const big = await req(API, "/api/activity-save", {
   method: "POST",
   headers: { "Content-Type": "application/json" },
+  body: `{"pad":"${"x".repeat(2100 * 1024)}"}`,
+});
+check("activity-save body over 2 MiB -> 413", big.status === 413, `got ${big.status}`);
+const ordinaryBig = await req(API, "/api/ha-devices", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
   body: `{"pad":"${"x".repeat(1100 * 1024)}"}`,
 });
-check("body over the box's 1 MiB MAX_REQUEST_BODY -> 413", big.status === 413, `got ${big.status}`);
+check("ordinary routes keep the 1 MiB MAX_REQUEST_BODY -> 413", ordinaryBig.status === 413, `got ${ordinaryBig.status}`);
 
 console.log("\n== control plane (out-of-band) ==");
 const events = await req(CTRL, "/events");
@@ -740,13 +800,32 @@ check(
   rebootForm.status === 200 && rebootForm.text.includes("Rebooting now."),
   rebootForm.text.slice(0, 160)
 );
-checkFormPost("POST /system action=reboot", rebootForm, "Rebooting now.");
+check(
+  "POST /system action=reboot returns the small reboot message",
+  rebootForm.status === 200 &&
+    rebootForm.headers["content-type"]?.startsWith("text/html") &&
+    rebootForm.headers.connection?.toLowerCase() === "close" &&
+    rebootForm.text.includes("<div class='msg'>Rebooting now.</div>") &&
+    !rebootForm.text.includes("<section id='view-overview'") &&
+    Buffer.byteLength(rebootForm.text) < 4096,
+  `status=${rebootForm.status} bytes=${Buffer.byteLength(rebootForm.text)}`
+);
 const aliveAfterReboot = await req(API, "/api/activity-state");
 check(
   "container survived the reboot request (stub never signals PID 1)",
   aliveAfterReboot.status === 200 && aliveAfterReboot.json?.ok === true
 );
-const statusAfter = await req(CTRL, "/status");
+// The reboot runs 3 s after the answer; poll up to 6 s for it to be recorded.
+async function waitForRebootCount(count) {
+  let status;
+  for (let i = 0; i < 30; i++) {
+    status = await req(CTRL, "/status");
+    if (status.json?.rebootCount >= count) break;
+    await sleep(200);
+  }
+  return status;
+}
+const statusAfter = await waitForRebootCount(1);
 check("reboot request was recorded (rebootCount 1)", statusAfter.json?.rebootCount === 1, JSON.stringify(statusAfter.json));
 const cloudRebootForm = await req(API, "/system", form({ action: "cloud_reboot", cloudBlocker: "on" }));
 check(
@@ -757,7 +836,7 @@ check(
 checkFormPost("POST /system action=cloud_reboot", cloudRebootForm, "Cloud blocker enabled. Rebooting now.");
 const expCloud3 = await req(API, "/export/cloud");
 check("cloud_reboot kept the blocker at 1", expCloud3.text.trim() === "1");
-const statusAfter2 = await req(CTRL, "/status");
+const statusAfter2 = await waitForRebootCount(2);
 check("second reboot request recorded (rebootCount 2)", statusAfter2.json?.rebootCount === 2, JSON.stringify(statusAfter2.json));
 
 console.log("\n== auth: set, observed, then cleared by reset ==");

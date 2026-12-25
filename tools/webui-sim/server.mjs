@@ -24,6 +24,7 @@ import { MAX_ACTIVITIES, isRestrictableId, normalizeWindows, restrictedAt } from
 import { validateStatic } from "./public/js/views/ethernet-model.js";
 import { IMPORT_LABELS, MAX_IMPORT_BODY, describeRestore, rawImportTarget, validateImportPayload } from "./public/js/views/backup-model.js";
 import { isPairingHost, pairingKindOf } from "./public/js/views/pairing-model.js";
+import { SCREEN_SKIN_IDS } from "./public/js/views/remotes-model.js";
 import { MAX_SLOTS, parseProfile, slotCommand, slotOf } from "./public/js/views/androidtv-inputs-model.js";
 import {
   buildSwitch2WakePayload,
@@ -34,6 +35,12 @@ import {
   switch2IdOf,
   switch2NameProblem,
 } from "./public/js/views/switch2-model.js";
+import {
+  isWolEntry,
+  wolConfigOf,
+  wolIdOf,
+  wolNameProblem,
+} from "./public/js/views/wol-model.js";
 import {
   isWebOsEntry,
   makeWebOsId,
@@ -519,6 +526,21 @@ function handleActivityRun(res, params) {
       if (!devId || seen.has(devId)) continue;
       seen.add(devId);
       const entry = deviceEntries().find((e) => String(e?.Device?.["Id-"]) === devId);
+      if (entry && isWolEntry(entry)) {
+        const cfg = wolConfigOf(entry);
+        const pf = (entry.DeviceFeatures ?? []).find((f) => String(f?.__type ?? "").includes("PowerFeature"));
+        const hasWake = Number(pf?.PowerTypeId) === 1 && Array.isArray(pf?.PowerOnActions) && pf.PowerOnActions.length > 0;
+        if (hasWake && cfg.mac) {
+          logEvent({
+            type: "wol-wake",
+            source: "activity-start",
+            activityId,
+            deviceId: devId,
+            entity: cfg.entity,
+            mac: cfg.mac,
+          });
+        }
+      }
       if (entry && isSwitch2Entry(entry)) {
         const cfg = switch2ConfigOf(entry);
         const pf = (entry.DeviceFeatures ?? []).find((f) => String(f?.__type ?? "").includes("PowerFeature"));
@@ -590,40 +612,45 @@ function simSaveFault(res, params) {
 function handleActivitySave(res, params) {
   const { baseRevision, activityList, mapList, functionList } = params;
   const syncRemote = params.syncRemote === true || params.syncRemote === "true" || params.syncRemote === "1";
-  if (
-    !activityList || typeof activityList !== "object" || Array.isArray(activityList) ||
-    !mapList || typeof mapList !== "object" || Array.isArray(mapList) ||
-    !functionList || typeof functionList !== "object" || Array.isArray(functionList)
-  ) {
-    sendError(res, 400, "body must contain activityList, mapList, and functionList JSON objects");
+  const hasAct = Object.hasOwn(params, "activityList");
+  const hasMap = Object.hasOwn(params, "mapList");
+  const hasFn = Object.hasOwn(params, "functionList");
+  if ((!hasAct && !hasMap && !hasFn && !syncRemote) ||
+      (hasAct && (!activityList || typeof activityList !== "object" || Array.isArray(activityList))) ||
+      (hasMap && (!mapList || typeof mapList !== "object" || Array.isArray(mapList))) ||
+      (hasFn && (!functionList || typeof functionList !== "object" || Array.isArray(functionList)))) {
+    sendError(res, 400, "body must contain activityList, mapList, or functionList JSON objects");
     return;
   }
-  if (!Array.isArray(activityList.Activities)) {
+  if (hasAct && !Array.isArray(activityList.Activities)) {
     sendError(res, 400, "activityList must contain an Activities array");
     return;
   }
-  if (!Array.isArray(mapList.ButtonMaps)) {
+  if (hasMap && !Array.isArray(mapList.ButtonMaps)) {
     sendError(res, 400, "mapList must contain a ButtonMaps array");
     return;
   }
-  if (!Array.isArray(functionList.FunctionMaps)) {
+  if (hasFn && !Array.isArray(functionList.FunctionMaps)) {
     sendError(res, 400, "functionList must contain a FunctionMaps array");
     return;
   }
   if (!baseRevision || String(baseRevision) !== state.revision) {
     sendJson(res, 409, {
       ok: false,
-      error: "activity resources changed since this editor loaded",
+      error: "activity resources changed since this editor loaded; reload and try again",
       revision: state.revision
     });
     return;
   }
-  const activityChanged = !jsonEqual(activityList, state.activityList);
-  const mapChanged = !jsonEqual(mapList, state.mapList);
-  const functionChanged = !jsonEqual(functionList, state.functionList);
-  state.activityList = activityList;
-  state.mapList = mapList;
-  state.functionList = functionList;
+  const nextAct = hasAct ? activityList : state.activityList;
+  const nextMap = hasMap ? mapList : state.mapList;
+  const nextFn = hasFn ? functionList : state.functionList;
+  const activityChanged = hasAct && !jsonEqual(nextAct, state.activityList);
+  const mapChanged = hasMap && !jsonEqual(nextMap, state.mapList);
+  const functionChanged = hasFn && !jsonEqual(nextFn, state.functionList);
+  state.activityList = nextAct;
+  state.mapList = nextMap;
+  state.functionList = nextFn;
   state.revision = newRevision();
   const remoteRefreshed = activityChanged || mapChanged || functionChanged || syncRemote;
   let message;
@@ -1178,16 +1205,58 @@ function simFavoriteService(contentKey) {
   return undefined;
 }
 
+function simStationKey(value) {
+  if (typeof value === "string" || typeof value === "number") return String(value);
+  if (value && typeof value === "object") return simStationKey(value.id);
+  return undefined;
+}
+
+function simLineup(serviceId) {
+  const byStation = new Map();
+  if (["RokuApps", "SonosFavorites", "HeosFavorites"].includes(serviceId)) return byStation;
+  const channels = simContent.get(`CS_${serviceId}`)?.channels;
+  if (!Array.isArray(channels)) return byStation;
+  for (const channel of channels) {
+    const station = channel?.station;
+    const id = simStationKey(station);
+    if (id === undefined) continue;
+    const given = station && typeof station === "object" ? station.fullName || station.shortName : "";
+    const name = typeof given === "string" ? given.trim() : "";
+    byStation.set(id, {
+      number: ["string", "number"].includes(typeof channel?.number) ? String(channel.number) : "",
+      name: Buffer.from(name).subarray(0, 64).toString(),
+      station: id,
+    });
+  }
+  return byStation;
+}
+
 function simShownPositions(contentKey, serviceId) {
   const content = simContent.get(`CD_${contentKey}`);
   const dial = content?.services?.[serviceId]?.dialPositions;
   const stations = simContent.get("ContentUser")?.preferences?.[contentKey]?.[serviceId]?.stations;
-  if (!Array.isArray(dial) || !Array.isArray(stations)) return [];
+  if (!Array.isArray(stations)) return [];
   const byStation = new Map();
-  for (const p of dial) {
-    if (p && p.station != null && !byStation.has(String(p.station))) byStation.set(String(p.station), p);
+  for (const p of Array.isArray(dial) ? dial : []) {
+    const id = simStationKey(p?.station);
+    if (id !== undefined && !byStation.has(id)) byStation.set(id, p);
   }
-  return stations.map((s) => byStation.get(String(s?.id))).filter(Boolean);
+  const lineup = simLineup(serviceId);
+  return stations.map((s) => {
+    const id = simStationKey(s);
+    const position = byStation.get(id);
+    const fallback = lineup.get(id);
+    if (!position && !fallback) return null;
+    const given = typeof position?.name === "string" ? position.name : "";
+    const number = ["string", "number"].includes(typeof position?.number) ? String(position.number) : "";
+    return {
+      ...fallback,
+      ...position,
+      number: number || fallback?.number || "",
+      name: given.trim() ? given : fallback?.name ?? "",
+      station: id,
+    };
+  }).filter(Boolean);
 }
 
 function resetSimFavorites() {
@@ -1212,7 +1281,7 @@ function resetSimFavorites() {
       const deviceId = String(entry?.Device?.["Id-"] ?? "");
       if (!deviceId) continue;
       const key = simContentKey(deviceId);
-      if (simContent.has(`CD_${key}`) || simContent.get("ContentUser")?.preferences?.[key]) {
+      if (simContent.has(`CD_${key}`)) {
         simFavorites.set(deviceId, { etag: `"sim-content-${deviceId}-0"`, contentKey: key });
       }
     }
@@ -1238,7 +1307,7 @@ function simNeededImages() {
     }
   }
   for (const [deviceId, favorites] of simFavorites) {
-    for (const pos of favorites.positions ?? []) {
+    for (const pos of simListPositions(favorites)) {
       const uuid = /^([A-Za-z0-9-]+)\.png$/.exec(pos.image ?? "")?.[1];
       if (uuid) {
         add({ kind: "logo", name: `ci_${uuid}`, deviceId, channel: pos.name,
@@ -1253,19 +1322,57 @@ function simNeededImages() {
    Favorites and CommitFavorites: a device's list is replaced as a whole, an
    uploaded logo gets a fresh name, a kept entry is named by its station. */
 const simFavoriteUuid = () => `00000000-0000-4000-8000-${String(0xf00000 + simFavoriteNext++).padStart(12, "0")}`;
+const simListPositions = (f) => f.positions ?? simShownPositions(f.contentKey, simFavoriteService(f.contentKey));
+
+/* Why a device can't get a first list, or the key and address it goes under,
+   as the hub's favoritesProfile and firstListProblem. A device made on the hub
+   has its own number as its key (the sim's own devices leave it out) and no
+   address until its first list is saved. */
+function simFirstList(deviceId) {
+  const device = findDeviceEntry(deviceId)?.Device;
+  if (!device) return { problem: "that device isn't on this hub" };
+  const key = simContentKey(deviceId);
+  const listOf = (uri) => /\/device\/(\d+)-/.exec(uri ?? "")?.[1];
+  let address = (key !== deviceId && findDeviceEntry(key)?.Device?.DeviceProfileUri) || device.DeviceProfileUri;
+  const unsaved = !address && (device.ContentProfileKey ?? Number(deviceId)) === Number(deviceId);
+  if (unsaved) {
+    if (devicesWithFeatures().some(({ Device: other }) => other !== device &&
+        (String(other?.ContentProfileKey) === key || listOf(other?.DeviceProfileUri) === key))) {
+      return { problem: "another device on this hub uses this device's channel list" };
+    }
+    address = `svcs.melodious.invalid/res/device/${key}-melodious`;
+  }
+  if (!address) return { problem: "this device was made on the hub and has no channel list to add favorites to" };
+  if ((listOf(address) ?? key) !== key) return { problem: "this device's records name two different channel lists" };
+  if (Object.values(simContent.get("ContentUser")?.preferences?.[key] ?? {}).some((service) => service?.stations?.length)) {
+    return { problem: "the hub has favorites for this device but their channel list is missing" };
+  }
+  return { key, address, unsaved };
+}
+
+/* Its first save: the list, the user record that names its stations (a new
+   one on a hub that has none) and the device's address. */
+function simStartList(deviceId, { key, address, unsaved }, positions) {
+  const user = simContent.get("ContentUser") ?? { id: simFavoriteUuid(), preferences: {} };
+  user.preferences ??= {};
+  const serviceId = simFavoriteService(key) ?? Object.keys(user.preferences).sort().map(simFavoriteService).find(Boolean) ??
+    "{00000000-0000-4000-8000-00000000511e}";
+  simContent.set(`CD_${key}`, { id: simFavoriteUuid(), device_profile_uri: address, services: { [serviceId]: { dialPositions: positions } } });
+  for (const id of [key, deviceId]) {
+    ((user.preferences[id] ??= {})[serviceId] ??= {}).stations = positions.map((position) => ({ id: position.station }));
+  }
+  if (positions.length) simContent.set("ContentUser", user);
+  if (unsaved) findDeviceEntry(deviceId).Device.DeviceProfileUri = address;
+  simFavorites.set(deviceId, { etag: `"sim-favorites-${simFavoriteNext++}"`, contentKey: key });
+}
 
 function simFavoritesReply(deviceId) {
   const reply = { ok: true, localOnly: true, deviceId, max: 64, count: 0, actionTiles: true };
   const favorites = simFavorites.get(deviceId);
   if (!favorites) {
-    const device = findDeviceEntry(deviceId)?.Device;
     reply.exists = false;
-    reply.canCreate = Boolean(device && typeof device.DeviceProfileUri === "string" && device.DeviceProfileUri);
-    if (!reply.canCreate) {
-      reply.reason = device
-        ? "this device was made on the hub and has no channel list to add favorites to"
-        : "that device isn't on this hub";
-    }
+    reply.reason = simFirstList(deviceId).problem;
+    reply.canCreate = !reply.reason;
     return reply;
   }
   reply.exists = true;
@@ -1322,13 +1429,13 @@ function handleFavoritesSet(res, params) {
   }
   if (params.positions.length > 64) return refuse(422, "a device can have at most 64 favorites");
   const old = simFavorites.get(deviceId);
+  const first = old ? null : simFirstList(deviceId);
   if (old) {
     if (params.etag != null && params.etag !== old.etag) {
       return refuse(422, "the favorites changed on the hub; reload and try again");
     }
-  } else {
-    const blocked = simFavoritesReply(deviceId).reason;
-    if (blocked) return refuse(422, blocked);
+  } else if (first.problem) {
+    return refuse(422, first.problem);
   }
   const contentKey = old?.contentKey;
   const serviceId = contentKey !== undefined ? simFavoriteService(contentKey) : undefined;
@@ -1407,6 +1514,7 @@ function handleFavoritesSet(res, params) {
       return refuse(422, `${tile.label}: an action tile needs a number no other favorite uses`);
     }
   }
+  if (first?.unsaved && !next.length) return sendJson(res, 200, simFavoritesReply(deviceId));
   for (const { entry, bytes } of newImages) {
     const uuid = simFavoriteUuid();
     simImages.set(`ci_${uuid}`, bytes);
@@ -1415,7 +1523,9 @@ function handleFavoritesSet(res, params) {
   for (const entry of next) {
     if (!entry.station) entry.station = simFavoriteUuid();
   }
-  if (contentKey !== undefined) {
+  if (first) {
+    simStartList(deviceId, first, next);
+  } else if (contentKey !== undefined) {
     const service = content?.services?.[serviceId];
     if (service) {
       if (["RokuApps", "SonosFavorites", "HeosFavorites"].includes(serviceId)) {
@@ -1453,7 +1563,7 @@ function handleFavoritesSet(res, params) {
     simFavorites.set(deviceId, { etag: `"sim-favorites-${simFavoriteNext++}"`, positions: next });
   }
   // Logos this device used and no favorite uses now.
-  const used = new Set([...simFavorites.values()].flatMap((f) => (f.positions ?? []).map((pos) => pos.image)));
+  const used = new Set([...simFavorites.values()].flatMap((f) => simListPositions(f).map((pos) => pos.image)));
   for (const pos of oldPositions) {
     if (pos.image && !used.has(pos.image)) simImages.delete(`ci_${pos.image.replace(/\.png$/, "")}`);
   }
@@ -1571,6 +1681,8 @@ function handleRemoteImageFile(res, params) {
 const SIM_PAIR_MS = 3000;
 const SIM_RF_SLOTS = 6;
 let simRemotes = [];
+let simRemoteModels = new Map(); // like codex_webui's remote_models.conf: the skin picked for a remote, by RFID, oldest first
+let simRemotesPartial = false; // rf.info may lack a paired remote (hal leaves out a slot it got no answer for)
 let simPairing = false;
 let simNextRfid = 3000000001;
 let simMultiRemote = false; // the multi-remote hal runs (bind-mounted)
@@ -1623,6 +1735,8 @@ function resetSimRemotes() {
     { EquadID: "16414", SkinId: "", DeviceIndex: "1", RFID: "1000000001" },
     { EquadID: "16417", SkinId: "99", DeviceIndex: "2", RFID: "2000000001" }
   ];
+  simRemoteModels = new Map();
+  simRemotesPartial = false;
   simPairing = false;
   simMultiRemote = process.env.SIM_MULTI_REMOTE === "1";
   simMultiEnabled = simMultiRemote;
@@ -2268,6 +2382,47 @@ function simRfInfo() {
     data: { EquadID: "34827", RFID: "9000000001", Devices: simRemotes, DeviceCount: simRemotes.length },
     code: 200
   });
+}
+
+/* POST /api/remote-model, like codex_webui's render_remote_model_set_json(). */
+function handleRemoteModelSet(res, params) {
+  const token = jsonTopToken(params.__raw, "skinId");
+  const skin = token !== null && /^-?\d+$/.test(token) ? Number(token) : -1;
+  const { rfid } = params;
+  if ((skin !== 0 && !SCREEN_SKIN_IDS.includes(skin)) || typeof rfid !== "string" || rfid.length > 15) {
+    sendJson(res, 400, { ok: false, error: 'Send the remote\'s "rfid" and its "skinId": 99, 100, 102, 105, 108, 111 or 112, or 0 for automatic.' });
+    return;
+  }
+  if (simPairing) {
+    sendJson(res, 409, { ok: false, pairing: true, error: "A pairing window is already open on the hub." });
+    return;
+  }
+  if (simRadioHung) {
+    sendJson(res, 502, { ok: false, error: "The hub's radio didn't list its paired remotes, so the model wasn't changed." });
+    return;
+  }
+  const remote = simRemotes.find((r) => r.RFID === rfid);
+  if (!remote) {
+    sendJson(res, 404, { ok: false, error: "The hub's radio doesn't list that remote now, so its model wasn't changed." });
+    return;
+  }
+  if (remote.EquadID !== "16417") {
+    sendJson(res, 409, { ok: false, error: "Only a remote with a screen has a model to set." });
+    return;
+  }
+  if (skin && !simRemoteModels.has(rfid) && simRemoteModels.size === SIM_RF_SLOTS) {
+    // Like save_remote_model(): it replaces the oldest whose remote isn't paired, if the list is sure to have every paired one.
+    const gone = simRemotesPartial ? undefined : [...simRemoteModels.keys()].find((id) => !simRemotes.some((r) => r.RFID === id));
+    if (!gone) {
+      sendJson(res, 502, { ok: false, error: "Six remotes already have a model, and the hub couldn't tell which of them are still paired, so the model wasn't changed. Try again." });
+      return;
+    }
+    simRemoteModels.delete(gone);
+  }
+  simRemoteModels.delete(rfid);
+  if (skin) simRemoteModels.set(rfid, String(skin));
+  logEvent({ kind: "remote-model", message: `Remote in slot ${remote.DeviceIndex} set to ${skin ? `skin ${skin}` : "automatic"}` });
+  sendJson(res, 200, { ok: true, modelOverrides: Object.fromEntries(simRemoteModels), reply: simRfInfo() });
 }
 
 async function handleRemotePair(res, params) {
@@ -3428,6 +3583,143 @@ function handleSwitch2Cmd(res, params) {
   sendJson(res, 200, { ok: true, payloadHex });
 }
 
+function handleWolDevices(res, params) {
+  const devices = Array.isArray(params.devices) ? params.devices : null;
+  if (!devices) {
+    sendError(res, 400, "body must be one JSON object with a devices list");
+    return;
+  }
+  const entries = deviceEntries();
+  const owned = new Map(entries.filter(isWolEntry).map((e) => [wolIdOf(e), e]));
+  const others = entries.filter((e) => !isWolEntry(e));
+  const seenIds = new Set();
+  const seenNames = new Set();
+  const normalized = [];
+  for (const d of devices) {
+    const entity = String(d?.entity ?? "");
+    if (!/^wol[0-9a-f]+$/.test(entity)) {
+      sendJson(res, 422, { ok: false, localOnly: true, error: "device needs a Wake-on-LAN id such as wol1a2b3c4d" });
+      return;
+    }
+    if (seenIds.has(entity)) {
+      sendJson(res, 422, { ok: false, localOnly: true, error: `${entity} is listed twice` });
+      return;
+    }
+    seenIds.add(entity);
+    const nameErr = wolNameProblem(d?.name);
+    if (nameErr) {
+      sendJson(res, 422, { ok: false, localOnly: true, error: nameErr });
+      return;
+    }
+    const name = String(d.name).trim();
+    if (seenNames.has(name.toLowerCase())) {
+      sendJson(res, 422, { ok: false, localOnly: true, error: `two devices are named ${name}` });
+      return;
+    }
+    if (others.some((e) => String(e.Device?.Name ?? "").toLowerCase() === name.toLowerCase())) {
+      sendJson(res, 422, { ok: false, localOnly: true, error: `another device is already named ${name}` });
+      return;
+    }
+    seenNames.add(name.toLowerCase());
+    const mac = normalizeSwitch2Mac(d?.mac, "MAC address");
+    if (mac.error) {
+      sendJson(res, 422, { ok: false, localOnly: true, error: mac.error });
+      return;
+    }
+    normalized.push({ entity, name, mac: mac.mac });
+  }
+  for (const [token, entry] of owned) {
+    if (!seenIds.has(token)) {
+      const devId = String(entry.Device["Id-"]);
+      const usedInActivity = (state.activityList?.Activities ?? []).some((a) =>
+        (a.Roles ?? []).some((r) => String(r?.["DeviceId-"]) === devId),
+      );
+      if (usedInActivity) {
+        sendJson(res, 422, { ok: false, localOnly: true, error: `${entry.Device.Name} is still used by ActivityList; remove it from its activities and buttons first` });
+        return;
+      }
+    }
+  }
+  const result = { ok: true, localOnly: true, added: [], updated: [], removed: [], unchanged: [], devices: [] };
+  const kept = [...others];
+  for (const d of normalized) {
+    let entry = owned.get(d.entity);
+    const tokens = {
+      Parameters: [
+        { Key: "{d}", Value: d.entity },
+        { Key: "{mac}", Value: d.mac },
+      ],
+    };
+    if (!entry) {
+      const id = nextId([...entries, ...kept].map((e) => e.Device?.["Id-"]), 39000000);
+      entry = {
+        Device: {
+          "Id-": id, Name: d.name, Manufacturer: "Melodious", Model: "Wake on LAN",
+          DeviceTypeDisplayName: "Home Appliance", DeviceType: 44, Transport: 64, Icon: 44,
+          Tokens: tokens,
+          AutoDetectedDevice: { Id: `melodious-wol-${id}` },
+        },
+        Commands: [{
+          Name: "Wake", "Id-": id * 100 + 1, TransportType: 64, KeyCode: "", Raw: null,
+          Parameters: [{ Key: "{c}", Value: "Wake" }], IsLearned: false,
+        }],
+        DeviceFeatures: [{
+          __type: "PowerFeature",
+          "DeviceId-": id,
+          Id: 0,
+          State: 1,
+          PowerTypeId: 1,
+          PowerOnActions: [{ __type: "IRPressAction", IRCommandName: "Wake", Order: 0, Duration: null, ActionId: 0 }],
+          PowerOffActions: [],
+          PowerToggleActions: [],
+          PowerOnDelay: 0,
+          DefaultPowerOnDelay: 0,
+          IsPowerAlwaysOn: false,
+          IsPoweredOnBetweenActivities: false,
+        }],
+      };
+      result.added.push(d.name);
+    } else {
+      entry.Device.Name = d.name;
+      entry.Device.Tokens = tokens;
+      result.updated.push(d.name);
+    }
+    kept.push(entry);
+    result.devices.push({ entity: d.entity, deviceId: String(entry.Device["Id-"]), name: d.name });
+  }
+  for (const [token, entry] of owned) {
+    if (!seenIds.has(token)) result.removed.push(entry.Device.Name);
+  }
+  if (!params.dryRun) {
+    state.deviceList.DevicesWithFeatures = kept;
+    state.revision = newRevision();
+  }
+  result.changed = result.added.length > 0 || result.updated.length > 0 || result.removed.length > 0;
+  logEvent({ type: "wol-devices", ...result });
+  sendJson(res, 200, result);
+}
+
+function handleWolCmd(res, params) {
+  const command = String(params.command ?? "");
+  if (!/^(wake|poweron)$/i.test(command)) {
+    sendJson(res, 400, { ok: false, error: "unsupported Wake on LAN command; only Wake is supported" });
+    return;
+  }
+  const mac = normalizeSwitch2Mac(params.mac, "MAC address");
+  if (mac.error) {
+    sendJson(res, 400, { ok: false, error: mac.error });
+    return;
+  }
+  logEvent({
+    type: "wol-wake",
+    source: "cmd",
+    device: String(params.device ?? ""),
+    command,
+    mac: mac.mac,
+  });
+  sendJson(res, 200, { ok: true });
+}
+
 /* Native LG webOS TV simulator (mirrors codex_webos + CommitWebOsDevices). */
 const WEBOS_BASE_COMMANDS = [
   "PowerOff", "PowerToggle",
@@ -4233,7 +4525,8 @@ function createIrDevice({ name, manufacturer, model, type }) {
   if (![name, manufacturer, model, type].every(safeLabel)) {
     return { ok: false, msg: "Device fields cannot be empty or contain control characters." };
   }
-  const id = nextId(devicesWithFeatures().map((e) => e?.Device?.["Id-"]), 90000000);
+  let id = nextId(devicesWithFeatures().map((e) => e?.Device?.["Id-"]), 90000000);
+  while (simContent.has(`CD_${id}`)) id += 1; // a deleted device's list is still there
   const typeId = deviceTypeId(type);
   deviceEntries().push({
     Device: {
@@ -4540,6 +4833,7 @@ const BUILTIN_SIM_PROTOCOLS = [
   { "Id-": 2, Id: 2, Name: "Toshiba 32 Bit" },
   { "Id-": 17, Id: 17, Name: "Sony 15 Bit" },
   { "Id-": 18, Id: 18, Name: "Sony 20 Bit" },
+  { "Id-": 55, Id: 55, Name: "Cambridge 32 Bit Dual" },
   { "Id-": 202, Id: 202, Name: "Saitek 11 Bit" },
   { "Id-": 679, Id: 679, Name: "MemorexO1 32 Bit" },
   { "Id-": 686, Id: 686, Name: "Samsung 16 and 20 Bit" },
@@ -4885,7 +5179,7 @@ function handleExport(res, pathname) {
    host. */
 const SAME_ORIGIN_JSON_ROUTES = new Set([
   "POST /api/import",
-  "POST /api/multi-remote", "POST /api/remote-unpair", "POST /api/remotes/diagnostics", "POST /api/remote-background", "POST /api/usb-eth", "POST /api/night-mode", "POST /api/usb-wifi",
+  "POST /api/multi-remote", "POST /api/remote-model", "POST /api/remote-unpair", "POST /api/remotes/diagnostics", "POST /api/remote-background", "POST /api/usb-eth", "POST /api/night-mode", "POST /api/usb-wifi",
   "POST /api/remote-images", "POST /api/activity-icon", "POST /api/favorites",
   "POST /api/activity-restrictions",
   // Pairing and the network TV and Switch 2 device sets.
@@ -4904,7 +5198,7 @@ const SAME_ORIGIN_JSON_ROUTES = new Set([
   "POST /api/xbox/forget", "POST /api/xbox/rename", "POST /api/xbox/devices",
   "POST /api/sony/pair-start", "POST /api/sony/pair-cancel",
   "POST /api/sony/refresh", "POST /api/sony/forget", "POST /api/sony/rename", "POST /api/sony/devices",
-  "POST /api/switch2/devices", "POST /api/pairing/start", "POST /api/pairing/finish", "POST /api/pairing/cancel",
+  "POST /api/switch2/devices", "POST /api/wol/devices", "POST /api/pairing/start", "POST /api/pairing/finish", "POST /api/pairing/cancel",
   // Checked by the hub already: Android TV inputs, and the webOS changes
   // (webos/cmd and switch2/cmd also take loopback, so the sim leaves them).
   "POST /api/androidtv/inputs", "POST /api/androidtv/try",
@@ -5563,6 +5857,12 @@ async function handleApi(req, res, pathname, url) {
     case "POST /api/switch2/cmd":
       handleSwitch2Cmd(res, params);
       return;
+    case "POST /api/wol/devices":
+      handleWolDevices(res, params);
+      return;
+    case "POST /api/wol/cmd":
+      handleWolCmd(res, params);
+      return;
     case "POST /api/webos/devices":
       handleWebOsDevices(res, params);
       return;
@@ -5644,7 +5944,10 @@ async function handleApi(req, res, pathname, url) {
     case "GET /api/remotes":
       sendJson(res, 200, simPairing
         ? { ok: true, pairing: true }
-        : { ok: true, pairing: false, multiRemote: simMultiRemote, slots: SIM_RF_SLOTS, reply: simRfInfo() });
+        : { ok: true, pairing: false, multiRemote: simMultiRemote, slots: SIM_RF_SLOTS, modelOverrides: Object.fromEntries(simRemoteModels), reply: simRfInfo() });
+      return;
+    case "POST /api/remote-model":
+      handleRemoteModelSet(res, params);
       return;
     case "GET /api/remotes/diagnostics":
       handleDiagGet(res, req.url ?? "");
@@ -5919,7 +6222,8 @@ async function handleApi(req, res, pathname, url) {
       await handleRemotePair(res, params);
       return;
     case "POST /api/sim/remotes":
-      // Sim only: set the radio's slot table, e.g. {"devices":[{"EquadID":"16417","SkinId":"5","DeviceIndex":"1"}]}.
+      // Sim only: set the radio's slot table, e.g. {"devices":[{"EquadID":"16417","SkinId":"5","DeviceIndex":"1"}]};
+      // "partial": true when a paired remote may be missing from it.
       if (!Array.isArray(params.devices)) {
         sendError(res, 400, "body must contain a devices array");
         return;
@@ -5930,6 +6234,7 @@ async function handleApi(req, res, pathname, url) {
         DeviceIndex: String(d.DeviceIndex ?? i + 1),
         RFID: String(d.RFID ?? 1000000001 + i)
       }));
+      simRemotesPartial = params.partial === true;
       sendJson(res, 200, { ok: true, reply: simRfInfo() });
       return;
     case "GET /api/bt-call":
@@ -5988,7 +6293,7 @@ async function handleApi(req, res, pathname, url) {
         features: [
           "activity-save", "activity-sync", "catalog-import", "device-commands",
           "androidtv-devices", "androidtv-inputs", "device-screen", "device-settings", "favorites", "ha-devices", "ha-devices-v2",
-          "ha-state", "home-control-devices", "import-raw", "irdb-import", "remote-background", "remote-diagnostics", "remote-pair", "remote-images", "switch2-wake",
+          "ha-state", "home-control-devices", "import-raw", "irdb-import", "remote-background", "remote-diagnostics", "remote-pair", "remote-images", "switch2-wake", "wol-devices",
           ...(simNightSupported ? ["night-mode"] : []),
           ...(simBleSupported && simBleEnabled ? ["ble-devices"] : [])
         ],

@@ -79,6 +79,19 @@ fun CatalogImportTab(
         }
     }
 
+    state.catalogTouAccept?.let { ask ->
+        ConfirmDialog(
+            title = "Accept Logitech's Harmony Terms of Use and Privacy Policy?",
+            text = "Logitech's Harmony terms need accepting before device codes can be downloaded. " +
+                "You can read the terms at ${ask.touUrl} and the Privacy Policy at " +
+                "https://www.logitech.com/en-us/legal/product-privacy-policy.html. " +
+                "Continue accepts the Terms of Use and Privacy Policy.",
+            confirmLabel = "Continue",
+            onConfirm = { viewModel.answerCatalogTouAccept(true) },
+            onDismiss = { viewModel.answerCatalogTouAccept(false) },
+        )
+    }
+
     state.catalogAccountWrite?.let { ask ->
         ConfirmDialog(
             title = "Add this device to your Logitech account for a moment?",

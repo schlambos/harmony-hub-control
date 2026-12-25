@@ -37,14 +37,47 @@ function plural(n, word) {
 }
 
 /**
+ * Find the hub SSH key, or ask the user to import it from the PC that rooted
+ * the hub. Returns the key path on disk, or null when cancelled or refused.
+ */
+async function ensureHubKey({ findKey, pickKey, importKey, showMessage, sshDir }) {
+  const existing = findKey();
+  if (existing) return existing;
+  const { response } = await showMessage({
+    type: "warning",
+    message: "Melodious needs your hub's SSH key",
+    detail:
+      "Updating the hub uses the SSH key created on the PC that rooted the hub (harmony_owner_ed25519, without .pub). " +
+      `Copy that file from the PC that rooted the hub, then choose it here to save it in ${sshDir} for this computer.`,
+    buttons: ["Choose SSH Key…", "Cancel"],
+    defaultId: 0,
+    cancelId: 1,
+  });
+  if (response !== 0) return null;
+  const picked = await pickKey();
+  if (!picked) return null;
+  try {
+    return await importKey(picked);
+  } catch (err) {
+    await showMessage({
+      type: "warning",
+      message: "Melodious can't use that SSH key",
+      detail: plainErrorDetail(err?.message || String(err)),
+    });
+    return null;
+  }
+}
+
+/**
  * Run the whole action. Returns updateHub()'s result, or { ok: false,
  * cancelled: true } when the user backs out, or { ok: false, error }.
  *
  *   hub               { host, port } of the connected hub
  *   appVersion        this app's version; a source older than it is called
  *                     out even when it is newer than the hub (#509)
- *   keyPath           the hub SSH key (hub-update.js findHubKey)
+ *   keyPath           the hub SSH key (hub-update.js findHubKey), or null
  *   keyLabel          how to show that path
+ *   ensureKey         optional async () => keyPath | null, asked at run time
  *   getHubVersion     async () => { version } | { legacy: true } | null
  *   getLatestRelease  async () => { release, error } (updates.js latestHub)
  *   pickZip           async () => path | null
@@ -53,7 +86,7 @@ function plural(n, word) {
  *   showMessage       async (options) => { response }
  *   onStart           called once the user has confirmed and work begins
  */
-async function reinstallHub({ hub, appVersion = "", keyPath, keyLabel = keyPath, getHubVersion, getLatestRelease, pickZip, readZip, update, showMessage, onStart = () => {} }) {
+async function reinstallHub({ hub, appVersion = "", keyPath, keyLabel = keyPath, ensureKey = null, getHubVersion, getLatestRelease, pickZip, readZip, update, showMessage, onStart = () => {} }) {
   const cancelled = { ok: false, cancelled: true };
   const fail = async (message, err) => {
     const error = err?.message || String(err);
@@ -109,7 +142,7 @@ async function reinstallHub({ hub, appVersion = "", keyPath, keyLabel = keyPath,
     ? ` This is older than this app (Melodious ${appVersion}), so the hub software will not match the app that set it up.`
     : "";
   const how =
-    `Melodious installs it on ${hub.host} over SSH with ${keyLabel}, the way the installer does. ` +
+    `Melodious installs it on ${hub.host} over SSH with ${keyLabel || "your hub's SSH key"}, the way the installer does. ` +
     (source.payload
       ? "A zip from this computer isn't checked against GitHub, so use one you built or downloaded yourself. "
       : "The download is checked against the release's SHA256SUMS.txt. ") +
@@ -175,10 +208,16 @@ async function reinstallHub({ hub, appVersion = "", keyPath, keyLabel = keyPath,
     return response === 1;
   };
 
+  let resolvedKeyPath = keyPath;
+  if (!resolvedKeyPath && ensureKey) {
+    resolvedKeyPath = await ensureKey();
+    if (!resolvedKeyPath) return { ok: false, error: "no key" };
+  }
+
   onStart();
   let result;
   try {
-    result = await update({ release: source.release, payload: source.payload, force, confirmChange });
+    result = await update({ release: source.release, payload: source.payload, force, confirmChange, ...(resolvedKeyPath ? { keyPath: resolvedKeyPath } : {}) });
   } catch (err) {
     return fail("The hub's software wasn't reinstalled", err);
   }
@@ -203,4 +242,58 @@ async function reinstallHub({ hub, appVersion = "", keyPath, keyLabel = keyPath,
   return result;
 }
 
-module.exports = { reinstallHub, sourceVerdict };
+/** Update the hub from the offered GitHub release or a local hub zip, asking for the SSH key only at run time. */
+async function updateHubWithSource({ hub, release, keyPath, keyLabel = keyPath, ensureKey = null, pickZip, readZip, update, showMessage, onStart = () => {} }) {
+  const { response } = await showMessage({
+    type: "question",
+    message: `Update the hub to Melodious ${releaseVersionLabel(release)}?`,
+    detail:
+      `Melodious downloads the hub software from GitHub, checks it, and installs it on ${hub.host} over SSH with ` +
+      `${keyLabel || "your hub's SSH key"}, the way the installer does. ` +
+      "Or choose a hub zip (melodious-hub-<version>.zip) you already downloaded on this computer. " +
+      "Remotes and activities pause for about a minute while the hub restarts. If anything goes wrong, the hub keeps its current software. " +
+      "Keep the hub plugged in.",
+    buttons: ["Update Hub", "Choose a Hub Zip…", "Cancel"],
+    defaultId: 0,
+    cancelId: 2,
+  });
+  if (response === 2) return { ok: false, cancelled: true };
+
+  let selectedRelease = release;
+  let payload = null;
+  if (response === 1) {
+    const zipPath = await pickZip();
+    if (!zipPath) return { ok: false, cancelled: true };
+    try {
+      payload = await readZip(zipPath);
+    } catch (err) {
+      const error = err?.message || String(err);
+      await showMessage({ type: "warning", message: "Melodious can't use that zip", detail: plainErrorDetail(error) });
+      return { ok: false, error };
+    }
+    selectedRelease = null;
+  }
+
+  let resolvedKeyPath = keyPath;
+  if (!resolvedKeyPath && ensureKey) {
+    resolvedKeyPath = await ensureKey();
+    if (!resolvedKeyPath) return { ok: false, error: "no key" };
+  }
+
+  onStart();
+  try {
+    const result = await update({ release: selectedRelease, payload, keyPath: resolvedKeyPath });
+    await showMessage({
+      type: result.ok ? "info" : "warning",
+      message: result.ok ? (result.alreadyCurrent ? "The hub is up to date" : "The hub was updated") : "Check the hub",
+      detail: plainErrorDetail(result.message),
+    });
+    return result;
+  } catch (err) {
+    const error = err?.message || String(err);
+    await showMessage({ type: "warning", message: "The hub wasn't updated", detail: plainErrorDetail(error) });
+    return { ok: false, error };
+  }
+}
+
+module.exports = { ensureHubKey, reinstallHub, sourceVerdict, updateHubWithSource };

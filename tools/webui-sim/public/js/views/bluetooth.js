@@ -40,6 +40,7 @@ import {
   isValidScript,
   clampScanTimeout,
   clampGapMs,
+  clampPressMs,
   parseBtInventory,
   normalizeBtCall,
   parseTextStatus,
@@ -290,6 +291,7 @@ export function createBluetoothView(section) {
   const addName = textInput("add-name", { type: "text", placeholder: "Living room TV" });
   const addType = selectInput("add-type", BT_TYPES, "btkeyboard");
   const addAddr = textInput("add-addr", { type: "text", placeholder: "AA:BB:CC:DD:EE:FF", autocomplete: "off" });
+  const addPress = textInput("add-press", { type: "text", inputmode: "numeric", value: "5" });
   const addBtn = el("button", { type: "button", className: "btn btn-secondary", text: "Save device" });
   const savedList = el("div", { className: "setup-fields" });
 
@@ -301,7 +303,13 @@ export function createBluetoothView(section) {
         labeled(addType.id, "Keyboard profile", addType.select),
       ],
     }),
-    el("div", { className: "row", children: [labeled(addAddr.id, "Bluetooth address", addAddr.input), el("div")] }),
+    el("div", {
+      className: "row",
+      children: [
+        labeled(addAddr.id, "Bluetooth address", addAddr.input),
+        labeled(addPress.id, "Key press duration (ms)", addPress.input, "How long each key stays down, 5–500. Separate from the gap between keys."),
+      ],
+    }),
     el("div", { className: "setup-actions", children: [addBtn] }),
     savedOut.root,
     savedList,
@@ -780,6 +788,7 @@ export function createBluetoothView(section) {
     );
 
     card.appendChild(harmonyRow(dev, plan));
+    card.appendChild(pressRow(dev));
 
     const commands = el("div", { className: "setup-fields" });
     if (dev.commands.length) {
@@ -790,6 +799,35 @@ export function createBluetoothView(section) {
     card.appendChild(commands);
     card.appendChild(commandEditor(dev));
     return card;
+  }
+
+  function pressRow(dev) {
+    const press = textInput(`press-${dev.id}`, { type: "text", inputmode: "numeric", value: String(dev.pressMs) });
+    const saveBtn = el("button", { type: "button", className: "btn btn-quiet btn-sm", text: "Save press duration" });
+    saveBtn.addEventListener("click", () => savePress(dev, press.input.value, saveBtn));
+    return el("div", {
+      className: "row",
+      attrs: { style: "margin-top:var(--space-3)" },
+      children: [
+        labeled(press.id, "Key press duration (ms)", press.input, "How long each key stays down, 5–500. Separate from the gap between keys."),
+        el("div", { className: "setup-actions", attrs: { style: "margin-top:0" }, children: [saveBtn] }),
+      ],
+    });
+  }
+
+  async function savePress(dev, value, btn) {
+    await withButton(btn, async () => {
+      try {
+        const res = await postHubForm("/bt/device", {
+          deviceId: dev.id, name: dev.name, type: dev.type, bdaddr: dev.bdaddr,
+          pressMs: String(clampPressMs(value)),
+        });
+        savedOut.show({ kind: "ok", message: res.msg || `Saved press duration for ${dev.name}.` });
+        await loadInventory();
+      } catch (err) {
+        savedOut.show({ kind: "error", message: errMsg(err) });
+      }
+    });
   }
 
   /* A saved Standard-keyboard target can be a Harmony device: an IP device
@@ -989,10 +1027,11 @@ export function createBluetoothView(section) {
     }
     await withButton(addBtn, async () => {
       try {
-        const res = await postHubForm("/bt/device", { name, type, bdaddr: addr });
+        const res = await postHubForm("/bt/device", { name, type, bdaddr: addr, pressMs: String(clampPressMs(addPress.input.value)) });
         savedOut.show({ kind: "ok", message: res.msg || `Saved device ${name}.` });
         addName.input.value = "";
         addAddr.input.value = "";
+        addPress.input.value = "5";
         await loadInventory();
       } catch (err) {
         savedOut.show({ kind: "error", message: errMsg(err) });

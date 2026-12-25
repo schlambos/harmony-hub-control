@@ -34,7 +34,7 @@ int hub_broker_present(void) {
 
 int hub_broker_call(unsigned op, unsigned flags, const char *hub_id,
                     const char *cmd, const char *data, const char *aux,
-                    int timeout_ms, int gap_ms, char *out, size_t outlen) {
+                    int timeout_ms, int gap_ms, int press_ms, char *out, size_t outlen) {
     struct sockaddr_un addr;
     struct hubd_req_hdr hdr;
     struct hubd_reply_hdr reply_hdr;
@@ -78,6 +78,7 @@ int hub_broker_call(unsigned op, unsigned flags, const char *hub_id,
     hdr.timeout_ms = (uint32_t)timeout_ms;
     hdr.deadline_ms = (uint64_t)call_deadline;
     hdr.gap_ms = (uint32_t)(gap_ms > 0 ? gap_ms : 0);
+    hdr.press_ms = (uint32_t)(press_ms > 0 ? press_ms : 0);
     hdr.hub_id_len = (uint32_t)hub_id_len;
     hdr.cmd_len = (uint32_t)cmd_len;
     hdr.data_len = (uint32_t)data_len;
@@ -126,6 +127,6 @@ int hub_broker_call(unsigned op, unsigned flags, const char *hub_id,
 }
 
 int hub_broker_status(char *out, size_t outlen) {
-    return hub_broker_call(HUBD_OP_STATUS, 0, NULL, NULL, NULL, NULL, 2000, 0,
+    return hub_broker_call(HUBD_OP_STATUS, 0, NULL, NULL, NULL, NULL, 2000, 0, 0,
                            out, outlen);
 }

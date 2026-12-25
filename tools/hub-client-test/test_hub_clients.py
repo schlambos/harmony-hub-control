@@ -888,6 +888,93 @@ class HubClientTests(unittest.TestCase):
         # reports share it.
         self.assertEqual(server.connections, 1)
 
+    # --- key press duration (per-device pressMs) -----------------------------
+    #
+    # The press-to-release sleep inside one sequence line is the device's
+    # pressMs (5 ms before this setting existed).  The fake hal timestamps
+    # each report as it arrives, so the hold is measured server-side, not
+    # by wall-clock on the client.
+
+    PRESS_TEXT = "A1010000520000000000|A1010000000000000000\n"
+    PRESS_DATA = '{"type":"btkeyboard","bdaddr":"AA:BB:CC:DD:EE:FF"}'
+
+    def _report_times(self, *probe_args):
+        times = []
+
+        def script(payload, index, conn):
+            text = payload.decode("utf-8", "replace")
+            if '"cmd":"bthid.status"' in text:
+                return encode_ltcp(json.dumps({
+                    "id": 1, "code": 200, "connected": True,
+                    "type": "btkeyboard", "bdaddr": "AA:BB:CC:DD:EE:FF",
+                }).encode())
+            if '"cmd":"bthid.report"' in text:
+                times.append(time.monotonic())
+            return encode_ltcp(json.dumps({"id": 1, "code": 200}).encode())
+
+        server = LtcpServer(script)
+        server.start()
+        server.ready.wait(2)
+        try:
+            got = probe(*probe_args)
+        finally:
+            server.stop()
+        return got, times
+
+    def test_press_duration_holds_the_key(self):
+        got, times = self._report_times(
+            "ltcp-seq", "bthid.report", self.PRESS_DATA,
+            "8", "15", "1", self.PRESS_TEXT, "13000", "120")
+        self.assertEqual(int(got["rc"]), HUB_LTCP_OK, got["raw"])
+        self.assertEqual(int(got["sent"]), 2, got["raw"])
+        self.assertEqual(len(times), 2)
+        hold = times[1] - times[0]
+        self.assertGreaterEqual(hold, 0.09, "pressMs 120 must hold the key: %.3fs" % hold)
+        self.assertLess(hold, 2.0, "pressMs 120 hold ran away: %.3fs" % hold)
+
+    def test_press_duration_default_is_five_ms(self):
+        got, times = self._report_times(
+            "ltcp-seq", "bthid.report", self.PRESS_DATA,
+            "8", "15", "1", self.PRESS_TEXT, "13000")
+        self.assertEqual(int(got["rc"]), HUB_LTCP_OK, got["raw"])
+        self.assertEqual(len(times), 2)
+        hold = times[1] - times[0]
+        self.assertLess(hold, 0.09, "default press must stay at 5 ms: %.3fs" % hold)
+
+    def test_press_duration_is_clamped(self):
+        got, times = self._report_times(
+            "ltcp-seq", "bthid.report", self.PRESS_DATA,
+            "8", "15", "1", self.PRESS_TEXT, "13000", "9999")
+        self.assertEqual(int(got["rc"]), HUB_LTCP_OK, got["raw"])
+        self.assertEqual(len(times), 2)
+        hold = times[1] - times[0]
+        self.assertGreaterEqual(hold, 0.4, "pressMs 9999 must clamp to 500: %.3fs" % hold)
+        self.assertLess(hold, 2.0, "pressMs 9999 was not clamped: %.3fs" % hold)
+        got, times = self._report_times(
+            "ltcp-seq", "bthid.report", self.PRESS_DATA,
+            "8", "15", "1", self.PRESS_TEXT, "13000", "1")
+        self.assertEqual(int(got["rc"]), HUB_LTCP_OK, got["raw"])
+        self.assertEqual(len(times), 2)
+        hold = times[1] - times[0]
+        self.assertLess(hold, 0.09, "pressMs 1 must clamp to 5: %.3fs" % hold)
+
+    def test_long_press_sequence_fits_scaled_deadline(self):
+        # 26 keys at 500 ms press + 15 ms gap need about 13.4 s of sleeps:
+        # past the old 8 s + 5 s chunk deadline, inside the scaled one
+        # (deadline + keys x pressMs, as run_hal_json_binary_sequence sets).
+        text = self.PRESS_TEXT * 26
+        got, times = self._report_times(
+            "ltcp-seq", "bthid.report", self.PRESS_DATA,
+            "8", "15", "1", text, str(13000 + 26 * 500), "500")
+        self.assertEqual(int(got["rc"]), HUB_LTCP_OK, got["raw"])
+        self.assertEqual(int(got["sent"]), 52, got["raw"])
+        self.assertEqual(len(times), 52)
+        # The same sequence under the old unscaled deadline must fail.
+        got, times = self._report_times(
+            "ltcp-seq", "bthid.report", self.PRESS_DATA,
+            "8", "15", "1", text, "13000", "500")
+        self.assertNotEqual(int(got["rc"]), HUB_LTCP_OK, got["raw"])
+
     # --- stock hal's own parser (#574) ---------------------------------------
     #
     # hub_ltcp_sequence reuses one connection for a whole bthid.report

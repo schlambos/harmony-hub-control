@@ -269,9 +269,10 @@ seed({ ContentUser = false, CD_555 = false, CD_666 = false })
 r = call("CommitFavorites", { deviceId = "777", positions = { { number = "1", name = "One" } } })
 cd = fileJson("CD_777")
 local lineup = cd and next(cd.services)
-check("create: with no lineup anywhere a new one is made, and no user record",
+check("create: with no lineup anywhere a new one is made, and a user record that names it",
   r.ok == true and type(lineup) == "string" and lineup:match("^{[%x%-]+}$") ~= nil and
-  hub.files.ContentUser == nil, hub.files.CD_777 and hub.files.CD_777.text)
+  hub.files.ContentUser ~= nil and fileJson("ContentUser").preferences["777"][lineup] ~= nil,
+  hub.files.CD_777 and hub.files.CD_777.text)
 seed()
 r = call("CommitFavorites", { deviceId = "888", positions = { { number = "1", name = "One" } } })
 check("create: refused for a device made on the hub", r.ok == false and hub.files.CD_888 == nil and
@@ -587,6 +588,44 @@ seedTiles()
 answer = change("900")
 check("hook: with nothing running the tile still runs when only one list has it", #pressed == 1 and #tuned == 0)
 
+-- #748: a dual-transport (Transport 65) device keeps its IP command under
+-- "64" .. name, and a Roku-role activity's tuner is the Roku.
+local dual = device("777", { "PowerOn" })
+dual.commands["64directionleft"] = { name = "64directionleft" }
+dual.isIpIRSupported = true
+account = watching(true)
+account.devices["777"] = dual
+setAccount(account)
+seedTiles({ CD_555 = { id = "rec-555", services = { ["{svc}"] = { dialPositions = {
+  { number = "3", name = "News", station = "s2" },
+  { number = "905", name = "Left", station = "a5", action = { deviceId = "777", command = "DirectionLeft" } },
+} } } } })
+answer = change("905")
+check("hook: a dual-transport device's IP command runs", #pressed == 1 and
+  pressed[1].action.command == "DirectionLeft" and #tuned == 0, encodeJson(pressed))
+dual.isIpIRSupported = false
+answer = change("905")
+check("hook: the IP command of a device that is not dual-transport is still not loaded", answer == "tuned" and #pressed == 0)
+
+account = watching(true)
+account.activities["100"].roles = { ControlsRokuActivityRole = "555" }
+setAccount(account)
+seedTiles({
+  CD_555 = { id = "rec-555", services = { ["{svc}"] = { dialPositions = {
+    { number = "3", name = "News", station = "s2" },
+    { number = "901", name = "Garage", station = "a1", action = { deviceId = "777", command = "Input 2" } },
+  } } } },
+  CD_666 = { id = "rec-666", services = { ["{svc}"] = { dialPositions = {
+    { number = "901", name = "Plain on another box", station = "b1" },
+  } } } },
+})
+answer = change("901")
+check("hook: a Roku-role activity's tile survives a plain channel of that number on another list", #pressed == 1 and
+  pressed[1].action.command == "Input 2" and #tuned == 0, encodeJson(pressed))
+answer = change("3")
+check("hook: a Roku-role activity still tunes its plain channel", answer == "tuned" and #tuned == 1 and
+  tuned[1].channel == "3" and #pressed == 0)
+
 tuned, pressed = {}, {}
 answer = handler.processChangeChannel("harmony.engine?changeChannel", "changechannel", { group = "1" })
 check("hook: a request with no channel goes straight to the engine", answer == "tuned" and #pressed == 0)
@@ -709,6 +748,135 @@ check("#516 Roku: ContentUser follows, under the device id",
   hub.files.ContentUser.text)
 
 
+do
+  local function seedProviderLineup(overrides, missingNumber)
+    local stations, channels, service = {}, {}, {}
+    for i = 1, 22 do
+      local id = tostring(1000 + i)
+      stations[i] = {id = i == 1 and 1001 or id}
+      channels[i] = {
+        number = i == 3 and 3 or tostring(i),
+        station = {id = i == 3 and 1003 or id, fullName = "Lineup " .. i},
+      }
+    end
+    if overrides then
+      local last = {name = "Override Last", station = "1022"}
+      if not missingNumber then last.number = "224" end
+      service.dialPositions = {
+        {number = "202", name = "Override Two", station = 1002, image = "cccc-02.png"},
+        last,
+      }
+    end
+    seed({
+      CD_555 = {id = "rec-555", services = {["{svc}"] = service}},
+      ContentUser = {id = "user", preferences = {
+        ["555"] = {["{svc}"] = {stations = stations}},
+      }},
+      ["CS_{svc}"] = {id = "{svc}", channels = channels},
+    })
+  end
+
+  local function providerPositions(overrides, missingNumber)
+    local positions = {}
+    for i = 1, 22 do
+      positions[i] = {number = tostring(i), name = "Lineup " .. i, station = tostring(1000 + i)}
+      if overrides and i == 2 then
+        positions[i].number = "202"
+        positions[i].name = "Override Two"
+        positions[i].image = "cccc-02.png"
+      elseif overrides and i == 22 then
+        positions[i].name = "Override Last"
+        if not missingNumber then positions[i].number = "224" end
+      end
+    end
+    return positions
+  end
+
+  local function positionsMatch(actual, expected)
+    if type(actual) ~= "table" or #actual ~= #expected then return false end
+    for i, position in ipairs(expected) do
+      local listed = actual[i]
+      if listed.number ~= position.number or listed.name ~= position.name or
+          listed.station ~= position.station or listed.image ~= position.image then
+        return false
+      end
+    end
+    return true
+  end
+
+  local function dialStation(positions, id)
+    for _, position in ipairs(positions or {}) do
+      if tostring(position.station) == id then return position end
+    end
+    return nil
+  end
+
+  seedProviderLineup(true, true)
+  r = call("Favorites", {deviceId = "555"})
+  check("provider lineup: all 22 chosen stations use lineup data and dial overrides",
+    r.ok == true and r.count == 22 and positionsMatch(r.positions, providerPositions(true, true)), encodeJson(r))
+  check("provider lineup: an override without a number uses the lineup number",
+    r.count == 22 and r.positions[22].number == "22" and r.positions[22].name == "Override Last", encodeJson(r))
+
+  seedProviderLineup(false)
+  r = call("Favorites", {deviceId = "555"})
+  check("provider lineup: no dialPositions still lists all 22 lineup stations",
+    r.ok == true and r.count == 22 and positionsMatch(r.positions, providerPositions(false)), encodeJson(r))
+
+  seedProviderLineup(true)
+  r = call("Favorites", {deviceId = "555"})
+  local shown = {}
+  for _, position in ipairs(r.positions or {}) do
+    shown[#shown + 1] = {
+      number = position.number, name = position.name, station = position.station,
+      image = position.image, action = position.action,
+    }
+  end
+  r = call("CommitFavorites", {deviceId = "555", positions = shown})
+  local savedDial = fileJson("CD_555").services["{svc}"].dialPositions or {}
+  local userStations = fileJson("ContentUser").preferences["555"]["{svc}"].stations
+  local orderOk = #userStations == 22
+  if orderOk then
+    for i, station in ipairs(userStations) do
+      orderOk = orderOk and tostring(station.id) == tostring(1000 + i)
+    end
+  end
+  check("provider lineup commit: saving the shown list keeps every station in order",
+    r.ok == true and orderOk, encodeJson(r))
+  check("provider lineup commit: unmodified lineup stations get no new overrides",
+    r.ok == true and #savedDial == 2 and dialStation(savedDial, "1002") ~= nil and
+    dialStation(savedDial, "1022") ~= nil and dialStation(savedDial, "1001") == nil and
+    dialStation(savedDial, "1003") == nil, encodeJson(savedDial))
+
+  seedProviderLineup(true)
+  local changed = providerPositions(true)
+  changed[3].number = "203"
+  r = call("CommitFavorites", {deviceId = "555", positions = changed})
+  savedDial = fileJson("CD_555").services["{svc}"].dialPositions or {}
+  local added = dialStation(savedDial, "1003")
+  check("provider lineup commit: changing one lineup number writes exactly one new override",
+    r.ok == true and #savedDial == 3 and added ~= nil and added.number == "203" and
+    added.name == "Lineup 3" and dialStation(savedDial, "1002") ~= nil and
+    dialStation(savedDial, "1022") ~= nil, encodeJson(savedDial))
+
+  seedProviderLineup(true)
+  local removed = providerPositions(true)
+  table.remove(removed, 3)
+  r = call("CommitFavorites", {deviceId = "555", positions = removed})
+  savedDial = fileJson("CD_555").services["{svc}"].dialPositions or {}
+  userStations = fileJson("ContentUser").preferences["555"]["{svc}"].stations
+  orderOk = #userStations == 21
+  if orderOk then
+    for i, station in ipairs(userStations) do
+      local source = i < 3 and i or i + 1
+      orderOk = orderOk and tostring(station.id) == tostring(1000 + source)
+    end
+  end
+  check("provider lineup commit: removing a lineup station removes only that station",
+    r.ok == true and orderOk and #savedDial == 2 and dialStation(savedDial, "1003") == nil,
+    encodeJson({reply = r, dial = savedDial, stations = userStations}))
+end
+
 -- A station that isn't in the shown list can't be smuggled into the save:
 -- it isn't one of the entries the editor loaded.
 seed({
@@ -728,6 +896,545 @@ r = call("CommitFavorites", { deviceId = "555", positions = {
 } })
 check("hidden station: a save can't claim an entry the remote wasn't showing",
   r.ok == false and hub.files.CD_555.text == hiddenBefore, encodeJson(r))
+
+-- #784: a box added in Melodious has its own number as its key and no
+-- address. Its first favorites give it an address, a CD_ record under the
+-- same address and, on a hub that has none, the user record the remote reads.
+do
+  local BOX, RECEIVER, TV = "90000005", "90000006", "777"
+  local again
+  local function address(id) return "svcs.melodious.invalid/res/device/" .. id .. "-melodious" end
+  local function localDevice(id, name, fields)
+    local device = {
+      ["Id-"] = tonumber(id), Name = name, ContentProfileKey = tonumber(id), DeviceProfileUri = "",
+      Manufacturer = "Acme", DeviceType = 44, Transport = 1, ControlPort = 7, BTAddress = NULL,
+      AutoDetectedDevice = NULL, DeviceCapabilitiesWithPriority = {}, InterKeyDelay = 300,
+    }
+    for key, value in pairs(fields or {}) do device[key] = value end
+    return { Device = device, Commands = { { Name = "1", ["Id-"] = 39000001 } }, DeviceFeatures = {
+      { __type = "PowerFeature", PowerTypeId = 2, PowerToggleActions = { { IRCommandName = "PowerToggle", Order = 0 } } } } }
+  end
+  local function seedLocal(extra, devices)
+    local state = {
+      DeviceList = { DevicesWithFeatures = devices or {
+        localDevice(BOX, "Cable box"),
+        localDevice(RECEIVER, "Receiver", { DeviceType = 19 }),
+        { Device = { ["Id-"] = 777, Name = "TV", ContentProfileKey = 777,
+          DeviceProfileUri = "svcs.example.invalid/res/device/777-x=" } },
+      } },
+      Context = { HouseholdUserProfileUri = "svcs.example.invalid/res//household/1-x/user/default" },
+      CD_555 = false, CD_666 = false, ContentUser = false,
+    }
+    for name, value in pairs(extra or {}) do state[name] = value end
+    seed(state)
+  end
+  local OTHER_USER = { id = "user", location = { country = "XX" }, preferences = {
+    ["444"] = { ["{svc}"] = { stations = { { id = "gone" } }, bookmarks = { a = "b" } } } } }
+  local FIRST = { { number = "702", name = "News" }, { number = "5.1", name = "Kids" } }
+  local function commit(id, positions, etag)
+    local copy = {}
+    for i, position in ipairs(positions) do
+      copy[i] = {}
+      for key, value in pairs(position) do copy[i][key] = value end
+    end
+    return call("CommitFavorites", { deviceId = id, positions = copy, etag = etag })
+  end
+  local function held(name) return hub.files[name] ~= nil and not hub.files[name].gone end
+  local function records(pattern)
+    local found = 0
+    for name in pairs(hub.files) do
+      if name:find(pattern) and held(name) then found = found + 1 end
+    end
+    return found
+  end
+  local function deviceIn(id)
+    for _, entry in ipairs(fileJson("DeviceList").DevicesWithFeatures) do
+      if tostring(entry.Device["Id-"]) == id then return entry.Device end
+    end
+  end
+  local function wrote(name)
+    for _, saved in ipairs(hub.saves) do
+      if saved == name then return true end
+    end
+    return false
+  end
+  -- DeviceList as one text with sorted keys and the given addresses taken out.
+  local function devicesWithout(text, ids)
+    local list = decodeJson(text)
+    for _, entry in ipairs(list.DevicesWithFeatures) do
+      if ids[tostring(entry.Device["Id-"])] then entry.Device.DeviceProfileUri = "" end
+    end
+    return encodeJson(list)
+  end
+  -- The records name each other: the same stations, in the shown order.
+  local function agrees(id, count)
+    local record, user = fileJson("CD_" .. id), fileJson("ContentUser")
+    local shown = call("Favorites", { deviceId = id })
+    if not record or not user or shown.count ~= count then return false end
+    local dial = record.services[shown.serviceId].dialPositions
+    local chosen = user.preferences[id][shown.serviceId].stations
+    if #dial ~= count or #chosen ~= count then return false end
+    for i = 1, count do
+      if chosen[i].id ~= dial[i].station or shown.positions[i].station ~= dial[i].station then return false end
+    end
+    return true
+  end
+
+  for label, user in pairs({ ["no user record"] = false, ["a user record"] = OTHER_USER }) do
+    seedLocal({ ContentUser = user })
+    local devicesBefore, userBefore = hub.files.DeviceList.text, user and hub.files.ContentUser.text
+    r = call("Favorites", { deviceId = BOX })
+    check("local box, " .. label .. ": it can get a list, and opening the editor writes nothing",
+      r.ok == true and r.exists == false and r.canCreate == true and r.reason == nil and r.count == 0 and
+      #hub.saves == 0 and hub.published == 0 and hub.files.DeviceList.text == devicesBefore, encodeJson(r))
+
+    hub.staged[logoFile(1)] = png(54, 54, "box logo")
+    r = commit(BOX, { { number = "702", name = "News", logo = useLogo(1) }, FIRST[2] })
+    check("local box, " .. label .. ": the first save lists what was sent, in order",
+      r.ok == true and r.exists == true and r.count == 2 and r.positions[1].number == "702" and
+      r.positions[1].name == "News" and r.positions[1].stored == true and r.positions[2].number == "5.1" and
+      r.configVersion == digest.configVersion and hub.published == 1, encodeJson(r))
+    check("local box, " .. label .. ": the box and its record have the same address",
+      deviceIn(BOX).DeviceProfileUri == address(BOX) and held("CD_" .. BOX) and
+      fileJson("CD_" .. BOX).device_profile_uri == address(BOX) and
+      deviceIn(BOX).DeviceProfileUri:match("/device/(%d+)%-") == tostring(deviceIn(BOX).ContentProfileKey),
+      hub.files.DeviceList.text)
+    check("local box, " .. label .. ": nothing else in DeviceList changes",
+      devicesWithout(hub.files.DeviceList.text, { [BOX] = true }) == devicesWithout(devicesBefore, {}) and
+      hub.files.DeviceList.text:find('{"Device":{', 1, true) ~= nil, hub.files.DeviceList.text)
+    check("local box, " .. label .. ": the user record and the list name the same stations", held("ContentUser") and
+      agrees(BOX, 2), hub.files.ContentUser and hub.files.ContentUser.text)
+    local userNow = held("ContentUser") and fileJson("ContentUser") or {}
+    if user then
+      local rest = held("ContentUser") and fileJson("ContentUser") or { preferences = {} }
+      rest.preferences[BOX] = nil
+      check("local box, a user record: everything else in it is kept",
+        encodeJson(rest) == encodeJson(decodeJson(userBefore)), encodeJson(rest))
+    else
+      check("local box, no user record: the new one has stock's fields", type(userNow.id) == "string" and
+        userNow.id ~= "" and userNow.user_profile_uri == "svcs.example.invalid/res//household/1-x/user/default" and
+        next(userNow.preferences or {}) == BOX, encodeJson(userNow))
+    end
+
+    -- Every read decodes the stored text again, so this is a fresh load.
+    local writes = #hub.saves
+    again = call("Favorites", { deviceId = BOX })
+    check("local box, " .. label .. ": reopening it lists the same favorites", again.ok == true and
+      again.exists == true and encodeJson(again.positions) == encodeJson(r.positions) and again.etag == r.etag and
+      #hub.saves == writes, encodeJson(again))
+    if again.count == 2 then
+      local record = fileJson("CD_" .. BOX).id
+      r = commit(BOX, {
+        { number = "5.1", name = "Children", station = again.positions[2].station },
+        { number = "9", name = "Sport" },
+        { number = "702", name = "News", station = again.positions[1].station, image = again.positions[1].image },
+      }, again.etag)
+      check("local box, " .. label .. ": edited and saved again, with no record twice",
+        r.ok == true and r.count == 3 and r.positions[1].name == "Children" and r.positions[2].name == "Sport" and
+        r.positions[3].stored == true and agrees(BOX, 3) and records("^CD_") == 1 and
+        fileJson("CD_" .. BOX).id == record and fileJson("ContentUser").id == userNow.id, encodeJson(r))
+      hub.saves = {}
+      r = commit(BOX, { { number = "9", name = "Sport", station = r.positions[2].station } }, r.etag)
+      check("local box, " .. label .. ": later saves leave DeviceList and its address alone", r.ok == true and
+        agrees(BOX, 1) and not wrote("DeviceList") and deviceIn(BOX).DeviceProfileUri == address(BOX), encodeJson(r))
+      r = commit(RECEIVER, FIRST)
+      check("local box, " .. label .. ": a second local device gets an address and list of its own", r.ok == true and
+        deviceIn(RECEIVER).DeviceProfileUri == address(RECEIVER) and address(RECEIVER) ~= address(BOX) and
+        agrees(RECEIVER, 2) and agrees(BOX, 1) and records("^CD_") == 2 and
+        deviceIn(TV).DeviceProfileUri == "svcs.example.invalid/res/device/777-x=", hub.files.DeviceList.text)
+    end
+  end
+
+  seedLocal()
+  r = commit(BOX, {})
+  check("local box: a first save with no favorites writes nothing", r.ok == true and r.exists == false and
+    r.count == 0 and #hub.saves == 0 and hub.published == 0, encodeJson(r))
+
+  -- A device from Logitech has an address. Without a user record its list was
+  -- saved and came back empty.
+  seedLocal()
+  r = commit(TV, FIRST)
+  check("profiled box, no user record: the first save makes it and reads back", r.ok == true and r.count == 2 and
+    held("ContentUser") and agrees(TV, 2) and not wrote("DeviceList") and
+    fileJson("CD_777").device_profile_uri == "svcs.example.invalid/res/device/777-x=", encodeJson(r))
+  seed({ ContentUser = false })
+  r = commit("555", { { number = "8", name = "Eight" } })
+  check("profiled box with a list, no user record: a save makes it and keeps the entries nothing showed",
+    r.ok == true and r.count == 1 and r.positions[1].name == "Eight" and not wrote("DeviceList") and
+    held("ContentUser") and #fileJson("ContentUser").preferences["555"]["{svc}"].stations == 1 and
+    #fileJson("CD_555").services["{svc}"].dialPositions == 4, hub.files.CD_555.text)
+
+  -- What a first save must not guess at or replace.
+  local function broken(name, state)
+    return function()
+      hub.files[name] = { text = '{"id":"kept","preferences":{', etag = '"b"', hetag = "9" }
+      for key, value in pairs(state or {}) do hub.files[name][key] = value end
+    end
+  end
+  local unsafe = {
+    { "a key that isn't a number", nil, { localDevice(BOX, "Box", { ContentProfileKey = BOX }) } },
+    { "no key", nil, { localDevice(BOX, "Box", { ContentProfileKey = NULL }) } },
+    { "another device's key, with no address on either", nil,
+      { localDevice(BOX, "Box", { ContentProfileKey = 90000006 }), localDevice(RECEIVER, "Receiver") } },
+    { "another device that keeps its list under this key", nil,
+      { localDevice(BOX, "Box"), localDevice(RECEIVER, "Receiver", { ContentProfileKey = 90000005 }) } },
+    { "another device whose address names this key", nil, { localDevice(BOX, "Box"),
+      localDevice(RECEIVER, "Receiver", { DeviceProfileUri = "svcs.example.invalid/res/device/90000005-y=" }) } },
+    { "an address that names another key", nil,
+      { localDevice(BOX, "Box", { DeviceProfileUri = "svcs.example.invalid/res/device/123-y=" }) } },
+    { "a list the hub can't decode", broken("CD_" .. BOX) },
+    { "a list file the store doesn't list", broken("CD_" .. BOX, { orphan = true }) },
+    { "a user record the hub can't decode", broken("ContentUser") },
+    { "a user record the hub can't open", broken("ContentUser", { locked = true }) },
+    { "a user record file the store doesn't list", broken("ContentUser", { orphan = true }) },
+    { "a user record whose preferences aren't an object", broken("ContentUser", { text = '{"id":"u","preferences":"x"}' }) },
+    { "a user record whose entry for the device isn't an object",
+      broken("ContentUser", { text = '{"id":"u","preferences":{"90000005":"x"}}' }) },
+    { "stations for the device and no list", broken("ContentUser",
+      { text = '{"id":"u","preferences":{"90000005":{"{svc}":{"stations":[{"id":"s1"}]}}}}' }) },
+    { "stations under any of its services and no list", broken("ContentUser", { text =
+      '{"id":"u","preferences":{"90000005":{"{a}":{"stations":[]},"{b}":{"stations":[{"id":"s1"}]},"{c}":{}}}}' }) },
+    { "a user record whose stations aren't a list", broken("ContentUser",
+      { text = '{"id":"u","preferences":{"90000005":{"{svc}":{"stations":"x"}}}}' }) },
+  }
+  for _, case in ipairs(unsafe) do
+    seedLocal(nil, case[3])
+    if case[2] then case[2]() end
+    local before = {}
+    for name, file in pairs(hub.files) do before[name] = file.text or file.bytes end
+    r = call("Favorites", { deviceId = BOX })
+    local reply = commit(BOX, FIRST)
+    local same = true
+    for name, file in pairs(hub.files) do
+      if file.gone or before[name] ~= (file.text or file.bytes) then same = false end
+    end
+    check("unsafe first list: " .. case[1] .. " is refused before anything is written",
+      r.ok == true and r.exists == false and r.canCreate == false and type(r.reason) == "string" and
+      reply.ok == false and reply.error == r.reason and same and #hub.saves == 0 and hub.published == 0,
+      encodeJson({ r, reply }))
+  end
+  for label, state in pairs({ ["can't decode"] = {}, ["can't open"] = { locked = true }, ["doesn't list"] = { orphan = true } }) do
+    seed()
+    broken("ContentUser", state)()
+    local listBefore, userBefore = hub.files.CD_555.text, hub.files.ContentUser.text
+    r = commit("555", FIRST)
+    check("a box with a list, and a user record the store " .. label .. ": the save is refused",
+      r.ok == false and #hub.saves == 0 and hub.files.CD_555.text == listBefore and
+      hub.files.ContentUser.text == userBefore and hub.published == 0, encodeJson(r))
+  end
+  -- An entry with nothing chosen in it is a blank setup: null, or no stations.
+  for _, entry in ipairs({ "null", "{}", '{"{svc}":{"stations":[],"bookmarks":{"a":"b"}}}' }) do
+    seedLocal()
+    broken("ContentUser", { text = '{"id":"u","preferences":{"90000005":' .. entry .. '}}' })()
+    r = call("Favorites", { deviceId = BOX })
+    local reply = commit(BOX, FIRST)
+    check("blank user entry " .. entry .. ": the first save works and keeps what else is there", r.canCreate == true and
+      reply.ok == true and agrees(BOX, 2) and (entry:find("bookmarks", 1, true) == nil or
+        fileJson("ContentUser").preferences[BOX]["{svc}"].bookmarks.a == "b"), encodeJson({ r, reply }))
+  end
+  seedLocal()
+  hub.files.DeviceList.locked = true
+  r = commit(BOX, FIRST)
+  check("a DeviceList the hub can't read: the save is refused", r.ok == false and #hub.saves == 0 and
+    records("^CD_") == 0 and not held("ContentUser"), encodeJson(r))
+
+  seedLocal()
+  hub.onGet = function(name)
+    if name == "DeviceList" then hub.onGet = nil return true end -- the first read fails, the next works
+  end
+  r = call("Favorites", { deviceId = BOX })
+  check("a DeviceList that fails to read once: the list still answers", r.ok == true and r.canCreate == true, encodeJson(r))
+
+  -- codex_webui edits DeviceList as a file while a save runs.
+  local function renamed(text) return (text:gsub('"Receiver"', '"Amp"')) end
+  seedLocal()
+  hub.staged[logoFile(1)] = png(54, 54)
+  hub.onSave = function(name)
+    if name:find("^ci_") then hub.files.DeviceList.text = renamed(hub.files.DeviceList.text) end
+  end
+  r = commit(BOX, { { number = "1", name = "One", logo = useLogo(1) } })
+  hub.onSave = nil
+  check("DeviceList changed before the address is saved: refused, and the newer list stays",
+    r.ok == false and type(r.error) == "string" and deviceIn(RECEIVER).Name == "Amp" and
+    deviceIn(BOX).DeviceProfileUri == "" and not wrote("DeviceList") and records("^CD_") == 0 and
+    not held("ContentUser") and records("^ci_") == 2 and hub.published == 0, encodeJson(r))
+  r = commit(BOX, FIRST)
+  check("DeviceList changed before the address is saved: trying again works on the newer list", r.ok == true and
+    agrees(BOX, 2) and deviceIn(RECEIVER).Name == "Amp" and deviceIn(BOX).DeviceProfileUri == address(BOX), encodeJson(r))
+
+  -- Each write in turn: refused by the store, or cut short on a full flash,
+  -- where the stock store still answers that it saved. DeviceList is written
+  -- last, so a small record that fails means it is never touched.
+  for _, name in ipairs({ "logo", "DeviceList", "CD_" .. BOX, "ContentUser" }) do
+    for _, how in ipairs({ "failSave", "cutSave" }) do
+      for label, user in pairs({ ["a new"] = false, ["an old"] = OTHER_USER }) do
+        if not (name == "logo" and how == "cutSave") then
+          seedLocal({ ContentUser = user })
+          hub.staged[logoFile(1)] = png(54, 54)
+          local devices = hub.files.DeviceList
+          local devicesText, devicesEtag, devicesHetag = devices.text, devices.etag, devices.hetag
+          local userBefore = user and hub.files.ContentUser.text
+          local userEtag = user and hub.files.ContentUser.etag
+          if name == "logo" then
+            hub.onSave = function(saving) if saving:find("^ci_") then hub.failSave, hub.onSave = saving, nil end end
+          else
+            hub[how] = name
+          end
+          r = commit(BOX, { { number = "1", name = "One", logo = useLogo(1) } })
+          local where = name .. (how == "failSave" and " not saved" or " cut short") .. ", " .. label .. " user record"
+          local now = hub.files.DeviceList
+          check("failure: " .. where .. ": the hub is as it was", r.ok == false and type(r.error) == "string" and
+            (name == "logo" or r.rolledBack == true) and wrote("DeviceList") == (name == "DeviceList") and
+            now.text == devicesText and now.etag == devicesEtag and
+            now.hetag == devicesHetag and records("^CD_") == 0 and records("^ci_") == 2 and hub.published == 0 and
+            (user and encodeJson(fileJson("ContentUser")) == encodeJson(decodeJson(userBefore)) and
+              hub.files.ContentUser.etag == userEtag or not user and not held("ContentUser")), encodeJson(r))
+          hub.staged[logoFile(1)] = png(54, 54)
+          r = commit(BOX, { { number = "1", name = "One", logo = useLogo(1) } })
+          check("failure: " .. where .. ": the same save then works, once", r.ok == true and r.count == 1 and
+            agrees(BOX, 1) and records("^CD_") == 1 and records("^ci_") == 3 and hub.published == 1 and
+            deviceIn(BOX).DeviceProfileUri == address(BOX), encodeJson(r))
+        end
+      end
+    end
+  end
+
+  -- Another writer replaced DeviceList before the save could check its own.
+  seedLocal()
+  hub.afterSave = function(name)
+    if name == "DeviceList" then
+      hub.afterSave = nil
+      hub.files.DeviceList.text = renamed(hub.files.DeviceList.text)
+    end
+  end
+  r = commit(BOX, FIRST)
+  check("undo: a DeviceList changed since is left as it is, and the save says so", r.ok == false and
+    r.rolledBack == false and deviceIn(RECEIVER).Name == "Amp" and records("^CD_") == 0 and
+    not held("ContentUser") and hub.published == 0, encodeJson(r))
+  r = commit(BOX, FIRST)
+  check("undo: trying again after that uses the same address", r.ok == true and agrees(BOX, 2) and
+    deviceIn(BOX).DeviceProfileUri == address(BOX) and deviceIn(RECEIVER).Name == "Amp", encodeJson(r))
+
+  seedLocal()
+  hub.onSave = function(name)
+    if name == "ContentUser" and held("CD_" .. BOX) then hub.files["CD_" .. BOX].locked = true end
+  end
+  r = commit(BOX, FIRST)
+  hub.onSave = nil
+  check("a first list that can't be read back isn't reported as saved", r.ok == false and r.rolledBack == true and
+    records("^CD_") == 0 and not held("ContentUser") and deviceIn(BOX).DeviceProfileUri == "" and
+    hub.published == 0, encodeJson(r))
+
+  -- The user record can't be taken back: its list and logo have to stay with
+  -- it, or the hub would have stations for a list it doesn't have.
+  seedLocal()
+  hub.staged[logoFile(1)] = png(54, 54)
+  hub.failSave, hub.stuck = "DeviceList", "ContentUser"
+  r = commit(BOX, { { number = "1", name = "One", logo = useLogo(1) } })
+  again = call("Favorites", { deviceId = BOX })
+  check("undo: a user record that can't be removed keeps its list and logo", r.ok == false and
+    r.rolledBack == false and hub.published == 0 and agrees(BOX, 1) and (again.positions or { {} })[1].stored == true and
+    deviceIn(BOX).DeviceProfileUri == "", encodeJson({ r, again }))
+  r = commit(BOX, { { number = "1", name = "One", station = (again.positions or { {} })[1].station } }, again.etag)
+  check("undo: the next save finishes that one", r.ok == true and agrees(BOX, 1) and records("^CD_") == 1 and
+    deviceIn(BOX).DeviceProfileUri == address(BOX), encodeJson(r))
+
+  -- The undo looks at DeviceList first: codex_webui may have added a device to
+  -- it since. A look that fails, once or every time, says nothing about it.
+  local function undoneOver(leave, how, always)
+    seedLocal()
+    local before, left = hub.files.DeviceList.text, nil
+    hub.afterSave = function(name)
+      if name ~= "DeviceList" then return end
+      hub.afterSave = nil
+      left = leave(hub.files.DeviceList.text)
+      hub.files.DeviceList.text = left
+      hub.onOpen = function(opened)
+        if opened ~= "DeviceList" then return nil end
+        if not always then hub.onOpen = nil end
+        return how
+      end
+    end
+    local reply = commit(BOX, FIRST)
+    hub.onOpen = nil
+    return reply, before, left
+  end
+  local function withSoundbar(text)
+    local list = decodeJson(text)
+    table.insert(list.DevicesWithFeatures, localDevice("90000007", "Soundbar"))
+    return encodeJson(list)
+  end
+  local function nothing() return "" end
+  for _, how in ipairs({ "open", "read" }) do
+    local before, left
+    for _, always in ipairs({ false, true }) do
+      local where = "undo, " .. (always and "every " or "one ") .. how .. " of DeviceList failing: "
+      r, before, left = undoneOver(withSoundbar, how, always)
+      check(where .. "a newer list stays, and the save says it isn't undone", r.ok == false and
+        r.rolledBack == false and hub.files.DeviceList.text == left and records("^CD_") == 0 and
+        not held("ContentUser") and hub.published == 0, encodeJson(r))
+      r = commit(BOX, FIRST)
+      check(where .. "the next save works on the newer list", r.ok == true and agrees(BOX, 2) and
+        deviceIn("90000007") ~= nil and deviceIn(BOX).DeviceProfileUri == address(BOX), encodeJson(r))
+    end
+    r, before = undoneOver(nothing, how, false)
+    check("undo, one " .. how .. " of DeviceList failing: an empty file, left by this save's own write, is put right",
+      r.ok == false and r.rolledBack == true and hub.files.DeviceList.text == before and
+      records("^CD_") == 0 and not held("ContentUser"), encodeJson(r))
+    r = undoneOver(nothing, how, true)
+    check("undo, every " .. how .. " of DeviceList failing: an empty file can't be told from a newer list and is left",
+      r.ok == false and r.rolledBack == false and hub.files.DeviceList.text == "", encodeJson(r))
+  end
+
+  -- The undo's own writes fail as well: refused, refused while the stock store
+  -- answers that it saved, or cut short. The user record was there before,
+  -- with another device's preferences in it.
+  local ONE = { { number = "1", name = "One", logo = useLogo(1) } }
+  local function sameUser(text, without)
+    local readable, user = pcall(fileJson, "ContentUser")
+    if not readable then return false end
+    if without then user.preferences[without] = nil end
+    return encodeJson(user) == encodeJson(decodeJson(text))
+  end
+  local function finishes(id)
+    local shown = call("Favorites", { deviceId = id })
+    local position = (shown.positions or { {} })[1]
+    local reply = commit(id, { { number = "1", name = "One", station = position.station, image = position.image } }, shown.etag)
+    return reply.ok == true and position.stored == true and agrees(id, 1) and records("^CD_") == 1 and
+      records("^ci_") == 3 and hub.published == 1, encodeJson({ shown, reply })
+  end
+  for _, how in ipairs({ "failSave", "lostSave", "cutSave" }) do
+    for _, always in ipairs({ false, true }) do
+      seedLocal({ ContentUser = OTHER_USER })
+      hub.staged[logoFile(1)] = png(54, 54)
+      local devicesBefore, userBefore = hub.files.DeviceList.text, hub.files.ContentUser.text
+      hub.failSave = "DeviceList"
+      hub.onSave = function(name)
+        if name == "ContentUser" and wrote("DeviceList") then
+          hub[how] = name
+          if not always then hub.onSave = nil end
+        end
+      end
+      r = commit(BOX, ONE)
+      hub.onSave = nil
+      local where = "undo: the old user record's restore, " .. how .. (always and " every time" or " once")
+      if not always then
+        check(where .. ": tried again, and the hub is as it was", r.ok == false and r.rolledBack == true and
+          sameUser(userBefore) and hub.files.DeviceList.text == devicesBefore and records("^CD_") == 0 and
+          records("^ci_") == 2 and hub.published == 0, encodeJson(r))
+        hub.staged[logoFile(1)] = png(54, 54)
+        r = commit(BOX, ONE)
+        check(where .. ": the same save then works", r.ok == true and agrees(BOX, 1) and
+          sameUser(userBefore, BOX), encodeJson(r))
+      else
+        check(where .. ": says so, and the list and logo stay", r.ok == false and r.rolledBack == false and
+          records("^CD_") == 1 and records("^ci_") == 3 and hub.files.DeviceList.text == devicesBefore and
+          hub.published == 0, encodeJson(r))
+        if how == "cutSave" then
+          -- The stock store writes in place: this record is damaged now.
+          local writes = #hub.saves
+          r = commit(BOX, FIRST)
+          check(where .. ": the next save is refused, with the reason", r.ok == false and #hub.saves == writes and
+            type(r.error) == "string" and r.error:find("couldn't read", 1, true) ~= nil, encodeJson(r))
+        else
+          check(where .. ": the other device's preferences are intact", sameUser(userBefore, BOX),
+            hub.files.ContentUser.text)
+          local done, detail = finishes(BOX)
+          check(where .. ": the next save finishes it", done and deviceIn(BOX).DeviceProfileUri == address(BOX), detail)
+        end
+      end
+    end
+  end
+
+  -- Refused from the save itself on, the user record never changed.
+  for _, how in ipairs({ "failSave", "lostSave" }) do
+    seedLocal({ ContentUser = OTHER_USER })
+    hub.staged[logoFile(1)] = png(54, 54)
+    local userBefore, userEtag = hub.files.ContentUser.text, hub.files.ContentUser.etag
+    hub.onSave = function(name) if name == "ContentUser" then hub[how] = name end end
+    r = commit(BOX, ONE)
+    hub.onSave = nil
+    check("undo: a user record that was never changed, " .. how .. ": the hub is as it was", r.ok == false and
+      r.rolledBack == true and hub.files.ContentUser.text == userBefore and hub.files.ContentUser.etag == userEtag and
+      records("^CD_") == 0 and records("^ci_") == 2 and not wrote("DeviceList"), encodeJson(r))
+  end
+
+  -- `name` is saved but can't be read back, and then `undo` can't be put back.
+  local function neitherWay(name, undo, how)
+    hub.staged[logoFile(1)] = png(54, 54)
+    hub.afterSave = function(saved)
+      if saved ~= name then return end
+      hub.afterSave = nil
+      hub.onGet = function(read) if read == name then hub.onGet = nil return true end end
+      hub.onSave = function(saving) if saving == undo then hub[how] = saving end end
+    end
+  end
+  for _, how in ipairs({ "failSave", "lostSave" }) do
+    seedLocal({ ContentUser = OTHER_USER })
+    local userBefore = hub.files.ContentUser.text
+    neitherWay("ContentUser", "ContentUser", how)
+    r = commit(TV, ONE)
+    hub.onSave = nil
+    check("undo: a box from Logitech whose user record stays, " .. how .. ": so do its list and logo", r.ok == false and
+      r.rolledBack == false and agrees(TV, 1) and records("^ci_") == 3 and sameUser(userBefore, TV) and
+      not wrote("DeviceList") and hub.published == 0, encodeJson(r))
+    local done, detail = finishes(TV)
+    check("undo: a box from Logitech whose user record stays, " .. how .. ": the next save finishes it", done, detail)
+  end
+
+  -- A first list that can't be taken back.
+  seedLocal()
+  hub.staged[logoFile(1)] = png(54, 54)
+  hub.failSave, hub.stuck = "DeviceList", "CD_" .. BOX
+  r = commit(BOX, ONE)
+  hub.stuck = nil
+  check("undo: a first list that can't be removed keeps its logo", r.ok == false and r.rolledBack == false and
+    records("^CD_") == 1 and records("^ci_") == 3 and not held("ContentUser") and hub.published == 0, encodeJson(r))
+  r = commit(BOX, FIRST)
+  check("undo: a first list that can't be removed: the next save works", r.ok == true and r.count == 2 and
+    deviceIn(BOX).DeviceProfileUri == address(BOX), encodeJson(r))
+
+  -- A list that was there before and can't be put back.
+  for _, how in ipairs({ "failSave", "lostSave", "cutSave" }) do
+    for _, name in ipairs({ "CD_555", "ContentUser" }) do
+      seed()
+      local userBefore = hub.files.ContentUser.text
+      neitherWay(name, "CD_555", how)
+      r = commit("555", { ONE[1], { number = "2", name = "Kids", station = "s1", image = "cccc-02.png" } })
+      hub.onSave = nil
+      local where = "undo: an old list's restore, " .. how .. " after " .. name
+      check(where .. ": says so, and the new logo stays with it", r.ok == false and r.rolledBack == false and
+        records("^ci_") == 3 and sameUser(userBefore) and hub.published == 0, encodeJson(r))
+      if how == "cutSave" then
+        check(where .. ": the next save is refused, with the reason", commit("555", FIRST).ok == false and
+          (call("Favorites", { deviceId = "555" }).reason or ""):find("couldn't read", 1, true) ~= nil)
+      else
+        local kept = true
+        for _, position in ipairs(fileJson("CD_555").services["{svc}"].dialPositions) do
+          kept = kept and (position.image == nil or stored("ci_" .. position.image:gsub("%.png$", "")))
+        end
+        r = commit("555", { { number = "2", name = "Kids", station = "s1" } }, call("Favorites", { deviceId = "555" }).etag)
+        check(where .. ": every logo it names is there, and the next save works", kept and r.ok == true and
+          r.count == 1, encodeJson(r))
+      end
+    end
+  end
+
+  -- An older DeviceList put back, as when a save is cut off before writing it.
+  seedLocal()
+  local older = hub.files.DeviceList.text
+  commit(BOX, FIRST)
+  hub.files.DeviceList.text = older
+  r = call("Favorites", { deviceId = BOX })
+  r = commit(BOX, { { number = "702", name = "News", station = r.positions and r.positions[1].station } }, r.etag)
+  check("a list this hub made gives its box the address back", r.ok == true and agrees(BOX, 1) and
+    deviceIn(BOX).DeviceProfileUri == address(BOX) and records("^CD_") == 1, encodeJson(r))
+  seedLocal({ ["CD_" .. BOX] = { id = "other", device_profile_uri = "svcs.example.invalid/res/device/90000005-z=",
+    services = {} } })
+  r = commit(BOX, FIRST)
+  check("a list with an address this hub didn't give leaves the box as it is", r.ok == true and agrees(BOX, 2) and
+    not wrote("DeviceList") and deviceIn(BOX).DeviceProfileUri == "", encodeJson(r))
+end
 
 print(string.format("%d/%d checks passed", stats.count - stats.failures, stats.count))
 os.exit(stats.failures == 0 and 0 or 1)

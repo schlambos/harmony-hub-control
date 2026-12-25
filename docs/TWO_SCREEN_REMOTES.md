@@ -177,7 +177,7 @@ which `tools/build_hal_remotes.py` writes from the source:
 | | md5 | Size |
 | --- | --- | --- |
 | Stock `hal` (firmware 4.15.600) | `a3fdd823440c43f36e235fe51c45f008` | 363,640 |
-| `hal` for two remotes with screens | `b23827aa94da1240f1442bd4821be144` | 363,640 |
+| `hal` for two remotes with screens | `81faddb4cd088d3e1b25bd43f70bda38` | 363,640 |
 
 ### Delivery
 
@@ -196,10 +196,14 @@ As for multi-remote, with four additions.
   `two_screen_load_check` line.
 - **Bind-mounted at boot** by `rcS.local`, when `/data/codex/two_screen.conf`
   says `1`, `once`, `serial` or `serial-once` and both files have exactly the
-  md5s above. The stock file is never modified.
+  md5s above. The stock file is never modified. The same copy is also bound
+  while [USB Ethernet](USB_ETHERNET.md) is on, so the remote's Sync works with
+  Wi-Fi off. The installers put it on the hub when USB Ethernet is already on;
+  otherwise `rcS.local` builds the same file at the next restart
+  (`codex_usbeth hal-copy`), if the hub has 483 KB of free flash.
 - **Gates.** `rcS.local` writes `/var/run/codex_hal_gates` before it binds the
-  copy: `1` or `0` for two remotes with screens, multi-remote, serial. `hal`
-  reads that file once and nothing else. Without it every hook takes the stock path, so the
+  copy: `1` or `0` for two remotes with screens, multi-remote, serial, and a
+  fourth `1` when USB Ethernet is on. `hal` reads that file once and nothing else. Without it every hook takes the stock path, so the
   copy behaves as the stock `hal`.
 - **One boot.** For `once`, `rcS.local` writes `0` to the setting and reads it
   back before it binds.
@@ -219,7 +223,7 @@ multi-remote copy stays on the hub for when it goes off.
   so
   `--two-screen off` is refused until multi-remote is off too.
 - The web app's Settings page shows "Multiple remotes of one model" as active
-  whenever any copy is bound, and its switch refuses to turn it on while two
+  when the bound copy carries it, and its switch refuses to turn it on while two
   remotes with screens is on. Use the installer.
 
 ## Checking it

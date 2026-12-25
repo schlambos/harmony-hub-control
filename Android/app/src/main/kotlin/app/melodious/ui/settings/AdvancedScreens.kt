@@ -80,6 +80,7 @@ fun BluetoothScreen(state: MelodiousUiState, viewModel: MelodiousViewModel, onBa
     var gapMs by rememberSaveable { mutableStateOf("35") }
     var saveName by rememberSaveable { mutableStateOf("") }
     var saveAddress by rememberSaveable { mutableStateOf("") }
+    var savePress by rememberSaveable { mutableStateOf("5") }
     var deleteDeviceId by rememberSaveable { mutableStateOf<String?>(null) }
     val helper = state.btTextHelperStatus
 
@@ -343,8 +344,17 @@ fun BluetoothScreen(state: MelodiousUiState, viewModel: MelodiousViewModel, onBa
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                OutlinedTextField(
+                    value = savePress,
+                    onValueChange = { savePress = it },
+                    label = { Text("Key press duration (ms)") },
+                    supportingText = { Text("How long each key stays down, 5–500. Separate from the gap between keys.") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
                 Button(
-                    onClick = { viewModel.saveBtDevice(saveName, profile, saveAddress) },
+                    onClick = { viewModel.saveBtDevice(saveName, profile, saveAddress, savePress.toIntOrNull() ?: 5) },
                     enabled = !state.btBusy && saveName.isNotBlank() && BluetoothSetup.isValidAddress(saveAddress),
                     modifier = Modifier.fillMaxWidth().height(52.dp),
                 ) { Text("Save device") }
@@ -362,6 +372,7 @@ fun BluetoothScreen(state: MelodiousUiState, viewModel: MelodiousViewModel, onBa
                             onSendCommand = { command -> viewModel.sendSavedBtCommand(dev.id, command) },
                             onDeleteCommand = { command -> viewModel.deleteBtCommand(dev.id, command) },
                             onSaveCommand = { name, script, delay -> viewModel.saveBtCommand(dev.id, name, script, delay) },
+                            onSavePress = { press -> viewModel.saveBtDevicePress(dev, press) },
                             onToggleHarmony = { viewModel.setBtHarmonyDevice(dev.id, !dev.harmony) },
                             onDelete = { deleteDeviceId = dev.id },
                         )
@@ -443,6 +454,7 @@ private fun SavedBtDeviceCard(
     onSendCommand: (String) -> Unit,
     onDeleteCommand: (String) -> Unit,
     onSaveCommand: (name: String, script: String, delayMs: Int) -> Unit,
+    onSavePress: (pressMs: Int) -> Unit,
     onToggleHarmony: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -450,6 +462,7 @@ private fun SavedBtDeviceCard(
     var commandName by rememberSaveable(device.id) { mutableStateOf("") }
     var commandScript by rememberSaveable(device.id) { mutableStateOf("") }
     var commandDelay by rememberSaveable(device.id) { mutableStateOf("35") }
+    var pressMs by rememberSaveable(device.id) { mutableStateOf(device.pressMs.toString()) }
     var deleteCommand by rememberSaveable(device.id) { mutableStateOf<String?>(null) }
 
     ListGroup {
@@ -458,6 +471,7 @@ private fun SavedBtDeviceCard(
             subtitle = listOf(
                 BluetoothSetup.labelFor(device.type),
                 device.bdaddr.ifBlank { "no address" },
+                "key press ${device.pressMs} ms",
                 if (device.harmony) "Harmony device" else "",
             ).filter { it.isNotBlank() }.joinToString(" · "),
             trailing = { Text(if (expanded) "Hide" else "Edit", color = MaterialTheme.colorScheme.primary) },
@@ -491,6 +505,21 @@ private fun SavedBtDeviceCard(
                     }
                     GroupDivider()
                 }
+                SectionLabel("Key press", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                OutlinedTextField(
+                    value = pressMs,
+                    onValueChange = { pressMs = it },
+                    label = { Text("Key press duration (ms)") },
+                    supportingText = { Text("How long each key stays down, 5–500. Separate from the gap between keys.") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Button(
+                    onClick = { onSavePress(pressMs.toIntOrNull() ?: 5) },
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                ) { Text("Save press duration") }
                 SectionLabel("New keyboard command", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 OutlinedTextField(
                     value = commandName,

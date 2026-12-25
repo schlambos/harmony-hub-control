@@ -688,6 +688,31 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(commands, ["bthid.status", "bthid.report",
                                     "bthid.status", "bthid.report"])
 
+    def test_sequence_press_duration_holds_through_broker(self):
+        report_times = []
+
+        def script(payload, index, conn):
+            command = json_head(payload)
+            if command["cmd"] == "bthid.status":
+                return encode_ltcp(json.dumps(
+                    {"id": 1, "code": 200, "connected": True,
+                     "bdaddr": "AA:BB:CC:DD:EE:FF"}).encode())
+            report_times.append(time.monotonic())
+            return encode_ltcp(reply_json())
+
+        server = self.serve(LtcpServer(script))
+        self.broker = start_broker()
+        got = probe("seq", "", "bthid.report",
+                    "{\"type\":\"keyboard\",\"bdaddr\":\"AA:BB:CC:DD:EE:FF\"}",
+                    "AABB|CCDD", 5000, 15, 0, 120)
+        self.assertEqual(int(got["rc"]), HUBD_OK, got["raw"])
+        self.assertIn("seq_sent=2", got["text"])
+        self.assertEqual(server.connections, 1)
+        self.assertEqual(len(report_times), 2)
+        elapsed_ms = (report_times[1] - report_times[0]) * 1000.0
+        self.assertGreaterEqual(elapsed_ms, 95.0,
+                                f"expected >=95ms hold between press and release, got {elapsed_ms:.1f}ms")
+
     # --- lane isolation -----------------------------------------------------
 
     def test_pairing_on_lane_3_does_not_block_lanes_1_and_2(self):

@@ -3,7 +3,7 @@
  * tools/hub-broker-test/test_hub_broker.py against a real codex_hubd built
  * from payload/source/codex_hubd.c and fake hal / engine servers.
  *
- *   broker_probe <op> <hub_id> <cmd> <data> <aux> <timeout_ms> <gap_ms> <flags>
+ *   broker_probe <op> <hub_id> <cmd> <data> <aux> <timeout_ms> <gap_ms> <flags> [press_ms]
  *
  * Prints:
  *   rc=<HUBD_*>
@@ -30,6 +30,7 @@ int main(int argc, char **argv) {
     int timeout_ms = argc > 6 ? atoi(argv[6]) : 2000;
     int gap_ms = argc > 7 ? atoi(argv[7]) : 0;
     unsigned flags = argc > 8 ? (unsigned)strtoul(argv[8], NULL, 10) : 0;
+    int press_ms = argc > 9 ? atoi(argv[9]) : 0;
     unsigned op;
     int rc;
 
@@ -38,7 +39,7 @@ int main(int argc, char **argv) {
     else if (strcmp(op_name, "seq") == 0) op = HUBD_OP_LTCP_SEQ;
     else op = HUBD_OP_STATUS;
 
-    rc = hub_broker_call(op, flags, hub_id, cmd, data, aux, timeout_ms, gap_ms,
+    rc = hub_broker_call(op, flags, hub_id, cmd, data, aux, timeout_ms, gap_ms, press_ms,
                          text, sizeof(text));
     printf("rc=%d\nlen=%zu\n", rc, strlen(text));
     fwrite(text, 1, strlen(text), stdout);

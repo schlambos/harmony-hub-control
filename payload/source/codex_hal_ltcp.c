@@ -58,6 +58,7 @@ int main(int argc, char **argv) {
     int timeout = argc > 3 ? atoi(argv[3]) : 5;
     const char *seq_file = NULL;
     int gap_ms = 20;
+    int press_ms = 5;
     int bin_hex = 0;
     int first_payload = 4;
     int i, sent = 0, rc;
@@ -66,6 +67,9 @@ int main(int argc, char **argv) {
     for (i = 4; i < argc; i++) {
         if (strncmp(argv[i], "--gap-ms=", 9) == 0) {
             gap_ms = atoi(argv[i] + 9);
+            first_payload = i + 1;
+        } else if (strncmp(argv[i], "--press-ms=", 11) == 0) {
+            press_ms = atoi(argv[i] + 11);
             first_payload = i + 1;
         } else if (strncmp(argv[i], "--seq-file=", 11) == 0) {
             seq_file = argv[i] + 11;
@@ -85,7 +89,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         /* One fresh connection per report, as it has always been. */
-        rc = hub_ltcp_sequence(cmd, data, timeout, text, gap_ms, last, sizeof(last),
+        rc = hub_ltcp_sequence(cmd, data, timeout, text, gap_ms, press_ms, last, sizeof(last),
                                &sent, 0, 0);
         free(text);
         rc = helper_exit_code(rc);

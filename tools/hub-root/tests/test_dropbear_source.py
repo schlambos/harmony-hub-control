@@ -144,6 +144,24 @@ class FetchTest(unittest.TestCase):
             ds.fetch("v2.6.0-rc4", opener=opener)
         self.assertIn("Couldn't download the Dropbear", str(caught.exception))
 
+    def test_a_redirect_to_release_assets_is_accepted_and_other_hosts_refused(self):
+        opener = Opener(
+            {API: release_json(), ASSET: PINNED},
+            final={ASSET: "https://release-assets.githubusercontent.com/github-production-release-asset/1/dropbearmulti"},
+        )
+        self.assertEqual(ds.fetch("v2.6.0-rc4", opener=opener), PINNED)
+
+        for bad_final in (
+            "https://evil.example.com/dropbearmulti",
+            "https://release-assets.githubusercontent.com.evil.example/dropbearmulti",
+            "http://release-assets.githubusercontent.com/github-production-release-asset/1/dropbearmulti",
+        ):
+            with self.subTest(final=bad_final):
+                bad_opener = Opener({API: release_json(), ASSET: PINNED}, final={ASSET: bad_final})
+                with self.assertRaises(ds.DropbearSourceError) as caught:
+                    ds.fetch("v2.6.0-rc4", opener=bad_opener)
+                self.assertIn("Couldn't download the Dropbear", str(caught.exception))
+
     def test_a_network_failure_is_plain(self):
         opener = Opener({})
         with self.assertRaises(ds.DropbearSourceError) as caught:

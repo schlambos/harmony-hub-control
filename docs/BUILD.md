@@ -274,7 +274,7 @@ at fixed addresses) and checks the compiled code against its rules.
 HAL_REMOTES_ZIG=<zig 0.16.0> python3 tools/build_hal_remotes.py --stock <stock hal, firmware 4.15.600>
 ```
 
-`--stock` pins the patched md5 (`b23827aa94da1240f1442bd4821be144`), which
+`--stock` pins the patched md5 (`81faddb4cd088d3e1b25bd43f70bda38`), which
 `payload/scripts/rcS.local` must name too. Without it the build keeps the
 pinned md5 when the edits come out unchanged. `--check` fails if the file
 differs from what the source builds. Needs `pyelftools`.

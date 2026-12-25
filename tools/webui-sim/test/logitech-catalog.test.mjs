@@ -55,6 +55,35 @@ const ISSUE_243_SAMSUNG_PKG = {
   },
 };
 
+// Apple TV 4K (global id 274100) fixture: Logitech's command set splits across
+// Toshiba 32 Bit (16 commands) and Cambridge 32 Bit Dual (Pause, Play, Select).
+const APPLE_TV_4K_PKG = {
+  schema_version: "0.2.0",
+  resources: {
+    global_language_commands: [
+      { Name: "Back", KeyCode: "G:Toshiba 32 Bit:(0x77E1C080)(Repeat)():3", ProtocolId: 2, Raw: null },
+      { Name: "DirectionDown", KeyCode: "G:Toshiba 32 Bit:(0x77E13080)(Repeat)():3", ProtocolId: 2, Raw: null },
+      { Name: "DirectionLeft", KeyCode: "G:Toshiba 32 Bit:(0x77E19080)(Repeat)():3", ProtocolId: 2, Raw: null },
+      { Name: "DirectionRight", KeyCode: "G:Toshiba 32 Bit:(0x77E16080)(Repeat)():3", ProtocolId: 2, Raw: null },
+      { Name: "DirectionUp", KeyCode: "G:Toshiba 32 Bit:(0x77E15080)(Repeat)():3", ProtocolId: 2, Raw: null },
+      { Name: "FastForward", KeyCode: "G:Toshiba 32 Bit:(0x77E16080)(Repeat)():3", ProtocolId: 2, Raw: null },
+      { Name: "Home", KeyCode: "G:Toshiba 32 Bit:(0x77E1C080_Repeat_Repeat_Repeat_Repeat_Repeat_Repeat_Repeat_Repeat_Repeat_Repeat_Repeat_Repeat)()():3", ProtocolId: 2, Raw: null },
+      { Name: "Menu", KeyCode: "G:Toshiba 32 Bit:(0x77E1C080)(Repeat)():3", ProtocolId: 2, Raw: null },
+      { Name: "Pair", KeyCode: "G:Toshiba 32 Bit:(0x07E14080)(Repeat)():3", ProtocolId: 2, Raw: null },
+      { Name: "Pause", KeyCode: "G:Cambridge 32 Bit Dual:(0x881E057F_0x881E5F7F)(Repeat)():3", ProtocolId: 55, Raw: null },
+      { Name: "Play", KeyCode: "G:Cambridge 32 Bit Dual:(0x881E057F_0x881E5F7F)(Repeat)():3", ProtocolId: 55, Raw: null },
+      { Name: "Reboot", KeyCode: "G:Toshiba 32 Bit:(0x77E11880)(Repeat)():3", ProtocolId: 2, Raw: null },
+      { Name: "Rewind", KeyCode: "G:Toshiba 32 Bit:(0x77E19080)(Repeat)():3", ProtocolId: 2, Raw: null },
+      { Name: "Select", KeyCode: "G:Cambridge 32 Bit Dual:(0x881EC57F_0x881E5F7F)(Repeat)():3", ProtocolId: 55, Raw: null },
+      { Name: "SkipBack", KeyCode: "G:Toshiba 32 Bit:(0xA7E1A480)(Repeat)():3", ProtocolId: 2, Raw: null },
+      { Name: "SkipForward", KeyCode: "G:Toshiba 32 Bit:(0xA7E1C480)(Repeat)():3", ProtocolId: 2, Raw: null },
+      { Name: "Stop", KeyCode: "G:Toshiba 32 Bit:(0xA7E18C80)(Repeat)():3", ProtocolId: 2, Raw: null },
+      { Name: "UnPair", KeyCode: "G:Toshiba 32 Bit:(0x07E12080)(Repeat)():3", ProtocolId: 2, Raw: null },
+      { Name: "VideoMode", KeyCode: "G:Toshiba 32 Bit:(0x77E1E880)(Repeat)():3", ProtocolId: 2, Raw: null },
+    ],
+  },
+};
+
 const VALID_BUNDLED_PROTOCOL = {
   __type: "IrProtocol",
   "Id-": 777,
@@ -165,6 +194,7 @@ describe("supportedHubProtocolNames", () => {
       "Toshiba 32 Bit",
       "Sony 15 Bit",
       "Sony 20 Bit",
+      "Cambridge 32 Bit Dual",
       "Saitek 11 Bit",
       "MemorexO1 32 Bit",
       "Samsung 16 and 20 Bit",
@@ -195,6 +225,16 @@ describe("supportedHubProtocolNames", () => {
     assert.deepEqual(result.missingProtocols, ["RC6 Mode 0"]);
   });
 
+  it("imports all 19 Apple TV commands on a blank hub with no bundled protocols", () => {
+    const result = catalogRows(APPLE_TV_4K_PKG, supportedHubProtocolNames({ Protocols: [] }));
+    assert.equal(result.rows.length, 19);
+    assert.equal(result.skipped.length, 0);
+    assert.deepEqual(result.rows.map((r) => r.name).filter((n) => ["Pause", "Play", "Select"].includes(n)), ["Pause", "Play", "Select"]);
+    assert.deepEqual(result.protocolsUsed, ["Cambridge 32 Bit Dual", "Toshiba 32 Bit"]);
+    assert.deepEqual(result.missingProtocols, []);
+    assert.deepEqual(result.protocolsToAdd, []);
+  });
+
   it("merges ProtocolList entries with built-in protocols without duplicates and returns null on invalid input", () => {
     assert.deepEqual(
       supportedHubProtocolNames({ Protocols: [{ Name: "Custom Proto" }, { Name: "Toshiba 32 Bit" }] }),
@@ -203,6 +243,7 @@ describe("supportedHubProtocolNames", () => {
         "Toshiba 32 Bit",
         "Sony 15 Bit",
         "Sony 20 Bit",
+        "Cambridge 32 Bit Dual",
         "Saitek 11 Bit",
         "MemorexO1 32 Bit",
         "Samsung 16 and 20 Bit",

@@ -32,7 +32,7 @@
  * is copied into out (truncated, always NUL-terminated). */
 int hub_broker_call(unsigned op, unsigned flags, const char *hub_id,
                     const char *cmd, const char *data, const char *aux,
-                    int timeout_ms, int gap_ms, char *out, size_t outlen);
+                    int timeout_ms, int gap_ms, int press_ms, char *out, size_t outlen);
 
 /* The broker's health as JSON, or HUBD_UNAVAILABLE when it is not running. */
 int hub_broker_status(char *out, size_t outlen);

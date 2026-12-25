@@ -89,6 +89,12 @@ class TransportBadgeTest {
             ),
         )
         assertEquals(
+            "Wake on LAN",
+            transportBadgeLabel(
+                HubDevice(id = "14", name = "Living Room PC", transport = 64, autoDetectedId = "melodious-wol-14"),
+            ),
+        )
+        assertEquals(
             "Home Assistant",
             transportBadgeLabel(
                 HubDevice(id = "5", name = "Lamp", transport = 64, autoDetectedId = "melodious-ha-5"),
