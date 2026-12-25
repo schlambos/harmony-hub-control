@@ -1,0 +1,31 @@
+Bluetooth: refuse raw-socket packets to a controller claimed by a user channel
+
+A controller bound with HCI_CHANNEL_USER belongs to one program: bind()
+takes HCI_USER_CHANNEL exclusively, mgmt hides the index, and the bound
+ioctls return -EBUSY. hci_sock_sendmsg() does not check the flag for an
+HCI_CHANNEL_RAW socket bound to the same index, so such a socket can still
+queue commands to it. Their Command Complete events reach the owner.
+
+Found on the 3.0 hub image in QEMU, 2026-12-24 (PR #816): codex_ble claims
+the USB dongle hci1, the kernel reports the device up, and BlueZ 4.101's
+bluetoothd sends Read Local Extended Features (0x1004) there. NimBLE takes
+the answer for the one to its own Reset: a host reset on every start (44 of
+44) and a NULL read in ble_hs_hci_process_ack in 14 of 44. With this check:
+no reset or crash in 48 starts, and 0x1004 no longer reaches hci1.
+
+Only raw sockets on a claimed index are affected. The owner's packets take
+the branch above; hci0 (hal, bluetoothd) is never claimed.
+
+--- a/net/bluetooth/hci_sock.c
++++ b/net/bluetooth/hci_sock.c
+@@ -1890,6 +1890,10 @@
+ 
+ 		skb_queue_tail(&hdev->raw_q, skb);
+ 		queue_work(hdev->workqueue, &hdev->tx_work);
++	} else if (hci_dev_test_flag(hdev, HCI_USER_CHANNEL)) {
++		/* Claimed by a user channel: only its owner may talk to it. */
++		err = -EBUSY;
++		goto drop;
+ 	} else if (hci_skb_pkt_type(skb) == HCI_COMMAND_PKT) {
+ 		u16 opcode = get_unaligned_le16(skb->data);
+ 		u16 ogf = hci_opcode_ogf(opcode);

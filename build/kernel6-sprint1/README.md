@@ -443,7 +443,11 @@ partition at `/mnt/usb-storage` (`noexec,nosuid,nodev`, never auto-executed).
 `hci1` and is kept down for `codex_ble`; `hal`'s `hci0` is
 untouched. It now fails loudly if `hciconfig hci1 down` cannot bring `hci1`
 down, which under `hciops` would mean `bluetoothd` already holds it and
-`codex_ble` could not bind it.
+`codex_ble` could not bind it. Once `codex_ble` has claimed `hci1`, `bluetoothd`
+still sent it one command through a raw socket (`0x1004`), and NimBLE took the
+answer for its own: a host reset on every start and sometimes a crash.
+`patches/0012` makes the kernel refuse raw-socket packets to a claimed
+controller (`-EBUSY`); only `bluetooth.ko` changes.
 
 **BlueZ `Write Class` (`bluetoothd -P mgmtops`, 6.18 only).** Stock
 `/etc/init.d/rcS` runs `/usr/sbin/bluetoothd` with no arguments one second
