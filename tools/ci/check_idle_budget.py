@@ -120,7 +120,7 @@ K6_RSS_KB = {
     "recovery_ap.sh monitor": 1028,
     "hubd_service.sh": 584,
     "codex_hubd": 144,
-    "codex_webui": 192,
+    "codex_webui": 196,                         # 2026-12-24, with the setup files from #812
     "codex_webui (child)": 128,                 # Touch sync probe
     "dropbear": 260,
     "melodious-usbd": 100,                      # rcS starts it as /usr/bin/usbhid

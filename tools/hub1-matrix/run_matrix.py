@@ -409,7 +409,7 @@ def build_hub_zip(repo: pathlib.Path, dest: pathlib.Path) -> pathlib.Path:
         "dropbear_source.py", "LICENSE",
     ]
     dirs = ["payload/bin", "payload/helpers", "payload/activity", "payload/mqtt",
-            "payload/scripts", "payload/androidtv", "payload/modules"]
+            "payload/haautomation", "payload/scripts", "payload/androidtv", "payload/modules"]
     with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zf:
         for name in names:
             zf.write(repo / name, f"{top}/{name}")

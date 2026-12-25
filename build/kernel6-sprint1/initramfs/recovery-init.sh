@@ -48,8 +48,10 @@ HOST_MAC="02:48:61:72:6d:02"
 SERIAL="harmony-recovery"
 mfg_idx=$(find_mtd mfg 2>/dev/null || true)
 if [ -n "$mfg_idx" ] && [ -r "/dev/mtd${mfg_idx}ro" ]; then
-    hex=$(dd if="/dev/mtd${mfg_idx}ro" bs=1 skip=4098 count=6 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n' || true)
-    if [ "${#hex}" -eq 12 ] && [ "$hex" != "ffffffffffff" ] && [ "$hex" != "000000000000" ]; then
+    # This BusyBox's od has no -A or -t. -b prints an offset, the six bytes in octal, and the end offset.
+    set -- $(dd if="/dev/mtd${mfg_idx}ro" bs=1 skip=4098 count=6 2>/dev/null | od -b)
+    hex=$(printf '%02x' "0$2" "0$3" "0$4" "0$5" "0$6" "0$7")
+    if [ $# -eq 8 ] && [ "$hex" != "ffffffffffff" ] && [ "$hex" != "000000000000" ]; then
         b2=$(echo "$hex" | cut -c3-4)
         b3=$(echo "$hex" | cut -c5-6)
         b4=$(echo "$hex" | cut -c7-8)
