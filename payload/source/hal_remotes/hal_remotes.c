@@ -1,6 +1,7 @@
 /*
  * hal_remotes: the code added to the hub's own /usr/bin/hal (firmware 4.15.600)
- * for "Multiple remotes of one model" and "Two remotes with a screen".
+ * for "Multiple remotes of one model" and "Two remotes with a screen", and
+ * for wifi.status over USB Ethernet (issue #705).
  * See docs/MULTI_REMOTE.md and docs/TWO_SCREEN_REMOTES.md.
  *
  * Built freestanding for mips32r2 big-endian, no PIC, no libc, by
@@ -128,6 +129,7 @@ struct ts_state {
 	u8 two;    /* gate: two remotes with a screen */
 	u8 multi;  /* gate: multiple remotes of one model (no screen) */
 	u8 serial; /* two-screen fallback: one object at a time, other slots wait */
+	u8 wifi_eth; /* gate: USB Ethernet is on, so wifi.status may answer for the cable */
 
 	u8 mask;        /* bit n: slot n holds a 16417 */
 	u8 last_req;    /* slot of the request the handler thread took last */
@@ -214,8 +216,9 @@ static void zero(void *p, u32 n)
 
 /*
  * rcS.local writes the gates just before it binds this hal: three characters,
- * '1' or '0', for two-screen, multi-remote and serial. No file, or anything
- * else in it, leaves every gate off and every hook on its stock path.
+ * '1' or '0', for two-screen, multi-remote and serial, and a fourth, '1', when
+ * USB Ethernet is on. No file, or anything else in it, leaves every gate off
+ * and every hook on its stock path.
  */
 static void ts_init(void)
 {
@@ -224,17 +227,18 @@ static void ts_init(void)
 
 	if (ts.inited)
 		return;
-	b[0] = b[1] = b[2] = '0';
+	b[0] = b[1] = b[2] = b[3] = '0';
 	fd = sys3(SYS_open, (long)GATES_PATH, 0, 0);
 	if (fd >= 0) {
-		n = sys3(SYS_read, fd, (long)b, 3);
+		n = sys3(SYS_read, fd, (long)b, 4);
 		sys3(SYS_close, fd, 0, 0);
-		if (n != 3)
+		if (n < 3)
 			b[0] = b[1] = b[2] = '0';
 	}
 	ts.two = b[0] == '1';
 	ts.multi = b[1] == '1';
 	ts.serial = b[2] == '1';
+	ts.wifi_eth = b[3] == '1';
 	ts.inited = 1;
 	libhal_log(6, "%s: gates two-screen=%d multi-remote=%d serial=%d\n", "hal_remotes", ts.two, ts.multi,
 		   ts.serial);
@@ -906,4 +910,138 @@ int ts_stats(void *request)
 		}
 	}
 	return rc;
+}
+
+/* ---- wifi.status while the cable carries the hub's traffic (issue #705) ---- */
+
+#define hal_wifi_status ((int (*)(void *))0x43ec0c) /* libhal_wifi_status */
+#define hal_resolve ((int (*)(u32 *))0x43cadc)      /* its resolver: {1, name, address out, out size} */
+#define hal_tcp_connect ((int (*)(u32, const char *))0x43ce74)
+#define hal_gateway ((int (*)(char *))0x43cfa8)     /* the default route's gateway, 16 bytes */
+#define LAN_DEV_PATH "/var/run/codex-lan-dev"       /* usb_eth_service.sh: the cable's interface */
+#define CLOUD_CONF_PATH "/data/codex/cloud_blocker.conf"
+#define SYS_ioctl 4054
+#define SYS_socket 4183
+
+/* imports, through glue.s */
+int g_json_unpack(void *, const char *, ...);
+void *g_json_pack(const char *, ...);
+void *g_json_object_get(void *, const char *);
+const char *g_json_string_value(void *);
+void *g_json_string(const char *);
+void *g_json_true(void);
+void *g_json_false(void);
+int g_json_set(void *, const char *, void *);
+const char *g_inet_ntop(int, const void *, char *, u32);
+
+/* A small file's first size - 1 bytes as a string; "" when it can't be read. */
+static void read_file(const char *path, char *buf, u32 size)
+{
+	long fd = sys3(SYS_open, (long)path, 0, 0), n = 0;
+
+	if (fd >= 0) {
+		n = sys3(SYS_read, fd, (long)buf, size - 1);
+		sys3(SYS_close, fd, 0, 0);
+	}
+	buf[n > 0 ? n : 0] = 0;
+}
+
+/* The cable's IPv4 address as text, if it carries the hub's local traffic right now. */
+static int wired_address(char *out)
+{
+	char dev[16], path[48], carrier[2];
+	struct { char name[16]; u32 u[4]; } ifr; /* struct ifreq */
+	long fd;
+	u32 i;
+	int up;
+
+	read_file(LAN_DEV_PATH, dev, sizeof(dev));
+	if (!(dev[0] == 'e' && dev[1] == 't' && dev[2] == 'h') && !(dev[0] == 'u' && dev[1] == 's' && dev[2] == 'b'))
+		return 0;
+	zero(&ifr, sizeof(ifr));
+	for (i = 0; dev[i] && dev[i] != '\n'; i++)
+		ifr.name[i] = dev[i];
+	fd = sys3(SYS_socket, 2 /* AF_INET */, 1 /* SOCK_DGRAM on MIPS */, 0);
+	if (fd < 0)
+		return 0;
+	up = !sys3(SYS_ioctl, fd, 0x8913 /* SIOCGIFFLAGS */, (long)&ifr) &&
+	     (U16(&ifr, 16) & 0x41) == 0x41 /* IFF_UP and IFF_RUNNING */ &&
+	     !sys3(SYS_ioctl, fd, 0x8915 /* SIOCGIFADDR */, (long)&ifr) && ifr.u[1];
+	sys3(SYS_close, fd, 0, 0);
+	if (!up)
+		return 0;
+	put(put(put(path, "/sys/class/net/"), ifr.name), "/carrier");
+	read_file(path, carrier, sizeof(carrier));
+	return carrier[0] == '1' && g_inet_ntop(2, &ifr.u[1], out, 16);
+}
+
+/*
+ * Stock's probe of ping.myharmony.com: resolve it, connect to 80 and 443. While
+ * the cloud blocker is on, only its loopback sink is connected to.
+ */
+static int probe(char *addr, int *http, int *https)
+{
+	u32 job[4] = { 1, (u32)"ping.myharmony.com", (u32)addr, 16 };
+	char blocker[2];
+
+	hal_resolve(job);
+	if (addr[0] == '0') /* not resolved */
+		return 0;
+	read_file(CLOUD_CONF_PATH, blocker, sizeof(blocker));
+	if (blocker[0] != '0' && !(addr[0] == '1' && addr[1] == '2' && addr[2] == '7' && addr[3] == '.'))
+		return 0;
+	*http = hal_tcp_connect(80, addr);
+	*https = hal_tcp_connect(443, addr);
+	return *http || *https;
+}
+
+static void set_string(void *obj, const char *key, const char *value)
+{
+	g_json_set(obj, key, g_json_string(value));
+}
+
+/*
+ * wifi.status; the remote's Sync asks it as hot.1.wifi.status. Stock only looks
+ * at ath0, so with Wi-Fi off while the cable works it answers "inactive" and the
+ * remote gives up. Only then, with the USB Ethernet gate on and the cable
+ * carrying the hub's traffic right now, answer for the cable. donotresolve=1
+ * asks for the link alone, and stock probes nothing for it.
+ */
+int ts_wifi_status(void *request)
+{
+	void *params = (void *)U32(request, 0xc), *data, *wlan, *server;
+	char ip[16], found[16] = "0.0.0.0", gateway[16] = "0.0.0.0";
+	const char *s;
+	int rc = hal_wifi_status(request), link_only = 0, http = 0, https = 0;
+
+	ts_init();
+	if (!ts.wifi_eth || (params && g_json_unpack(params, "{s?i}", "donotresolve", &link_only) < 0))
+		return rc;
+	data = rc ? 0 : (void *)U32(request, 0x10);
+	s = g_json_string_value(g_json_object_get(g_json_object_get(data, "wlan"), "status"));
+	if ((s && s[0] == 'c') || !wired_address(ip) || (!link_only && !probe(found, &http, &https)))
+		return rc; /* Wi-Fi is connected, or nothing vouches for the cable: stock's answer stands */
+	if (!data) { /* stock failed outright (no wpa_supplicant): the same shape */
+		hal_gateway(gateway);
+		data = g_json_pack("{s:{s:s,s:s,s:s,s:s,s:s,s:s},s:{s:{s:s,s:b,s:b}}}", "wlan", "ssid", "", "status", "",
+				   "address", "", "gateway", gateway, "nameserver", "0.0.0.0", "signal_strength", "",
+				   "servers", "ping.myharmony.com", "address", "0.0.0.0", "http", 0, "https", 0);
+		if (!data)
+			return rc;
+		U32(request, 0x10) = (u32)data;
+	}
+	wlan = g_json_object_get(data, "wlan");
+	s = g_json_string_value(g_json_object_get(wlan, "ssid"));
+	if (!s || !s[0])
+		set_string(wlan, "ssid", "Ethernet"); /* the remote wants a network name */
+	set_string(wlan, "status", "connected");
+	set_string(wlan, "address", ip);
+	set_string(wlan, "signal_strength", "0"); /* a number, or the remote's About screen throws */
+	if (!link_only) {
+		server = g_json_object_get(g_json_object_get(data, "servers"), "ping.myharmony.com");
+		set_string(server, "address", found);
+		g_json_set(server, "http", http ? g_json_true() : g_json_false());
+		g_json_set(server, "https", https ? g_json_true() : g_json_false());
+	}
+	return 0;
 }

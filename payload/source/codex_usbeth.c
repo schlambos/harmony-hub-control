@@ -45,6 +45,12 @@
  *     the kernel driver that should bind it (VID:PID map, else CDC
  *     interface-class 02/06 ECM or 02/0d NCM), USB-backed network interface
  *     name, link carrier, and IPv4 address.
+ *
+ *   codex_usbeth hal-copy <in> <out>
+ *     Write the hal copy that answers wifi.status for the cable while Wi-Fi
+ *     is off (docs/TWO_SCREEN_REMOTES.md, issue #705) to <out>: the hub's own
+ *     hal <in> with our edits, as the installers build it. rcS.local runs
+ *     this at boot and checks both files' MD5s.
  */
 
 /*
@@ -70,6 +76,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <unistd.h>
@@ -79,6 +86,8 @@
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #endif
+
+#include "hal_remotes_edits.h"
 
 #define EXPECTED_KERNEL_RELEASE "2.6.31-g89d565c"
 
@@ -1129,10 +1138,51 @@ static int cmd_status(void) {
     return 0;
 }
 
+/* Free flash the copy needs: its size plus a margin, as in the installers. */
+#define HAL_COPY_FLASH_NEED (HAL_COPY_SIZE + 128 * 1024)
+
+static int cmd_hal_copy(const char *in, const char *out) {
+    static unsigned char hal[HAL_COPY_SIZE + 1];
+    const unsigned char *bytes = HAL_COPY_BYTES;
+    struct statvfs fs;
+    size_t i;
+    int ok;
+    FILE *f;
+    /* rcS.local waits for this before the watchdog and SSH are up: never hang the boot. */
+    alarm(30);
+    if (statvfs("/data", &fs) == 0 && (unsigned long long)fs.f_bavail * fs.f_frsize < HAL_COPY_FLASH_NEED) {
+        fprintf(stderr, "%llu KB of flash free, %d KB needed\n",
+                (unsigned long long)fs.f_bavail * fs.f_frsize / 1024, HAL_COPY_FLASH_NEED / 1024);
+        return 1;
+    }
+    f = fopen(in, "rb");
+    ok = f && fread(hal, 1, sizeof(hal), f) == HAL_COPY_SIZE;
+    if (f) fclose(f);
+    if (!ok) {
+        fprintf(stderr, "%s is not the hal this was made for\n", in);
+        return 1;
+    }
+    memset(hal + HAL_COPY_PDR_OFFSET, 0, HAL_COPY_PDR_SIZE);
+    for (i = 0; i < sizeof(HAL_COPY_RUNS) / sizeof(HAL_COPY_RUNS[0]); i++) {
+        memcpy(hal + HAL_COPY_RUNS[i].offset, bytes, HAL_COPY_RUNS[i].size);
+        bytes += HAL_COPY_RUNS[i].size;
+    }
+    f = fopen(out, "wb");
+    ok = f && fwrite(hal, 1, HAL_COPY_SIZE, f) == HAL_COPY_SIZE && fflush(f) == 0 &&
+         fsync(fileno(f)) == 0 && fchmod(fileno(f), 0755) == 0;
+    if (f && fclose(f) != 0) ok = 0;
+    if (!ok) {
+        fprintf(stderr, "%s: %s\n", out, strerror(errno));
+        unlink(out);
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
-                "usage: codex_usbeth <phy-host | register-ehci [--check] | eth-fix <ifname> | net-apply <wired-if> <wifi-if> | net-remove <wired-if> <wifi-if> | status>\n");
+                "usage: codex_usbeth <phy-host | register-ehci [--check] | eth-fix <ifname> | net-apply <wired-if> <wifi-if> | net-remove <wired-if> <wifi-if> | status | hal-copy <in> <out>>\n");
         return 2;
     }
     if (strcmp(argv[1], "phy-host") == 0) {
@@ -1153,6 +1203,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "status") == 0) {
         return cmd_status();
+    }
+    if (strcmp(argv[1], "hal-copy") == 0 && argc == 4) {
+        return cmd_hal_copy(argv[2], argv[3]);
     }
     fprintf(stderr, "codex_usbeth: unknown subcommand '%s'\n", argv[1]);
     return 2;

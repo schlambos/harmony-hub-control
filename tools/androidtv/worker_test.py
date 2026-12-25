@@ -102,14 +102,20 @@ class TV:
                 return
             time.sleep(0.05)
 
-    def wait(self, event: str, timeout: float = 15.0, **match) -> dict | None:
+    def wait(self, event: str, timeout: float = 15.0, since: int = 0, **match) -> dict | None:
         deadline = time.time() + timeout
         while time.time() < deadline:
-            for e in self.events:
+            for e in self.events[since:]:
                 if e.get("event") == event and all(e.get(k) == v for k, v in match.items()):
                     return e
             time.sleep(0.05)
         return None
+
+    def count(self, event: str, since: int = 0, **match) -> int:
+        return sum(
+            1 for e in self.events[since:]
+            if e.get("event") == event and all(e.get(k) == v for k, v in match.items())
+        )
 
     def keys(self) -> list[tuple[int, int]]:
         return [(e["code"], e.get("direction", 0)) for e in self.events if e.get("event") == "key"]
@@ -163,10 +169,14 @@ def main() -> int:
     check("the identity is in the vault (key + certificate)",
           hub.vault_bytes("client.key.der") is not None and der is not None)
     cert_pem = os.path.join(tmp, "client.pem")
+    mode_file = os.path.join(tmp, "mode")
+    def set_mode(text: str) -> None:
+        open(mode_file, "w").write(text)
+    set_mode("")
     if der:
         import ssl as _ssl
         open(cert_pem, "w").write(_ssl.DER_cert_to_PEM_cert(der))
-    tv = TV(tmp, remote_port, pair_port, trust=cert_pem if der else None, trust_wait=bool(der))
+    tv = TV(tmp, remote_port, pair_port, trust=cert_pem if der else None, mode_file=mode_file, trust_wait=bool(der))
     try:
         # ---- pairing: the code from the TV's screen
         start = hub.call("/pair/start", {"host": "127.0.0.1", "name": "Den TV"})
@@ -207,6 +217,14 @@ def main() -> int:
         check("a key is queued", hub.call("/cmd", {"device": tv_id, "command": "VolumeUp"}).get("ok"))
         k = tv.wait("key", timeout=10, code=24)
         check("VolumeUp is sent as a short press (direction 3)", k is not None and k.get("direction") == 3, str(k))
+
+        # ---- Back / Return go as a press then a release, like Bluetooth (#762)
+        for back_name in ("Back", "Return"):
+            mark = len(tv.events)
+            check(f"{back_name} is queued", hub.call("/cmd", {"device": tv_id, "command": back_name}).get("ok"))
+            tv.wait("key", timeout=10, since=mark, code=4, direction=2)
+            sent_back = [(e["code"], e.get("direction", 0)) for e in tv.events[mark:] if e.get("event") == "key"]
+            check(f"{back_name} sends press (1) then release (2)", sent_back == [(4, 1), (4, 2)], str(sent_back))
 
         # ---- phased press / hold / release
         check("press is accepted", hub.call("/cmd", {"device": tv_id, "command": "DirectionDown", "phase": "press"}).get("ok"))
@@ -300,6 +318,81 @@ def main() -> int:
         check("the profile survived the restart", hub.call("/inputs", {"device": tv_id}).get("profile") == menu)
         connected = tv.wait("remote_connected", timeout=20)
         check("the worker reconnects to the TV without pairing again", connected is not None)
+
+        # ---- #771: continuous outbound keys with no inbound server pings:
+        # probe once at ~15 s and keep the connection alive past 20 s.
+        set_mode("ping-reset-on-key")
+        pre_stop = len(tv.events)
+        hub.stop()
+        tv.wait("remote_closed", timeout=10, since=pre_stop)
+        log_pos = os.path.getsize(log) if os.path.exists(log) else 0
+        mark = len(tv.events)
+        hub.start()
+        conn_ev = tv.wait("remote_connected", timeout=20, since=mark)
+        conn_t = conn_ev["t"] if conn_ev else time.time()
+        tv.wait("remote_configured", timeout=10, since=mark)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            cur = next((t for t in hub.call("/status").get("tvs", []) if t["id"] == tv_id), None)
+            if cur and cur.get("connected"):
+                break
+            time.sleep(0.05)
+        connects_before = next((t["connects"] for t in hub.call("/status").get("tvs", []) if t["id"] == tv_id), -1)
+        for _ in range(24):
+            hub.call("/cmd", {"device": tv_id, "command": "DirectionDown"})
+            time.sleep(1.0)
+        probe_ev = tv.wait("ping_request", timeout=2, since=mark)
+        probe_dt = (probe_ev["t"] - conn_t) if probe_ev else -1.0
+        check("#771 live keys: fake TV sent no unsolicited pings", tv.count("ping_sent", since=mark) == 0)
+        check("#771 live keys: worker sent exactly one 15 s probe",
+              tv.count("ping_request", since=mark) == 1 and tv.count("ping_reply", since=mark) == 1,
+              f"req={tv.count('ping_request', since=mark)} rep={tv.count('ping_reply', since=mark)}")
+        check("#771 live keys: probe sent around 15 s (14.5-17.5 s)",
+              14.5 <= probe_dt <= 17.5, f"{probe_dt:.2f}s")
+        check("#771 live keys: all 24 keys delivered without drop or reconnect",
+              tv.count("key", since=mark, code=20) == 24 and
+              tv.count("remote_closed", since=mark) == 0 and
+              next((t["connects"] for t in hub.call("/status").get("tvs", []) if t["id"] == tv_id), -1) == connects_before)
+        with open(log) as lf:
+            lf.seek(log_pos)
+            case_log = lf.read()
+        check("#771 live keys: ping reply logged and no 20 s teardown",
+              "unhandled field 9" in case_log and "no traffic from the TV for 20 s" not in case_log, case_log)
+
+        # ---- #771: a silent TV that ignores the 15 s probe is still torn down at ~20 s.
+        set_mode("ping-reset-on-key ignore-ping")
+        pre_stop = len(tv.events)
+        hub.stop()
+        tv.wait("remote_closed", timeout=10, since=pre_stop)
+        log_pos = os.path.getsize(log) if os.path.exists(log) else 0
+        mark = len(tv.events)
+        hub.start()
+        conn_ev = tv.wait("remote_connected", timeout=20, since=mark)
+        conn_t = conn_ev["t"] if conn_ev else time.time()
+        tv.wait("remote_configured", timeout=10, since=mark)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            cur = next((t for t in hub.call("/status").get("tvs", []) if t["id"] == tv_id), None)
+            if cur and cur.get("connected"):
+                break
+            time.sleep(0.05)
+        deadline = time.time() + 25
+        while time.time() < deadline and tv.count("remote_closed", since=mark) == 0:
+            hub.call("/cmd", {"device": tv_id, "command": "DirectionDown"})
+            time.sleep(1.0)
+        closed_ev = tv.wait("remote_closed", timeout=2, since=mark)
+        close_dt = (closed_ev["t"] - conn_t) if closed_ev else -1.0
+        check("#771 dead TV: probed once with no reply",
+              tv.count("ping_sent", since=mark) == 0 and
+              tv.count("ping_request", since=mark) == 1 and
+              tv.count("ping_reply", since=mark) == 0)
+        check("#771 dead TV: torn down around 20 s (19.5-22.5 s)",
+              19.5 <= close_dt <= 22.5, f"{close_dt:.2f}s")
+        with open(log) as lf:
+            lf.seek(log_pos)
+            case_log = lf.read()
+        check("#771 dead TV: 20 s watchdog reason logged", "no traffic from the TV for 20 s" in case_log, case_log)
+        set_mode("")
 
         # ---- forget
         check("forget removes the TV", hub.call("/forget", {"id": tv_id}).get("ok"))

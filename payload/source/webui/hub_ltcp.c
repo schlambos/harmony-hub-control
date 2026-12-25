@@ -630,7 +630,7 @@ static char *ltcp_trim_in_place(char *s) {
  * done). */
 static int ltcp_sequence_line(struct hub_ltcp_conn *shared, const char *cmd, const char *data,
                          int timeout, char *line, char *last, size_t last_len,
-                         int *sent, int *parts, long long deadline_ms) {
+                         int *sent, int *parts, int press_ms, long long deadline_ms) {
     char *hex = ltcp_trim_in_place(line);
     char *part, *save = NULL;
     int rc = HUB_LTCP_OK;
@@ -652,7 +652,7 @@ static int ltcp_sequence_line(struct hub_ltcp_conn *shared, const char *cmd, con
             if (rc != HUB_LTCP_OK) break;
             if (sent) (*sent)++;
             (*parts)++;
-            if (save && *save) usleep(5000);
+            if (save && *save) usleep((useconds_t)press_ms * 1000);
         }
         part = strtok_r(NULL, "|", &save);
     }
@@ -661,7 +661,7 @@ static int ltcp_sequence_line(struct hub_ltcp_conn *shared, const char *cmd, con
 
 int hub_ltcp_sequence_conn(struct hub_ltcp_conn *conn, const char *cmd,
                            const char *data, int timeout, const char *text,
-                           int gap_ms, char *last, size_t last_len, int *sent,
+                           int gap_ms, int press_ms, char *last, size_t last_len, int *sent,
                            long long deadline_ms) {
     char line[256];
     const char *p = text;
@@ -671,6 +671,8 @@ int hub_ltcp_sequence_conn(struct hub_ltcp_conn *conn, const char *cmd,
     if (last && last_len) last[0] = 0;
     if (gap_ms < 5) gap_ms = 5;
     if (gap_ms > 5000) gap_ms = 5000;
+    if (press_ms < 5) press_ms = 5;
+    if (press_ms > 500) press_ms = 500;
     if (!text) return HUB_LTCP_OK;
 
     /* Lines are cut the way fgets() cuts them into a 256-byte buffer, so the
@@ -684,7 +686,7 @@ int hub_ltcp_sequence_conn(struct hub_ltcp_conn *conn, const char *cmd,
         p += n;
         if (*p == '\n') p++;
         rc = ltcp_sequence_line(conn, cmd, data, timeout, line, last, last_len,
-                           sent, &parts, deadline_ms);
+                           sent, &parts, press_ms, deadline_ms);
         if (rc != HUB_LTCP_OK) break;
         if (parts <= 0) continue;
         usleep((useconds_t)gap_ms * 1000);
@@ -693,7 +695,7 @@ int hub_ltcp_sequence_conn(struct hub_ltcp_conn *conn, const char *cmd,
 }
 
 int hub_ltcp_sequence(const char *cmd, const char *data, int timeout,
-                      const char *text, int gap_ms, char *last, size_t last_len,
+                      const char *text, int gap_ms, int press_ms, char *last, size_t last_len,
                       int *sent, int one_connection, long long deadline_ms) {
     struct hub_ltcp_conn shared;
     int rc;
@@ -705,14 +707,14 @@ int hub_ltcp_sequence(const char *cmd, const char *data, int timeout,
     if (!one_connection) {
         /* What codex_hal_ltcp has always done: a fresh connection per report,
            and another for bthid.report's status check. */
-        return hub_ltcp_sequence_conn(NULL, cmd, data, timeout, text, gap_ms,
+        return hub_ltcp_sequence_conn(NULL, cmd, data, timeout, text, gap_ms, press_ms,
                                       last, last_len, sent, deadline_ms);
     }
     if (hub_ltcp_open(&shared, hub_ltcp_wait_seconds(cmd, timeout)) != 0) {
         perror("connect_hal");
         return HUB_LTCP_CONNECT_FAILED;
     }
-    rc = hub_ltcp_sequence_conn(&shared, cmd, data, timeout, text, gap_ms,
+    rc = hub_ltcp_sequence_conn(&shared, cmd, data, timeout, text, gap_ms, press_ms,
                                 last, last_len, sent, deadline_ms);
     hub_ltcp_close(&shared);
     return rc;

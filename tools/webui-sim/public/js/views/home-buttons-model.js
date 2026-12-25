@@ -24,7 +24,7 @@
 
 import { cloneJsonResource, commandAction, createAllocator } from "../wizard-model.js";
 import { validateMapList } from "./remote-model.js";
-import { TOUCH_EQUAD, rootMapId } from "./remotes-model.js";
+import { TOUCH_EQUAD, modelSkin, rootMapId } from "./remotes-model.js";
 import { describeAction, touchMapIdentifier } from "./touch-model.js";
 
 /* Only 16422: the hub plugin's home keys are proven on it (16423 is untested). */
@@ -150,7 +150,7 @@ const HOME_BUTTON_SKINS = new Set(["111", "112"]);
 export function hasHomeButtons(remote) {
   const equad = String(remote?.equadId ?? "");
   if (equad === COMPANION_EQUAD) return true;
-  const skins = remote?.skinIds ?? [remote?.skinId];
+  const skins = remote?.skinIds ?? [modelSkin(remote)];
   return equad === SCREEN_EQUAD && skins.some((skin) => HOME_BUTTON_SKINS.has(String(skin ?? "")));
 }
 

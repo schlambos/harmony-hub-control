@@ -419,8 +419,15 @@ UPDATE_GEN_RE = re.compile(r"^\d+$")
 NEVER_REMOVE_PREFIXES = ("/data/resources", EXTENDER_PACKAGE, "/usr", "/opt", "/etc", "/pkg", "/cache", "/home")
 
 
-def assert_removable(path: str, kind: str) -> None:
-    """Fail closed: only the positively identified dead-data classes go."""
+def assert_removable(path: str, kind: str, temp_files: list[str] | tuple[str, ...] = ()) -> None:
+    """Fail closed: only the positively identified dead-data classes go.
+
+    temp_files: the exact <dest>.codex-new/.codex-rb names this run probed and
+    found to be regular files. Only those may go from under a protected
+    prefix; the suffix alone proves nothing.
+    """
+    if kind == "install_temp" and path in temp_files:
+        return
     if any(path == p or path.startswith(p + "/") for p in NEVER_REMOVE_PREFIXES):
         raise RuntimeError(f"refusing to remove protected path {path!r}")
     ok = (
@@ -431,10 +438,28 @@ def assert_removable(path: str, kind: str) -> None:
         or (kind == "old_backup" and path.startswith(RESOURCE_BACKUP_ROOT + "/")
             and bool(RESOURCE_GEN_RE.match(path.rsplit("/", 1)[-1]) or SETTINGS_GEN_RE.match(path.rsplit("/", 1)[-1])))
         or (kind == "install_temp" and bool(INCOMPLETE_HANDOFF_RE.match(path)))
-        or (kind == "install_temp" and (path.endswith(NEW_SUFFIX) or path.endswith(RESTORE_SUFFIX)))
     )
     if not ok:
         raise RuntimeError(f"refusing to remove unclassified path {path!r} as {kind}")
+
+
+# clear_temp_command's exit status when the name is taken by something else.
+TEMP_NAME_TAKEN = 3
+
+
+def clear_temp_command(path: str) -> str:
+    """Clear a temporary name (<dest>.codex-new/.codex-rb) before it is written.
+
+    cp overwrites a leftover rm could not remove, which can be a hard link to
+    the running Dropbear, and replaces or follows a link. So only a regular
+    file is removed, anything else is left as it is, and either way a name
+    that is not clear stops the `&& cp` that comes next.
+    """
+    q = remote_quote(path)
+    return (
+        f"if [ -L {q} ] || {{ [ -e {q} ] && [ ! -f {q} ]; }}; then "
+        f"echo {q} is not a regular file, left as it is >&2; exit {TEMP_NAME_TAKEN}; fi; rm -f {q}"
+    )
 
 
 def hub_copy_current(dest: str, have: str, want: str) -> bool:
@@ -477,7 +502,11 @@ NO_SCREEN_EQUADS = ("16414", "16422", "16423")
 
 def hal_bound_command() -> str:
     """Whether rcS.local bind-mounted the multi-remote copy over /usr/bin/hal at boot."""
-    return f"if grep ' {HAL_PATH} ' /proc/mounts >/dev/null 2>&1; then echo bound; else echo stock; fi"
+    # The two-screen copy mounts there too: its gates say whether it carries multi-remote.
+    return (
+        f"if grep ' {HAL_PATH} ' /proc/mounts >/dev/null 2>&1 && ! grep '^.0' {HAL_GATES} >/dev/null 2>&1; "
+        "then echo bound; else echo stock; fi"
+    )
 
 
 def multi_remote_off_check_command(guard: bool) -> str:
@@ -485,7 +514,8 @@ def multi_remote_off_check_command(guard: bool) -> str:
     # it, nothing blocks a pair between the check and the reboot.
     touch = f"elif ! touch {MULTI_REMOTE_PENDING}; then echo guard-failed; " if guard else ""
     return (
-        f"if ! grep ' {HAL_PATH} ' /proc/mounts >/dev/null 2>&1; then echo inactive; "
+        f"if ! grep ' {HAL_PATH} ' /proc/mounts >/dev/null 2>&1 || grep '^.0' {HAL_GATES} >/dev/null 2>&1; "
+        "then echo inactive; "
         f"{touch}elif ps | grep '[r]f.pairing' >/dev/null 2>&1; then echo pairing; "
         "else /data/codex/bin/codex_hal_ltcp rf.info '{}' 8 2>&1; fi"
     )
@@ -551,8 +581,21 @@ HAL_REMOTES_DEST = "/data/codex/bin/hal_remotes"
 TWO_SCREEN_CONF = "/data/codex/two_screen.conf"
 # Boots in a row that bound the copy and didn't stay up four minutes (rcS.local).
 HAL_REMOTES_TRIES = "/data/codex/hal_remotes.tries"
-# What rcS.local told the copy at this boot: 1 or 0 for two-screen, multi-remote, serial.
+# What rcS.local told the copy at this boot: 1 or 0 for two-screen, multi-remote,
+# serial, and a fourth 1 when USB Ethernet is on.
 HAL_GATES = "/var/run/codex_hal_gates"
+# USB Ethernet needs the copy too: it answers wifi.status for the cable while
+# Wi-Fi is off (issue #705).
+USB_ETH_CONF = "/data/codex/usb_eth.conf"
+# Earlier copies that rcS.local still binds for two-screen (every byte they changed, this build writes too).
+HAL_REMOTES_OLD_MD5 = "904560dfaa3dc84a175524c2a80ec240"
+HAL_REMOTES_OLD_MD5S = (
+    HAL_REMOTES_OLD_MD5,
+    "b23827aa94da1240f1442bd4821be144",
+    "a9105d66f3e7c683ce670541629b831c",
+)
+# Free flash the copy needs when only USB Ethernet asks for it: its size plus a margin.
+HAL_REMOTES_FLASH_NEED = 363640 + 128 * 1024
 HAL_REMOTES_PATCH_FILE = PAYLOAD / "helpers" / "hal_remotes_patch.json"
 # --two-screen value -> two_screen.conf. "once" is cleared by rcS.local before
 # it binds the copy, so the next boot of any kind is back on the stock hal;
@@ -626,7 +669,8 @@ def remotes_hal(data: bytes) -> bytes:
             out[offset : offset + len(old)] = old
         data = bytes(out)
         digest = hashlib.md5(data).hexdigest()
-    if digest != HAL_STOCK_MD5:
+    older = digest in HAL_REMOTES_OLD_MD5S  # every byte it changed, this build writes too
+    if digest != HAL_STOCK_MD5 and not older:
         raise RuntimeError(
             f"{HAL_PATH} on this hub is not the hal build two-screen supports "
             f"(md5 {digest}, expected {HAL_STOCK_MD5} from firmware 4.15.600). If another "
@@ -634,7 +678,7 @@ def remotes_hal(data: bytes) -> bytes:
         )
     out = bytearray(data)
     for offset, old, new in HAL_REMOTES_PATCH:
-        if old is not None and bytes(out[offset : offset + len(old)]) != old:
+        if old is not None and not older and bytes(out[offset : offset + len(old)]) != old:
             raise RuntimeError(f"{HAL_PATH}: unexpected bytes at {offset:#x}")
         out[offset : offset + len(new)] = new
     if len(out) != len(data) or hashlib.md5(out).hexdigest() != HAL_REMOTES_MD5:
@@ -1403,6 +1447,15 @@ expected_hal_kind() {
       fi
       ;;
   esac
+  # rcS.local binds the same copy for USB Ethernet, and for multi-remote when it
+  # is all that carries it.
+  if [ -f "$R$HAL_REMOTES" ]; then
+    if grep '^ENABLED=1$' "$R$USB_ETH_CONF" >/dev/null 2>&1 ||
+       { [ "$(cat "$R$MULTI_REMOTE_CONF" 2>/dev/null || true)" = "1" ] && [ ! -f "$R$HAL_MULTI" ]; }; then
+      echo "shared-copy"
+      return 0
+    fi
+  fi
   if [ "$(cat "$R$MULTI_REMOTE_CONF" 2>/dev/null || true)" = "1" ] && [ -f "$R$HAL_MULTI" ]; then
     echo "multi-remote"
     return 0
@@ -1416,10 +1469,14 @@ hal_matches_expected() {
   _bound=no
   grep " $HAL_PATH " "$R/proc/mounts" >/dev/null 2>&1 && _bound=yes
   _md5=$(md5sum "$R$HAL_PATH" 2>/dev/null | awk '{ print $1 }')
+  # the restart may have built the copy for USB Ethernet since _want was read
+  case "$_want:$(expected_hal_kind)" in stock:two-screen|stock:shared-copy|multi-remote:two-screen|multi-remote:shared-copy) _want=shared-copy _want_md5= ;; esac
   case "$_want" in
-    two-screen)
+    two-screen|shared-copy)
       _exp=${_want_md5:-$(md5sum "$R$HAL_REMOTES" 2>/dev/null | awk '{ print $1 }')}
-      [ "$_bound" = "yes" ] && [ -n "$_exp" ] && [ "$_md5" = "$_exp" ]
+      # or an earlier copy that rcS.local still binds
+      [ "$_bound" = "yes" ] && [ -n "$_exp" ] &&
+        { [ "$_md5" = "$_exp" ] || [ "$_md5" = "904560dfaa3dc84a175524c2a80ec240" ] || [ "$_md5" = "b23827aa94da1240f1442bd4821be144" ] || [ "$_md5" = "a9105d66f3e7c683ce670541629b831c" ]; }
       ;;
     multi-remote)
       _exp=${_want_md5:-$(md5sum "$R$HAL_MULTI" 2>/dev/null | awk '{ print $1 }')}
@@ -1445,7 +1502,7 @@ check_on() {
   emit_boot_stamp
   _want=$(expected_hal_kind)
   echo "expected_hal=$_want"
-  if [ "$_want" = "two-screen" ]; then
+  if [ "$_want" = "two-screen" ] || [ "$_want" = "shared-copy" ]; then
     check_two_screen_load
   fi
   _marker=absent
@@ -1468,7 +1525,7 @@ check_on() {
 apply_on() {
   [ -d "$R/data/codex" ] || die "Melodious isn't installed on this hub: /data/codex is missing."
   _want=$(expected_hal_kind)
-  if [ "$_want" = "two-screen" ]; then
+  if [ "$_want" = "two-screen" ] || [ "$_want" = "shared-copy" ]; then
     check_two_screen_load
   fi
   trap '' HUP PIPE
@@ -2223,6 +2280,8 @@ def parse_file_status(paths: list[str], raw: str) -> dict[str, dict[str, str]]:
 
 
 class Installer:
+    usb_eth = False  # usb_eth.conf has ENABLED=1; run() reads it
+
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.key_path = Path(args.key_path).expanduser().resolve()
@@ -2892,9 +2951,11 @@ class Installer:
         ):
             candidates.append(Candidate(dest, "644", "config", text=text, condition="if-missing"))
         # Multiple remotes of one model: only when asked, either way.
-        hal_read = self.read_remote_bytes(HAL_PATH) if "on" in (self.args.multi_remote, self.two_screen_wanted()) else b""
+        hal_wanted = self.usb_eth or "on" in (self.args.multi_remote, self.two_screen_wanted())
+        hal_read = self.read_remote_bytes(HAL_PATH) if hal_wanted else b""
         if self.args.multi_remote == "on":
-            if hashlib.md5(hal_read).hexdigest() != HAL_REMOTES_MD5:
+            # Gates mean the two-screen copy is bound, and it carries multi-remote.
+            if not self.running_hal_facts.get("gates") and hashlib.md5(hal_read).hexdigest() != HAL_REMOTES_MD5:
                 candidates.append(Candidate(HAL_MULTI_DEST, "755", "binary", blob=patched_hal(hal_read)))
             # else the two-screen hal runs and carries multi-remote; its own
             # copy can only be built from the stock hal (check_two_screen()).
@@ -2917,6 +2978,15 @@ class Installer:
         elif self.args.two_screen == "off":
             # rcS.local deletes the copy at the next boot.
             candidates.append(Candidate(TWO_SCREEN_CONF, "644", "config", text="0\n"))
+        # USB Ethernet (#705); --two-screen on has built the copy already.
+        if self.usb_eth and self.args.two_screen not in TWO_SCREEN_SETTINGS:
+            try:
+                blob = remotes_hal(hal_read)
+            except RuntimeError as exc:
+                info(f"USB Ethernet is on, but remote sync with Wi-Fi off was not set up: {exc}")
+            else:
+                candidates.append(Candidate(HAL_REMOTES_DEST, "755", "binary", blob=blob))
+                candidates.append(Candidate(HAL_REMOTES_TRIES, "644", "config", text="0\n"))
         # Custom NTP servers: only when asked; an empty file means the defaults.
         if self.args.ntp_servers is not None:
             candidates.append(
@@ -3065,6 +3135,20 @@ class Installer:
                 self.fail_validation(
                     f"destination {cand.dest} is a {self.probe[cand.dest]['kind']}, not a regular file"
                 )
+        for path in self.temp_probe_paths:
+            if self.probe[path]["kind"] in ("symlink", "other"):
+                what = "symlink" if self.probe[path]["kind"] == "symlink" else "folder or special file"
+                self.fail_validation(
+                    f"temporary path {path} is a {what}, not a regular file; it was left as it is and nothing "
+                    "was installed. Check what it is and remove it yourself, then run this again."
+                )
+        for dest in dests:
+            copy = dest + RESTORE_SUFFIX
+            if self.probe[copy]["kind"] == "regular" and self.probe[dest]["kind"] != "regular":
+                # An interrupted rollback can leave the original only here, so
+                # it is not cleanup's to remove or count.
+                self.temp_probe_paths.remove(copy)
+                info(f"kept {copy}: there is no regular file at {dest}, so this may be the only copy of the original")
 
     def fail_validation(self, reason: str) -> None:
         self.verdict = VERDICT_VALIDATION
@@ -3304,6 +3388,9 @@ class Installer:
             elif item["class"] == "root_tool_dropbear":
                 credit += self.leftover_credit() - sum(
                     int(s["bytes"]) * 3 // 5 for s in self.root_tool_stages)
+            elif item["class"] == "old_backup":
+                # Measured Hub 1 jffs2 recovery for JSON backups is ~14.5-17.5%.
+                credit += int(item["bytes"]) // 8
             else:
                 credit += int(item["bytes"]) * 3 // 5
         return credit
@@ -3319,10 +3406,16 @@ class Installer:
     def prune_to_one_credit(self) -> int:
         """Estimated flash pruning backups to the newest generation frees.
 
-        Same conservative three-fifths-of-raw estimate as legacy_credit();
-        a real run re-measures flash after removing them.
+        Same conservative one-eighth-of-raw estimate as legacy_credit() for
+        old_backup; excludes paths already counted by legacy_credit(). A real
+        run re-measures flash after removing them.
         """
-        return sum(int(i["bytes"]) * 3 // 5 for i in self.prune_to_one_items())
+        legacy_paths = {str(i["path"]) for i in self.legacy_items}
+        return sum(
+            int(i["bytes"]) // 8
+            for i in self.prune_to_one_items()
+            if str(i["path"]) not in legacy_paths
+        )
 
     def prune_backups_to_one(self) -> int:
         """Remove every backup generation but the newest of each kind.
@@ -3364,7 +3457,7 @@ class Installer:
         removed_bytes = 0
         for item in list(self.legacy_items):
             path, kind = str(item["path"]), str(item["class"])
-            assert_removable(path, kind)
+            assert_removable(path, kind, [p for p in self.temp_probe_paths if self.probe[p]["kind"] == "regular"])
             if kind == "root_tool_dropbear":
                 code, out, _err = self.run_remote_rc(ROOT_TOOL_DROPBEAR_REMOVE, timeout=30)
                 if code == 0 and out.strip() == "removed":
@@ -3375,8 +3468,12 @@ class Installer:
                     info(f"kept {path}: SSH doesn't run the installed Dropbear yet")
                 continue
             cmd = f"rm -rf {remote_quote(path)}" if kind in ("root_tool_stage", "old_backup") or INCOMPLETE_HANDOFF_RE.match(path) else f"rm -f {remote_quote(path)}"
+            if path in self.temp_probe_paths:
+                cmd = clear_temp_command(path)
             code, _out, err = self.run_remote_rc(cmd, timeout=120)
             if code != 0:
+                if path in self.temp_probe_paths:
+                    raise RuntimeError(f"could not remove {path} ({err.strip()}); nothing was installed")
                 info(f"warning: could not remove {path}: {err.strip()}")
                 continue
             kv(f"removed_legacy class={kind} bytes={item['bytes']} files={item['files']} path={path}")
@@ -3831,6 +3928,7 @@ class Installer:
         if self.placement_shortfall:
             kv(f"placement_shortfall_bytes={self.placement_shortfall}")
         kv(f"flash_required_bytes={self.flash_required}")
+        kv(f"legacy_credit_bytes={self.legacy_credit()}")
         kv(f"install_mode={self.install_mode}")
         kv(f"handoff_placement={'flash' if self.handoff_on_flash else 'ram'}")
         if self.tier2_dests:
@@ -4261,15 +4359,24 @@ class Installer:
         """Remove every <dest>.codex-new this run wrote; return those that failed."""
         failed = []
         for path in self.new_copies:
-            code, _out, _err = self.run_remote_rc(f"rm -f {remote_quote(path)}", timeout=30)
+            code, _out, _err = self.run_remote_rc(clear_temp_command(path), timeout=30)
             if code != 0:
                 failed.append(path)
         self.new_copies = []
         return failed
 
+    def write_temp(self, new: str, command: str, timeout: int) -> tuple[int, str, str]:
+        """Run `command`, which writes <dest>.codex-new, once that name is clear."""
+        code, out, err = self.run_remote_rc(f"{clear_temp_command(new)} && {command}", timeout=timeout)
+        if code == TEMP_NAME_TAKEN:
+            self.new_copies.remove(new)  # not this run's, so the rollback leaves it alone too
+            raise InstallFailure(f"could not write {new}: {err.strip()}")
+        return code, out, err
+
     def link_new_copy(self, cand: Candidate, new: str) -> bool:
         """Hard-link an identical (or equivalent) file already on the hub as <dest>.codex-new."""
-        code, out, err = self.run_remote_rc(
+        code, out, err = self.write_temp(
+            new,
             f"ln {remote_quote(cand.link_source)} {remote_quote(new)} && "
             f"chmod {remote_quote(cand.mode)} {remote_quote(new)} && "
             f"md5sum {remote_quote(new)}",
@@ -4305,7 +4412,7 @@ class Installer:
                 f"chmod {remote_quote(cand.mode)} {remote_quote(new)} && "
                 f"md5sum {remote_quote(new)}"
             )
-            code, out, err = self.run_remote_rc(cmd, timeout=180)
+            code, out, err = self.write_temp(new, cmd, timeout=180)
             lines = out.strip().splitlines()
             match = MD5_LINE_RE.match(lines[-1]) if code == 0 and lines else None
             if not match or match.group(1) != cand.md5:
@@ -4363,7 +4470,7 @@ class Installer:
             f"chmod {remote_quote(cand.mode)} {remote_quote(new)} && "
             f"md5sum {remote_quote(new)}"
         )
-        code, out, err = self.run_remote_rc(cmd, timeout=180)
+        code, out, err = self.write_temp(new, cmd, timeout=180)
         lines = out.strip().splitlines()
         match = MD5_LINE_RE.match(lines[-1]) if code == 0 and lines else None
         if not match or match.group(1) != cand.md5:
@@ -4605,24 +4712,25 @@ class Installer:
         dest, rb, mode, md5 = (str(item[key]) for key in ("dest", "rb", "mode", "md5"))
         tmp = dest + RESTORE_SUFFIX
         q = remote_quote
+        clear = clear_temp_command(tmp)
         write = f"cp {q(rb)} {q(tmp)} && chmod {q(mode)} {q(tmp)} && mv -f {q(tmp)} {q(dest)}"
-        code, out, err = self.run_remote_rc(f"rm -f {q(tmp)}; {write}", timeout=180)
+        code, out, err = self.run_remote_rc(f"{clear} && {write}", timeout=180)
         if code == 0:
             return ""
         reason = (err or out).strip() or "restore failed"
-        self.run_remote_rc(f"rm -f {q(tmp)}", timeout=30)
+        self.run_remote_rc(clear, timeout=30)
         if NO_SPACE_TEXT not in reason:
             return reason
         info(f"{dest}: no room to write the original beside the new copy; removing the new copy first")
         free_first = (
-            f"set -- $(md5sum {q(rb)}); [ \"$1\" = {q(md5)} ] && rm -f {q(tmp)} {q(dest)} && {write}"
+            f"{clear} && set -- $(md5sum {q(rb)}); [ \"$1\" = {q(md5)} ] && rm -f {q(tmp)} {q(dest)} && {write}"
         )
         for attempt in range(RESTORE_ATTEMPTS):
             code, out, err = self.run_remote_rc(free_first, timeout=180)
             if code == 0:
                 return ""
             reason = (err or out).strip() or "the rollback copy did not match its recorded MD5"
-            self.run_remote_rc(f"rm -f {q(tmp)}", timeout=30)
+            self.run_remote_rc(clear, timeout=30)
             if NO_SPACE_TEXT not in reason or attempt == RESTORE_ATTEMPTS - 1:
                 break
             time.sleep(FLASH_SETTLE_SECONDS)
@@ -4753,6 +4861,25 @@ class Installer:
             raise RuntimeError(f"couldn't tell which hal runs: {out!r}")
         return digest, facts
 
+    def usb_eth_on(self) -> bool:
+        """USB Ethernet is switched on, read as rcS.local reads it."""
+        code, out, _ = self.run_remote_raw(f"cat {USB_ETH_CONF}", timeout=30)
+        return code == 0 and b"ENABLED=1" in out.splitlines()
+
+    def usb_eth_hal_staged(self) -> bool:
+        """The copy is being written for USB Ethernet, not for --two-screen on."""
+        return self.two_screen_wanted() != "on" and any(c.dest == HAL_REMOTES_DEST for c in self.active_candidates())
+
+    def drop_usb_eth_hal_without_room(self) -> None:
+        """Leave the USB Ethernet copy out rather than block the whole update."""
+        if not self.usb_eth_hal_staged() or self.flash_avail is None or self.flash_avail >= HAL_REMOTES_FLASH_NEED:
+            return
+        self.candidates = [c for c in self.candidates if c.dest != HAL_REMOTES_DEST]
+        info(
+            f"USB Ethernet: remote sync with Wi-Fi off was not set up. It needs {kib(HAL_REMOTES_FLASH_NEED)} "
+            f"of free flash and the hub has {kib(self.flash_avail)}."
+        )
+
     def check_two_screen(self) -> None:
         """--two-screen, or --multi-remote on a hub that runs the two-screen
         hal: record which hal runs (self.running_hal decides the reboot as much
@@ -4761,7 +4888,7 @@ class Installer:
         if not (self.args.two_screen or self.args.multi_remote):
             return
         self.running_hal, self.running_hal_facts = self.probe_running_hal()
-        active = self.running_hal == HAL_REMOTES_MD5
+        active = self.running_hal_facts.get("gates", "")[:1] == "1"
         if self.args.two_screen:
             kv(f"two_screen_active={'yes' if active else 'no'}")
             kv(f"two_screen_gates={self.running_hal_facts.get('gates') or 'none'}")
@@ -4941,7 +5068,8 @@ class Installer:
         files = any(c.dest in (HAL_REMOTES_DEST, TWO_SCREEN_CONF) for c in self.active_candidates())
         if not self.args.two_screen or self.running_hal is None:
             return files
-        return files or (self.running_hal == HAL_REMOTES_MD5) != (self.two_screen_wanted() == "on")
+        running = self.running_hal_facts.get("gates", "")[:1] == "1"
+        return files or running != (self.two_screen_wanted() == "on")
 
     def hal_setting_changed(self) -> bool:
         return self.multi_remote_changed() or self.two_screen_changed()
@@ -4949,6 +5077,8 @@ class Installer:
     def wanted_hal(self) -> str:
         if self.two_screen_wanted() == "on":
             return "two-screen"
+        if self.usb_eth_hal_staged():
+            return "USB Ethernet"
         if self.args.two_screen == "off" and self.running_hal_facts.get("multi") == "1" and not self.args.multi_remote:
             return "multi-remote"
         return "multi-remote" if self.args.multi_remote == "on" else "stock"
@@ -4956,17 +5086,21 @@ class Installer:
     def check_two_screen_loads(self) -> None:
         """Before a reboot into the two-screen hal: the copy must start on this
         hub. If it doesn't, the setting goes back to 0 and the hub stays up."""
-        if self.two_screen_wanted() != "on":
+        two_screen = self.two_screen_wanted() == "on"
+        if not two_screen and not self.usb_eth_hal_staged():
             return
+        key = "two_screen_load_check" if two_screen else "usb_eth_hal_load_check"
         out = self.run_remote(hal_load_check_command(), timeout=60, quiet=True)
         if "Usage:" in out and "rc=1" in out.split():
-            kv("two_screen_load_check=ok")
+            kv(f"{key}=ok")
             return
-        kv("two_screen_load_check=failed")
-        self.run_remote(f"echo 0 > {TWO_SCREEN_CONF}", timeout=30, quiet=True)
+        kv(f"{key}=failed")
+        undo = f"echo 0 > {TWO_SCREEN_CONF}" if two_screen else f"rm -f {HAL_REMOTES_DEST}"
+        self.run_remote(undo, timeout=30, quiet=True)
+        undone = f"{TWO_SCREEN_CONF} was put back to 0" if two_screen else "it was removed"
         raise RuntimeError(
             f"the hub could not start {HAL_REMOTES_DEST} ({' '.join(out.split())[:200]!r}); "
-            f"{TWO_SCREEN_CONF} was put back to 0 and the hub was not restarted"
+            f"{undone} and the hub was not restarted"
         )
 
     def reboot_and_wait(self) -> None:
@@ -4982,13 +5116,13 @@ class Installer:
 
     def verify_two_screen_after_reboot(self) -> None:
         want = self.two_screen_wanted() == "on"
-        digest, facts = self.probe_running_hal()
-        active = digest == HAL_REMOTES_MD5
+        _, facts = self.probe_running_hal()
         gates = facts.get("gates", "")
+        active = gates[:1] == "1"
         kv(f"two_screen_active={'yes' if active else 'no'}")
         kv(f"two_screen_gates={gates or 'none'}")
         serial = "1" if self.args.two_screen.startswith("serial") else "0"
-        if active != want or (want and (gates[:1] != "1" or gates[2:3] != serial)):
+        if active != want or (want and gates[2:3] != serial):
             info(
                 "WARNING: the hub restarted but "
                 + (f"runs the two-screen hal with gates {gates or 'none'}" if active else "does not run the two-screen hal")
@@ -5330,6 +5464,7 @@ class Installer:
         self.resolve_hub_id()
         self.check_two_screen()
         self.check_multi_remote_off()
+        self.usb_eth = self.usb_eth_on()
 
         step("Building candidate inventory")
         self.build_inventory()
@@ -5351,6 +5486,7 @@ class Installer:
         # only then checked RAM, which is how a 32 MB hub stalled mid-upload.
         self.ram_status()
         self.measure_flash()
+        self.drop_usb_eth_hal_without_room()
         self.measure_cache()
         self.scan_root_tool_leftovers()
         self.scan_extender_package()

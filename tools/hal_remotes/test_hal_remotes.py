@@ -759,7 +759,7 @@ class PatchFile(unittest.TestCase):
             if offset in (0x114, 0x53CD0) or "multi-remote" in e["what"]:
                 continue
             first = struct.unpack(">I", new[:4])[0]
-            target = first if offset == 0x52BB4 else (first & 0x03FFFFFF) << 2
+            target = first if offset in (0x529BC, 0x52BB4) else (first & 0x03FFFFFF) << 2  # table pointers
             self.assertIn(target, blob, e["offset"])
 
     @unittest.skipUnless(STOCK, "needs HAL_STOCK")

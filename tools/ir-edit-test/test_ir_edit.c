@@ -96,9 +96,127 @@ static void test_ir_commands_still_edit(void) {
     }
 }
 
+/*
+ * #784: deleting a device leaves its channel list (CD_<number>.json) on the
+ * hub, so a new device must not get that number. The project's own create and
+ * delete code, on files in the temporary directory.
+ */
+static const char *OLD_LIST =
+    "{\"id\":\"old\",\"services\":{\"{svc}\":{\"dialPositions\":["
+    "{\"name\":\"News\",\"number\":\"702\",\"station\":\"s1\"}]}}}";
+
+static void put(const char *path, const char *text) {
+    FILE *f = fopen(path, "w");
+    if (!f) { perror(path); exit(2); }
+    fputs(text, f);
+    fclose(f);
+}
+
+static const char *list_path(long id) {
+    static char path[512];
+    snprintf(path, sizeof(path), "%s/CD_%ld.json", RESOURCES_DIR, id);
+    return path;
+}
+
+static int list_unchanged(long id) {
+    char *now = read_file_alloc(list_path(id), MAX_RESOURCE_FILE, NULL);
+    int same = now && strcmp(now, OLD_LIST) == 0;
+    free(now);
+    return same;
+}
+
+/* The new device's number, or -1 when the hub didn't add it. */
+static long add(const char *name) {
+    char msg[512], id[32] = "";
+    if (create_ir_device_ex(name, "Acme", "X1", "Media Player", msg, sizeof(msg), id, sizeof(id)) != 0) return -1;
+    return atol(id);
+}
+
+static int delete_device(long id) {
+    char msg[512], text[32];
+    snprintf(text, sizeof(text), "%ld", id);
+    return delete_ir_device(text, msg, sizeof(msg));
+}
+
+static int device_listed(long id) {
+    char *raw = read_list();
+    char own[96];
+    int found;
+    /* A device made here reads the list its ContentProfileKey names. */
+    snprintf(own, sizeof(own), "\"ContentProfileKey\":%ld,", id);
+    found = raw && strstr(raw, own) != NULL;
+    free(raw);
+    return found;
+}
+
+static void empty_hub(void) {
+    put(DEVICE_LIST, "{\"DevicesWithFeatures\":[]}");
+    put(ACTIVITY_LIST, "{\"Activities\":[]}");
+    put(MAP_LIST, "{\"ButtonMaps\":[]}");
+    put(FUNCTION_LIST, "{\"FunctionMaps\":[]}");
+    mkdir(RESOURCES_DIR, 0755);
+}
+
+static void test_new_device_passes_over_a_kept_list(void) {
+    long receiver, box, next;
+    empty_hub();
+    receiver = add("Receiver");
+    box = add("Cable box");
+    expect("a new device gets the number after the highest", receiver > 0 && box == receiver + 1, NULL);
+    expect("the box can be deleted", delete_device(box) == 0 && !device_listed(box), NULL);
+    expect("its number is free again when it left no list", add("Cable box") == box, NULL);
+
+    put(list_path(box), OLD_LIST);
+    expect("deleting a box leaves its list", delete_device(box) == 0 && list_unchanged(box), NULL);
+    next = add("Another box");
+    expect("a new device passes over the number of a list left behind", next == box + 1, NULL);
+    expect("it has its own number as its key, not the deleted box's", device_listed(next) && !device_listed(box), NULL);
+    expect("the list left behind is unchanged", list_unchanged(box), NULL);
+
+    put(list_path(next + 1), OLD_LIST);
+    put(list_path(next + 2), OLD_LIST);
+    chmod(list_path(next + 2), 0);
+    expect("several lists in a row, one of them unreadable, are all passed over", add("Third box") == next + 3, NULL);
+    chmod(list_path(next + 2), 0644);
+    expect("and all stay as they were", list_unchanged(next + 1) && list_unchanged(next + 2), NULL);
+}
+
+static void test_first_number_passes_over_a_kept_list(void) {
+    /* With only Logitech's lower numbers the first one comes from the clock. */
+    long first = 90000000 + (long)(time(NULL) % 9000000);
+    int i;
+    write_fixture();
+    for (i = 0; i < 20; i++) put(list_path(first + i), OLD_LIST);
+    expect("the first number made here passes over a list too", add("Box") == first + 20, NULL);
+}
+
+static void test_unknown_number_is_not_given_out(void) {
+    char *before, *after;
+    empty_hub();
+    expect("a device to delete later is added", add("Receiver") > 0, NULL);
+    before = read_list();
+    unlink(RESOURCE_RELOAD_FLAG);
+    /* A file where the folder should be: the lookup fails, but not with "no
+       such file", so nothing says whether the number has a list. */
+    rename(RESOURCES_DIR, TEST_DIR "/resources.away");
+    put(RESOURCES_DIR, "");
+    expect("a number the hub can't check is not given out", add("Cable box") == -1, NULL);
+    after = read_list();
+    expect("DeviceList is unchanged", before && after && strcmp(before, after) == 0, after);
+    expect("and no reload is asked for", access(RESOURCE_RELOAD_FLAG, F_OK) != 0, NULL);
+    unlink(RESOURCES_DIR);
+    rename(TEST_DIR "/resources.away", RESOURCES_DIR);
+    expect("the device is added once the hub can check", add("Cable box") > 0, NULL);
+    free(before);
+    free(after);
+}
+
 int main(void) {
     test_network_command_is_not_rewritten();
     test_ir_commands_still_edit();
+    test_new_device_passes_over_a_kept_list();
+    test_first_number_passes_over_a_kept_list();
+    test_unknown_number_is_not_given_out();
     if (failures) {
         printf("ir-edit: %d/%d checks failed\n", failures, checks);
         return 1;

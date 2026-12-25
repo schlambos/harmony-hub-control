@@ -344,6 +344,15 @@ private fun GestureHint(gesture: String, action: String) {
 // Keyboard (Bluetooth HID via the hub)
 // ============================================================================
 
+/** What to post so the TV's field catches up with [current]: Backspaces for
+ *  the part of [sent] past the common prefix, then the new suffix. */
+internal fun btTextDiff(sent: String, current: String): String {
+    var prefix = 0
+    val max = minOf(sent.length, current.length)
+    while (prefix < max && sent[prefix] == current[prefix]) prefix++
+    return "\b".repeat(sent.length - prefix) + current.substring(prefix)
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun KeyboardSurface(
@@ -356,6 +365,9 @@ fun KeyboardSurface(
     modifier: Modifier = Modifier,
 ) {
     var text by rememberSaveable { mutableStateOf("") }
+    // What the TV's field already holds: every edit is forwarded live as the
+    // difference from this, so a correction deletes and retypes on the TV too.
+    var sentText by rememberSaveable { mutableStateOf("") }
     // The hub's keyboard often reconnects a little after the hub or TV wakes up. Re-check while this
     // tab is open and only call it a problem once it has had time to connect.
     var waitedLongEnough by remember { mutableStateOf(false) }
@@ -368,10 +380,11 @@ fun KeyboardSurface(
         }
     }
     val send = {
-        if (text.isNotEmpty()) {
+        val diff = btTextDiff(sentText, text)
+        if (diff.isNotEmpty()) {
             haptics.tap()
-            onSendText(text)
-            text = ""
+            sentText = text
+            onSendText(diff)
         }
     }
     Column(
@@ -416,7 +429,12 @@ fun KeyboardSurface(
         )
         OutlinedTextField(
             value = text,
-            onValueChange = { text = it },
+            onValueChange = { newText ->
+                text = newText
+                val diff = btTextDiff(sentText, newText)
+                sentText = newText
+                if (diff.isNotEmpty()) onSendText(diff)
+            },
             modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp),
             placeholder = { Text("Type here") },
             shape = RoundedCornerShape(20.dp),

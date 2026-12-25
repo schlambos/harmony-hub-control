@@ -605,6 +605,8 @@ static int map_ascii(unsigned char ch, unsigned char *mod, unsigned char *usage)
     if (ch == '\n' || ch == '\r') { *usage = 0x28; return 1; }
     if (ch == '\t') { *usage = 0x2b; return 1; }
     if (ch == ' ') { *usage = 0x2c; return 1; }
+    if (ch == '\b') { *usage = 0x2a; return 1; }
+    if (ch == 0x7f) { *usage = 0x4c; return 1; }
     switch (ch) {
     case '!': *mod = 0x02; *usage = 0x1e; return 1;
     case '@': *mod = 0x02; *usage = 0x1f; return 1;

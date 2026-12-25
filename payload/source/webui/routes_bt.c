@@ -8,7 +8,7 @@
 #include "proc.h"
 #include "routes_ir.h"
 
-static int run_bt_saved_script(const char *type, const char *bdaddr, const char *script, int gap_ms, char *out, size_t outlen);
+static int run_bt_saved_script(const char *type, const char *bdaddr, const char *script, int gap_ms, int press_ms, char *out, size_t outlen);
 static int bt_harmony_commit(const struct bt_inventory *inv, int dry_run, char *reply, size_t reply_len, char *msg, size_t msg_len);
 static int bt_harmony_cleanup_retained(struct bt_inventory *inv, const char *reply);
 static int bt_harmony_name_publishable(const char *raw);
@@ -64,6 +64,9 @@ int load_bt_inventory(struct bt_inventory *inv) {
         json_string_range(dpos, dev_end, "type", dev->type, sizeof(dev->type));
         json_string_range(dpos, dev_end, "bdaddr", dev->bdaddr, sizeof(dev->bdaddr));
         dev->harmony = json_bool_range(dpos, dev_end, "harmony", 0);
+        dev->press_ms = (int)json_long_range(dpos, dev_end, "pressMs", 5);
+        if (dev->press_ms < 5) dev->press_ms = 5;
+        if (dev->press_ms > 500) dev->press_ms = 500;
         if (!dev->id[0] || !dev->name[0]) {
             dpos = dev_end + 1;
             continue;
@@ -123,6 +126,7 @@ static int save_bt_inventory(const struct bt_inventory *inv) {
         fputs(",\"type\":", f); json_write_string(f, dev->type);
         fputs(",\"bdaddr\":", f); json_write_string(f, dev->bdaddr);
         if (dev->harmony) fputs(",\"harmony\":true", f);
+        fputs(",\"pressMs\":", f); fprintf(f, "%d", dev->press_ms);
         fputs(",\"commands\":[", f);
         for (j = 0; j < dev->command_count; j++) {
             const struct bt_saved_command *cmd = &dev->commands[j];
@@ -188,17 +192,20 @@ static void bt_assign_command_id(const struct bt_saved_device *dev, char *out, s
  * NOT fair: waiters polling LOCK_EX|LOCK_NB race for the lock, and
  * whoever polls first after it frees runs next, so two scripts queued
  * behind a long one can execute out of order (65 swaps in 200 runs of
- * three queued scripts through /api/bt-webhook). A remote's key presses
- * must happen in the order they arrived: "Up" then "Enter" must never
- * become "Enter" then "Up".
+ * three queued scripts through /api/bt-webhook). Ready key sends must
+ * keep their ticket order: "Up" then "Enter" must never become "Enter"
+ * then "Up".
  *
  * Admission is therefore a ticket queue beside the lock file:
  *   <lock>.queue/       one file per outstanding ticket, t<seq>
  *   <lock>.queue.lock   short flock guarding scans and updates
  * A waiter takes the next ticket at arrival and holds an flock on its
- * own ticket file for its whole wait and run; it may take the script
- * lock only while its ticket is the lowest seq present. The webhook
- * route takes the ticket in the request handler, before forking the
+ * own ticket file for its whole wait and run. Tickets start P (pending),
+ * become R while their worker reconnects under a separate lock, then S
+ * (ready to send). P and S tickets preserve arrival order; R tickets are
+ * skipped and rejoin at the back as S, so a reconnect does not hold ready
+ * key sends behind it or let the reconnected press overtake them. The
+ * webhook route takes the ticket in the request handler before forking the
  * worker, so ticket order is arrival order even if the detached
  * grandchild is scheduled late; the grandchild inherits the ticket fd
  * across both forks (flock locks live on the shared open file
@@ -215,12 +222,14 @@ static void bt_assign_command_id(const struct bt_saved_device *dev, char *out, s
  * any single script step's own timeouts, #550). */
 #define BT_SCRIPT_QUEUE_MAX 32
 #define BT_SCRIPT_WAIT_MS 30000
+#define BT_RECONNECT_WAIT_MS 35000
 #define BT_SCRIPT_POLL_US 5000
 
 struct bt_script_lock {
     int exec_fd;
     int ticket_fd;
     unsigned long seq;
+    char state;
 };
 
 static int bt_script_queue_dir(char *out, size_t outlen) {
@@ -290,11 +299,26 @@ static int bt_script_queue_ensure_dir(char *err, size_t errlen) {
     return -1;
 }
 
+static char bt_script_ticket_state(unsigned long seq) {
+    char path[1024], state = 'P';
+    int fd;
+    ssize_t got;
+    if (bt_script_ticket_path(seq, path, sizeof(path)) != 0) return 'P';
+    fd = open(path, O_RDWR);
+    if (fd < 0) return 'P';
+    got = pread(fd, &state, 1, 0);
+    close(fd);
+    if (got != 1 || (state != 'P' && state != 'R' && state != 'S')) return 'P';
+    return state;
+}
+
 struct bt_script_queue_scan {
     unsigned long min_seq;
     unsigned long max_seq;
     int count;
     int found;
+    int earlier_blocking;
+    char state;
 };
 
 static int bt_script_queue_scan(unsigned long want_seq, struct bt_script_queue_scan *scan) {
@@ -308,42 +332,104 @@ static int bt_script_queue_scan(unsigned long want_seq, struct bt_script_queue_s
     while ((ent = readdir(d)) != NULL) {
         char *end = NULL;
         unsigned long seq;
+        char state;
         if (ent->d_name[0] != 't') continue;
         seq = strtoul(ent->d_name + 1, &end, 10);
         if (!end || *end != 0) continue;
+        state = bt_script_ticket_state(seq);
         if (scan->count == 0 || seq < scan->min_seq) scan->min_seq = seq;
         if (seq > scan->max_seq) scan->max_seq = seq;
-        if (seq == want_seq) scan->found = 1;
+        if (seq == want_seq) {
+            scan->found = 1;
+            scan->state = state;
+        }
+        if (want_seq && seq < want_seq && state != 'R') scan->earlier_blocking = 1;
         scan->count++;
     }
     closedir(d);
     return 0;
 }
 
-/* Caller holds the queue lock. Unlinks head tickets whose owner is
- * gone (their ticket flock is free again). Stops at the first live
- * head, which may be the caller's own ticket. */
-static void bt_script_queue_prune_dead(void) {
-    int guard;
-    for (guard = 0; guard < 256; guard++) {
+static int bt_script_mark_state(struct bt_script_lock *lk, char state, char *err, size_t errlen) {
+    int meta_fd, e;
+    ssize_t written;
+    meta_fd = bt_script_queue_lock(err, errlen);
+    if (meta_fd < 0) return -1;
+    if (state == 'S' && lk->state == 'R') {
         struct bt_script_queue_scan scan;
-        char path[1024];
-        int fd;
-        if (bt_script_queue_scan(0, &scan) != 0 || scan.count == 0) return;
-        if (bt_script_ticket_path(scan.min_seq, path, sizeof(path)) != 0) return;
-        fd = open(path, O_RDWR);
-        if (fd < 0) {
-            if (errno == ENOENT) continue;
-            return;
+        char old_path[1024], new_path[1024];
+        unsigned long new_seq;
+        /* Rejoin at the back so the old ticket cannot overtake presses
+         * that became ready during the reconnect. */
+        e = 0;
+        if (bt_script_queue_scan(0, &scan) != 0) {
+            e = errno ? errno : EIO;
+        } else {
+            new_seq = scan.max_seq + 1;
+            if (bt_script_ticket_path(lk->seq, old_path, sizeof(old_path)) != 0 ||
+                    bt_script_ticket_path(new_seq, new_path, sizeof(new_path)) != 0) {
+                e = ENAMETOOLONG;
+            } else if (rename(old_path, new_path) != 0) {
+                e = errno;
+            } else {
+                lk->seq = new_seq;
+            }
         }
-        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
-            unlink(path);
-            flock(fd, LOCK_UN);
+        if (e) {
+            bt_script_queue_unlock(meta_fd);
+            if (err && errlen) snprintf(err, errlen, "could not update Bluetooth script lock queue: %s", strerror(e));
+            return -1;
+        }
+    }
+    written = pwrite(lk->ticket_fd, &state, 1, 0);
+    e = written < 0 ? errno : EIO;
+    bt_script_queue_unlock(meta_fd);
+    if (written != 1) {
+        if (err && errlen) snprintf(err, errlen, "could not update Bluetooth script lock queue: %s", strerror(e));
+        return -1;
+    }
+    lk->state = state;
+    return 0;
+}
+
+/* Caller holds the queue lock. Unlinks any ticket whose owner is gone
+ * (its ticket flock is free again), even behind a live reconnecting
+ * head. */
+static void bt_script_queue_prune_dead(void) {
+    char dir[1024];
+    int guard;
+    if (bt_script_queue_dir(dir, sizeof(dir)) != 0) return;
+    for (guard = 0; guard < 256; guard++) {
+        DIR *d = opendir(dir);
+        struct dirent *ent;
+        unsigned long dead[64];
+        int ndead = 0, more = 0, i;
+        if (!d) return;
+        while ((ent = readdir(d)) != NULL) {
+            char *end = NULL, path[1024];
+            unsigned long seq;
+            int fd;
+            if (ent->d_name[0] != 't') continue;
+            seq = strtoul(ent->d_name + 1, &end, 10);
+            if (!end || *end != 0) continue;
+            if (bt_script_ticket_path(seq, path, sizeof(path)) != 0) continue;
+            fd = open(path, O_RDWR);
+            if (fd < 0) continue;
+            if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+                if (ndead < (int)(sizeof(dead) / sizeof(dead[0]))) dead[ndead++] = seq;
+                else more = 1;
+                flock(fd, LOCK_UN);
+            }
             close(fd);
-            continue;
+            if (more) break;
         }
-        close(fd);
-        return;
+        closedir(d);
+        if (ndead == 0) return;
+        for (i = 0; i < ndead; i++) {
+            char path[1024];
+            if (bt_script_ticket_path(dead[i], path, sizeof(path)) == 0) unlink(path);
+        }
+        if (!more) return;
     }
 }
 
@@ -381,6 +467,7 @@ static int bt_script_take_ticket(struct bt_script_lock *lk, char *err, size_t er
     lk->exec_fd = -1;
     lk->ticket_fd = -1;
     lk->seq = 0;
+    lk->state = 'P';
     if (bt_script_queue_ensure_dir(err, errlen) != 0) return -1;
     meta_fd = bt_script_queue_lock(err, errlen);
     if (meta_fd < 0) return -1;
@@ -422,7 +509,7 @@ static int bt_script_take_ticket(struct bt_script_lock *lk, char *err, size_t er
     }
     {
         char note[32];
-        int n = snprintf(note, sizeof(note), "%ld\n", (long)getpid());
+        int n = snprintf(note, sizeof(note), "P%ld\n", (long)getpid());
         if (n > 0) {
             ssize_t wr = write(fd, note, (size_t)n);
             (void)wr;
@@ -433,9 +520,10 @@ static int bt_script_take_ticket(struct bt_script_lock *lk, char *err, size_t er
     return 0;
 }
 
-/* Waits (bounded) until this ticket is head, then takes the script
- * lock. On any failure the ticket is given up before returning -1, so
- * callers need no cleanup. */
+/* Waits (bounded) until no earlier pending or ready ticket blocks this
+ * one, then takes the script lock. Reconnecting tickets are skipped. On
+ * any failure the ticket is given up before returning -1, so callers need
+ * no cleanup. */
 static int bt_script_wait_turn(struct bt_script_lock *lk, char *err, size_t errlen) {
     long long deadline;
     /* The webhook worker inherits the handler's ticket fd across
@@ -444,6 +532,10 @@ static int bt_script_wait_turn(struct bt_script_lock *lk, char *err, size_t errl
     if (lk->ticket_fd >= 0) {
         int ignored = flock(lk->ticket_fd, LOCK_EX | LOCK_NB);
         (void)ignored;
+    }
+    if (lk->state == 'P' && bt_script_mark_state(lk, 'S', err, errlen) < 0) {
+        bt_script_lock_release(lk);
+        return -1;
     }
     lk->exec_fd = open(BT_WEBHOOK_LOCK_FILE, O_RDWR | O_CREAT, 0600);
     if (lk->exec_fd < 0) {
@@ -464,7 +556,7 @@ static int bt_script_wait_turn(struct bt_script_lock *lk, char *err, size_t errl
         have_scan = bt_script_queue_scan(lk->seq, &scan) == 0;
         {
             int scan_errno = errno;
-            at_head = have_scan && scan.found && scan.count > 0 && scan.min_seq == lk->seq;
+            at_head = have_scan && scan.found && scan.state == 'S' && !scan.earlier_blocking;
             bt_script_queue_unlock(meta_fd);
             if (!have_scan) errno = scan_errno;
         }
@@ -553,7 +645,7 @@ static void bt_harmony_sync_after_save(struct bt_inventory *inv, char *msg, size
     free(reply);
 }
 
-static int upsert_bt_device(const char *device_id, const char *name, const char *type, const char *bdaddr, char *msg, size_t msglen) {
+static int upsert_bt_device(const char *device_id, const char *name, const char *type, const char *bdaddr, int press_ms, char *msg, size_t msglen) {
     struct bt_inventory inv;
     int idx;
     if (!safe_label(name) || !bt_type_allowed(type) || !safe_bt_addr(bdaddr)) {
@@ -589,6 +681,13 @@ static int upsert_bt_device(const char *device_id, const char *name, const char 
     copy_text(inv.devices[idx].name, sizeof(inv.devices[idx].name), name);
     copy_text(inv.devices[idx].type, sizeof(inv.devices[idx].type), type);
     copy_text(inv.devices[idx].bdaddr, sizeof(inv.devices[idx].bdaddr), bdaddr);
+    if (press_ms < 0) {
+        if (!inv.devices[idx].press_ms) inv.devices[idx].press_ms = 5;
+    } else {
+        if (press_ms < 5) press_ms = 5;
+        if (press_ms > 500) press_ms = 500;
+        inv.devices[idx].press_ms = press_ms;
+    }
     backup_settings();
     if (save_bt_inventory(&inv) != 0) {
         snprintf(msg, msglen, "Failed to save Bluetooth devices.");
@@ -778,11 +877,24 @@ static int send_bt_saved_command(const char *device_id, const char *name, char *
             name, dev->name, reply);
         return -1;
     }
-    rc = run_bt_saved_script(dev->type, dev->bdaddr, cmd->script, cmd->delay_ms, reply, sizeof(reply));
+    rc = run_bt_saved_script(dev->type, dev->bdaddr, cmd->script, cmd->delay_ms, dev->press_ms, reply, sizeof(reply));
     bt_script_lock_release(&script_lock);
     snprintf(msg, msglen, "%s Bluetooth command %s on %s. %s",
         rc == 0 ? "Sent" : "Failed to send", name, dev->name, reply[0] ? reply : "");
     return rc;
+}
+
+/* The saved device's press duration for a Bluetooth-page send, which has
+   only a type and address in hand. 5 ms when no saved device matches. */
+static int bt_press_ms_for_addr(const char *bdaddr) {
+    struct bt_inventory inv;
+    int i;
+    if (!bdaddr || !bdaddr[0]) return 5;
+    load_bt_inventory(&inv);
+    for (i = 0; i < inv.device_count; i++) {
+        if (strcasecmp(inv.devices[i].bdaddr, bdaddr) == 0) return inv.devices[i].press_ms;
+    }
+    return 5;
 }
 
 int safe_bt_addr(const char *s) {
@@ -1922,7 +2034,7 @@ static void append_run_status(char *out, size_t outlen, const char *text) {
     snprintf(out + used, outlen - used, "%s%s", used ? "\n" : "", text);
 }
 
-static int flush_bt_saved_sequence(const char *type, const char *bdaddr, char **seq, size_t *seq_len, size_t *seq_cap, int *chunk_keys, int gap_ms, int *total_keys, char *out, size_t outlen) {
+static int flush_bt_saved_sequence(const char *type, const char *bdaddr, char **seq, size_t *seq_len, size_t *seq_cap, int *chunk_keys, int gap_ms, int press_ms, int *total_keys, char *out, size_t outlen) {
     char params[256], reply[2048], note[256];
     char *jt = NULL, *ja = NULL;
     int rc;
@@ -1938,7 +2050,7 @@ static int flush_bt_saved_sequence(const char *type, const char *bdaddr, char **
     free(jt);
     free(ja);
     reply[0] = 0;
-    rc = run_hal_json_binary_sequence("bthid.report", params, *seq, 8, gap_ms, reply, sizeof(reply));
+    rc = run_hal_json_binary_sequence("bthid.report", params, *seq, 8, gap_ms, press_ms, reply, sizeof(reply));
     if (rc != 0 || !bt_native_reply_ok(reply)) {
         snprintf(note, sizeof(note), "key sequence rejected after %d keys (native code %d): %s",
             total_keys ? *total_keys : 0, bt_native_code(reply), reply[0] ? reply : "no response");
@@ -1995,7 +2107,7 @@ static void wait_for_bt_text_fifo_ready(const char *bdaddr) {
     }
 }
 
-static int run_bt_saved_script(const char *type, const char *bdaddr, const char *script, int gap_ms, char *out, size_t outlen) {
+static int run_bt_saved_script(const char *type, const char *bdaddr, const char *script, int gap_ms, int press_ms, char *out, size_t outlen) {
     char *copy, *line, *save;
     char *seq = NULL;
     size_t seq_len = 0, seq_cap = 0, script_len;
@@ -2012,6 +2124,8 @@ static int run_bt_saved_script(const char *type, const char *bdaddr, const char 
     }
     if (gap_ms < 15) gap_ms = 35;
     if (gap_ms > 5000) gap_ms = 5000;
+    if (press_ms < 5) press_ms = 5;
+    if (press_ms > 500) press_ms = 500;
     if (!bt_connection_authenticated(bdaddr, NULL, 0)) {
         snprintf(out, outlen, "saved Bluetooth target has no authenticated encrypted connection");
         return -1;
@@ -2041,7 +2155,7 @@ static int run_bt_saved_script(const char *type, const char *bdaddr, const char 
         }
         if (strcasecmp(clean, "WAIT") == 0 || strcasecmp(clean, "SLEEP") == 0) {
             int ms = atoi(arg);
-            if (flush_bt_saved_sequence(type, bdaddr, &seq, &seq_len, &seq_cap, &chunk_keys, gap_ms, &total_keys, out, outlen) != 0) {
+            if (flush_bt_saved_sequence(type, bdaddr, &seq, &seq_len, &seq_cap, &chunk_keys, gap_ms, press_ms, &total_keys, out, outlen) != 0) {
                 free(copy);
                 return -1;
             }
@@ -2052,7 +2166,7 @@ static int run_bt_saved_script(const char *type, const char *bdaddr, const char 
         } else if (strcasecmp(clean, "TEXT") == 0 || strcasecmp(clean, "TYPE") == 0) {
             size_t chars = strlen(arg);
             int settle_ms;
-            if (flush_bt_saved_sequence(type, bdaddr, &seq, &seq_len, &seq_cap, &chunk_keys, gap_ms, &total_keys, out, outlen) != 0) {
+            if (flush_bt_saved_sequence(type, bdaddr, &seq, &seq_len, &seq_cap, &chunk_keys, gap_ms, press_ms, &total_keys, out, outlen) != 0) {
                 free(copy);
                 return -1;
             }
@@ -2087,7 +2201,7 @@ static int run_bt_saved_script(const char *type, const char *bdaddr, const char 
                 return -1;
             }
             if (chunk_keys >= 64 || seq_len > 12000) {
-                if (flush_bt_saved_sequence(type, bdaddr, &seq, &seq_len, &seq_cap, &chunk_keys, gap_ms, &total_keys, out, outlen) != 0) {
+                if (flush_bt_saved_sequence(type, bdaddr, &seq, &seq_len, &seq_cap, &chunk_keys, gap_ms, press_ms, &total_keys, out, outlen) != 0) {
                     free(copy);
                     return -1;
                 }
@@ -2095,7 +2209,7 @@ static int run_bt_saved_script(const char *type, const char *bdaddr, const char 
         }
         line = strtok_r(NULL, "\n", &save);
     }
-    if (flush_bt_saved_sequence(type, bdaddr, &seq, &seq_len, &seq_cap, &chunk_keys, gap_ms, &total_keys, out, outlen) != 0) {
+    if (flush_bt_saved_sequence(type, bdaddr, &seq, &seq_len, &seq_cap, &chunk_keys, gap_ms, press_ms, &total_keys, out, outlen) != 0) {
         free(copy);
         return -1;
     }
@@ -2503,11 +2617,14 @@ void render_bluetooth_call_json(int fd, const struct request *req) {
             fclose(f);
             return;
         }
-        command_rc = run_hal_json_binary_sequence(cmd_name, params, seq, call_timeout, gap_ms, reply, sizeof(reply));
-        free(seq);
         {
-            size_t used = strlen(reply);
-            snprintf(reply + used, sizeof(reply) - used, "\nkeys=%d gapMs=%d", sent_keys, gap_ms);
+            int press_ms = bt_press_ms_for_addr(bdaddr);
+            command_rc = run_hal_json_binary_sequence(cmd_name, params, seq, call_timeout, gap_ms, press_ms, reply, sizeof(reply));
+            free(seq);
+            {
+                size_t used = strlen(reply);
+                snprintf(reply + used, sizeof(reply) - used, "\nkeys=%d gapMs=%d pressMs=%d", sent_keys, gap_ms, press_ms);
+            }
         }
     } else {
         command_rc = run_hal_json(cmd_name, params, call_timeout, reply, sizeof(reply));
@@ -2595,13 +2712,17 @@ void render_bluetooth_call_json(int fd, const struct request *req) {
 }
 
 void handle_bt_device(int fd, const struct request *req) {
-    char device_id[64], name[128], type[40], bdaddr[32], msg[512];
+    char device_id[64], name[128], type[40], bdaddr[32], press_text[24], msg[512];
+    int press_ms;
     form_value(req->body, "deviceId", device_id, sizeof(device_id));
     form_value(req->body, "name", name, sizeof(name));
     form_value(req->body, "type", type, sizeof(type));
     form_value(req->body, "bdaddr", bdaddr, sizeof(bdaddr));
+    form_value(req->body, "pressMs", press_text, sizeof(press_text));
     if (!type[0]) strcpy(type, "btkeyboard");
-    upsert_bt_device(device_id, name, type, bdaddr, msg, sizeof(msg));
+    /* No pressMs field (older forms): -1 keeps the saved value. */
+    press_ms = press_text[0] ? atoi(press_text) : -1;
+    upsert_bt_device(device_id, name, type, bdaddr, press_ms, msg, sizeof(msg));
     render_page(fd, msg);
 }
 
@@ -3249,25 +3370,92 @@ static pid_t bt_webhook_fork(int stage) {
 #define bt_webhook_fork(stage) fork()
 #endif
 
+static int bt_webhook_reconnect(const struct bt_saved_device *dev, long long deadline_ms, char *detail, size_t detail_len) {
+    int reconnect_fd, rc;
+    reconnect_fd = open(BT_WEBHOOK_LOCK_FILE ".reconnect", O_RDWR | O_CREAT, 0600);
+    if (reconnect_fd < 0) {
+        snprintf(detail, detail_len, "could not open Bluetooth reconnect lock: %s", strerror(errno));
+        return -1;
+    }
+    for (;;) {
+        if (flock(reconnect_fd, LOCK_EX | LOCK_NB) == 0) break;
+        if (errno != EWOULDBLOCK && errno != EINTR) {
+            snprintf(detail, detail_len, "could not lock Bluetooth reconnect lock: %s", strerror(errno));
+            close(reconnect_fd);
+            return -1;
+        }
+        if (now_unix_ms() >= deadline_ms) {
+            snprintf(detail, detail_len, "Bluetooth reconnect lock busy after ~%d s; another reconnect is still running",
+                BT_RECONNECT_WAIT_MS / 1000);
+            close(reconnect_fd);
+            return -1;
+        }
+        usleep(BT_SCRIPT_POLL_US);
+    }
+    if (bt_connection_authenticated(dev->bdaddr, NULL, 0)) {
+        rc = 0;
+    } else if (now_unix_ms() >= deadline_ms) {
+        snprintf(detail, detail_len, "Bluetooth reconnect lock busy after ~%d s; another reconnect is still running",
+            BT_RECONNECT_WAIT_MS / 1000);
+        rc = -1;
+    } else {
+        rc = ensure_bt_address_connection(dev->name, dev->bdaddr, dev->type, detail, detail_len);
+        if (rc >= 0 && now_unix_ms() >= deadline_ms) {
+            snprintf(detail, detail_len, "Bluetooth reconnect timed out after ~%d s",
+                BT_RECONNECT_WAIT_MS / 1000);
+            rc = -1;
+        }
+    }
+    close(reconnect_fd);
+    return rc;
+}
+
 static void bt_webhook_execute(const struct bt_saved_device *dev, const struct bt_saved_command *saved_cmd, const char *key, struct bt_script_lock *script_lock) {
     char detail[512], reply[4096];
     int rc;
+    long long reconnect_deadline = 0;
     detail[0] = 0;
     reply[0] = 0;
-    /* The ticket was taken by the request handler in arrival order;
-     * here we only wait for our turn and take the script lock. */
-    if (bt_script_wait_turn(script_lock, detail, sizeof(detail)) < 0) {
-        fprintf(stderr, "bt-webhook device=%s command=%s result=failed %s\n",
-            dev->id, saved_cmd ? saved_cmd->name : key, detail);
-        return;
-    }
-    rc = ensure_bt_address_connection(dev->name, dev->bdaddr, dev->type, detail, sizeof(detail));
-    if (rc >= 0) {
-        if (saved_cmd) {
-            rc = run_bt_saved_script(dev->type, dev->bdaddr, saved_cmd->script, saved_cmd->delay_ms, reply, sizeof(reply));
+    /* Classify the link before taking the script lock and recheck at send
+     * time. A reconnecting ticket does not block ready followers and
+     * rejoins at the back once connected. */
+    for (;;) {
+        if (bt_connection_authenticated(dev->bdaddr, NULL, 0)) {
+            rc = 0;
         } else {
-            rc = run_bt_saved_script(dev->type, dev->bdaddr, key, 35, reply, sizeof(reply));
+            if (reconnect_deadline == 0) {
+                reconnect_deadline = now_unix_ms() + (long long)BT_RECONNECT_WAIT_MS;
+            }
+            if (now_unix_ms() >= reconnect_deadline) {
+                snprintf(detail, sizeof(detail), "Bluetooth reconnect timed out after ~%d s",
+                    BT_RECONNECT_WAIT_MS / 1000);
+                rc = -1;
+            } else if (bt_script_mark_state(script_lock, 'R', detail, sizeof(detail)) < 0) {
+                rc = -1;
+            } else {
+                rc = bt_webhook_reconnect(dev, reconnect_deadline, detail, sizeof(detail));
+            }
         }
+        if (rc >= 0 && bt_script_mark_state(script_lock, 'S', detail, sizeof(detail)) < 0) rc = -1;
+        if (rc < 0) {
+            fprintf(stderr, "bt-webhook device=%s command=%s result=failed %s\n",
+                dev->id, saved_cmd ? saved_cmd->name : key, detail);
+            bt_script_lock_release(script_lock);
+            return;
+        }
+        if (bt_script_wait_turn(script_lock, detail, sizeof(detail)) < 0) {
+            fprintf(stderr, "bt-webhook device=%s command=%s result=failed %s\n",
+                dev->id, saved_cmd ? saved_cmd->name : key, detail);
+            return;
+        }
+        if (bt_connection_authenticated(dev->bdaddr, NULL, 0)) break;
+        close(script_lock->exec_fd);
+        script_lock->exec_fd = -1;
+    }
+    if (saved_cmd) {
+        rc = run_bt_saved_script(dev->type, dev->bdaddr, saved_cmd->script, saved_cmd->delay_ms, dev->press_ms, reply, sizeof(reply));
+    } else {
+        rc = run_bt_saved_script(dev->type, dev->bdaddr, key, 35, dev->press_ms, reply, sizeof(reply));
     }
     fprintf(stderr, "bt-webhook device=%s command=%s result=%s %s%s\n",
         dev->id, saved_cmd ? saved_cmd->name : key, rc >= 0 ? "sent" : "failed", detail,
@@ -3280,8 +3468,8 @@ static void bt_webhook_execute(const struct bt_saved_device *dev, const struct b
    protocol, see codexactivity). It launches a detached worker first and
    verifies the handoff over a pipe before answering 200 queued, so a failed
    fork is reported as 503 instead of a false success. The worker serializes
-   execution with flock, in arrival order via the script ticket queue, so
-   concurrent scripts never interleave and never swap. */
+   ready scripts with flock in arrival order via the script ticket queue;
+   reconnecting tickets do not block ready followers. */
 void render_bt_webhook_json(int fd, const struct request *req) {
     char device_id[48], key[128], press[96], release[32], err[256];
     struct bt_inventory *inv = NULL;
@@ -3297,6 +3485,7 @@ void render_bt_webhook_json(int fd, const struct request *req) {
     script_lock.exec_fd = -1;
     script_lock.ticket_fd = -1;
     script_lock.seq = 0;
+    script_lock.state = 'P';
     device_id[0] = 0;
     key[0] = 0;
     if (req->body) {

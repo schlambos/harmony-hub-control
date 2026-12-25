@@ -47,7 +47,7 @@ int main(void) {
     static const char *const routes[] = {
         "/api/androidtv/pair-start", "/api/androidtv/pair-finish", "/api/androidtv/pair-cancel",
         "/api/androidtv/forget", "/api/androidtv/rename", "/api/androidtv/devices",
-        "/api/switch2/devices", "/api/pairing/start", "/api/pairing/finish", "/api/pairing/cancel",
+        "/api/switch2/devices", "/api/wol/devices", "/api/wol/cmd", "/api/pairing/start", "/api/pairing/finish", "/api/pairing/cancel",
     };
     char name[160];
     size_t i;

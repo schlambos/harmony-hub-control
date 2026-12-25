@@ -646,6 +646,22 @@ describe("a screen remote with home buttons (Elite, 950)", () => {
     assert.equal(hasHomeButtons(models([[1, "16414", ""]])[0]), false);
   });
 
+  it("a model picked for a remote decides instead of its skin, either way", () => {
+    // These remotes' RFID is their slot number.
+    const picked = (rows, overrides) => parseRfInfo(rfInfo(rows), overrides).remotes;
+    const [elite] = picked([[2, "16417", ""]], { 2: "111" });
+    assert.equal(hasHomeButtons(elite), true);
+    assert.equal(hasHomeButtons(remoteModels([elite])[0]), true);
+    const [touch] = picked([[2, "16417", "111"]], { 2: "99" });
+    assert.equal(hasHomeButtons(touch), false);
+    assert.equal(hasHomeButtons(remoteModels([touch])[0]), false);
+    // Both kinds paired: the 950's labels still win over a picked Elite's, and over a read one's when picked.
+    const labels = (rows, overrides) => screenVariantSkin(remoteModels(picked(rows, overrides))[0].skinIds);
+    assert.equal(labels([[2, "16417", ""], [3, "16417", "112"]], { 2: "111" }), "112");
+    assert.equal(labels([[2, "16417", "111"], [3, "16417", ""]], { 3: "112" }), "112");
+    assert.equal(labels([[2, "16417", ""], [3, "16417", "99"]], { 2: "111" }), "111");
+  });
+
   it("can be set up on a hub without a 16417Root, and reads nothing as set", () => {
     const cfg = config();
     assert.equal(mapOf(cfg, SCREEN_ROOT), undefined);

@@ -9,7 +9,7 @@ struct builtin_protocol {
     const char *json;
 };
 
-#define BUILTIN_PROTOCOL_COUNT 6
+#define BUILTIN_PROTOCOL_COUNT 7
 extern const struct builtin_protocol BUILTIN_PROTOCOLS[BUILTIN_PROTOCOL_COUNT];
 extern char *protocol_list_cache;
 

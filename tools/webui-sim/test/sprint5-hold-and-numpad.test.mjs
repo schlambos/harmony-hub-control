@@ -623,6 +623,95 @@ describe("Item 1: Hold on first command (Separate Hold & Standard) across editor
   });
 });
 
+describe("hard-key hold removal", () => {
+  let env;
+  beforeEach(() => { env = installDom(); });
+  afterEach(() => { env?.restore(); });
+
+  const separateHold = {
+    __type: "ButtonCommandAction", "DeviceId-": 10, CommandName: "Home", "FunctionId-": 0,
+    Order: 0, EventType: 2, Id: 0,
+  };
+
+  function configWithHardKey(hold = null) {
+    const config = makeConfig();
+    const map = config.mapList.ButtonMaps.find((m) => m.ButtonMapIdentifier === "16417Activity100");
+    map.Buttons.push({
+      __type: "HardRemoteButton", ButtonId: 2013, ButtonKey: "VolumeUp", ButtonState: 1, FunctionGroupType: 0,
+      ButtonAction: {
+        __type: "ButtonCommandAction", "DeviceId-": 10, CommandName: "VolumeUp", "FunctionId-": 0,
+        Order: 0, EventType: 1, Id: 0,
+      },
+      ButtonLongPressAction: hold,
+      ButtonDoublePressAction: null,
+    });
+    return config;
+  }
+
+  async function openHardKey(config) {
+    const hub = await import("../public/js/state.js");
+    const { createTouchScreenView } = await import("../public/js/views/touch-screen.js");
+    const { getServer } = wireHubFetch(config, hub);
+    const section = env.doc.createElement("section");
+    env.doc.body.querySelector("#main").appendChild(section);
+    await createTouchScreenView(section).onShow({ args: ["100"] });
+    section.querySelector('[data-tab="hard"]').click();
+    section.querySelector('[data-hedit="VolumeUp"]').click();
+    const sheet = env.doc.querySelector("dialog.pick-sheet .sheet-content");
+    return { section, sheet, getServer };
+  }
+
+  async function save(section) {
+    section.querySelector('[data-act="save"]').click();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+
+  function savedHardKey(getServer) {
+    return getServer().mapList.ButtonMaps
+      .find((m) => m.ButtonMapIdentifier === "16417Activity100")
+      .Buttons.find((b) => b.__type === "HardRemoteButton" && b.ButtonKey === "VolumeUp");
+  }
+
+  it("removes a separate hold, saves Standard, and hides the control when no hold remains", async () => {
+    const { section, sheet, getServer } = await openHardKey(configWithHardKey(separateHold));
+    sheet.querySelector('[data-h-modebtn="standard"]').click();
+    assert.equal(sheet.querySelector('[data-h-modebtn="custom"]').getAttribute("aria-pressed"), "true");
+    const remove = sheet.querySelector("[data-h-clear-hold]");
+    assert.ok(remove, "Remove hold is available for a separate hold");
+    assert.notEqual(remove.style.display, "none");
+    remove.click();
+    assert.equal(sheet.querySelector('[data-h-modebtn="standard"]').getAttribute("aria-pressed"), "true");
+    sheet.querySelector('[data-h="done"]').click();
+    await save(section);
+    assert.equal(savedHardKey(getServer).ButtonLongPressAction, null);
+
+    section.querySelector('[data-hedit="VolumeUp"]').click();
+    const reopened = env.doc.querySelector("dialog.pick-sheet .sheet-content");
+    reopened.querySelector('[data-h-modebtn="custom"]').click();
+    const absent = reopened.querySelector("[data-h-clear-hold]");
+    assert.ok(!absent || absent.style.display === "none");
+    reopened.querySelector('[data-h-modebtn="oneShot"]').click();
+    reopened.querySelector('[data-h-modebtn="custom"]').click();
+    const selfLong = reopened.querySelector("[data-h-clear-hold]");
+    assert.ok(!selfLong || selfLong.style.display === "none");
+  });
+
+  it("allows One-shot after removing a separate hold", async () => {
+    const { section, sheet, getServer } = await openHardKey(configWithHardKey(separateHold));
+    const remove = sheet.querySelector("[data-h-clear-hold]");
+    assert.ok(remove, "Remove hold is available for a separate hold");
+    remove.click();
+    sheet.querySelector('[data-h-modebtn="oneShot"]').click();
+    assert.equal(sheet.querySelector('[data-h-modebtn="oneShot"]').getAttribute("aria-pressed"), "true");
+    sheet.querySelector('[data-h="done"]').click();
+    await save(section);
+    const saved = savedHardKey(getServer);
+    assert.equal(saved.ButtonAction.CommandName, "VolumeUp");
+    assert.equal(saved.ButtonLongPressAction.CommandName, "VolumeUp");
+    assert.equal(saved.ButtonLongPressAction.EventType, 2);
+  });
+});
+
 /* Discussion #584, kept in this file for its DOM harness: a start or end step
    can use any device on the hub, not only the activity's own. The stock engine
    looks a step's device up in the hub's whole device list and never powers it
@@ -768,5 +857,265 @@ describe("the advanced editor shows a step's delay in seconds", () => {
       steps.querySelectorAll("li").map((li) => li.textContent),
       ["Wait 2 s", "LG TV: VolumeUp (held 1500 ms)", "Wait 1.5 s"],
     );
+  });
+});
+
+describe("advanced editor activity menu navigation", () => {
+  let env;
+  beforeEach(() => { env = installDom(); });
+  afterEach(() => { env?.restore(); });
+
+  it("opens the clicked activity and preserves bare-route fallback behavior", async () => {
+    const hub = await import("../public/js/state.js");
+    const { createActivitiesHomeView } = await import("../public/js/views/activities-home.js");
+    const { createAdvancedEditorView } = await import("../public/js/views/advanced-editor.js");
+    const config = makeConfig();
+    const second = structuredClone(config.activityList.Activities[0]);
+    second["Id-"] = 200;
+    second.Name = second.ActivityDisplayName = "Dune HD";
+    second.ActivityOrder = 1;
+    second.IsTuningDefault = false;
+    config.activityList.Activities.push(second);
+    wireHubFetch(config, hub);
+    hub.state.currentId = "-1";
+
+    const editorSection = env.doc.createElement("section");
+    env.doc.body.querySelector("#main").appendChild(editorSection);
+    const editor = createAdvancedEditorView(editorSection);
+    location.hash = "#editor";
+    await editor.onShow();
+    assert.equal(editorSection.querySelector("[data-title]")?.textContent, "Watch TV");
+
+    const activitiesSection = env.doc.createElement("section");
+    env.doc.body.querySelector("#main").appendChild(activitiesSection);
+    createActivitiesHomeView(activitiesSection).onShow();
+    const menuButton = activitiesSection.querySelector('[data-menu-for="200"]');
+    menuButton.getBoundingClientRect = () => ({ right: 100, bottom: 100, top: 80 });
+    env.doc.documentElement.clientWidth = 800;
+    globalThis.window.innerHeight = 600;
+    menuButton.click();
+    env.doc.querySelector('[data-menu-item="editor"]').click();
+
+    const args = location.hash.replace(/^#/, "").split("/").slice(1).filter(Boolean);
+    await editor.onShow({ args });
+    assert.deepEqual(
+      { hash: location.hash, activity: editorSection.querySelector("[data-title]")?.textContent },
+      { hash: "#editor/200", activity: "Dune HD" },
+    );
+
+    await editor.onShow();
+    assert.equal(editorSection.querySelector("[data-title]")?.textContent, "Dune HD");
+    await editor.onShow({ args: ["missing"] });
+    assert.equal(editorSection.querySelector("[data-title]")?.textContent, "Dune HD");
+  });
+
+  it("gives the running activity the same menu and opens that activity", async () => {
+    const hub = await import("../public/js/state.js");
+    const { createActivitiesHomeView } = await import("../public/js/views/activities-home.js");
+    const { createAdvancedEditorView } = await import("../public/js/views/advanced-editor.js");
+    const config = makeConfig();
+    const second = structuredClone(config.activityList.Activities[0]);
+    second["Id-"] = 200;
+    second.Name = second.ActivityDisplayName = "Dune HD";
+    second.ActivityOrder = 1;
+    second.IsTuningDefault = false;
+    config.activityList.Activities.push(second);
+    wireHubFetch(config, hub);
+    hub.state.currentId = "100";
+
+    const activitiesSection = env.doc.createElement("section");
+    env.doc.body.querySelector("#main").appendChild(activitiesSection);
+    createActivitiesHomeView(activitiesSection).onShow();
+    env.doc.documentElement.clientWidth = 800;
+    globalThis.window.innerHeight = 600;
+    const openActivityMenu = (id) => {
+      const button = activitiesSection.querySelector(`[data-menu-for="${id}"]`);
+      assert.ok(button, `activity ${id} has a menu button`);
+      button.getBoundingClientRect = () => ({ right: 100, bottom: 100, top: 80 });
+      button.click();
+      return env.doc.querySelector("dialog.m-menu");
+    };
+    const itemIds = (menu) => menu.querySelectorAll("[data-menu-item]").map((item) => item.dataset.menuItem);
+
+    const otherMenu = openActivityMenu("200");
+    const expected = itemIds(otherMenu);
+    otherMenu.close();
+
+    const runningMenu = openActivityMenu("100");
+    assert.deepEqual(itemIds(runningMenu), expected);
+    runningMenu.querySelector('[data-menu-item="editor"]').click();
+    assert.equal(location.hash, "#editor/100");
+
+    const editorSection = env.doc.createElement("section");
+    env.doc.body.querySelector("#main").appendChild(editorSection);
+    await createAdvancedEditorView(editorSection).onShow({ args: ["100"] });
+    assert.equal(editorSection.querySelector("[data-title]")?.textContent, "Watch TV");
+  });
+
+  it("disables Delete on the running activity with stop-first wording while keeping Delete usable on non-running activities", async () => {
+    const hub = await import("../public/js/state.js");
+    const { createActivitiesHomeView } = await import("../public/js/views/activities-home.js");
+    const config = makeConfig();
+    const second = structuredClone(config.activityList.Activities[0]);
+    second["Id-"] = 200;
+    second.Name = second.ActivityDisplayName = "Dune HD";
+    second.ActivityOrder = 1;
+    second.IsTuningDefault = false;
+    config.activityList.Activities.push(second);
+    const { getServer, saves } = wireHubFetch(config, hub);
+    hub.state.currentId = "100";
+
+    const activitiesSection = env.doc.createElement("section");
+    env.doc.body.querySelector("#main").appendChild(activitiesSection);
+    createActivitiesHomeView(activitiesSection).onShow();
+    env.doc.documentElement.clientWidth = 800;
+    globalThis.window.innerHeight = 600;
+    const openActivityMenu = (id) => {
+      const button = activitiesSection.querySelector(`[data-menu-for="${id}"]`);
+      assert.ok(button, `activity ${id} has a menu button`);
+      button.getBoundingClientRect = () => ({ right: 100, bottom: 100, top: 80 });
+      button.click();
+      return env.doc.querySelector("dialog.m-menu");
+    };
+
+    const runningMenu = openActivityMenu("100");
+    const runningDelete = runningMenu.querySelector('[data-menu-item="delete"]');
+    assert.ok(runningDelete, "running activity menu keeps the delete item");
+    assert.equal(runningDelete.disabled, true, "running activity Delete must be disabled");
+    assert.equal(runningDelete.hasAttribute("disabled"), true);
+    assert.equal(runningDelete.textContent.trim(), "Delete (stop it first)");
+    runningDelete.click();
+    assert.equal(env.doc.querySelector("dialog.m-dialog"), null, "clicking disabled Delete must not open confirm dialog");
+    assert.equal(saves.length, 0);
+    runningMenu.close();
+
+    const otherMenu = openActivityMenu("200");
+    const otherDelete = otherMenu.querySelector('[data-menu-item="delete"]');
+    assert.ok(otherDelete, "non-running activity menu keeps the delete item");
+    assert.equal(otherDelete.disabled, false, "non-running activity Delete stays enabled");
+    assert.equal(otherDelete.hasAttribute("disabled"), false);
+    assert.equal(otherDelete.textContent.trim(), "Delete");
+    otherDelete.click();
+    const confirm = env.doc.querySelector("dialog.m-dialog");
+    assert.ok(confirm, "non-running Delete opens confirmation dialog");
+    confirm.querySelector('[data-answer="yes"]').click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(saves.length, 1);
+    assert.deepEqual(
+      getServer().activityList.Activities.map((a) => a["Id-"]),
+      [100],
+    );
+  });
+});
+
+describe("activities reorder draft", () => {
+  let env;
+  beforeEach(() => { env = installDom(); });
+  afterEach(() => { env?.restore(); });
+
+  function threeActivityConfig() {
+    const config = makeConfig();
+    const second = structuredClone(config.activityList.Activities[0]);
+    second["Id-"] = 200;
+    second.Name = second.ActivityDisplayName = "Dune HD";
+    second.ActivityOrder = 1;
+    second.IsTuningDefault = false;
+    const third = structuredClone(config.activityList.Activities[0]);
+    third["Id-"] = 300;
+    third.Name = third.ActivityDisplayName = "Radio";
+    third.ActivityOrder = 2;
+    third.IsTuningDefault = false;
+    config.activityList.Activities.push(second, third);
+    return config;
+  }
+
+  async function openView(config) {
+    const hub = await import("../public/js/state.js");
+    const { createActivitiesHomeView } = await import("../public/js/views/activities-home.js");
+    const wired = wireHubFetch(config, hub);
+    hub.state.currentId = "-1";
+    const section = env.doc.createElement("section");
+    env.doc.body.querySelector("#main").appendChild(section);
+    const view = createActivitiesHomeView(section);
+    view.onShow();
+    env.doc.documentElement.clientWidth = 800;
+    globalThis.window.innerHeight = 600;
+    return { hub, section, view, ...wired };
+  }
+
+  function choose(section, id, choice) {
+    const button = section.querySelector(`[data-menu-for="${id}"]`);
+    assert.ok(button, `activity ${id} has a menu button`);
+    button.getBoundingClientRect = () => ({ right: 100, bottom: 100, top: 80 });
+    button.click();
+    const item = env.doc.querySelector(`[data-menu-item="${choice}"]`);
+    assert.ok(item, `menu offers ${choice}`);
+    item.click();
+  }
+
+  const rowNames = (section) => section.querySelectorAll(".act-row-name").map((n) => n.textContent.trim());
+  const tick = () => new Promise((r) => setTimeout(r, 20));
+
+  it("three moves in a row send no request", async () => {
+    const { section, saves, getServer } = await openView(threeActivityConfig());
+    choose(section, "300", "up");
+    choose(section, "300", "up");
+    choose(section, "100", "down");
+    assert.equal(saves.length, 0);
+    assert.deepEqual(getServer().activityList.Activities.map((a) => a["Id-"]), [100, 200, 300]);
+    assert.deepEqual(rowNames(section), ["Radio", "Dune HD", "Watch TV"]);
+    assert.ok(section.querySelector('[data-act="apply-order"]'), "Apply is offered");
+    assert.ok(section.querySelector('[data-act="discard-order"]'), "Discard is offered");
+  });
+
+  it("Apply sends one ActivityList-only save with the final order", async () => {
+    const { section, saves, getServer } = await openView(threeActivityConfig());
+    choose(section, "300", "up");
+    choose(section, "300", "up");
+    choose(section, "100", "down");
+    section.querySelector('[data-act="apply-order"]').click();
+    await tick();
+    assert.equal(saves.length, 1);
+    assert.ok(saves[0].activityList, "save carries activityList");
+    assert.equal("mapList" in saves[0], false, "save omits mapList");
+    assert.equal("functionList" in saves[0], false, "save omits functionList");
+    assert.deepEqual(
+      saves[0].activityList.Activities.map((a) => [a["Id-"], a.ActivityOrder]),
+      [[300, 0], [200, 1], [100, 2]],
+    );
+    assert.deepEqual(
+      getServer().activityList.Activities.map((a) => a["Id-"]),
+      [300, 200, 100],
+    );
+    assert.equal(section.querySelector('[data-act="apply-order"]'), null, "Apply is gone after saving");
+  });
+
+  it("Discard restores the hub's order", async () => {
+    const { section, saves } = await openView(threeActivityConfig());
+    choose(section, "300", "up");
+    assert.deepEqual(rowNames(section), ["Watch TV", "Radio", "Dune HD"]);
+    section.querySelector('[data-act="discard-order"]').click();
+    assert.equal(saves.length, 0);
+    assert.deepEqual(rowNames(section), ["Watch TV", "Dune HD", "Radio"]);
+    assert.equal(section.querySelector('[data-act="apply-order"]'), null, "Apply is gone after Discard");
+  });
+
+  it("a failed Apply keeps the local order and reports, so Apply can be retried", async () => {
+    const { section, saves } = await openView(threeActivityConfig());
+    choose(section, "300", "up");
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => (String(url).includes("/api/activity-save")
+      ? { ok: false, status: 500, headers: { get: () => null }, text: async () => JSON.stringify({ error: "boom" }), json: async () => ({ error: "boom" }) }
+      : realFetch(url, init));
+    section.querySelector('[data-act="apply-order"]').click();
+    await tick();
+    globalThis.fetch = realFetch;
+    assert.equal(saves.length, 0);
+    assert.deepEqual(rowNames(section), ["Watch TV", "Radio", "Dune HD"]);
+    assert.match(env.doc.querySelector("#snackbars").textContent, /Couldn't save the new order/);
+    assert.ok(section.querySelector('[data-act="apply-order"]'), "Apply stays for a retry");
+    section.querySelector('[data-act="apply-order"]').click();
+    await tick();
+    assert.equal(saves.length, 1);
   });
 });

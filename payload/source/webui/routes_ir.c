@@ -27,6 +27,9 @@ static const char BUILTIN_PROTOCOL_SONY_15[] =
 static const char BUILTIN_PROTOCOL_SONY_20[] =
     "{\"IRSegments\":[{\"Header\":[{\"Value\":2400,\"Type\":1,\"MinValue\":null,\"MaxValue\":null}],\"Payload\":{\"NumberOfBits\":20,\"Encodings\":[{\"Atoms\":[{\"Value\":600,\"Type\":0,\"MinValue\":null,\"MaxValue\":null},{\"Value\":600,\"Type\":1,\"MinValue\":null,\"MaxValue\":null}],\"BitType\":0},{\"Atoms\":[{\"Value\":600,\"Type\":0,\"MinValue\":null,\"MaxValue\":null},{\"Value\":1200,\"Type\":1,\"MinValue\":null,\"MaxValue\":null}],\"BitType\":1}],\"ToggleBit\":null,\"EncodingType\":0},\"Trailer\":[],\"TotalLength\":45000,\"Name\":\"Sony 20 Bit\"}],\"Attributes\":[],\"IsPadded\":null,\"IsFullSequence\":null,\"Rating\":null,\"NumberOfLinkedLanguage\":0,\"Status\":null,\"IsPublic\":true,\"HoldDelay\":null,\"PressMinimumRepeats\":null,\"SendingType\":0,\"Name\":\"Sony 20 Bit\",\"ControlSection\":null,\"Flags\":[],\"__type\":\"IrProtocol\",\"CarrierFrequency\":40000,\"Id-\":18,\"CodeSegments\":[],\"KeyCode\":{\"Start\":null,\"Repeat\":[{\"SegmentType\":1,\"SegmentName\":\"Sony 20 Bit\"}],\"Finish\":null},\"HoldMinimumRepeats\":null,\"RelatedProtocols\":[]}";
 
+static const char BUILTIN_PROTOCOL_CAMBRIDGE_32_DUAL[] =
+    "{\"Attributes\":[],\"CarrierFrequency\":38000,\"CodeSegments\":[{\"Atoms\":[{\"MaxValue\":null,\"MinValue\":null,\"Type\":1,\"Value\":9025},{\"MaxValue\":null,\"MinValue\":null,\"Type\":0,\"Value\":2283},{\"MaxValue\":null,\"MinValue\":null,\"Type\":1,\"Value\":525},{\"MaxValue\":null,\"MinValue\":null,\"Type\":0,\"Value\":95419}],\"Header\":[{\"MaxValue\":null,\"MinValue\":null,\"Type\":1,\"Value\":9025},{\"MaxValue\":null,\"MinValue\":null,\"Type\":0,\"Value\":2283}],\"Name\":\"Cambridge 32 Bit Dual KeyCodeRepeat\",\"Payload\":null,\"TotalLength\":0,\"Trailer\":[{\"MaxValue\":null,\"MinValue\":null,\"Type\":1,\"Value\":525},{\"MaxValue\":null,\"MinValue\":null,\"Type\":0,\"Value\":95419}]}],\"ControlSection\":null,\"Flags\":[],\"HoldDelay\":null,\"HoldMinimumRepeats\":null,\"IRSegments\":[{\"Header\":[{\"MaxValue\":null,\"MinValue\":null,\"Type\":1,\"Value\":9025},{\"MaxValue\":null,\"MinValue\":null,\"Type\":0,\"Value\":4750}],\"Name\":\"Cambridge 32 Bit Dual\",\"Payload\":{\"EncodingType\":0,\"Encodings\":[{\"Atoms\":[{\"MaxValue\":null,\"MinValue\":null,\"Type\":1,\"Value\":525},{\"MaxValue\":null,\"MinValue\":null,\"Type\":0,\"Value\":1740}],\"BitType\":0},{\"Atoms\":[{\"MaxValue\":null,\"MinValue\":null,\"Type\":1,\"Value\":525},{\"MaxValue\":null,\"MinValue\":null,\"Type\":0,\"Value\":610}],\"BitType\":1}],\"NumberOfBits\":32,\"ToggleBit\":null},\"TotalLength\":0,\"Trailer\":[{\"MaxValue\":null,\"MinValue\":null,\"Type\":1,\"Value\":525},{\"MaxValue\":null,\"MinValue\":null,\"Type\":0,\"Value\":41360}]}],\"Id-\":55,\"IsFullSequence\":null,\"IsPadded\":null,\"IsPublic\":true,\"KeyCode\":{\"Finish\":null,\"Repeat\":[{\"SegmentName\":\"Cambridge 32 Bit Dual KeyCodeRepeat\",\"SegmentType\":0}],\"Start\":[{\"SegmentName\":\"Cambridge 32 Bit Dual\",\"SegmentType\":1},{\"SegmentName\":\"Cambridge 32 Bit Dual\",\"SegmentType\":1}]},\"Name\":\"Cambridge 32 Bit Dual\",\"NumberOfLinkedLanguage\":0,\"PressMinimumRepeats\":null,\"Rating\":null,\"RelatedProtocols\":[],\"SendingType\":0,\"Status\":null,\"__type\":\"IrProtocol\"}";
+
 static const char BUILTIN_PROTOCOL_SAITEK_11[] =
     "{\"IRSegments\":[{\"Header\":[{\"Value\":1874,\"Type\":1,\"MinValue\":null,\"MaxValue\":null},{\"Value\":520,\"Type\":0,\"MinValue\":null,\"MaxValue\":null}],\"Payload\":{\"NumberOfBits\":11,\"Encodings\":[{\"Atoms\":[{\"Value\":525,\"Type\":0,\"MinValue\":null,\"MaxValue\":null}],\"BitType\":0},{\"Atoms\":[{\"Value\":460,\"Type\":1,\"MinValue\":null,\"MaxValue\":null}],\"BitType\":1}],\"ToggleBit\":null,\"EncodingType\":0},\"Trailer\":[{\"Value\":809,\"Type\":0,\"MinValue\":null,\"MaxValue\":null}],\"TotalLength\":0,\"Name\":\"Saitek 11 Bit\"}],\"Attributes\":[],\"IsPadded\":null,\"IsFullSequence\":null,\"Rating\":null,\"NumberOfLinkedLanguage\":0,\"Status\":null,\"IsPublic\":false,\"HoldDelay\":null,\"PressMinimumRepeats\":null,\"SendingType\":0,\"Name\":\"Saitek 11 Bit\",\"ControlSection\":null,\"Flags\":[],\"__type\":\"IrProtocol\",\"CarrierFrequency\":38150,\"Id-\":202,\"CodeSegments\":[],\"KeyCode\":{\"Start\":null,\"Repeat\":[{\"SegmentType\":1,\"SegmentName\":\"Saitek 11 Bit\"}],\"Finish\":null},\"HoldMinimumRepeats\":null,\"RelatedProtocols\":[]}";
 
@@ -41,6 +44,7 @@ const struct builtin_protocol BUILTIN_PROTOCOLS[BUILTIN_PROTOCOL_COUNT] = {
     { 2,   "Toshiba 32 Bit",        BUILTIN_PROTOCOL_TOSHIBA_32 },
     { 17,  "Sony 15 Bit",           BUILTIN_PROTOCOL_SONY_15 },
     { 18,  "Sony 20 Bit",           BUILTIN_PROTOCOL_SONY_20 },
+    { 55,  "Cambridge 32 Bit Dual", BUILTIN_PROTOCOL_CAMBRIDGE_32_DUAL },
     { 202, "Saitek 11 Bit",         BUILTIN_PROTOCOL_SAITEK_11 },
     { 679, "MemorexO1 32 Bit",      BUILTIN_PROTOCOL_MEMOREX_O1 },
     { 686, "Samsung 16 and 20 Bit", BUILTIN_PROTOCOL_SAMSUNG_16_20 },
@@ -1019,6 +1023,7 @@ static int create_ir_device_ex(const char *name, const char *manufacturer, const
     char *en = NULL, *em = NULL, *emo = NULL, *et = NULL, *item = NULL;
     long id, max_device_id = 0;
     int dtype;
+    char list[256];
     if (!safe_label(name) || !safe_label(manufacturer) || !safe_label(model) || !safe_label(type)) {
         snprintf(msg, msglen, "Device fields cannot be empty or contain control characters.");
         return -1;
@@ -1026,6 +1031,13 @@ static int create_ir_device_ex(const char *name, const char *manufacturer, const
     scan_ir_resource_stats(NULL, NULL, &max_device_id, NULL);
     id = max_device_id + 1;
     if (id < 90000000) id = 90000000 + (long)(time(NULL) % 9000000);
+    /* A deleted device leaves its channel list behind. Pass over its number;
+       only "no such file" means a number has no list. */
+    for (;; id++) {
+        snprintf(list, sizeof(list), RESOURCES_DIR "/CD_%ld.json", id);
+        if (access(list, F_OK) != 0) break;
+    }
+    if (errno != ENOENT) goto fail;
     dtype = harmony_device_type_id(type);
     en = json_escape_alloc(name);
     em = json_escape_alloc(manufacturer);

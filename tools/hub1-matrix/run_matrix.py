@@ -188,11 +188,17 @@ def run_checks(hub: Hub, case: str, repo: pathlib.Path, hub_id: str) -> dict:
         flash_required = int(required_match.group(1)) if required_match else None
     free_match = re.search(r"^flash_free_bytes=(\d+)$", py_out, re.M)
     flash_free = int(free_match.group(1)) if free_match else None
+    legacy_credit_match = re.search(r"^legacy_credit_bytes=(\d+)$", py_out, re.M)
+    legacy_credit = int(legacy_credit_match.group(1)) if legacy_credit_match else 0
+    prune_credit_match = re.search(r"^low_flash_prune_credit_bytes=(\d+)$", py_out, re.M)
+    prune_credit = int(prune_credit_match.group(1)) if prune_credit_match else 0
     desk_out = desktop_status(hub, case, repo)
     return {
         "python_verdict": verdict_of(py_out),
         "flash_required_bytes": flash_required,
         "flash_free_bytes": flash_free,
+        "legacy_credit_bytes": legacy_credit,
+        "low_flash_prune_credit_bytes": prune_credit,
         "python_tail": "\n".join(py_out.strip().splitlines()[-5:]),
         "desktop_hub_id_yes": bool(re.search(r"^hub_id yes$", desk_out, re.M)),
         "desktop_memfree_kb": (lambda m: int(m.group(1)) if m else None)(
@@ -208,18 +214,23 @@ def expect(case: str, results: dict) -> tuple[bool, str]:
     if case == "clean":
         return verdict == "ALLOWED" and results["desktop_hub_id_yes"], f"python {verdict}, desktop hub_id={'yes' if results['desktop_hub_id_yes'] else 'no'}"
     if case == "flash":
-        # The decision must match the measured numbers at about
-        # FLASH_TARGET_FREE_KIB free: BLOCKED_CAPACITY when the install
-        # needs more than is free, ALLOWED when it fits (for example a
-        # hub already running this payload, where the clean-install
-        # rerun needs only its regenerated config files).
+        # The decision must match the measured numbers plus planned cleanup
+        # credits at about FLASH_TARGET_FREE_KIB free: BLOCKED_CAPACITY when
+        # the install still needs more than is available, ALLOWED when it
+        # fits (including via legacy_cleanup or low_flash_prune_to_one).
         required = results.get("flash_required_bytes")
         free = results.get("flash_free_bytes")
         if required is None or free is None:
             return False, f"python {verdict} but flash numbers missing (required={required}, free={free})"
-        fits = required <= free
+        legacy_credit = results.get("legacy_credit_bytes") or 0
+        prune_credit = results.get("low_flash_prune_credit_bytes") or 0
+        fits = required <= free + legacy_credit + prune_credit
         ok = (verdict == "ALLOWED") if fits else (verdict == "BLOCKED_CAPACITY")
-        return ok, f"python {verdict} at about {FLASH_TARGET_FREE_KIB} KB free (required {required}, free {free}, fits={fits})"
+        return ok, (
+            f"python {verdict} at about {FLASH_TARGET_FREE_KIB} KB free "
+            f"(required {required}, free {free}, legacy_credit {legacy_credit}, "
+            f"prune_credit {prune_credit}, fits={fits})"
+        )
     if case == "ram":
         ok = verdict in ("BLOCKED_ROLLBACK_CAPACITY", "ALLOWED")
         return ok, f"python {verdict} (want BLOCKED_ROLLBACK_CAPACITY, or ALLOWED once /cache staging from #460 is in)"

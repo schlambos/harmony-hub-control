@@ -33,3 +33,4 @@ payload/source/plugins/wire.c
 payload/source/plugins/proto.c
 payload/source/plugins/store.c
 payload/source/webui/sysread.c
+payload/source/webui/wol.c

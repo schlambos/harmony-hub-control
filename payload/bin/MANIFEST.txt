@@ -2,23 +2,23 @@
 -rwxr-xr-x 1 codex codex 98232 1970-01-01 00:00 codex_bt_pair_agent
 -rwxr-xr-x 1 codex codex 83000 1970-01-01 00:00 codex_bthid_keyboard
 -rwxr-xr-x 1 codex codex 31464 1970-01-01 00:00 codex_dhcpd
--rwxr-xr-x 1 codex codex 50808 1970-01-01 00:00 codex_hal_ltcp
+-rwxr-xr-x 1 codex codex 50936 1970-01-01 00:00 codex_hal_ltcp
 -rwxr-xr-x 1 codex codex 49800 1970-01-01 00:00 codex_hbus
--rwxr-xr-x 1 codex codex 77016 1970-01-01 00:00 codex_hubd
+-rwxr-xr-x 1 codex codex 77160 1970-01-01 00:00 codex_hubd
 -rwxr-xr-x 1 codex codex 48200 1970-01-01 00:00 codex_portal
--rwxr-xr-x 1 codex codex 57752 1970-01-01 00:00 codex_usbeth
--rwxr-xr-x 1 codex codex 1308104 1970-01-01 00:00 codex_webui
+-rwxr-xr-x 1 codex codex 71720 1970-01-01 00:00 codex_usbeth
+-rwxr-xr-x 1 codex codex 1339288 1970-01-01 00:00 codex_webui
 -rwxr-xr-x 1 codex codex 69848 1970-01-01 00:00 melodious-usbd
 -rwxr-xr-x 1 codex codex 274024 1970-01-01 00:00 plugin-service
 ce51a9387019f0659dad834e33871c8d  codex_ble
 e76fbe605aa2ec660f6f364426d0ea16  codex_bt_pair_agent
-f630a3d5d0bf04f0826de087a0f82b85  codex_bthid_keyboard
+a84a284d6c677351d570c59035841c5f  codex_bthid_keyboard
 225897177e00a87d11765dcf75f29540  codex_dhcpd
-0ab2f32899843a7af4e51beee669093a  codex_hal_ltcp
+e15441d4df3436b887aee9cbe1eb9358  codex_hal_ltcp
 785f7bd6a9d1ec2fd8159774d886c1b0  codex_hbus
-cfd01a37a17b83beb8bd340e61f72d41  codex_hubd
+33dbcf97955e69ec14c8486ea24ee17d  codex_hubd
 22e01734d7ea11ce10fbde8a9e476736  codex_portal
-bd1ec83e8ea73befe10ba132025d1452  codex_usbeth
-23c3d6b22cfd2fa32649fe3ebfb5a228  codex_webui
+1da0780f849ef4803cba58d2c2d03b27  codex_usbeth
+81242beece0f1be83504ff8c82c2538d  codex_webui
 3eecd6c13c2a9c6f44fac5d154351a1c  melodious-usbd
 79e6caf552e972ccc1f506ce25850e43  plugin-service

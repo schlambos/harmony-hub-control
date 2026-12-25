@@ -402,6 +402,7 @@ export const refreshRokuApps = unavailable;
 export const forgetRoku = unavailable;
 export const saveRokuDevices = unavailable;
 export const saveSwitch2Devices = unavailable;
+export const saveWolDevices = unavailable;
 export const getEnigma2Status = unavailable;
 export const discoverEnigma2Receivers = unavailable;
 export const startEnigma2Pairing = unavailable;

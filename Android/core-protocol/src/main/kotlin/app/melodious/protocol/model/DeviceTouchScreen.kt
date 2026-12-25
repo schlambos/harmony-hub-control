@@ -80,6 +80,7 @@ object DeviceTouchScreens {
             detected?.startsWith("melodious-denonavr-") == true ||
             detected?.startsWith("melodious-heos-") == true ||
             detected?.startsWith("melodious-switch2-") == true ||
+            detected?.startsWith("melodious-wol-") == true ||
             detected?.startsWith("melodious-bt-") == true) return DeviceTouchScreen.MANAGED
         if (screen != null) return DeviceTouchScreen.MADE
         val hasTouch = maps.any {

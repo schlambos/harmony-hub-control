@@ -309,7 +309,7 @@ int hub_engine_call(const char *hub_id, const char *command, const char *params,
     /* The broker owns the one long-lived engine websocket; this child only
        opens one of its own when the broker provably sent nothing. */
     rc = hub_broker_call(HUBD_OP_HBUS, 0, hub_id, command, params_arg, NULL,
-                         HUB_HBUS_RESPONSE_TIMEOUT_MS, 0, reply, reply_len);
+                         HUB_HBUS_RESPONSE_TIMEOUT_MS, 0, 0, reply, reply_len);
     if (rc == HUBD_OK) return 0;
     if (rc == HUBD_UNKNOWN || rc == HUBD_TIMED_OUT || rc == HUBD_REFUSED) {
         if (reply_len) snprintf(reply, reply_len, "%s",
@@ -494,7 +494,7 @@ int run_hal_json(const char *cmd_name, const char *params_json, int timeout, cha
     if (timeout > 30) timeout = 30;
     if (outlen) out[0] = 0;
     rc = hal_broker_result(hub_broker_call(HUBD_OP_LTCP, 0, NULL, cmd_name,
-            params_json, NULL, timeout * 1000, 0, out, outlen), out, outlen);
+            params_json, NULL, timeout * 1000, 0, 0, out, outlen), out, outlen);
     if (rc != 1) return rc;
     note_broker_fallback("hal");
     rc = hal_call_inprocess(cmd_name, params_json, NULL, timeout, 0, out, outlen);
@@ -520,7 +520,7 @@ int run_hal_long_call(const char *cmd_name, const char *params_json,
     if (outlen) out[0] = 0;
     rc = hal_broker_result(hub_broker_call(HUBD_OP_LTCP,
             bin_hex ? HUBD_FLAG_BIN_HEX : 0, NULL, cmd_name, params_json, NULL,
-            timeout_seconds * 1000, 0, out, outlen), out, outlen);
+            timeout_seconds * 1000, 0, 0, out, outlen), out, outlen);
     if (rc != 1) return rc;
     note_broker_fallback("hal long call");
     rc = hal_call_inprocess(cmd_name, params_json, NULL, timeout_seconds, bin_hex,
@@ -536,29 +536,44 @@ int run_hal_long_call(const char *cmd_name, const char *params_json,
     return run_cmd_timed(cmd, out, outlen, timeout_seconds * 1000 + BT_HAL_SLACK_MS);
 }
 
-int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, const char *sequence, int timeout, int gap_ms, char *out, size_t outlen) {
+int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, const char *sequence, int timeout, int gap_ms, int press_ms, char *out, size_t outlen) {
     char esc_cmd[128], esc_params[2048], esc_path[256], cmd[3000], path[160];
     static char last[HUB_LTCP_MAX_RESPONSE_SIZE];
     long stamp = (long)time(NULL);
     int rc, sent = 0;
+    long long press_budget_ms;
+    const char *scan;
+    int seq_keys = 0;
     if (timeout < 1) timeout = 1;
     if (timeout > 30) timeout = 30;
     if (gap_ms < 15) gap_ms = 15;
     if (gap_ms > 5000) gap_ms = 5000;
+    if (press_ms < 5) press_ms = 5;
+    if (press_ms > 500) press_ms = 500;
     if (outlen) out[0] = 0;
+    /* The deadline scales with the press time each key is held down, so a
+       long sequence at a long press duration still fits its chunk. */
+    for (scan = sequence; scan && *scan; scan++) {
+        if (*scan == '\n') seq_keys++;
+    }
+    if (sequence && *sequence && (!scan || scan == sequence || scan[-1] != '\n')) seq_keys++;
+    press_budget_ms = (long long)seq_keys * press_ms;
     /* The broker runs the whole sequence on lane 2's connection, so the
        reports no longer reconnect per key; the bthid guard still serialises
        every bthid.* call, in the broker as it did here. */
     rc = hub_broker_call(HUBD_OP_LTCP_SEQ, 0, NULL, cmd_name, params_json,
-                         sequence, timeout * 1000, gap_ms, out, outlen);
+                         sequence, (int)((long long)timeout * 1000 + press_budget_ms),
+                         gap_ms, press_ms, out, outlen);
     if (rc == HUBD_OK) return 0;
     if (rc == HUBD_UNKNOWN || rc == HUBD_TIMED_OUT || rc == HUBD_REFUSED) {
         return hal_broker_result(rc, out, outlen);
     }
     note_broker_fallback("hal sequence");
-    rc = hub_ltcp_sequence(cmd_name, params_json, timeout, sequence, gap_ms,
+    /* One connection for the whole sequence: the reports no longer reconnect
+       per key, and the bthid guard still serialises every bthid.* call. */
+    rc = hub_ltcp_sequence(cmd_name, params_json, timeout, sequence, gap_ms, press_ms,
                            last, sizeof(last), &sent, 1,
-                           hub_ltcp_now_ms() + (long long)timeout * 1000 + BT_HAL_SLACK_MS);
+                           hub_ltcp_now_ms() + (long long)timeout * 1000 + BT_HAL_SLACK_MS + press_budget_ms);
     if (rc != HUB_LTCP_CONNECT_FAILED && rc != HUB_LTCP_TOO_LARGE) {
         if (rc == HUB_LTCP_OK) {
             snprintf(out, outlen, "seq_sent=%d last=%s\n", sent, last[0] ? last : "no response");
@@ -575,9 +590,9 @@ int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, 
     shell_escape_single(cmd_name, esc_cmd, sizeof(esc_cmd));
     shell_escape_single(params_json, esc_params, sizeof(esc_params));
     shell_escape_single(path, esc_path, sizeof(esc_path));
-    snprintf(cmd, sizeof(cmd), CODEX_HAL_LTCP_BIN " '%s' '%s' %d --gap-ms=%d --seq-file='%s' 2>&1; rc=$?; rm -f '%s'; exit $rc",
-        esc_cmd, esc_params, timeout, gap_ms, esc_path, esc_path);
-    return run_cmd_timed(cmd, out, outlen, timeout * 1000 + BT_HAL_SLACK_MS);
+    snprintf(cmd, sizeof(cmd), CODEX_HAL_LTCP_BIN " '%s' '%s' %d --gap-ms=%d --press-ms=%d --seq-file='%s' 2>&1; rc=$?; rm -f '%s'; exit $rc",
+        esc_cmd, esc_params, timeout, gap_ms, press_ms, esc_path, esc_path);
+    return run_cmd_timed(cmd, out, outlen, (int)((long long)timeout * 1000 + BT_HAL_SLACK_MS + press_budget_ms));
 }
 
 int file_md5(const char *path, char *out, size_t outlen) {

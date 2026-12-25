@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from hwreg.checks_core import HAL_MULTI_REMOTE_MD5
+from hwreg.checks_core import HAL_MULTI_REMOTE_MD5, HAL_STOCK_MD5, HAL_TWO_SCREEN_MD5
 from hwreg.config import HoldProbeTarget, RunConfig
 from hwreg.models import CheckOutcome, SafetyTier
 from hwreg.runner import run_suite
@@ -88,6 +88,46 @@ class CoreAndRemoteCheckTests(unittest.TestCase):
         res4, _ = self._run_only("core.hal_identity", st4)
         self.assertEqual(res4.outcome, CheckOutcome.FAIL)
         self.assertIn("hal_remotes.tries", res4.summary)
+
+    @staticmethod
+    def _usb_eth_state(two: str, multi: str, gates: str, md5: str = HAL_TWO_SCREEN_MD5, eth: bool = True, once: bool = False):
+        st = FakeHubState()
+        if two:
+            st.enable_two_screen(setting=two, once_spent=once)
+        st.multi_remote = multi
+        st.usb_eth_conf_enabled = eth
+        st.hal_md5, st.hal_gates = md5, gates
+        st.hal_bound = st.hal_remotes_present = md5 != HAL_STOCK_MD5
+        return st
+
+    def test_usb_ethernet_hal_setups(self) -> None:
+        for name, st in (
+            ("two-screen + USB Ethernet", self._usb_eth_state("1", "", "1001")),
+            ("serial + multi-remote + USB Ethernet", self._usb_eth_state("serial", "1", "1111")),
+            ("once + USB Ethernet", self._usb_eth_state("once", "", "1001", once=True)),
+            ("USB Ethernet", self._usb_eth_state("", "", "0001")),
+            ("multi-remote + USB Ethernet", self._usb_eth_state("", "1", "0101")),
+        ):
+            with self.subTest(name):
+                for check in ("core.hal_identity", "remote.rf_inventory_and_maps"):
+                    res, _ = self._run_only(check, st)
+                    self.assertEqual(res.outcome, CheckOutcome.PASS, res.summary)
+
+    def test_wrong_usb_ethernet_hal_setups_fail(self) -> None:
+        tripped = self._usb_eth_state("", "", "0001")
+        tripped.hal_tries = 3
+        for name, st in (
+            ("on, stock hal", self._usb_eth_state("", "", "", HAL_STOCK_MD5)),
+            ("off, copy bound", self._usb_eth_state("", "", "0001", eth=False)),
+            ("on, no fourth gate", self._usb_eth_state("1", "", "100")),
+            ("off, fourth gate", self._usb_eth_state("1", "", "1001", eth=False)),
+            ("old copy", self._usb_eth_state("1", "", "1001", "904560dfaa3dc84a175524c2a80ec240")),
+            ("unknown hal", self._usb_eth_state("", "", "0001", "f" * 32)),
+            ("three bad boots", tripped),
+        ):
+            with self.subTest(name):
+                res, _ = self._run_only("core.hal_identity", st)
+                self.assertEqual(res.outcome, CheckOutcome.FAIL, res.summary)
 
     def test_cloud_blocker_catches_default_route_leak_and_flapping(self) -> None:
         st = FakeHubState()

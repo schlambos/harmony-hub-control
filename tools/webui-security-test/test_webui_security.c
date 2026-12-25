@@ -29,12 +29,40 @@
 #define ACTIVITY_LIST TEST_DIR "/ActivityList.json"
 #define MAP_LIST TEST_DIR "/MapList.json"
 #define AUTOMATION_CONFIG TEST_DIR "/AutomationConfig.json"
+#define RESOURCE_RELOAD_FLAG TEST_DIR "/reload_resources"
+#define ACTIVITY_REQUEST_FILE TEST_DIR "/activity-request.json"
+#define ACTIVITY_RESPONSE_FILE TEST_DIR "/activity-response.json"
+#define ACTIVITY_LOCK_FILE TEST_DIR "/activity.lock"
+#define ACTIVITY_STAGE_ACTIVITIES TEST_DIR "/stage-ActivityList.json"
+#define ACTIVITY_STAGE_MAPS TEST_DIR "/stage-MapList.json"
+#define ACTIVITY_STAGE_FUNCTIONS TEST_DIR "/stage-FunctionList.json"
 #define PAIRING_MARKER_DIR TEST_DIR "/markers"
 #define REMOTES_CACHE_FILE TEST_DIR "/remotes-cache.txt"
 #define RF_PAIR_LOCK TEST_DIR "/rf-pair.lock"
 #define CONFIG_READY_FILE TEST_DIR "/config-ready.json"
 #define HUB_HBUS_PREFERENCES_FILE TEST_DIR "/preferences"
 #define CONFIG_READY_UPTIME_FILE TEST_DIR "/uptime"
+/* Any command that would reboot the hub is recorded, never run. Like the
+   real one it returns at once and acts a second later, so a reply held open
+   by it, or a reboot asked for before the reply ended, shows in the test. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static int test_system(const char *cmd) {
+    if (strstr(cmd, "/sbin/reboot")) {
+        if (fork() == 0) {
+            FILE *f;
+            sleep(1);
+            f = fopen(TEST_DIR "/reboot-marker", "a");
+            if (f) { fprintf(f, "%s\n", cmd); fclose(f); }
+            _exit(0);
+        }
+        return 0;
+    }
+    return (system)(cmd);
+}
+#define system test_system
 #define main codex_webui_main
 #include "../webui_test_unity.c"
 #undef main
@@ -740,6 +768,37 @@ static void domain_case(const char *json, const char *want) {
     check("the engine connection names the hub's own domain", strcmp(out, want) == 0, out);
 }
 
+/* POST /system action=reboot: the answer is small and complete before the
+   reboot is asked for, and the reboot waits a few seconds. Nothing reboots. */
+static void test_system_reboot(void) {
+    const char *marker = TEST_DIR "/reboot-marker";
+    char *resp, *m;
+    unlink(marker);
+    resp = raw_request(
+        "POST /system HTTP/1.1\r\nHost: hub.local:8080\r\n"
+        "Content-Type: application/x-www-form-urlencoded\r\n"
+        "Content-Length: 13\r\n\r\naction=reboot");
+    check("reboot answers 200 with the accepted message",
+        resp && strstr(resp, " 200 ") && strstr(resp, "<div class='msg'>Rebooting now.</div>"), resp);
+    check("the reboot answer is a small message, not the full page", resp && strlen(resp) < 1024, resp);
+    check("the reply has ended before the reboot is asked for", !exists(marker), "");
+    free(resp);
+    sleep(2);
+    m = slurp(marker);
+    check("the reboot is asked for once, delayed, in the background",
+        m && strstr(m, "(sleep ") && strstr(m, "; /sbin/reboot)") && strstr(m, " &\n") &&
+        strchr(m, '\n') == m + strlen(m) - 1, m);
+    free(m);
+    unlink(marker);
+    resp = raw_request(
+        "POST /system HTTP/1.1\r\nHost: hub.local:8080\r\n"
+        "Content-Type: application/x-www-form-urlencoded\r\n"
+        "Content-Length: 13\r\n\r\naction=reboo_");
+    free(resp);
+    sleep(2);
+    check("another action never reboots", !exists(marker), "");
+}
+
 static void test_hbus_domain(void) {
     domain_case("{\"discoveryServerUri\":\"https://svcs.myharmony.com/Discovery/Discovery.svc\",\"mode\":3}", "svcs.myharmony.com");
     domain_case("{\"mode\":3,\"discoveryServerUri\": \"http://192.0.2.10/Discovery/Discovery\"}", "192.0.2.10");
@@ -752,6 +811,353 @@ static void test_hbus_domain(void) {
     unlink(HUB_HBUS_PREFERENCES_FILE);
 }
 
+struct request_read_result {
+    int rc;
+    size_t body_len;
+    int truncated;
+    int low_memory;
+};
+
+static struct request_read_result read_request_body(const char *path, size_t body_len) {
+    struct request_read_result out = { -1, 0, 0, 0 };
+    int sv[2], result_pipe[2], header_len;
+    char *raw = (char *)malloc(body_len + 256);
+    pid_t pid;
+    if (!raw) return out;
+    header_len = snprintf(raw, 256,
+        "POST %s HTTP/1.1\r\nHost: hub.local:8080\r\n"
+        "Content-Type: application/json\r\nContent-Length: %lu\r\n\r\n",
+        path, (unsigned long)body_len);
+    memset(raw + header_len, 'x', body_len);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        free(raw);
+        return out;
+    }
+    if (pipe(result_pipe) != 0) {
+        close(sv[0]); close(sv[1]); free(raw);
+        return out;
+    }
+    pid = fork();
+    if (pid == 0) {
+        struct request req;
+        struct request_read_result child;
+        close(sv[1]);
+        close(result_pipe[0]);
+        child.rc = read_request(sv[0], &req);
+        child.body_len = req.body_len;
+        child.truncated = req.body_truncated;
+        child.low_memory = req.low_memory;
+        (void)write(result_pipe[1], &child, sizeof(child));
+        free_request(&req);
+        close(sv[0]);
+        close(result_pipe[1]);
+        _exit(0);
+    }
+    if (pid < 0) {
+        close(sv[0]); close(sv[1]);
+        close(result_pipe[0]); close(result_pipe[1]); free(raw);
+        return out;
+    }
+    close(sv[0]);
+    close(result_pipe[1]);
+    send_all(sv[1], raw, (size_t)header_len + body_len);
+    shutdown(sv[1], SHUT_WR);
+    close(sv[1]);
+    free(raw);
+    {
+        size_t got = 0;
+        while (got < sizeof(out)) {
+            ssize_t n = read(result_pipe[0], (char *)&out + got, sizeof(out) - got);
+            if (n <= 0) break;
+            got += (size_t)n;
+        }
+    }
+    close(result_pipe[0]);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    return out;
+}
+
+static void check_read_result(const char *name, struct request_read_result r,
+        size_t body_len, int truncated) {
+    char detail[160];
+    snprintf(detail, sizeof(detail), "rc=%d len=%zu truncated=%d low_memory=%d",
+        r.rc, r.body_len, r.truncated, r.low_memory);
+    check(name, r.rc == 0 && r.body_len == body_len &&
+        r.truncated == truncated && !r.low_memory, detail);
+}
+
+static void test_activity_save_body_cap(void) {
+    const size_t activity_cap = 2 * 1024 * 1024;
+    const size_t over_old_cap = MAX_REQUEST_BODY + 131072;
+    check_read_result("activity-save accepts a body over 1 MiB",
+        read_request_body("/api/activity-save", over_old_cap), over_old_cap, 0);
+    check_read_result("ordinary routes keep the 1 MiB cap",
+        read_request_body("/api/ha-devices", over_old_cap), MAX_REQUEST_BODY, 1);
+    check_read_result("activity-save stops at 2 MiB",
+        read_request_body("/api/activity-save", activity_cap + 131072), activity_cap, 1);
+}
+
+enum mock_writer_mode {
+    WRITER_COMMIT = 0,
+    WRITER_REJECT = 1,
+    WRITER_FAIL_MID_SAVE = 2
+};
+
+static int copy_exact(const char *src, const char *dst) {
+    size_t len = 0;
+    char *data = read_file_alloc(src, MAX_RESOURCE_FILE, &len);
+    FILE *f;
+    int ok;
+    if (!data) return -1;
+    f = fopen(dst, "wb");
+    if (!f) { free(data); return -1; }
+    ok = (len == 0 || fwrite(data, 1, len, f) == len) && fclose(f) == 0;
+    free(data);
+    return ok ? 0 : -1;
+}
+
+static pid_t start_mock_writer(enum mock_writer_mode mode) {
+    pid_t pid = fork();
+    if (pid != 0) return pid;
+    for (;;) {
+        size_t req_len = 0;
+        char *req = read_file_alloc(ACTIVITY_REQUEST_FILE, 65536, &req_len);
+        if (req) {
+            char id[96], act_f[512], map_f[512], fn_f[512], resp[512];
+            int restore = json_top_bool(req, "restoreFromBackup", 0);
+            int act_ch = json_top_bool(req, "activityChanged", 0);
+            int map_ch = json_top_bool(req, "mapChanged", 0);
+            int fn_ch = json_top_bool(req, "functionChanged", 0);
+            id[0] = act_f[0] = map_f[0] = fn_f[0] = 0;
+            json_top_string(req, "id", id, sizeof(id));
+            json_top_string(req, "activityListFile", act_f, sizeof(act_f));
+            json_top_string(req, "mapListFile", map_f, sizeof(map_f));
+            json_top_string(req, "functionListFile", fn_f, sizeof(fn_f));
+            free(req);
+            unlink(ACTIVITY_REQUEST_FILE);
+            if (mode == WRITER_REJECT && !restore) {
+                if (act_f[0]) unlink(act_f);
+                if (map_f[0]) unlink(map_f);
+                if (fn_f[0]) unlink(fn_f);
+                snprintf(resp, sizeof(resp),
+                    "{\"id\":\"%s\",\"ok\":false,\"error\":\"MapList references missing activity 999\"}", id);
+            } else if (mode == WRITER_FAIL_MID_SAVE && !restore) {
+                put(MAP_LIST, "{\"ButtonMaps\":[{\"midSaveCorrupt\":true}]}");
+                if (act_f[0]) unlink(act_f);
+                if (map_f[0]) unlink(map_f);
+                if (fn_f[0]) unlink(fn_f);
+                snprintf(resp, sizeof(resp),
+                    "{\"id\":\"%s\",\"ok\":false,\"error\":\"MapList failed mid-save\"}", id);
+            } else {
+                int ok = 1;
+                if (act_ch && act_f[0] && copy_exact(act_f, ACTIVITY_LIST) != 0) ok = 0;
+                if (map_ch && map_f[0] && copy_exact(map_f, MAP_LIST) != 0) ok = 0;
+                if (fn_ch && fn_f[0] && copy_exact(fn_f, FUNCTION_LIST) != 0) ok = 0;
+                if (!restore) {
+                    if (act_f[0]) unlink(act_f);
+                    if (map_f[0]) unlink(map_f);
+                    if (fn_f[0]) unlink(fn_f);
+                }
+                snprintf(resp, sizeof(resp), "{\"id\":\"%s\",\"ok\":%s}", id, ok ? "true" : "false");
+            }
+            put(ACTIVITY_RESPONSE_FILE, resp);
+        }
+        usleep(10 * 1000);
+    }
+    _exit(0);
+}
+
+static void stop_mock_writer(pid_t pid) {
+    if (pid > 0) {
+        kill(pid, SIGTERM);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    }
+    unlink(ACTIVITY_REQUEST_FILE);
+    unlink(ACTIVITY_RESPONSE_FILE);
+}
+
+static char *post_activity_save(const char *body) {
+    size_t blen = strlen(body), total = blen + 512;
+    char *req = (char *)malloc(total);
+    char *resp;
+    if (!req) return NULL;
+    snprintf(req, total,
+        "POST /api/activity-save HTTP/1.1\r\nHost: hub.local:8080\r\n"
+        "Content-Type: application/json\r\nOrigin: http://hub.local:8080\r\n"
+        "Content-Length: %lu\r\n\r\n%s",
+        (unsigned long)blen, body);
+    resp = raw_request(req);
+    free(req);
+    return resp;
+}
+
+static void current_rev(char *out, size_t outlen) {
+    unsigned int ah = 0, mh = 0, fh = 0;
+    size_t al = 0, ml = 0, fl = 0;
+    resource_hash_file(ACTIVITY_LIST, MAX_RESOURCE_FILE, &ah, &al);
+    resource_hash_file(MAP_LIST, MAX_RESOURCE_FILE, &mh, &ml);
+    resource_hash_file(FUNCTION_LIST, MAX_RESOURCE_FILE, &fh, &fl);
+    snprintf(out, outlen, "%08x-%08x-%08x", ah, mh, fh);
+}
+
+static void test_activity_save_partial_and_guards(void) {
+    const char *act1 = "{\"Activities\":[{\"Id-\":301,\"Name\":\"Watch TV\"}]}";
+    const char *act2 = "{\"Activities\":[{\"Id-\":301,\"Name\":\"Movie\"}]}";
+    const char *act3 = "{\"Activities\":[{\"Id-\":301,\"Name\":\"Gaming\"}]}";
+    const char *map1 = "{\"ButtonMaps\":[{\"__type\":\"ActivityButtonMap\",\"ActivityId-\":301,\"ButtonMapIdentifier\":\"16414Activity301\",\"Buttons\":[]}]}";
+    const char *map2 = "{\"ButtonMaps\":[{\"__type\":\"ActivityButtonMap\",\"ActivityId-\":301,\"ButtonMapIdentifier\":\"16414Activity301\",\"Buttons\":[{\"ButtonKey\":\"Info\"}]}]}";
+    const char *map3 = "{\"ButtonMaps\":[{\"__type\":\"ActivityButtonMap\",\"ActivityId-\":301,\"ButtonMapIdentifier\":\"16414Activity301\",\"Buttons\":[{\"ButtonKey\":\"Guide\"}]}]}";
+    const char *fn1 = "{\"FunctionMaps\":[{\"__type\":\"ActivityFunctionMap\",\"ActivityId-\":301,\"FunctionGroups\":[]}]}";
+    const char *fn2 = "{\"FunctionMaps\":[{\"__type\":\"ActivityFunctionMap\",\"ActivityId-\":301,\"FunctionGroups\":[{\"Name\":\"Volume\",\"Functions\":[]}]}]}";
+    const char *fn3 = "{\"FunctionMaps\":[{\"__type\":\"ActivityFunctionMap\",\"ActivityId-\":301,\"FunctionGroups\":[{\"Name\":\"Menu\",\"Functions\":[]}]}]}";
+    char rev1[64], rev2[64], rev3[64], body[4096];
+    char *resp, *a, *m, *fn;
+    pid_t writer;
+
+    put(DEVICE_LIST, "{\"DevicesWithFeatures\":[]}");
+    put(PROTOCOL_LIST, "{\"Protocols\":[]}");
+    put(AUTOMATION_CONFIG, "{\"Automations\":[]}");
+    put(ACTIVITY_LIST, act1);
+    put(MAP_LIST, map1);
+    put(FUNCTION_LIST, fn1);
+    put(CONFIG_READY_UPTIME_FILE, "1000.00 12.00\n");
+    put(CONFIG_READY_FILE, "{\"ready\":true,\"uptime\":999}\n");
+    current_rev(rev1, sizeof(rev1));
+
+    writer = start_mock_writer(WRITER_COMMIT);
+
+    /* 1. Older client full 3-resource save keeps working unchanged. */
+    snprintf(body, sizeof(body),
+        "{\"baseRevision\":\"%s\",\"activityList\":%s,\"mapList\":%s,\"functionList\":%s,\"syncRemote\":false}",
+        rev1, act2, map2, fn2);
+    resp = post_activity_save(body);
+    check("full 3-resource save returns 200",
+        resp && strstr(resp, " 200 ") != NULL && strstr(resp, "\"saved\":true") != NULL,
+        resp ? resp : "no response");
+    free(resp);
+    a = slurp(ACTIVITY_LIST); m = slurp(MAP_LIST); fn = slurp(FUNCTION_LIST);
+    check("full 3-resource save updates all three resources",
+        a && strcmp(a, act2) == 0 && m && strcmp(m, map2) == 0 && fn && strcmp(fn, fn2) == 0, "");
+    free(a); free(m); free(fn);
+    current_rev(rev2, sizeof(rev2));
+    check("revision advances after full save", strcmp(rev1, rev2) != 0, rev2);
+
+    /* 2. Partial save (mapList alone) applies mapList and leaves the other two byte-identical. */
+    snprintf(body, sizeof(body),
+        "{\"baseRevision\":\"%s\",\"mapList\":%s,\"syncRemote\":false}", rev2, map3);
+    resp = post_activity_save(body);
+    check("mapList-only partial save returns 200",
+        resp && strstr(resp, " 200 ") != NULL &&
+        strstr(resp, "\"activityChanged\":false") != NULL &&
+        strstr(resp, "\"mapChanged\":true") != NULL &&
+        strstr(resp, "\"functionChanged\":false") != NULL,
+        resp ? resp : "no response");
+    free(resp);
+    a = slurp(ACTIVITY_LIST); m = slurp(MAP_LIST); fn = slurp(FUNCTION_LIST);
+    check("mapList-only save applies mapList and leaves ActivityList and FunctionList byte-identical",
+        a && strcmp(a, act2) == 0 && m && strcmp(m, map3) == 0 && fn && strcmp(fn, fn2) == 0, "");
+    free(a); free(m); free(fn);
+    current_rev(rev3, sizeof(rev3));
+
+    /* 3. Partial saves for activityList alone and functionList alone work symmetrically. */
+    snprintf(body, sizeof(body),
+        "{\"baseRevision\":\"%s\",\"activityList\":%s,\"syncRemote\":false}", rev3, act3);
+    resp = post_activity_save(body);
+    check("activityList-only partial save returns 200",
+        resp && strstr(resp, " 200 ") != NULL && strstr(resp, "\"activityChanged\":true") != NULL &&
+        strstr(resp, "\"mapChanged\":false") != NULL,
+        resp ? resp : "no response");
+    free(resp);
+    current_rev(rev3, sizeof(rev3));
+
+    snprintf(body, sizeof(body),
+        "{\"baseRevision\":\"%s\",\"functionList\":%s,\"syncRemote\":false}", rev3, fn3);
+    resp = post_activity_save(body);
+    check("functionList-only partial save returns 200",
+        resp && strstr(resp, " 200 ") != NULL && strstr(resp, "\"functionChanged\":true") != NULL &&
+        strstr(resp, "\"activityChanged\":false") != NULL && strstr(resp, "\"mapChanged\":false") != NULL,
+        resp ? resp : "no response");
+    free(resp);
+    a = slurp(ACTIVITY_LIST); m = slurp(MAP_LIST); fn = slurp(FUNCTION_LIST);
+    check("activityList and functionList partial saves keep untouched files byte-identical",
+        a && strcmp(a, act3) == 0 && m && strcmp(m, map3) == 0 && fn && strcmp(fn, fn3) == 0, "");
+    free(a); free(m); free(fn);
+    current_rev(rev3, sizeof(rev3));
+
+    /* 4. Partial save against a stale/changed base is refused with reload wording and changes nothing. */
+    snprintf(body, sizeof(body),
+        "{\"baseRevision\":\"%s\",\"mapList\":%s,\"syncRemote\":false}", rev2, map1);
+    resp = post_activity_save(body);
+    check("partial save against changed base returns 409 with reload instruction",
+        resp && strstr(resp, " 409 ") != NULL && strstr(resp, "reload") != NULL,
+        resp ? resp : "no response");
+    free(resp);
+    a = slurp(ACTIVITY_LIST); m = slurp(MAP_LIST); fn = slurp(FUNCTION_LIST);
+    check("stale-base 409 leaves all three resources untouched",
+        a && strcmp(a, act3) == 0 && m && strcmp(m, map3) == 0 && fn && strcmp(fn, fn3) == 0, "");
+    free(a); free(m); free(fn);
+
+    /* 5. Structural/validation failures in any submitted resource apply none of them. */
+    snprintf(body, sizeof(body),
+        "{\"baseRevision\":\"%s\",\"activityList\":%s,\"mapList\":{\"ButtonMaps\":\"not-an-array\"}}",
+        rev3, act1);
+    resp = post_activity_save(body);
+    check("invalid mapList with valid activityList returns 400",
+        resp && strstr(resp, " 400 ") != NULL, resp ? resp : "no response");
+    free(resp);
+    a = slurp(ACTIVITY_LIST); m = slurp(MAP_LIST); fn = slurp(FUNCTION_LIST);
+    check("failed structural validation applies neither resource",
+        a && strcmp(a, act3) == 0 && m && strcmp(m, map3) == 0 && fn && strcmp(fn, fn3) == 0, "");
+    free(a); free(m); free(fn);
+
+    snprintf(body, sizeof(body), "{\"baseRevision\":\"%s\",\"mapList\":null}", rev3);
+    resp = post_activity_save(body);
+    check("null submitted resource returns 400",
+        resp && strstr(resp, " 400 ") != NULL, resp ? resp : "no response");
+    free(resp);
+
+    snprintf(body, sizeof(body), "{\"baseRevision\":\"%s\"}", rev3);
+    resp = post_activity_save(body);
+    check("save with no resources and no syncRemote returns 400",
+        resp && strstr(resp, " 400 ") != NULL, resp ? resp : "no response");
+    free(resp);
+
+    stop_mock_writer(writer);
+
+    /* 6. Writer validation failure leaves all resources untouched. */
+    writer = start_mock_writer(WRITER_REJECT);
+    snprintf(body, sizeof(body),
+        "{\"baseRevision\":\"%s\",\"activityList\":%s,\"mapList\":%s}", rev3, act1, map1);
+    resp = post_activity_save(body);
+    check("writer validation failure returns 500 rolledBack=true",
+        resp && strstr(resp, " 500 ") != NULL && strstr(resp, "\"rolledBack\":true") != NULL,
+        resp ? resp : "no response");
+    free(resp);
+    a = slurp(ACTIVITY_LIST); m = slurp(MAP_LIST); fn = slurp(FUNCTION_LIST);
+    check("writer validation failure leaves all three resources byte-identical",
+        a && strcmp(a, act3) == 0 && m && strcmp(m, map3) == 0 && fn && strcmp(fn, fn3) == 0, "");
+    free(a); free(m); free(fn);
+    stop_mock_writer(writer);
+
+    /* 7. Failure mid-save rolls back cleanly, leaving all three resources byte-identical. */
+    writer = start_mock_writer(WRITER_FAIL_MID_SAVE);
+    snprintf(body, sizeof(body),
+        "{\"baseRevision\":\"%s\",\"activityList\":%s,\"mapList\":%s}", rev3, act1, map1);
+    resp = post_activity_save(body);
+    check("mid-save failure returns 500 rolledBack=true",
+        resp && strstr(resp, " 500 ") != NULL && strstr(resp, "\"rolledBack\":true") != NULL,
+        resp ? resp : "no response");
+    free(resp);
+    a = slurp(ACTIVITY_LIST); m = slurp(MAP_LIST); fn = slurp(FUNCTION_LIST);
+    check("mid-save failure restores all three resources byte-identical",
+        a && strcmp(a, act3) == 0 && m && strcmp(m, map3) == 0 && fn && strcmp(fn, fn3) == 0, "");
+    free(a); free(m); free(fn);
+    stop_mock_writer(writer);
+
+    unlink(CONFIG_READY_FILE);
+    unlink(CONFIG_READY_UPTIME_FILE);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     mkdir(TEST_DIR, 0755);
@@ -762,6 +1168,7 @@ int main(void) {
     test_b12();
     test_b4();
     test_b6_content_length();
+    test_activity_save_body_cap();
     test_b6_child_cap();
     test_b5();
     test_b3();
@@ -773,6 +1180,8 @@ int main(void) {
     test_hub_stability();
     test_writer_starting();
     test_hbus_domain();
+    test_system_reboot();
+    test_activity_save_partial_and_guards();
 
     if (failures) {
         printf("FAIL webui-security (%d of %d)\n", failures, checks);

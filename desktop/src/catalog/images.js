@@ -21,6 +21,8 @@
 const { CatalogError } = require("./oauth");
 
 const IMAGE_MAX_BYTES = 512 * 1024;
+const REMOTE_IMAGE_MAX_BYTES = 64 * 1024;
+const ROKU_ICON_MAX_SIDE = 54;
 const IMAGE_TIMEOUT_MS = 15000;
 const LOGO_SIZE_HINT = ";maxX=54;maxY=54";
 const DEFAULT_LOGO_HOST = "https://d1tk8oqnnsddt5.cloudfront.net";
@@ -84,6 +86,7 @@ function pngSize(bytes) {
 
 /** What picture bytes are, by their opening bytes, or null when unknown. */
 function pictureFormat(bytes) {
+  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(PNG_SIGNATURE)) return "PNG";
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "JPEG";
   if (bytes.length >= 12 && bytes.toString("latin1", 0, 4) === "RIFF" &&
       bytes.toString("latin1", 8, 12) === "WEBP") return "WebP";
@@ -91,28 +94,70 @@ function pictureFormat(bytes) {
   return null;
 }
 
-/**
- * Bytes as a PNG, via the desktop app's own image decoder (Electron's
- * nativeImage, in the main process), or null when this copy of the app has
- * no decoder or the bytes aren't a picture it can read. Roku sticks serve
- * app icons as PNG, JPEG or WebP depending on the app; the hub stores PNGs.
- */
-function electronToPng(bytes) {
-  let nativeImage = null;
+function electronBrowserWindow() {
   try {
     const electron = require("electron");
-    if (electron && typeof electron === "object") nativeImage = electron.nativeImage || null;
-  } catch {
-    nativeImage = null;
-  }
-  if (!nativeImage || typeof nativeImage.createFromBuffer !== "function") return null;
+    if (electron && typeof electron === "object" && typeof electron.BrowserWindow === "function") {
+      return electron.BrowserWindow;
+    }
+  } catch {}
+  return null;
+}
+
+/**
+ * Decode bytes (WebP, JPEG, GIF, or PNG) and resize down to fit inside
+ * maxSide x maxSide as an 8-bit RGBA PNG via a sandboxed hidden BrowserWindow,
+ * or null when Electron is unavailable or the bytes aren't a readable picture.
+ */
+async function electronToPng(bytes, maxSide = ROKU_ICON_MAX_SIDE) {
+  const BrowserWindow = electronBrowserWindow();
+  if (!BrowserWindow) return null;
+  let win = null;
   try {
-    const image = nativeImage.createFromBuffer(bytes);
-    if (!image || typeof image.isEmpty !== "function" || image.isEmpty()) return null;
-    const png = image.toPNG();
-    return png && png.length ? Buffer.from(png) : null;
+    win = new BrowserWindow({
+      show: false,
+      width: 1,
+      height: 1,
+      webPreferences: {
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        partition: "melodious-image-decoder",
+        backgroundThrottling: false,
+      },
+    });
+    win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+    await win.loadURL("about:blank");
+    const dataUrl = await win.webContents.executeJavaScript(`(async (b64, max) => {
+      const bin = atob(b64);
+      const buf = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+      const bmp = await createImageBitmap(new Blob([buf]));
+      try {
+        const w = bmp.width, h = bmp.height;
+        if (!w || !h) return null;
+        const scale = Math.min(1, max / w, max / h);
+        const outW = Math.max(1, Math.round(w * scale));
+        const outH = Math.max(1, Math.round(h * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = canvas.getContext("2d");
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        ctx.drawImage(bmp, 0, 0, outW, outH);
+        return canvas.toDataURL("image/png");
+      } finally {
+        bmp.close();
+      }
+    })(${JSON.stringify(bytes.toString("base64"))}, ${Number(maxSide)})`);
+    if (typeof dataUrl !== "string" || !dataUrl.startsWith("data:image/png;base64,")) return null;
+    const png = Buffer.from(dataUrl.slice("data:image/png;base64,".length), "base64");
+    return png.length ? png : null;
   } catch {
     return null;
+  } finally {
+    if (win && !win.isDestroyed()) win.destroy();
   }
 }
 
@@ -130,7 +175,7 @@ async function fetchImage(url, { fetchImpl = globalThis.fetch, timeoutMs = IMAGE
     response = await fetchImpl(url, {
       method: "GET",
       redirect: "error",
-      headers: { Accept: roku ? "image/png,image/jpeg,image/webp" : "image/png" },
+      headers: { Accept: roku ? "image/png,image/jpeg,image/webp,image/gif" : "image/png" },
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch {
@@ -157,25 +202,47 @@ async function fetchImage(url, { fetchImpl = globalThis.fetch, timeoutMs = IMAGE
   }
   const bytes = await readCapped(response, tooBig);
   const size = pngSize(bytes);
+  if (!roku) {
+    if (size) return bytes;
+    throw new CatalogError("The answer isn't a PNG image");
+  }
+  if (toPng === undefined && electronBrowserWindow()) {
+    const converted = await electronToPng(bytes, ROKU_ICON_MAX_SIDE);
+    const convertedBuf = converted ? Buffer.from(converted) : null;
+    const convertedSize = convertedBuf ? pngSize(convertedBuf) : null;
+    if (convertedSize && convertedSize.width <= ROKU_ICON_MAX_SIDE && convertedSize.height <= ROKU_ICON_MAX_SIDE) {
+      if (convertedBuf.length > REMOTE_IMAGE_MAX_BYTES) {
+        throw new CatalogError("The Roku's icon is larger than 64 KB");
+      }
+      return convertedBuf;
+    }
+    const format = pictureFormat(bytes);
+    throw new CatalogError(format
+      ? `The Roku's icon is a corrupt or unreadable ${format} picture`
+      : "The Roku's answer isn't a picture this app can use");
+  }
   if (size) {
-    if (roku && (size.width > 512 || size.height > 512)) {
+    if (size.width > 512 || size.height > 512) {
       throw new CatalogError(`The Roku's icon is ${size.width}x${size.height} pixels; the hub takes at most 512x512`);
+    }
+    if (bytes.length > REMOTE_IMAGE_MAX_BYTES) {
+      throw new CatalogError("The Roku's icon is larger than 64 KB");
     }
     return bytes;
   }
-  if (!roku) {
-    throw new CatalogError("The answer isn't a PNG image");
-  }
-  const convert = toPng === undefined ? electronToPng : toPng;
   let converted = null;
   try {
-    converted = convert ? await convert(bytes) : null;
+    converted = typeof toPng === "function" ? await toPng(bytes, ROKU_ICON_MAX_SIDE) : null;
   } catch {
     converted = null;
   }
-  const convertedSize = converted && converted.length <= IMAGE_MAX_BYTES ? pngSize(Buffer.from(converted)) : null;
+  const convertedBuf = converted ? Buffer.from(converted) : null;
+  const convertedSize = convertedBuf && convertedBuf.length <= IMAGE_MAX_BYTES ? pngSize(convertedBuf) : null;
   if (convertedSize && convertedSize.width <= 512 && convertedSize.height <= 512) {
-    return Buffer.from(converted);
+    if (convertedBuf.length > REMOTE_IMAGE_MAX_BYTES) {
+      throw new CatalogError("The Roku's icon is larger than 64 KB");
+    }
+    return convertedBuf;
   }
   const format = pictureFormat(bytes);
   throw new CatalogError(format

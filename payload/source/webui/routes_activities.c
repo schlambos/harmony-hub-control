@@ -622,6 +622,15 @@ void render_activity_sync_json(int fd) {
     }
 }
 
+static int activity_save_resource_span(const char *body, const char *key,
+                                       const char **start_out, size_t *len_out) {
+    const char *m = json_top_member(body, key);
+    *start_out = NULL;
+    *len_out = 0;
+    if (!m) return 0;
+    return json_object_value_span(body, key, start_out, len_out) == 0 ? 1 : -1;
+}
+
 void render_activity_save_json(int fd, struct request *req) {
     const char *activities = NULL, *maps = NULL, *functions = NULL;
     char *old_activities = NULL;
@@ -639,27 +648,39 @@ void render_activity_save_json(int fd, struct request *req) {
     char msg[768], reply[OFFLINE_WRITER_REPLY_MAX], rollback_msg[768];
     char request_id[96], rollback_req_id[96], backup_dir[512];
     int sync_remote, activity_changed, map_changed, function_changed;
+    int act_span, map_span, fn_span;
     int commit_rc = 0, rollback_rc = 0, rollback_ok = 1, lock_fd = -1;
+    const char *outer, *outer_end = NULL;
     FILE *f;
     backup_dir[0] = 0;
-    if (!req->body || !req->body_len ||
-        json_object_value_span(req->body, "activityList", &activities, &activities_len) != 0 ||
-        json_object_value_span(req->body, "mapList", &maps, &maps_len) != 0 ||
-        json_object_value_span(req->body, "functionList", &functions, &functions_len) != 0) {
+    outer = req->body ? req->body : "";
+    while (*outer && isspace((unsigned char)*outer)) outer++;
+    if (*outer == '{') outer_end = find_matching_json(outer, '{', '}');
+    if (outer_end) {
+        const char *trail = outer_end + 1;
+        while (*trail && isspace((unsigned char)*trail)) trail++;
+        if (*trail) outer_end = NULL;
+    }
+    act_span = outer_end ? activity_save_resource_span(req->body, "activityList", &activities, &activities_len) : -1;
+    map_span = outer_end ? activity_save_resource_span(req->body, "mapList", &maps, &maps_len) : -1;
+    fn_span = outer_end ? activity_save_resource_span(req->body, "functionList", &functions, &functions_len) : -1;
+    sync_remote = outer_end ? json_top_bool(req->body, "syncRemote", 0) : 0;
+    if (!req->body || !req->body_len || !outer_end ||
+        act_span < 0 || map_span < 0 || fn_span < 0 ||
+        (!activities && !maps && !functions && !sync_remote)) {
         f = send_json_start(fd, "400 Bad Request");
         if (f) {
-            fputs("{\"ok\":false,\"error\":\"body must contain activityList, mapList, and functionList JSON objects\"}\n", f);
+            fputs("{\"ok\":false,\"error\":\"body must contain activityList, mapList, or functionList JSON objects\"}\n", f);
             fclose(f);
         }
         goto out;
     }
     base_revision[0] = 0;
     json_top_string(req->body, "baseRevision", base_revision, sizeof(base_revision));
-    sync_remote = json_top_bool(req->body, "syncRemote", 0);
     msg[0] = 0;
-    if (validate_resource_json(activities, activities_len, "Activities", msg, sizeof(msg)) != 0 ||
-        validate_resource_json(maps, maps_len, "ButtonMaps", msg, sizeof(msg)) != 0 ||
-        validate_resource_json(functions, functions_len, "FunctionMaps", msg, sizeof(msg)) != 0) {
+    if ((activities && validate_resource_json(activities, activities_len, "Activities", msg, sizeof(msg)) != 0) ||
+        (maps && validate_resource_json(maps, maps_len, "ButtonMaps", msg, sizeof(msg)) != 0) ||
+        (functions && validate_resource_json(functions, functions_len, "FunctionMaps", msg, sizeof(msg)) != 0)) {
         f = send_json_start(fd, "400 Bad Request");
         if (f) {
             fputs("{\"ok\":false,\"error\":", f); json_write_string(f, msg); fputs("}\n", f);
@@ -667,9 +688,9 @@ void render_activity_save_json(int fd, struct request *req) {
         }
         goto out;
     }
-    if (semantic_json_hash_mem(activities, activities_len, &new_act_sem) != 0 ||
-        semantic_json_hash_mem(maps, maps_len, &new_map_sem) != 0 ||
-        semantic_json_hash_mem(functions, functions_len, &new_fn_sem) != 0) {
+    if ((activities && semantic_json_hash_mem(activities, activities_len, &new_act_sem) != 0) ||
+        (maps && semantic_json_hash_mem(maps, maps_len, &new_map_sem) != 0) ||
+        (functions && semantic_json_hash_mem(functions, functions_len, &new_fn_sem) != 0)) {
         f = send_json_start(fd, "400 Bad Request");
         if (f) {
             fputs("{\"ok\":false,\"error\":\"activityList, mapList, or functionList contains invalid JSON\"}\n", f);
@@ -719,21 +740,32 @@ void render_activity_save_json(int fd, struct request *req) {
     }
     old_map_sem_ok = semantic_json_hash_file(MAP_LIST, MAX_RESOURCE_FILE, &old_map_sem) == 0;
     old_fn_sem_ok = semantic_json_hash_file(FUNCTION_LIST, MAX_RESOURCE_FILE, &old_fn_sem) == 0;
+    if ((!activities && !old_act_sem_ok) || (!maps && !old_map_sem_ok) || (!functions && !old_fn_sem_ok)) {
+        f = send_json_start(fd, "503 Service Unavailable");
+        if (f) {
+            fputs("{\"ok\":false,\"error\":\"current ActivityList, MapList, or FunctionList is unavailable\"}\n", f);
+            fclose(f);
+        }
+        goto out;
+    }
     snprintf(current_revision, sizeof(current_revision), "%08x-%08x-%08x",
         old_act_hash, old_map_hash, old_fn_hash);
     if (!base_revision[0] || strcmp(base_revision, current_revision) != 0) {
         f = send_json_start(fd, "409 Conflict");
         if (f) {
-            fputs("{\"ok\":false,\"error\":\"activity resources changed since this editor loaded\",\"revision\":", f);
+            fputs("{\"ok\":false,\"error\":\"activity resources changed since this editor loaded; reload and try again\",\"revision\":", f);
             json_write_string(f, current_revision);
             fputs("}\n", f);
             fclose(f);
         }
         goto out;
     }
-    activity_changed = !old_act_sem_ok || !semantic_json_hash_equal(&new_act_sem, &old_act_sem);
-    map_changed = !old_map_sem_ok || !semantic_json_hash_equal(&new_map_sem, &old_map_sem);
-    function_changed = !old_fn_sem_ok || !semantic_json_hash_equal(&new_fn_sem, &old_fn_sem);
+    if (!activities) new_act_sem = old_act_sem;
+    if (!maps) new_map_sem = old_map_sem;
+    if (!functions) new_fn_sem = old_fn_sem;
+    activity_changed = activities && (!old_act_sem_ok || !semantic_json_hash_equal(&new_act_sem, &old_act_sem));
+    map_changed = maps && (!old_map_sem_ok || !semantic_json_hash_equal(&new_map_sem, &old_map_sem));
+    function_changed = functions && (!old_fn_sem_ok || !semantic_json_hash_equal(&new_fn_sem, &old_fn_sem));
     if (activity_changed || map_changed || function_changed || sync_remote) {
         long total_kb = 0, usable_kb = 0;
         if (sys_memory_kb(&total_kb, &usable_kb) == 0) {
@@ -818,7 +850,7 @@ void render_activity_save_json(int fd, struct request *req) {
             json_string(reply, "revision", conflict_rev, sizeof(conflict_rev));
             f = send_json_start(fd, "409 Conflict");
             if (f) {
-                fputs("{\"ok\":false,\"error\":\"activity resources changed since this editor loaded\",\"revision\":", f);
+                fputs("{\"ok\":false,\"error\":\"activity resources changed since this editor loaded; reload and try again\",\"revision\":", f);
                 json_write_string(f, conflict_rev[0] ? conflict_rev : current_revision);
                 fputs("}\n", f);
                 fclose(f);

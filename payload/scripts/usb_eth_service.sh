@@ -50,6 +50,7 @@ GATEWAY_STATE=${USBETH_GATEWAY_STATE:-/var/volatile/codex-default-gateway}
 GUARD_PID=${USBETH_GUARD_PID:-/var/run/codex-offline-egress.pid}
 GUARD_CAPS=${USBETH_GUARD_CAPS:-/var/run/codex-offline-egress.caps}
 HAL_LTCP=${USBETH_HAL_LTCP:-/data/codex/bin/codex_hal_ltcp}
+LED_SYSFS=${USBETH_LED_SYSFS:-/sys/class/input/input0/led}
 RESOLV=${USBETH_RESOLV:-/etc/resolv.conf}
 SYS_NET=${USBETH_SYS_NET:-/sys/class/net}
 USB_WIFI_CONF=${USBETH_USB_WIFI_CONF:-/data/codex/usb_wifi_dongle.conf}
@@ -405,8 +406,8 @@ blocker_on() {
 }
 
 # The gateway the hub uses for the rest of the LAN: with the cloud blocker
-# on, the one the egress guard saved (it removes the default route); with
-# it off, a default route's (the saved one can be stale by then). Like the
+# on, the one the egress guard saved; with it off, a default route's (the saved
+# one can be stale by then). Like the
 # guard, only a default route through Wi-Fi or through the cable already
 # carrying local traffic counts: the adapter's own DHCP adds one for
 # whatever network it's on. Any only while Wi-Fi has no address.
@@ -604,13 +605,11 @@ apply_static() {
   log "$_sif: address $_sip/$_smask (static)"
 }
 
-# With the cloud blocker off there is a default route; while the cable
-# carries local traffic, the internet goes through it too. Wi-Fi's default
+# While the cable carries local traffic, the internet goes through it too. Wi-Fi's default
 # route moves to metric $WIFI_METRIC (put back by cleanup_net); in static
-# mode the wired one is added from the settings' gateway. (With the blocker
-# on, the egress guard removes every default route itself.)
+# mode the wired one is added from the settings' gateway. Default routes are
+# managed here in both blocker states.
 prefer_wired_default() {
-  blocker_on && return 0
   # Back from demote_wired_default.
   route -n 2>/dev/null | awk -v d="$1" '$1 == "0.0.0.0" && $8 == d && $5 == "30" { print $2 }' |
     while read _dgw; do
@@ -634,13 +633,12 @@ prefer_wired_default() {
     done
 }
 
-# With the cloud blocker off, the cable's own DHCP adds a default route
-# for whatever network it's on. While the cable doesn't carry local traffic
+# In both blocker states, the cable's own DHCP adds a default route for
+# whatever network it's on. While the cable doesn't carry local traffic
 # (another network, or its gateway not answering), that route mustn't take
 # the internet from Wi-Fi: it moves to metric 30, behind Wi-Fi's. Once the
 # cable carries local traffic, prefer_wired_default puts it back at 0.
 demote_wired_default() {
-  blocker_on && return 0
   route -n 2>/dev/null | awk -v d="$1" '$1 == "0.0.0.0" && $8 == d && $5 == "0" { print $2 }' |
     while read _dgw; do
       route del default gw "$_dgw" dev "$1" metric 0 >/dev/null 2>&1 &&
@@ -746,6 +744,7 @@ manage_wifi() {
 LED_FORCE_AT=0
 LED_RETRY_AT=0
 LED_NEXT_ASSERT=0
+LED_RED_RETRY_AT=0
 
 hal_led() {
   _lo=$("$HAL_LTCP" sys.led "{\"action\":\"$1\"}" 3 2>/dev/null)
@@ -763,10 +762,16 @@ led_sync() {
   _lnow=${_lnow:-0}
   _force=0
   [ "$LED_FORCE_AT" -gt 0 ] && [ "$_lnow" -ge "$LED_FORCE_AT" ] && _force=1
+  _red=0
+  if [ "$_want" = 1 ] && [ "$_lnow" -ge "$LED_FORCE_AT" ] && [ "$_lnow" -ge "$LED_RED_RETRY_AT" ] && [ -r "$LED_SYSFS" ]; then
+    _sysled=""
+    read _sysled < "$LED_SYSFS" 2>/dev/null || true
+    [ "$_sysled" = "1" ] && _red=1 && _force=1
+  fi
   if [ "$_want" = "$_have" ] && { [ "$_force" = 0 ] || [ "$_want" = 0 ]; }; then
     [ "$_force" = 1 ] && LED_FORCE_AT=0
     if [ "$_want" = 1 ] && [ "$_lnow" -ge "$LED_NEXT_ASSERT" ] && [ "$_lnow" -ge "$LED_RETRY_AT" ]; then
-      if hal_led extender_mode; then LED_NEXT_ASSERT=$((_lnow + 300)); else LED_RETRY_AT=$((_lnow + 30)); fi
+      if hal_led extender_mode && hal_led fire_command; then LED_NEXT_ASSERT=$((_lnow + 300)); else LED_RETRY_AT=$((_lnow + 30)); fi
     fi
     return 0
   fi
@@ -778,6 +783,7 @@ led_sync() {
     LED_FORCE_AT=0
     LED_RETRY_AT=0
     LED_NEXT_ASSERT=$((_lnow + 300))
+    [ "$_red" = 1 ] && LED_RED_RETRY_AT=$((_lnow + 30))
   else
     LED_RETRY_AT=$((_lnow + 30))
   fi

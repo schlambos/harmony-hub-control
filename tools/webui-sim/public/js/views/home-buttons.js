@@ -27,7 +27,7 @@ import {
   setAction,
   setNothing,
 } from "./home-buttons-model.js";
-import { parseRfInfo } from "./remotes-model.js";
+import { modelSkin, parseRfInfo } from "./remotes-model.js";
 import {
   confirmDialog,
   escapeHtml,
@@ -525,8 +525,9 @@ export function createHomeButtonsView(section) {
       let skinId = "";
       if (screen && token === showToken && !section.hidden) {
         try {
-          const parsed = parseRfInfo((await getRemotes()).reply);
-          skinId = screenVariantSkin((parsed?.remotes ?? []).filter((r) => r.equadId === SCREEN_EQUAD).map((r) => r.skinId));
+          const { reply, modelOverrides } = await getRemotes();
+          const parsed = parseRfInfo(reply, modelOverrides);
+          skinId = screenVariantSkin((parsed?.remotes ?? []).filter((r) => r.equadId === SCREEN_EQUAD).map((r) => modelSkin(r)));
         } catch (_) {
           skinId = "";
         }

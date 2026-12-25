@@ -93,7 +93,7 @@ ssh_run() {
         -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=no -o UserKnownHostsFile="$KH" \
         root@127.0.0.1 "$1" 2>&1
 }
-web_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:$WEB_PORT/" 2>/dev/null || echo 000; }
+web_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 3 -H 'Accept-Encoding: gzip' "http://127.0.0.1:$WEB_PORT/" 2>/dev/null || echo 000; }
 wait_for() { # $1 seconds, rest: command
     _n=$1; shift
     while [ "$_n" -gt 0 ]; do

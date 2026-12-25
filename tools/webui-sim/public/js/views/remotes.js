@@ -42,11 +42,14 @@ import {
   PAIRING_STEPS,
   RF_SLOTS,
   SCREEN_PROVISIONING_STEPS,
+  SCREEN_SKIN_IDS,
+  SEND_HUB_ACCOUNT_CONFIRM,
   SMART_CONTROL_EQUAD,
   buildRemoteActivityMapsMapList,
   diagnosticsCaptureStatus,
   diagnosticsChecks,
   diagnosticsDoctorLog,
+  diagnosticsScreenRemotes,
   diagnosticsVerdict,
   firstSyncGuidance,
   keyComparison,
@@ -56,6 +59,7 @@ import {
   parseRfInfo,
   readActivityButtons,
   remoteActivityMapsSaveOutcome,
+  remoteKindName,
   remoteModels,
 } from "./remotes-model.js";
 import {
@@ -106,8 +110,34 @@ function screenProvisioningCard() {
 const WINDOWS = [30, 60];
 const DEFAULT_WINDOW = 60;
 
+export function sendHubAccountConfirmation(remote) {
+  const name = remote?.name || remote?.short || "Screen remote";
+  return `${name} (slot ${Number(remote?.slot)}). ${SEND_HUB_ACCOUNT_CONFIRM}`;
+}
+
+export function diagnosticsAccountCard(snapshot, state, selectedSlot) {
+  const remotes = diagnosticsScreenRemotes(snapshot);
+  if (!remotes.length) return "";
+  const selected = remotes.some((r) => r.slot === Number(selectedSlot)) ? Number(selectedSlot) : remotes[0].slot;
+  const working = Boolean(state?.busy) && state.busy !== "loading";
+  const disabled = working ? " disabled" : "";
+  const result = state?.accountResult;
+  const chooser = remotes.length > 1
+    ? `<label class="remotes-window">Remote <select data-diag="account-slot" data-diag-account-slot${disabled}>${remotes.map((r) =>
+        `<option value="${r.slot}"${r.slot === selected ? " selected" : ""}>${escapeHtml(r.name)} (slot ${r.slot})</option>`).join("")}</select></label>`
+    : `<p class="list-note">${escapeHtml(remotes[0].name)} (slot ${remotes[0].slot})</p>`;
+  return `<div class="remotes-diag-account" data-diag-account>
+      <p class="list-note">Send the hub's live account to one paired screen remote. No cradle is needed.</p>
+      ${chooser}
+      <div class="actions"><button type="button" class="btn btn-filled" data-diag="send-account" data-slot="${selected}"${disabled}>${state?.busy === "sending-account" ? "Sending hub account…" : "Send hub account to remote"}</button></div>
+      ${result ? `<div class="notice ${result.ok ? "notice-ok" : "notice-error"}" role="${result.ok ? "status" : "alert"}" data-diag-account-result="${result.ok ? "ok" : "error"}">${escapeHtml(result.message)}</div>` : ""}
+    </div>`;
+}
+
 export function createRemotesView(section) {
   let remotes = undefined; // parsed rf.info; null when it couldn't be read
+  let overrides; // the models picked for remotes, by rfid; undefined on an older hub, which can't keep them
+  let savingModel = false;
   let remotesBusy = false; // the hub says a pairing window is open
   let windowSeconds = DEFAULT_WINDOW;
   let pairing = null; // { endsAt } while this page holds a window open
@@ -125,6 +155,7 @@ export function createRemotesView(section) {
   // A picture being framed: { image, name, zoom, panX, panY } until uploaded or cancelled.
   let framing = null;
   let drag = null; // { x, y } while the preview is dragged
+  let accountSlot = 0;
 
   section.innerHTML = `<div class="page" id="remotesRoot"></div>`;
   const root = section.querySelector("#remotesRoot");
@@ -149,6 +180,7 @@ export function createRemotesView(section) {
     api,
     pausePolling: hub.pausePolling,
     resumePolling: hub.resumePolling,
+    confirmSendHubAccount: confirmHubAccount,
     onChange: () => {
       renderDiagnostics();
       /* While a first sync is being watched, the pairing card's guidance
@@ -162,7 +194,7 @@ export function createRemotesView(section) {
   fileInput.hidden = true;
   section.append(fileInput);
 
-  const busy = () => Boolean(pairing) || Boolean(unpairing) || addingKeys;
+  const busy = () => Boolean(pairing) || Boolean(unpairing) || addingKeys || savingModel;
   const paired = () => remotes?.remotes ?? [];
   // One entry per model: remotes of one model share its maps.
   const models = () => remoteModels(paired());
@@ -174,12 +206,20 @@ export function createRemotesView(section) {
     const skin = r.role === "screen" && r.short === "screen remote" && r.skinId ? ` · skin ${r.skinId}` : "";
     const twins = paired().filter((o) => o.equadId === r.equadId && o.slot !== r.slot).map((o) => o.slot);
     const shares = twins.length ? ` · same buttons as slot ${twins.join(", ")}` : "";
+    const manual = r.override ? " · model set manually" : "";
     return listRow({
       title: r.name,
-      subtitle: `Slot ${r.slot}${skin}${shares}`,
+      subtitle: `Slot ${r.slot}${manual}${skin}${shares}`,
       leading: iconTile("settings_remote", { size: 44, tone: "hub" }),
       trailing: `<button type="button" class="btn btn-text btn-sm" data-unpair="${r.slot}"${busy() || remotesBusy ? " disabled" : ""}>${unpairing === r.slot ? "Unpairing…" : "Unpair"}</button>`,
-    });
+    }) + (r.role === "screen" && overrides ? modelRow(r) : "");
+  }
+
+  /* Which model a remote with a screen is, for when the hub has it wrong. */
+  function modelRow(r) {
+    const options = [["0", "Automatic"], ...SCREEN_SKIN_IDS.map((id) => [String(id), remoteKindName(r.equadId, id)])];
+    return `<label class="m-row">Model <select data-model="${escapeHtml(r.rfid)}" aria-label="Model of the remote in slot ${r.slot}"${busy() ? " disabled" : ""}>${options.map(([id, name]) =>
+      `<option value="${id}"${id === (r.override || "0") ? " selected" : ""}>${escapeHtml(name)}</option>`).join("")}</select></label>`;
   }
 
   function remotesCard() {
@@ -603,6 +643,8 @@ export function createRemotesView(section) {
     const verdict = diagnosticsVerdict(snap);
     const status = diagnosticsCaptureStatus(snap);
     const working = Boolean(diag.state.busy) && diag.state.busy !== "loading";
+    const accountRemotes = diagnosticsScreenRemotes(snap);
+    if (!accountRemotes.some((r) => r.slot === accountSlot)) accountSlot = accountRemotes[0]?.slot || 0;
     const rows = diagnosticsChecks(snap).map((r) => `<li class="remotes-diag-row remotes-diag-${r.tone}">
         <span class="remotes-diag-label">${escapeHtml(r.label)}</span>
         <span class="remotes-diag-value">${ROW_MARK[r.tone] ? `<b>${ROW_MARK[r.tone]}</b> ` : ""}${escapeHtml(r.value)}</span>
@@ -623,7 +665,7 @@ export function createRemotesView(section) {
         <ul class="remotes-diag-steps" data-diag-doctor>${doctorLog.map((l) => `<li>${escapeHtml(l)}</li>`).join("")}</ul>
         <p class="list-note">Each repair kept a copy of the file it changed on the hub.</p>`
       : "";
-    return `${verdictBox}${repairCard(verdict, status, working)}
+    return `${verdictBox}${repairCard(verdict, status, working)}${diagnosticsAccountCard(snap, diag.state, accountSlot)}
       <ul class="remotes-diag-rows" aria-label="Hub checks">${rows}</ul>
       ${doctorBox}
       <p class="remotes-diag-lead">To run the check</p>
@@ -714,10 +756,28 @@ export function createRemotesView(section) {
     if (ok) await diag.repair();
   }
 
+  async function confirmHubAccount(slot) {
+    const remote = diagnosticsScreenRemotes(diag.state.snapshot).find((r) => r.slot === Number(slot));
+    if (!remote) return false;
+    return confirmDialog({
+      title: "Send hub account to remote?",
+      text: sendHubAccountConfirmation(remote),
+      confirmLabel: "Send hub account",
+      destructive: true,
+    });
+  }
+
+  diagHost.addEventListener("change", (event) => {
+    if (event.target.matches("select[data-diag-account-slot]")) accountSlot = Number(event.target.value) || accountSlot;
+  });
+
   diagHost.addEventListener("click", (event) => {
     const act = event.target.closest("[data-diag]")?.dataset.diag;
     if (act === "repair") repairHub();
-    else if (act === "start") diag.start();
+    else if (act === "send-account") {
+      const selected = diagBody.querySelector("select[data-diag-account-slot]")?.value;
+      diag.sendHubAccount(Number(selected || event.target.closest("[data-diag]")?.dataset.slot));
+    } else if (act === "start") diag.start();
     else if (act === "restart") diag.start({ restart: true });
     else if (act === "stop") diag.stop();
     else if (act === "refresh") diag.load();
@@ -756,7 +816,8 @@ export function createRemotesView(section) {
       const reply = await api.getRemotes();
       remotesBusy = Boolean(reply.pairing);
       if (!remotesBusy) {
-        remotes = parseRfInfo(reply.reply);
+        overrides = reply.modelOverrides;
+        remotes = parseRfInfo(reply.reply, overrides);
         multiRemote = Boolean(reply.multiRemote);
       }
     } catch (_) {
@@ -801,8 +862,8 @@ export function createRemotesView(section) {
     try {
       const reply = await api.pairRemote({ seconds: windowSeconds });
       if (typeof reply.multiRemote === "boolean") multiRemote = reply.multiRemote;
-      outcome = pairOutcome(reply);
-      if (outcome.remotes) remotes = parseRfInfo(reply.after);
+      outcome = pairOutcome({ ...reply, overrides });
+      if (outcome.remotes) remotes = parseRfInfo(reply.after, overrides);
       remotesBusy = false;
     } catch (error) {
       // 409 and 502 come before the window opens; anything else may come after.
@@ -855,7 +916,7 @@ export function createRemotesView(section) {
     try {
       const reply = await api.unpairRemote({ slot });
       snackbar(`Unpaired the ${remote.short} in slot ${slot}.`);
-      const after = parseRfInfo(reply.after);
+      const after = parseRfInfo(reply.after, overrides);
       if (after) remotes = after;
       else {
         // The hub unpaired it but couldn't list the slots afterwards: never keep
@@ -875,9 +936,29 @@ export function createRemotesView(section) {
     render();
   }
 
+  async function setModel(rfid, skinId) {
+    if (busy()) return;
+    savingModel = true;
+    render();
+    try {
+      const reply = await api.setRemoteModel({ rfid, skinId });
+      overrides = reply.modelOverrides;
+      remotes = parseRfInfo(reply.reply, overrides);
+      snackbar("Saved the remote's model.");
+    } catch (error) {
+      snackbar(error.message || "The hub didn't save the remote's model.", { error: true });
+      await loadRemotes();
+    }
+    savingModel = false;
+    render();
+    root.querySelector(`select[data-model="${CSS.escape(rfid)}"]`)?.focus();
+  }
+
   root.addEventListener("change", (event) => {
     if (event.target.matches("select[data-window]")) {
       windowSeconds = Number(event.target.value) || DEFAULT_WINDOW;
+    } else if (event.target.matches("select[data-model]")) {
+      setModel(event.target.dataset.model, Number(event.target.value));
     }
   });
 

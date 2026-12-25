@@ -132,7 +132,7 @@ ssh_put() { # $1 remote path; stdin: bytes
         -o StrictHostKeyChecking=no -o UserKnownHostsFile="$KH" root@127.0.0.1 "cat > $1" 2>>"$LOG"
 }
 web_up() {
-    case "$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:$WEB_PORT/" 2>/dev/null)" in
+    case "$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 -H 'Accept-Encoding: gzip' "http://127.0.0.1:$WEB_PORT/" 2>/dev/null)" in
         200|301|302|401|403) return 0 ;;
     esac
     return 1
@@ -196,6 +196,7 @@ for s in $(echo "$STATES" | tr ',' ' '); do
         db-none) ssh_run 'rm -f /data/codex/bin/dropbearmulti' ;;
         half)
             ssh_run 'cp /data/codex/bin/codex_webos /data/codex/bin/codex_webui.codex-new; cp /data/codex/init.sh /data/codex/init.sh.codex-rb;
+                cp /usr/sbin/dropbear /usr/sbin/dropbear.codex-new;
                 mkdir -p /var/volatile/codex-update-1700000000/files /var/volatile/codex-update-1700000000/rb;
                 cp /data/codex/bin/codex_androidtv /var/volatile/codex-update-1700000000/files/x;
                 echo "RESULT ok reboot" > /var/volatile/codex-update-1700000000/log;

@@ -277,6 +277,12 @@ export function getRemotes() {
   return request("/api/remotes");
 }
 
+// Which model a paired remote with a screen is, by its rfid; skinId 0 goes
+// back to automatic. Answers { modelOverrides, reply } as getRemotes() does.
+export function setRemoteModel({ rfid, skinId }) {
+  return request("/api/remote-model", { method: "POST", body: { rfid, skinId } });
+}
+
 // Remote setup diagnostics (#422, #380, #278): the hub's saved setup, the
 // paired remotes, what the 5-minute capture is doing and a plain-English
 // verdict. `lines` adds the captured lines, already masked on the hub.
@@ -300,6 +306,15 @@ export function repairHubSetup() {
   return request("/api/remotes/diagnostics", {
     method: "POST",
     body: { action: "repair_hub_setup", confirm: true },
+  });
+}
+
+// Send the hub's live account only after the diagnostics card's explicit
+// confirmation. The hub answers with a status message, never account data.
+export function sendHubAccount({ slot, confirm = false } = {}) {
+  return request("/api/remotes/diagnostics", {
+    method: "POST",
+    body: { action: "send_hub_account", slot: Number(slot), confirm: confirm === true },
   });
 }
 
@@ -775,6 +790,11 @@ export function saveSonyDevices({ devices, dryRun = false }) {
 /** The hub's whole set of Nintendo Switch 2 wake devices (codexactivity CommitSwitch2Devices). */
 export function saveSwitch2Devices({ devices, dryRun = false }) {
   return request("/api/switch2/devices", { method: "POST", body: { devices, dryRun } });
+}
+
+/** The hub's whole set of Wake on LAN targets (codexactivity CommitWolDevices). */
+export function saveWolDevices({ devices, dryRun = false }) {
+  return request("/api/wol/devices", { method: "POST", body: { devices, dryRun } });
 }
 
 /* -- native LG webOS TVs (codex_webos, proxied by codex_webui) -------------- */

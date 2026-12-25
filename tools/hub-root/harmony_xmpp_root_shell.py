@@ -1875,6 +1875,8 @@ def websocket_log_put(
                     resp = ws.call("harmony.log?put", {"resource": [{"fileName": file_name, "data": data}]}, timeout)
                 except Exception as exc:  # noqa: BLE001
                     print(f"{label}: websocket log_put failed for hub id {hub_id}: {exc}")
+                    if isinstance(exc, TimeoutError) and attempt < 3:
+                        continue
                     break
                 code = response_code(resp)
                 if not quiet or code not in ("", "200"):
@@ -2820,7 +2822,13 @@ def upload_and_install(
     total_chunks = len(chunks)
     print(f"Uploading {total_chunks} Dropbear payload chunks...")
     emit_progress(type="progress", step="usb-root", phase="upload-chunks", index=0, total=total_chunks)
+    last_xmpp_refresh = time.monotonic()
     for index, name in enumerate(sorted(chunks), 1):
+        if not isinstance(xmpp, JsonRootTransport) and (
+            index % 25 == 0 or time.monotonic() - last_xmpp_refresh >= 30
+        ):
+            refresh_xmpp_session(xmpp, host, xmpp_port, "Refreshing XMPP session during payload upload...")
+            last_xmpp_refresh = time.monotonic()
         if index == 1 or index == total_chunks or index % 25 == 0:
             print(f"  chunk {index}/{total_chunks}")
         raw_log_put(cache_traversal_path(stage_chunks_abs + "/" + name), chunks[name], f"chunk {name}", timeout=45, quiet=True)

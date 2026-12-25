@@ -409,10 +409,10 @@ test("packaging never bundles Dropbear, and rooting fetches the app's release", 
     action: "lan-root-xmpp",
     confirmAction: "lan-root-xmpp",
     host: "192.168.0.123",
-    dropbearRelease: "desktop-v2.6.0",
+    dropbearRelease: "v2.6.0",
   });
   assert.ok(args.includes("--dropbear-release"));
-  assert.equal(args[args.indexOf("--dropbear-release") + 1], "desktop-v2.6.0");
+  assert.equal(args[args.indexOf("--dropbear-release") + 1], "v2.6.0");
 });
 
 test("after-pack.js detects Mach-O binaries/dylibs/.so and skips ELF MIPS binaries (dropbearmulti, codex_flash_free), scripts, and symlinks", () => {

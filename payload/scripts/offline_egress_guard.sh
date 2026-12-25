@@ -24,17 +24,18 @@ LOG_MAX_BYTES=${GUARD_LOG_MAX_BYTES:-32768}
 # wifi_link_watchdog's state ("answered misses due", due in seconds of uptime).
 LINK_STATE=${GUARD_LINK_STATE:-/var/run/codex-wifi-link}
 UPTIME=${GUARD_UPTIME:-/proc/uptime}
+# network_supervision state: "due dhcp_last supp_last" (uptime seconds).
+NETWATCH_STATE=${GUARD_NETWATCH_STATE:-/var/run/codex-network-watch}
+UDHCPC_PID=${GUARD_UDHCPC_PID:-/var/run/udhcpc.ath0.pid}
 # The resolvers the hub asks, and the host routes kept for them (see
 # ensure_dns_routes). DNS_MAX is the libc resolver's MAXNS.
 RESOLV=${GUARD_RESOLV:-/etc/resolv.conf}
 DNS_STATE=${GUARD_DNS_STATE:-/var/run/codex-dns-routes}
 DNS_MAX=3
 
-# While the default route is removed, the private (RFC 1918) ranges stay
-# routed through the saved gateway, so hosts on other private subnets (for
-# example another VLAN behind the same router) can still reach the hub and get
-# replies. The internet stays unreachable.
-PRIVATE_ROUTES="10.0.0.0/255.0.0.0 172.16.0.0/255.240.0.0 192.168.0.0/255.255.0.0"
+# Keep private and 100.64.0.0/10 routes for local clients. The default route
+# stays for VPN and public replies; Logitech names are refused in netservicestarter.lua.
+PRIVATE_ROUTES="10.0.0.0/255.0.0.0 172.16.0.0/255.240.0.0 192.168.0.0/255.255.0.0 100.64.0.0/255.192.0.0"
 
 # Keep the log at 32 KB plus one rotation, before each of our own appends.
 rotate_log() {
@@ -133,8 +134,7 @@ ensure_multicast_route() {
   done
 }
 
-# Sets SAVED_GATEWAY to the gateway saved before the default route was
-# removed. Fails if there is none.
+# Sets SAVED_GATEWAY from the hub's default route, or fails if there is none.
 load_saved_gateway() {
   [ -s "$GATEWAY_STATE" ] || return 1
   SAVED_GATEWAY=$(sed -n '1p' "$GATEWAY_STATE")
@@ -236,13 +236,10 @@ host_route_words() {
   route -n 2>/dev/null | awk '$3 == "255.255.255.255" { printf "%s,%s,%s ", $1, $2, $8 }'
 }
 
-# With the default route gone, a resolver on a public address (an ISP's,
-# 8.8.8.8, a Pi-hole on a routed subnet) is unreachable, so no name resolves,
-# the NTP servers' included, and the clock never sets (#551). Each such
-# resolver gets a host route through the saved gateway on the LAN interface
-# ($1 = gateway), and nothing else is routed: the internet, Logitech's
-# addresses included, stays unreachable (the cloud DNS and HTTP guards in
-# netservicestarter.lua refuse the names too). DNS_STATE lists the routes
+# With no default route, a public resolver gets a host route through the
+# saved gateway on the LAN interface ($1 = gateway), so DNS and NTP work (#551).
+# Logitech names are refused by the cloud DNS and HTTP guards in
+# netservicestarter.lua. DNS_STATE lists the routes
 # kept here ("address gateway interface"), so the clock sync's own temporary
 # host routes are never touched. Read every tick, this follows DHCP renewals
 # (udhcpc rewrites resolv.conf), a new gateway, the USB Ethernet cable, and a
@@ -337,10 +334,8 @@ wifi_watchdog() {
 # stops passing traffic while wpa_supplicant still reports the link up
 # (wpa_state COMPLETED): every 30 s it pings the gateway and, once that has
 # answered, runs "wpa_cli reassociate" after 5 misses in a row. It finds the
-# gateway in the default route, which this guard removes while the blocker
-# is on, so it never pings and that recovery never runs (#202). This is the
-# same check against the saved gateway, for as long as the blocker keeps the
-# default route away and Wi-Fi carries local traffic. A gateway that has
+# gateway in the default route. The same check runs against the saved gateway
+# while the blocker is on and Wi-Fi carries local traffic (#202). A gateway that has
 # never answered (one that ignores ping) never triggers it, as with
 # netmonitor. Not associated at all, wpa_supplicant reconnects by itself.
 # A miss is retried on the next tick, as netmonitor retries at once; ping
@@ -377,6 +372,46 @@ wifi_link_watchdog() {
   echo "$answered $misses $due" > "$LINK_STATE"
 }
 
+# wpa_supplicant and the Wi-Fi DHCP client start once at boot, supervised
+# by nobody, so a dead one leaves the hub down until a power cycle. Every
+# 30 s, while Wi-Fi carries local traffic, this restarts a gone DHCP
+# client and an unanswering supplicant, each with its boot command (at
+# most once per 300 s / 600 s). Wired interfaces are left to
+# usb_eth_service.sh, which runs its own DHCP client.
+network_supervision() {
+  if [ "$LAN" != ath0 ] || [ -f "$USBETH_WIFI_OFF" ] || [ ! -d "$SYS/class/net/ath0" ]; then
+    rm -f "$NETWATCH_STATE"; return 0
+  fi
+  now=$(sed -n '1s/[. ].*//p' "$UPTIME" 2>/dev/null)
+  case "$now" in *[!0-9]*|"") return 0 ;; esac
+  set -- $(sed -n '1p' "$NETWATCH_STATE" 2>/dev/null)
+  due=${1:-0} dhcp_last=${2:-0} supp_last=${3:-0}
+  case "$due$dhcp_last$supp_last" in *[!0-9]*) due=0 dhcp_last=0 supp_last=0 ;; esac
+  [ "$now" -ge "$due" ] || return 0
+  due=$((now + 30))
+  _state=$(wpa_cli -i ath0 status 2>/dev/null | sed -n 's/^wpa_state=//p')
+  if [ -z "$_state" ]; then
+    if [ "$supp_last" = 0 ] || [ $((now - supp_last)) -ge 600 ]; then
+      wpa_supplicant -s -iath0 -c /etc/wpa_supplicant.conf >/dev/null 2>&1 &
+      supp_last=$now
+      rotate_log
+      echo "$(date) codex offline egress guard restarted wpa_supplicant (at most one restart per 600 seconds)" >> "$LOG"
+    fi
+  elif [ "$_state" = COMPLETED ]; then
+    _pid=$(sed -n '1p' "$UDHCPC_PID" 2>/dev/null)
+    case "$_pid" in *[!0-9]*|"") _pid="" ;; esac
+    if [ -z "$(ifconfig ath0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')" ] &&
+      { [ -z "$_pid" ] || ! kill -0 "$_pid" 2>/dev/null; } &&
+      { [ "$dhcp_last" = 0 ] || [ $((now - dhcp_last)) -ge 300 ]; }; then
+      udhcpc -R -p "$UDHCPC_PID" -i ath0 -H HarmonyHub -s /usr/share/udhcpc/default.script -bS -t5 -T2 -A20 >/dev/null 2>&1 &
+      dhcp_last=$now
+      rotate_log
+      echo "$(date) codex offline egress guard restarted the Wi-Fi DHCP client (at most one restart per 300 seconds)" >> "$LOG"
+    fi
+  fi
+  echo "$due $dhcp_last $supp_last" > "$NETWATCH_STATE"
+}
+
 enforce_once() {
   wifi_watchdog
   LAN=$(lan_dev)
@@ -384,11 +419,6 @@ enforce_once() {
   CURRENT_GATEWAY=$(default_gateway "$LAN")
   if blocker_enabled; then
     [ -n "$CURRENT_GATEWAY" ] && echo "$CURRENT_GATEWAY" > "$GATEWAY_STATE"
-    # Every default route goes, trusted or not (an adapter's own DHCP adds one).
-    if any_default_route && route del default >/dev/null 2>&1; then
-      rotate_log
-      echo "$(date) codex offline egress guard removed a default route${CURRENT_GATEWAY:+ (gateway $CURRENT_GATEWAY)}" >> "$LOG"
-    fi
     if load_saved_gateway; then
       ensure_private_routes "$SAVED_GATEWAY"
       ensure_dns_routes "$SAVED_GATEWAY"
@@ -414,6 +444,7 @@ enforce_once() {
 if [ "$1" = "tick" ]; then
   enforce_once
   wifi_link_watchdog
+  network_supervision
   exit 0
 fi
 
@@ -453,6 +484,7 @@ while true; do
   fi
   enforce_once
   wifi_link_watchdog
+  network_supervision
   # This loop is the only thing on the hub that keeps running forever, so it
   # is what bounds the log a daemon writing through its inherited stdout can
   # grow: one size check a minute, not one per 2 s tick.

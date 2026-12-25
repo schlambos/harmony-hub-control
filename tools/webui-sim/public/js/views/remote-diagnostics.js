@@ -27,15 +27,17 @@ export function createDiagnosticsController({
   setTimer = (fn, ms) => setTimeout(fn, ms),
   clearTimer = (id) => clearTimeout(id),
   now = () => new Date(),
+  confirmSendHubAccount = null,
   onChange = () => {},
 }) {
   /* snapshot: undefined until the first read, null when it failed.
-     busy: "", "loading", "starting", "stopping", "repairing" or "downloading".
+     busy: "", "loading", "starting", "stopping", "repairing", "sending-account"
+     or "downloading". accountResult holds the explicit send's inline result.
      repaired (#278): null, or what "Repair hub setup" did and where the hub's
      restart is: phase "restarting" (asking every REPAIR_POLL_MS), "back" (the
      hub answered again, with the setup read afresh) or "late" (it did not
      answer in time). */
-  const state = { snapshot: undefined, error: "", busy: "", failures: 0, repaired: null };
+  const state = { snapshot: undefined, error: "", busy: "", failures: 0, repaired: null, accountResult: null };
   let timer = null;
   let restartTimer = null;
   let held = false;
@@ -257,6 +259,55 @@ export function createDiagnosticsController({
     waitForRestart();
   }
 
+  /* The only path that sends account data. The view supplies the warning and
+     asks once; nothing here runs at boot, after a sync or after a notify. */
+  async function sendHubAccount(slot) {
+    const chosen = Number(slot);
+    if (state.busy && state.busy !== "loading") return;
+    if (!Number.isInteger(chosen) || chosen < 1 || chosen > 6) {
+      state.accountResult = { ok: false, slot: chosen, message: "Choose a paired screen remote's slot, 1 to 6. Nothing was sent." };
+      emit();
+      return;
+    }
+    if (typeof confirmSendHubAccount !== "function") {
+      state.accountResult = { ok: false, slot: chosen, message: "Explicit confirmation is required before the hub account can be sent." };
+      emit();
+      return;
+    }
+    const mine = ++generation;
+    cancelTimer();
+    state.busy = "sending-account";
+    state.accountResult = null;
+    emit();
+    try {
+      const confirmed = await confirmSendHubAccount(chosen);
+      if (mine !== generation || disposed) return;
+      if (!confirmed) {
+        state.accountResult = null;
+      } else {
+        const reply = await api.sendHubAccount({ slot: chosen, confirm: true });
+        if (mine !== generation || disposed) return;
+        if (reply?.sent !== true) throw new Error(reply?.error || reply?.message || "The hub could not confirm the account send.");
+        state.accountResult = {
+          ok: true,
+          slot: chosen,
+          message: String(reply?.message || "The hub account was sent. If the conflict remains, restart the remote."),
+        };
+      }
+    } catch (error) {
+      if (mine !== generation || disposed) return;
+      state.accountResult = {
+        ok: false,
+        slot: chosen,
+        message: error?.message || "The hub couldn't send the account. Nothing was confirmed as sent.",
+      };
+    }
+    if (mine !== generation || disposed) return;
+    state.busy = "";
+    emit();
+    schedule();
+  }
+
   /* The file to attach: a fresh read with the captured lines. */
   async function report() {
     if (state.busy === "downloading") return null;
@@ -283,5 +334,5 @@ export function createDiagnosticsController({
     release();
   }
 
-  return { state, load, start, stop, repair, report, dispose, running, pollMs: DIAGNOSTICS_POLL_MS };
+  return { state, load, start, stop, repair, sendHubAccount, report, dispose, running, pollMs: DIAGNOSTICS_POLL_MS };
 }

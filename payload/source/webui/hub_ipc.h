@@ -75,7 +75,7 @@ struct hubd_req_hdr {
     uint32_t cmd_len;
     uint32_t data_len;
     uint32_t aux_len;
-    uint32_t reserved;    /* explicit pad: keeps sizeof at 48, always zero */
+    uint32_t press_ms;    /* HUBD_OP_LTCP_SEQ only: press/release pause (0 = default); keeps sizeof at 48 */
 };
 
 struct hubd_reply_hdr {

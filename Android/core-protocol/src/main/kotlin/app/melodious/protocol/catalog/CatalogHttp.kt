@@ -60,6 +60,9 @@ private val DEVICE_LIST_URL_RE = Regex(
 private val SAVE_DEVICE_URL_RE = Regex(
     "^https://$CATALOG_HOST_RE/UserAccountDirectorPlatform/UserAccountDirector\\.svc/json2/Account/[A-Za-z0-9._-]+/SimpleRestSaveDeviceAndFeatures$"
 )
+private val USERINFO_URL_RE = Regex(
+    "^https://accounts\\.logi\\.com/identity/userinfo\\?client_id=[A-Za-z0-9._-]+$"
+)
 private const val DELETE_DEVICES_URL =
     "https://svcs.myharmony.com/SyncPlatform/DeletionManager.svc/json/DeleteDevices"
 private const val HOUSEHOLD_URL =
@@ -176,13 +179,14 @@ class OkHttpCatalogHttp(
             "${deviceManagerPath}json/GetGlobalLanguageCommands",
         )
         val allowed = (method == "POST" &&
-            (url == OAUTH_TOKEN_URL ||
+            (url == OAUTH_TOKEN_URL || url == CHANGECLAIMS_URL ||
                 (catalogHost && parsed?.encodedQuery == null &&
                     (path in postPaths || SAVE_DEVICE_URL_RE.matches(url))))) ||
             (method == "GET" && !authenticated && catalogHost &&
                 path.startsWith("/HarmonyPlatform/DeviceManager.svc/json2/SearchDevice/manf/")) ||
             (method == "GET" && authenticated &&
-                (PROTOCOL_LIST_URL_RE.matches(url) || DEVICE_LIST_URL_RE.matches(url)))
+                (PROTOCOL_LIST_URL_RE.matches(url) || DEVICE_LIST_URL_RE.matches(url) ||
+                    USERINFO_URL_RE.matches(url)))
         val httpUrl = url.toHttpUrlOrNull()
         if (!allowed || httpUrl == null || httpUrl.scheme != "https" ||
             httpUrl.username.isNotEmpty() || httpUrl.password.isNotEmpty() || httpUrl.fragment != null

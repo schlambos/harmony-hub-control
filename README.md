@@ -19,18 +19,12 @@ You keep the same remote, screens, activities, buttons, Home Control buttons, lo
 Your existing devices, activities and remote button bindings carry over unchanged, including setups
 made in the Logitech app. Running the hub, editing your setup and syncing remotes need no Logitech
 account or cloud, so your remotes keep working after Logitech's servers are gone. Your setup lives
-in local files: the hub backs them up before every save, and the Backup page downloads a full copy.
-Melodious can be turned off to return the hub to Logitech's own software without deleting your
-files (experimental, back up first; [Install, update and roll back](#install-update-and-roll-back)).
-
-The desktop Setup Wizard can also set up a new or reset hub from scratch with no Logitech account.
-Use Melodious from the hub's web app, the desktop app, the Android app or the iOS / iPadOS app
-(experimental).
+in local files.
 
 <p align="center">
-  <img src="docs/screenshots/ios/ipad-remote.png" alt="The iPad app, showing activities, devices, the remote and the extra keys on one screen" height="420">
+  <img src="docs/screenshots/ios/ipad-remote.png" alt="The iPad app, showing activities, devices, the remote and the extra keys on one screen" height="340">
   <img src="docs/screenshots/android/remote.png" alt="The Android app's remote on a phone" height="420">
-  <br><sub>The iPad app (left, experimental) and the Android app on a phone (right)</sub>
+  <br><sub>The iPad app (left) and the Android app on a phone (right)</sub>
 </p>
 
 <a id="quick-start"></a>
@@ -128,7 +122,7 @@ Download the desktop app from the
 Its Setup Wizard roots the hub and installs Melodious
 (**[Setup Guide](docs/SETUP_GUIDE.md)**).
 
-- **macOS:** `Melodious-<v>-arm64.dmg` (Apple silicon) or `Melodious-<v>-x64.dmg` (Intel).
+- **macOS:** `Melodious-<v>-arm64.dmg` (Apple silicon) or `Melodious-<v>-x64.dmg` (Intel), or `brew install --cask schlambos/tap/melodious`.
 - **Windows:** `Melodious-<v>-win-x64-setup.exe`.
 - **Linux:** run from source ([DESKTOP_APP.md](docs/DESKTOP_APP.md)).
 

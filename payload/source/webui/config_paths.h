@@ -150,9 +150,15 @@
 #ifndef CONFIG_READY_UPTIME_FILE
 #define CONFIG_READY_UPTIME_FILE "/proc/uptime"
 #endif
+#ifndef ACTIVITY_REQUEST_FILE
 #define ACTIVITY_REQUEST_FILE "/var/volatile/codex-activity-request.json"
+#endif
+#ifndef ACTIVITY_RESPONSE_FILE
 #define ACTIVITY_RESPONSE_FILE "/var/volatile/codex-activity-response.json"
+#endif
+#ifndef ACTIVITY_LOCK_FILE
 #define ACTIVITY_LOCK_FILE "/var/volatile/codex-activity.lock"
+#endif
 #ifndef ACTIVITY_STAGE_ACTIVITIES
 #define ACTIVITY_STAGE_ACTIVITIES "/var/volatile/codex-activity-stage-ActivityList.json"
 #endif
@@ -316,6 +322,7 @@
 #define CODEX_HBUS_BIN CODEX_BIN_DIR "/codex_hbus"
 #endif
 #define MAX_REQUEST_BODY (1024 * 1024)
+#define MAX_ACTIVITY_SAVE_BODY (2 * 1024 * 1024)
 /* The request line and headers must fit in this: the body is read straight
    into its own buffer after them, so no request holds a second full-size
    staging copy of its body. */
@@ -496,6 +503,7 @@ struct bt_saved_device {
     char type[40];
     char bdaddr[32];
     int harmony;    /* published as a Harmony device (CommitBtDevices) */
+    int press_ms;   /* HID key press duration, 5-500 ms (default 5) */
     int command_count;
     struct bt_saved_command commands[MAX_BT_COMMANDS];
 };

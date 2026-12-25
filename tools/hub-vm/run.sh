@@ -203,7 +203,7 @@ echo "  stop: sh tools/hub-vm/run.sh --stop --name $NAME"
 printf "waiting for the web UI"
 i=0
 while [ "$i" -lt 120 ]; do
-    if curl -sf -o /dev/null --max-time 2 "http://127.0.0.1:$WEB_PORT/" 2>/dev/null; then
+    if curl -sf -o /dev/null --max-time 2 -H 'Accept-Encoding: gzip' "http://127.0.0.1:$WEB_PORT/" 2>/dev/null; then
         echo " — up."
         exit 0
     fi

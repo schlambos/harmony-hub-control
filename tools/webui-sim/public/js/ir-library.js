@@ -80,6 +80,17 @@ function flipperParsed(protocol, a, c) {
    a Raw code while a key is held, so it must end with a space. */
 const FLIPPER_RAW_GAP_US = 50000;
 
+function archiveCommands(text) {
+  const t = String(text ?? "").trim();
+  if (t[0] !== "{") return null;
+  try {
+    const cmds = JSON.parse(t).commands;
+    return Array.isArray(cmds) && cmds.length && cmds.every((c) => c && typeof c.name === "string") ? cmds : null;
+  } catch {
+    return null;
+  }
+}
+
 export function detectFormat(text, filename = "") {
   const t = String(text ?? "");
   const low = String(filename ?? "").toLowerCase();
@@ -89,6 +100,7 @@ export function detectFormat(text, filename = "") {
     return "lirc";
   }
   if (/<html|Infrared Hex|Copy to Clipboard/i.test(t)) return "remotecentral";
+  if (archiveCommands(t)) return "json";
   if ((t.includes("|") && /\|(raw|keycode)\|/i.test(t)) || /^\s*\S+\|[^\n]+$/m.test(t)) return "pipe";
   if (/(?:0000|0100)\s+[0-9a-fA-F]{4}\s+/i.test(t)) return "pronto";
   if (looksLikeIrdbCsv(t)) return "irdb-csv";
@@ -254,6 +266,13 @@ function parsePronto(text) {
   return rows;
 }
 
+function parseArchiveJson(text) {
+  return (archiveCommands(text) || []).map((c) => {
+    const raw = typeof c.pronto === "string" ? prontoToHarmonyRaw(c.pronto) : "";
+    return { name: safeName(c.name), mode: raw ? "raw" : "skip", code: raw, meta: "Pronto hex", supported: Boolean(raw) };
+  });
+}
+
 function parsePipe(text) {
   const { rows } = parseIrdbLines(text);
   return rows.map((r) => {
@@ -285,7 +304,8 @@ export function parseLibraryText(text, { filename = "", formatHint = "" } = {}) 
   else if (format === "pronto") rows = parsePronto(text);
   else if (format === "unknown" || format === "lirc" || format === "json") {
     /* Best-effort: try pipe/csv/flipper/pronto in order. */
-    rows = parseIrdbCsv(text);
+    rows = parseArchiveJson(text);
+    if (!rows.length) rows = parseIrdbCsv(text);
     if (!rows.length) rows = parseFlipper(text);
     if (!rows.length) rows = parsePipe(text);
     if (!rows.length) rows = parsePronto(text);

@@ -307,6 +307,10 @@ int request_is_import_route(const struct request *req) {
         (req->path[11] == 0 || req->path[11] == '?');
 }
 
+static int request_is_activity_save_route(const struct request *req) {
+    return strcmp(req->method, "POST") == 0 && path_is(req->path, "/api/activity-save");
+}
+
 /* A header's value without surrounding blanks; a value too long for dst is
  * stored as "\x01", which matches nothing. */
 void request_header_copy(char *dst, size_t size, const char *v, const char *end) {
@@ -528,11 +532,11 @@ int read_request(int fd, struct request *req) {
             free(buf);
             return parsed;
         }
-        /* Only the raw restore route takes more than MAX_REQUEST_BODY. It
-           is also the only route that waits its turn: while another
-           restore runs (or the caller may not use the hub), its body
-           is not read at all. */
-        body_cap = request_is_import_route(req) ? MAX_IMPORT_BODY : MAX_REQUEST_BODY;
+        /* Raw restores and activity saves take more than MAX_REQUEST_BODY.
+           Only a restore waits its turn: while another restore runs (or the
+           caller may not use the hub), its body is not read at all. */
+        body_cap = request_is_import_route(req) ? MAX_IMPORT_BODY
+            : request_is_activity_save_route(req) ? MAX_ACTIVITY_SAVE_BODY : MAX_REQUEST_BODY;
         if (orig_clen > 0) {
             size_t want = (size_t)orig_clen > body_cap ? body_cap : (size_t)orig_clen;
             size_t have = (size_t)(n > header_len ? n - header_len : 0), got_total;

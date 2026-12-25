@@ -1,0 +1,48 @@
+{
+  "revision": "provider-lineup-favorites",
+  "deviceList": {
+    "DevicesWithFeatures": [
+      {
+        "Device": {
+          "Id-": 555,
+          "Name": "Provider PVR",
+          "ContentProfileKey": 555,
+          "DeviceProfileUri": "profiles.example.invalid/provider-pvr"
+        },
+        "Commands": [{ "Name": "PowerOn" }]
+      }
+    ]
+  },
+  "content": {
+    "CD_555": {
+      "id": "provider-pvr",
+      "services": {
+        "{provider-lineup}": {
+          "dialPositions": [
+            { "number": "202", "name": "Override Two", "station": 1002 },
+            { "name": "Override Four", "station": "1004" }
+          ]
+        }
+      }
+    },
+    "CS_{provider-lineup}": {
+      "id": "{provider-lineup}",
+      "channels": [
+        { "number": "1", "station": { "id": "1001", "fullName": "Lineup One" } },
+        { "number": 2, "station": { "id": 1002, "fullName": "Lineup Two" } },
+        { "number": "3", "station": { "id": "1003", "fullName": "Lineup Three" } },
+        { "number": "4", "station": { "id": 1004, "fullName": "Lineup Four" } }
+      ]
+    },
+    "ContentUser": {
+      "id": "user",
+      "preferences": {
+        "555": {
+          "{provider-lineup}": {
+            "stations": [{ "id": 1001 }, { "id": "1002" }, { "id": "1003" }, { "id": "1004" }]
+          }
+        }
+      }
+    }
+  }
+}

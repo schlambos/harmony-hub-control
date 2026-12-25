@@ -280,7 +280,7 @@ local function runOp(opts)
       blockingSleep = function() end,
       sleep = function() end,
       addTask = function(name, fn)
-        if name == "codexactivity" then workerFn = fn end
+        if name == "codexactivity" then workerFn = fn else fn() end
         return {}
       end,
       taskStatus = function() return "dead" end,

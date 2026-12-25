@@ -144,7 +144,7 @@ function reportFailure(action, line, error, status) {
  * tap sends it once, a longer hold repeats it. Returns stop(), or null if
  * the action can't be held. Logged once; a failure shows like a failed send.
  */
-export function repeatCommand(action, { label, activityId, status, note } = {}) {
+export function repeatCommand(action, { label, activityId, status, note, holdMs = null } = {}) {
   if (!action?.deviceId || !action?.command) return null;
   const line = describe(label ?? action.command, action);
   const target = `${hub.deviceName(action.deviceId)} · ${action.command}`;
@@ -152,6 +152,20 @@ export function repeatCommand(action, { label, activityId, status, note } = {}) 
   status?.(line, "sending");
   let ended = false;
   let sent = false;
+  let timer = null;
+  let stopping = false;
+  let finished = false;
+  let resolveDone;
+  const done = holdMs == null ? null : new Promise((resolve) => { resolveDone = resolve; });
+  const complete = (ok) => {
+    if (!done || finished) return;
+    finished = true;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    resolveDone(ok);
+  };
   const stop = startRepeat(
     (which, holdId) =>
       (which === "press" ? checkWebOsReachable(action) : Promise.resolve()).then(() => api.irSend({
@@ -164,14 +178,25 @@ export function repeatCommand(action, { label, activityId, status, note } = {}) 
       })).then((reply) => {
         if (which === "press") {
           sent = true;
+          // A timed step counts from this answer, not from the click. The hub
+          // can already be sending by then, so the key itself is down longer.
+          if (done && !stopping) timer = setTimeout(() => stopHold(true), holdMs);
           const extra = note ? note() : "";
           addLog({ target, note: extra || "sent", ok: true });
         }
         return reply;
+      }, (error) => {
+        // startRepeat ignores a failed release; a timed step must not count as sent.
+        if (done && which === "release" && !ended) {
+          ended = true;
+          reportFailure(action, line, error, status);
+        }
+        throw error;
       }),
     {
       onEnd: (error, reason) => {
         ended = true;
+        if (done) Promise.resolve().then(() => stop()).then(() => complete(false));
         if (reason === "superseded") return; // the newer key reports itself
         if (reason !== "failed") {
           const why = reason === "cap" ? `stopped after ${MAX_REPEAT_MS / 1000} s` : error?.message || "hold ended";
@@ -182,16 +207,41 @@ export function repeatCommand(action, { label, activityId, status, note } = {}) 
       },
     },
   );
-  return () => {
-    stop().then(() => {
-      if (ended || !sent) return;
+  const stopHold = (completed = false) => {
+    if (holdMs == null) {
+      stop().then(() => {
+        if (ended || !sent) return;
+        // Only a hold that ran its course: a refusal can arrive after the
+        // press was answered (the hub waits 150 ms for one).
+        noteSendWorked(action.deviceId, action.command);
+        const extra = note ? note() : "";
+        status?.(extra ? `${line} · ${extra}` : line, "ok");
+      });
+      return;
+    }
+    stopping = true;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    return stop().then(() => {
+      if (ended || !sent || !completed) {
+        complete(false);
+        return false;
+      }
       // Only a hold that ran its course: a refusal can arrive after the
       // press was answered (the hub waits 150 ms for one).
       noteSendWorked(action.deviceId, action.command);
       const extra = note ? note() : "";
       status?.(extra ? `${line} · ${extra}` : line, "ok");
+      complete(true);
+      return true;
     });
   };
+  if (done) {
+    stopHold.done = done;
+  }
+  return stopHold;
 }
 
 /* -- Markup ------------------------------------------------------------------- */

@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   addressChangeWarning, cableCarriesLan, canEnable, canRetry, ethernetDetails, ethernetState, formatLink, formatTraffic,
-  pollDelay, staticFormValues, turnOffText, turnOnText, validateStatic, wifiOffText,
+  pollDelay, staticFormValues, syncNeedsRestart, turnOffText, turnOnText, validateStatic, wifiOffText,
 } from "../public/js/views/ethernet-model.js";
 
 // Operational, carrying local traffic: the shape codex_webui's write_usb_eth_json() sends.
@@ -244,6 +244,16 @@ describe("ethernet model", () => {
     assert.equal(pollDelay({ ...base, ...notWorking, state: "failed", reason: "static_invalid" }), 0);
     assert.equal(pollDelay({ ...base, enabled: false }), 0);
     assert.equal(pollDelay(null), 0);
+  });
+
+  it("says Sync needs a restart only while one will make it work", () => {
+    for (const halCopy of ["missing", "old", "current"]) {
+      assert.equal(syncNeedsRestart(base, halCopy), true, halCopy);
+      assert.equal(syncNeedsRestart({ ...base, enabled: false }, halCopy), false);
+      assert.equal(syncNeedsRestart({ ...base, supported: false }, halCopy), false);
+      assert.equal(syncNeedsRestart(null, halCopy), false);
+    }
+    for (const halCopy of ["bound", "blocked", undefined]) assert.equal(syncNeedsRestart(base, halCopy), false);
   });
 
   it("offers Try again where the service stopped, and on only where it can run", () => {

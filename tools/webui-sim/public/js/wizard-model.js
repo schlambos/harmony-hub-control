@@ -117,6 +117,7 @@ export const BUTTON_SOURCE = {
   default: "default",
   user: "user",
   existing: "existing",
+  pad: "pad",
 };
 
 /* The keys the wizard maps, grouped the way people think about a remote
@@ -262,7 +263,8 @@ function mappingPointsAtRoleDevice(mapping, roleDeviceIds) {
  * - Non-member "Extra controls" are kept (any device in DeviceList works on
  *   hard keys, even when not a role member). They are flagged `extra: true`
  *   so the UI can badge them ("Extra control · not powered by activity").
- * - Mappings whose device vanished from the hub are dropped.
+ * - Existing mappings whose device vanished from the hub are kept so opening
+ *   and saving cannot delete them.
  * - Never overwrites source=user or source=existing.
  * - Fills empty keys (and refreshes source=default) from deriveDefaultButtons
  *   only when `fillDefaults` is true. The wizard passes false when opening an
@@ -283,15 +285,16 @@ export function reconcileWizardButtons(buttons, roles, devices, options) {
   for (const [key, mapping] of Object.entries(buttons ?? {})) {
     const isSequence = mapping?.sequence?.sequenceId != null;
     if (!mapping?.command?.name && !isSequence) continue;
-    // Drop mappings whose device is gone from the hub entirely. A sequence
-    // press names no device; its sequence is checked at save time.
-    if (!isSequence && deviceIds.size && !deviceIds.has(String(mapping.deviceId))) continue;
+    const source = mapping.source || BUTTON_SOURCE.user;
+    const missingDevice = !isSequence && deviceIds.size > 0 && !deviceIds.has(String(mapping.deviceId));
+    // Drop mappings whose device is gone unless the activity already had them.
+    // A sequence press names no device; its sequence is checked at save time.
+    if (missingDevice && source !== BUTTON_SOURCE.existing && source !== BUTTON_SOURCE.pad) continue;
     // Drop default entries so they refresh from defaults; keep user/existing
     // even when the device is not a role member (extra controls, P13).
-    const source = mapping.source || BUTTON_SOURCE.user;
-    if (source === BUTTON_SOURCE.user || source === BUTTON_SOURCE.existing) {
+    if (source === BUTTON_SOURCE.user || source === BUTTON_SOURCE.existing || source === BUTTON_SOURCE.pad) {
       const extra = isSequence ? false : !mappingPointsAtRoleDevice(mapping, roleDeviceIds);
-      next[key] = { ...mapping, source, extra };
+      next[key] = { ...mapping, source, extra, missingDevice };
     }
     /* source=default entries are dropped so they refresh from defaults. */
   }
@@ -796,6 +799,13 @@ function composeButtonMap(draft, activityId, config, alloc, existing) {
 
   const buttons = [];
   for (const [buttonKey, mapping] of Object.entries(draft.buttons ?? {})) {
+    if (mapping?.source === BUTTON_SOURCE.pad) continue;
+    const original = existingByKey.get(buttonKey);
+    // An untouched mapping on a missing device round-trips exactly as stored.
+    if (mapping?.source === BUTTON_SOURCE.existing && mapping?.missingDevice && original) {
+      buttons.push(cloneJsonResource(original));
+      continue;
+    }
     let pressAction = null;
     if (mapping?.sequence?.sequenceId != null) {
       pressAction = sequenceActionFor(config, activityId, map, mapping.sequence.sequenceId, alloc, 1, allMaps);
@@ -1140,6 +1150,34 @@ const TOUCH_PAD_SLOTS = [
   ["Number0", "0", 10],
 ];
 
+/* Display-only draft buttons from a screen remote map's number pad
+   (SoftRemoteButton, FunctionGroupType 2): the key is the label, or the
+   pad slot when the label does not name a key. Marked pad so
+   composeButtonMap never writes them back as hard keys. */
+export function padButtonsFromMap(map) {
+  const buttons = {};
+  for (const b of map?.Buttons ?? []) {
+    if (b?.__type !== "SoftRemoteButton" || Number(b.FunctionGroupType) !== 2 || !b.ButtonAction?.CommandName) continue;
+    const label = String(b.TextOnRemote ?? "").trim();
+    const key = /^\d$/.test(label) ? `Number${label}`
+      : label === "NumberPlus" ? "NumberPlus"
+      : label === "NumberEnter" || label === "Number Enter" ? "NumberEnter"
+      : TOUCH_PAD_SLOTS.find(([, , slot]) => slot === Number(b.MenuItem?.IndexInMenu))?.[0]
+        ?? (Number(b.MenuItem?.IndexInMenu) === 9 ? "NumberPlus" : "");
+    if (!key || buttons[key]) continue;
+    buttons[key] = {
+      deviceId: String(b.ButtonAction["DeviceId-"]),
+      command: { name: b.ButtonAction.CommandName, functionId: b.ButtonAction["FunctionId-"] },
+      sequence: null,
+      hold: null,
+      holdSequence: null,
+      doublePress: null,
+      source: BUTTON_SOURCE.pad,
+    };
+  }
+  return buttons;
+}
+
 /* One on-screen button in Logitech's key order, mirroring the Touch editor's
    newButton (touch-model.js). */
 function touchSoftButton({ group, slot, label, deviceId, command, activityId, buttonId }) {
@@ -1337,6 +1375,67 @@ function ensureRootMaps({ buttonMaps, activity, alloc, config = null }) {
   }
 }
 
+export function remainingDeviceCommands({ maps, fn }, fromId, move) {
+  const id = String(fromId ?? ""), kept = new Set();
+  if (!id) return kept;
+  const hit = (a, group) => {
+    if (String(a?.["DeviceId-"]) !== id) return;
+    const name = a.CommandName || (group && a.Name);
+    if (name && !move?.(a, name, group)) kept.add(name);
+  };
+  for (const m of maps ?? []) {
+    for (const b of m?.Buttons ?? []) for (const f of ACTION_FIELDS) hit(b?.[f]);
+    for (const s of m?.Sequences ?? []) for (const a of s?.Actions ?? []) hit(a);
+  }
+  for (const g of fn?.FunctionGroups ?? []) for (const f of g?.Functions ?? []) hit(f, 1);
+  return kept;
+}
+
+export const hasActivityDeviceReferences = (slices, id) => remainingDeviceCommands(slices, id).size > 0;
+
+export function retargetActivitySlices(slices) {
+  const { fromId, toDevice, fromName, toName } = slices;
+  let moved = 0;
+  const kept = remainingDeviceCommands(slices, fromId, (a, name, group) => {
+    const key = name.toLowerCase();
+    const c = toDevice?.Commands?.find((cmd) => cmd?.Name?.toLowerCase() === key);
+    if (!c) return;
+    a["DeviceId-"] = Number(toDevice.Device["Id-"]);
+    if ("CommandName" in a) a.CommandName = c.Name;
+    if (group && "Name" in a && (!a.CommandName || a.Name === name)) a.Name = c.Name;
+    if ("FunctionId-" in a) a["FunctionId-"] = Number(c["FunctionId-"] ?? 0);
+    moved++;
+    return true;
+  });
+  return { fromId, fromName, toName, moved, unmatched: [...kept] };
+}
+
+export function formatSwapLeftovers(name, reports, slices) {
+  let text = "";
+  for (const { fromId, fromName, toName, unmatched } of reports ?? []) {
+    const kept = slices && remainingDeviceCommands(slices, fromId);
+    const names = kept ? unmatched.filter((n) => kept.has(n)) : unmatched;
+    if (names.length) text += ` Kept on ${fromName} (not on ${toName}): ${names.join(", ")}.`;
+  }
+  return text && `Saved “${name}”.${text}`;
+}
+
+export function showSwapLeftovers(confirmDialog, name, reports, slices) {
+  const text = formatSwapLeftovers(name, reports, slices);
+  if (text) return confirmDialog({ title: "Commands kept", text, confirmLabel: "OK", cancel: false });
+}
+
+export function offerSwapRetarget(openSheet, esc, slices, fromId, fromName, to, move) {
+  if (!to || !hasActivityDeviceReferences(slices, fromId)) return;
+  const { dialog } = openSheet({
+    label: "Move mappings",
+    render(el) {
+      el.innerHTML = `<p class="sheet-text">Move matching commands to ${esc(to.name)} on save? Others stay on ${esc(fromName)}.</p><form method="dialog" class="m-dialog-actions"><button class="btn btn-text">Keep</button><button class="btn btn-filled" value="1" autofocus>Move</button></form>`;
+    },
+    onClose() { if (dialog.returnValue) move({ fromId, fromName, toDevice: to.entry, toName: to.name }); },
+  });
+}
+
 /* Pure graph builder used by saveDraft and unit tests. Does not touch the network.
    `remotes`: the EquadIDs of the remotes paired with the hub, when known. */
 export function buildActivityGraph({ config, draft, editId, remotes = [] }) {
@@ -1444,12 +1543,22 @@ export function buildActivityGraph({ config, draft, editId, remotes = [] }) {
   }
   /* Existing ActivityFunctionMap is left untouched (wizard does not own its groups). */
 
+  const retargetReports = (editId && draft.deviceSwaps || []).map(({ fromId, toId }) => {
+    const maps = mergedMaps.filter((m) => String(m?.["ActivityId-"]) === String(activityId));
+    const label = (id) => deviceEntryFromConfig(config, id)?.Device?.Name || `Device ${id}`;
+    return retargetActivitySlices({
+      maps, fn: existingFunction, fromId, toDevice: deviceEntryFromConfig(config, toId),
+      fromName: label(fromId), toName: label(toId),
+    });
+  });
+
   return {
     activityId: String(activityId),
     name: activity.Name,
     activityList,
     mapList,
     functionList,
+    retargetReports,
   };
 }
 
@@ -1479,7 +1588,7 @@ export async function saveDraft({ config, revision, draft, editId, remotes, save
     functionList: graph.functionList,
   };
   const result = await saveFn(payload);
-  return { result, activityId: graph.activityId, name: graph.name };
+  return { result, activityId: graph.activityId, name: graph.name, retargetReports: graph.retargetReports };
 }
 
 /* Save a wizard draft, automatically rebasing ONCE onto a reloaded hub config

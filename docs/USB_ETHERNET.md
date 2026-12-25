@@ -205,6 +205,9 @@ reconnect that `wpa_supplicant` refuses is tried again on the next pass.
 While Wi-Fi is off the hub answers only at its wired address: point Home
 Assistant and anything else there first (a DHCP reservation for the adapter's
 MAC address helps). If the cable fails, Wi-Fi comes back on its own address.
+A remote's Sync with Wi-Fi off needs a patched copy of `hal`, which the hub
+builds and starts at the first restart after USB Ethernet is turned on
+([TWO_SCREEN_REMOTES.md](TWO_SCREEN_REMOTES.md)).
 
 **Safety net.** The worker is what watches the cable. If it dies (crashes, is
 killed) while the cable carries local traffic or Wi-Fi is off, the egress guard

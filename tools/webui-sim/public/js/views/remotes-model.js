@@ -107,7 +107,7 @@ export const CRADLE_SEQUENCE = [
   "Wait for it to finish: the screen then shows your activities. If the percentage stops for more than a few minutes, run Remote setup diagnostics below.",
 ];
 export const ACCOUNT_CONFLICT_STEP =
-  "If the remote shows \"An account conflict between your Harmony Remote and hub has been detected\", lift it off its cradle, wait 5 seconds and set it back on: on charger power it takes this hub's setup by itself. Only if it still shows the conflict after a few minutes, factory-reset it (hold Off and Menu together for about 20 seconds), pair it again, then set it on the cradle.";
+  "If the remote shows \"An account conflict between your Harmony Remote and hub has been detected\", wake it and keep it near the hub. In Settings, Remotes, open Remote setup diagnostics and press Send hub account to remote; no cradle is needed. The hub sends its account to the chosen remote, which may clear its local setup data and sync again. If it still shows the conflict, restart it with a 15-second Off hold. A working cradle can also trigger the same stock pickup: lift it off, wait 5 seconds and set it back on. Only if both approaches fail after a few minutes, factory-reset it (hold Off and Menu together for about 20 seconds), pair it again, then use Send hub account to remote.";
 export const REMOTE_FIRMWARE_NOTE =
   "Melodious does not update remote firmware. Old remote firmware can stop the first sync, and only Logitech software can update it.";
 
@@ -223,8 +223,16 @@ function halReply(reply) {
   }
 }
 
-/** rf.info -> { hub, remotes: [{ slot, equadId, rfid, skinId, name, short, role }] }, or null. */
-export function parseRfInfo(reply) {
+/** The skin that says which model a remote is: the one picked for it, else the one its radio record holds. */
+export function modelSkin(remote) {
+  return remote?.override || remote?.skinId || "";
+}
+
+/**
+ * rf.info -> { hub, remotes: [{ slot, equadId, rfid, skinId, override, name, short, role }] }, or null.
+ * `overrides` is /api/remotes' modelOverrides: the skin picked for a remote, by its rfid.
+ */
+export function parseRfInfo(reply, overrides) {
   const json = halReply(reply);
   if (!json || Number(json.code) !== 200 || !json.data || typeof json.data !== "object") return null;
   const devices = Array.isArray(json.data.Devices) ? json.data.Devices : [];
@@ -234,9 +242,10 @@ export function parseRfInfo(reply) {
       equadId: String(d?.EquadID ?? ""),
       rfid: String(d?.RFID ?? ""),
       skinId: String(d?.SkinId ?? ""),
+      override: String(overrides?.[d?.RFID] ?? ""),
     }))
     .filter((r) => r.slot > 0 && r.equadId && r.equadId !== "0")
-    .map((r) => ({ ...r, ...remoteKind(r.equadId, r.skinId) }))
+    .map((r) => ({ ...r, ...remoteKind(r.equadId, modelSkin(r)) }))
     .sort((a, b) => a.slot - b.slot);
   return {
     hub: { equadId: String(json.data.EquadID ?? ""), rfid: String(json.data.RFID ?? "") },
@@ -383,10 +392,10 @@ export function remoteModels(remotes) {
     const model = byModel.get(r.equadId);
     if (model) {
       model.slots.push(r.slot);
-      model.skinIds.push(r.skinId);
+      model.skinIds.push(modelSkin(r));
       // Two screen remotes of different skins (a Touch and a 950) are one model here.
       if (model.name !== r.name) Object.assign(model, KINDS[r.equadId] ?? {});
-    } else byModel.set(r.equadId, { ...r, slots: [r.slot], skinIds: [r.skinId] });
+    } else byModel.set(r.equadId, { ...r, slots: [r.slot], skinIds: [modelSkin(r)] });
   }
   return [...byModel.values()];
 }
@@ -402,9 +411,9 @@ export function remoteModels(remotes) {
  *   "timeout"   nothing joined in the window
  *   "unknown"   the table couldn't be read afterwards
  */
-export function pairOutcome({ before, after, pair } = {}) {
-  const was = parseRfInfo(before);
-  const now = parseRfInfo(after);
+export function pairOutcome({ before, after, pair, overrides } = {}) {
+  const was = parseRfInfo(before, overrides);
+  const now = parseRfInfo(after, overrides);
   const reported = halReply(pair);
   // A remote that pairs into the slot it already had gets code 200 with no
   // data (seen on hardware 2026-10-31); a window nobody used gets 500.
@@ -826,6 +835,9 @@ export function keyComparison(config, remote, others = []) {
    rule and the file people attach to an issue (#422, #380, #278). The hub masks
    every line before it is kept; buildDiagnosticsReport() masks once more. */
 
+export const SEND_HUB_ACCOUNT_CONFIRM =
+  "The hub sends its account to the chosen remote. The remote may clear its local setup data and sync again. Wake the remote and keep it near the hub. No cradle is needed.";
+
 /** What the page tells someone to do, in order. */
 export const DIAGNOSTICS_STEPS = [
   "Click Start.",
@@ -916,6 +928,19 @@ const modeRow = {
   missing: ["Not set", "error"],
   other: ["Not 3", "error"],
 };
+
+/** Paired screen remotes by radio slot, for the explicit account send. */
+export function diagnosticsScreenRemotes(snapshot) {
+  const r = snapshot?.checks?.remotes;
+  if (!r?.read || r.pairingOpen || r.skipped || !Array.isArray(r.paired)) return [];
+  return r.paired
+    .filter((p) => Number.isInteger(Number(p?.slot)) && Number(p.slot) >= 1 && Number(p.slot) <= RF_SLOTS && remoteKind(p.equadId, p.skinId).role === "screen")
+    .map((p) => {
+      const kind = remoteKind(p.equadId, p.skinId);
+      return { ...p, slot: Number(p.slot), name: kind.name, short: kind.short };
+    })
+    .sort((a, b) => a.slot - b.slot);
+}
 
 function remotesRow(checks) {
   const r = checks?.remotes;

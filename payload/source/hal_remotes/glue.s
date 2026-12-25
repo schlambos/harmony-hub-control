@@ -32,6 +32,34 @@
 	ENTRY	g_stats, ts_stats
 	ENTRY	g_object_data, ts_object_data
 	ENTRY	g_hbus_hlapi, ts_hbus_hlapi
+	ENTRY	g_wifi_status, ts_wifi_status
+
+# Imports for code that runs between library calls. A library function leaves
+# its own $gp behind, and an import hal has not bound yet is resolved through
+# hal's, so set it on every call. off: the import's GOT slot from $gp.
+	.macro	IMPORT name, off
+	.globl	\name
+	.type	\name, @function
+	.ent	\name
+\name:
+	lui	$t9, %hi(0x46b520 + \off)
+	lw	$t9, %lo(0x46b520 + \off)($t9)
+	lui	$gp, 0x46
+	jr	$t9
+	ori	$gp, $gp, 0xb520
+	.end	\name
+	.size	\name, . - \name
+	.endm
+
+	IMPORT	g_json_unpack, -0x78f4
+	IMPORT	g_json_pack, -0x7ed4
+	IMPORT	g_json_object_get, -0x7c4c
+	IMPORT	g_json_string_value, -0x7fa0
+	IMPORT	g_json_string, -0x7b08
+	IMPORT	g_json_true, -0x7d38
+	IMPORT	g_json_false, -0x7cf4
+	IMPORT	g_json_set, -0x7a80
+	IMPORT	g_inet_ntop, -0x7f6c
 
 # A stock function whose first two words now jump to an ENTRY above: its body
 # starts after the three words that compute $gp.

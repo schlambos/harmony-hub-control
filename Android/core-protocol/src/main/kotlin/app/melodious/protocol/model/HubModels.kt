@@ -163,6 +163,9 @@ data class HubDevice(
     /** An Xbox the hub wakes and checks over the network (com.melodious.xbox); everything else is its IR device. */
     val isXboxConsole: Boolean get() = autoDetectedId.startsWith("melodious-xbox-")
 
+    /** A Wake on LAN target (Power Off is a documented no-op). */
+    val isWol: Boolean get() = autoDetectedId.startsWith("melodious-wol-")
+
     /** A saved Bluetooth keyboard target the hub publishes as an IP device (its keys go out over Bluetooth). */
     val isHubBluetooth: Boolean get() = autoDetectedId.startsWith("melodious-bt-")
 
@@ -171,7 +174,7 @@ data class HubDevice(
 
     /** The hub's melodious-ha- tag, or a Home Assistant manufacturer, as the web app decides it (isHaDevice). Not Transport: every IP device has 64. */
     val isHomeAssistant: Boolean
-        get() = !isNetworkTv && !isWebOsTv && !isRokuTv && !isSamsungTv && !isFireTv && !isSonosSpeaker && !isSonyTv && !isEnigma2Receiver && !isDenonDevice && !isXboxConsole && !isSwitch2Wake && !isHubBluetooth && !isBleDevice &&
+        get() = !isNetworkTv && !isWebOsTv && !isRokuTv && !isSamsungTv && !isFireTv && !isSonosSpeaker && !isSonyTv && !isEnigma2Receiver && !isDenonDevice && !isXboxConsole && !isSwitch2Wake && !isWol && !isHubBluetooth && !isBleDevice &&
             (autoDetectedId.startsWith("melodious-ha-") || manufacturer.contains("home assistant", ignoreCase = true))
 
     /**
@@ -179,7 +182,7 @@ data class HubDevice(
      * the engine sends over the network (#324), as the web app's isNetwork decides it.
      */
     val isNetwork: Boolean
-        get() = !isNetworkTv && !isWebOsTv && !isRokuTv && !isSamsungTv && !isFireTv && !isSonosSpeaker && !isSonyTv && !isEnigma2Receiver && !isDenonDevice && !isXboxConsole && !isSwitch2Wake && !isHubBluetooth && !isBleDevice && !isHomeAssistant &&
+        get() = !isNetworkTv && !isWebOsTv && !isRokuTv && !isSamsungTv && !isFireTv && !isSonosSpeaker && !isSonyTv && !isEnigma2Receiver && !isDenonDevice && !isXboxConsole && !isSwitch2Wake && !isWol && !isHubBluetooth && !isBleDevice && !isHomeAssistant &&
             ((transport > 0 && transport and 64 != 0) || commands.any { it.isNetwork })
 }
 
@@ -390,6 +393,8 @@ data class SavedBtDevice(
     val scripts: List<SavedBtScript> = emptyList(),
     /** Published on the hub as an IP device (POST /api/bt-harmony-device). */
     val harmony: Boolean = false,
+    /** How long each key stays down, ms (hub default 5, range 5..500). */
+    val pressMs: Int = 5,
 )
 
 @Serializable

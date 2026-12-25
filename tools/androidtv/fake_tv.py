@@ -207,7 +207,8 @@ class FakeTV:
         boot-on=<s>: a TV that is off when a connection starts reports standby,
         then turns on by itself <s> later (as when Wake-on-LAN powers it on);
         no-applink: don't offer app links in remote_configure (read when a
-        connection starts).
+        connection starts); ping-reset-on-key: reset the 5 s ping timer on each
+        incoming key; ignore-ping: send no pings and ignore client ping requests.
         True for a flag, the value for name=value, None if absent."""
         for tok in self.mode().split():
             key, _, value = tok.partition("=")
@@ -321,9 +322,12 @@ class FakeTV:
                     start_at = None
                     log("remote_start_sent")
                     f.send(self.start_message())
-                if time.time() - last_ping > 5:
+                if msg is not None and get(msg, 10) is not None and self.opt("ping-reset-on-key"):
+                    last_ping = time.time()
+                if not self.opt("ignore-ping") and time.time() - last_ping > 5:
                     f.send(field_bytes(8, field_uint(1, int(time.time()) & 0xFFFF)))
                     last_ping = time.time()
+                    log("ping_sent")
                 if msg is None:
                     continue
                 if get(msg, 1) is not None and not configured:
@@ -342,6 +346,12 @@ class FakeTV:
                     else:
                         f.send(self.start_message())
                     f.send(field_bytes(50, field_uint(6, 100) + field_uint(7, self.volume) + field_uint(8, 0)))
+                elif get(msg, 8) is not None:
+                    val = get(get(msg, 8), 1, 0)
+                    log("ping_request", val=val)
+                    if not self.opt("ignore-ping"):
+                        f.send(field_bytes(9, field_uint(1, val)))
+                        log("ping_reply", val=val)
                 elif get(msg, 9) is not None:
                     pass  # ping response
                 elif get(msg, 10) is not None:
@@ -435,7 +445,7 @@ def main() -> None:
     ap.add_argument("--accept-unpaired", action="store_true")
     ap.add_argument("--mode-file", help="behave as this file says: early-ack, no-ack, start-delay=<s>, vendor=<name>, "
                                         "wake-delay=<s>, power-drop-once, wake-on-return, boot-on=<s>, quiet-once, offline, "
-                                        "no-applink (space-separated)")
+                                        "no-applink, ping-reset-on-key, ignore-ping (space-separated)")
     args = ap.parse_args()
     tv = FakeTV(args)
     threading.Thread(target=tv.serve, args=(args.pair_port, tv.pairing), daemon=True).start()

@@ -262,6 +262,7 @@ private fun DeviceRow(device: HubDevice, subtitle: String, onClick: () -> Unit) 
 internal fun transportBadgeLabel(device: HubDevice): String = when {
     device.isBleDevice -> "Bluetooth LE"
     device.isSwitch2Wake -> "BLE Wake"
+    device.isWol -> "Wake on LAN"
     device.isBluetoothHid || device.isHubBluetooth -> "Bluetooth"
     device.isWebOsTv -> "LG webOS"
     device.isRokuTv -> "Roku"
@@ -525,6 +526,14 @@ private fun CommandsList(
             if (device.isBleDevice) {
                 Text(
                     "Bluetooth LE device on the hub's USB dongle (hci1) — keys go out as BLE HID, or as GATT writes for a custom peripheral. Pair or remove it under Settings › Bluetooth keyboard. The built-in Bluetooth (hci0) is not used for this device.",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                )
+            } else if (device.isWol) {
+                Text(
+                    "Wake on LAN target — tap Wake to wake this device over your network. There is no Off (the device sleeps on its own). Add or edit Wake on LAN targets from the Web or Desktop app.",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

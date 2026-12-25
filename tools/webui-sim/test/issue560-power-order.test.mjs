@@ -174,6 +174,7 @@ describe("#560: the save failure line", () => {
       api: { saveActivity: async () => { throw err(400, message); } },
     });
     m.open(301);
+    m.apply((d) => { d.activity.Name = "TV"; });
     return m.save();
   };
 
@@ -185,5 +186,33 @@ describe("#560: the save failure line", () => {
   it("a hub message without one still gets its stop", async () => {
     const r = await refused("body must contain activityList");
     assert.equal(r.message, "Not saved: body must contain activityList. Your changes are still here.");
+  });
+});
+
+describe("Advanced Editor unchanged save", () => {
+  let env;
+  let wire;
+  let section;
+
+  beforeEach(() => { env = installDom(); });
+  afterEach(() => { env?.restore(); });
+
+  it("says there is nothing to save and sends no POST", async () => {
+    const { createAdvancedEditorView } = await import("../public/js/views/advanced-editor.js");
+    const hub = await import("../public/js/state.js");
+    wire = withMockedSim(seed());
+    hub.state.config = structuredClone(wire.getServer());
+    hub.state.configLoaded = true;
+    hub.state.configError = null;
+    section = env.doc.createElement("section");
+    env.doc.body.appendChild(section);
+    await createAdvancedEditorView(section).onShow();
+    section.querySelector('[data-select="301"]').click();
+    await settle();
+    section.querySelector('[data-act="save"]').click();
+    await settle();
+    assert.equal(wire.saves.length, 0);
+    assert.equal(section.querySelector("[data-status]").textContent, "No changes to save.");
+    assert.match(env.doc.querySelector("#snackbars").textContent, /No changes to save\./);
   });
 });

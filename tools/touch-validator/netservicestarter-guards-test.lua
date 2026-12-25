@@ -112,7 +112,20 @@ package.preload["tasks.connectserver.core.utils"] = function()
   }
 end
 package.preload["tasks.connectserver.core.engine"] = function()
-  return { registerMessage = function(mime, _, fn) handlers[mime] = fn end }
+  return {
+    registerMessage = function(mime, _, fn) handlers[mime] = fn end,
+    processMessage = function(message)
+      local digest = require("tasks.harmonywebservices.core.statedigest"):instance()
+      local current = tonumber(message.params and message.params.current_version)
+      local code = current == tonumber(digest.stateVersion) and "304" or "200"
+      return message.id, { data = {
+        cmd = message.cmd,
+        errorCode = code,
+        errorString = "OK",
+        body = code == "200" and digest or nil,
+      } }
+    end,
+  }
 end
 package.preload["tasks.mfg.core.mfgdata"] = function() return { hasNetwork = false } end
 -- Resources the stub resource manager has, by name.
@@ -201,6 +214,44 @@ check("blocker on, clock unset: falls back to the stock answer", r.native ~= nil
 blocker, fakeNow, nativeCalls = "0", 1792850000, {}
 r = getTime("harmony.engine?getTime", nil, {})
 check("blocker off: the time is the stock answer", r.native ~= nil and #nativeCalls == 1)
+
+-- A screen remote compares the state digest's tz/tzOffset before resyncing
+-- its clock. Even when the POSIX rule was already saved, a stale zero offset
+-- must move the version so the remote receives the digest instead of a 304.
+local digestModule = package.loaded["tasks.harmonywebservices.core.statedigest"]
+local digestSaved = false
+local digest = {
+  tz = "CET-1CEST,M3.5.0,M10.5.0/3",
+  tzOffset = 0,
+  stateVersion = 41,
+  configVersion = 1,
+  contentVersion = 1,
+  isSetupComplete = true,
+  saveStateDigest = function() digestSaved = true end,
+}
+package.loaded["tasks.harmonywebservices.core.statedigest"] = {
+  instance = function() return digest end,
+}
+local previousBlocker, previousNow = blocker, fakeNow
+local previousConf = files["/data/codex/timezone.conf"]
+blocker, fakeNow = "1", 1794657600 -- 2026-11-14 12:00 UTC, Amsterdam CET
+files["/data/codex/timezone.conf"] = "Europe/Amsterdam\nCET-1CEST,M3.5.0,M10.5.0/3"
+local engine = require("tasks.connectserver.core.engine")
+local _, digestReply = engine.processMessage({
+  id = "tz-1",
+  transport = "ltcp",
+  cmd = "connect.statedigest?get",
+  params = { current_version = 41 },
+})
+local digestBody = type(digestReply.data) == "table" and digestReply.data.body or nil
+check("saved Amsterdam winter zone: the digest serves CET and UTC+1 before the version check",
+  digestReply.data.errorCode == "200" and type(digestBody) == "table" and
+  digestBody.tz == "CET-1CEST,M3.5.0,M10.5.0/3" and digestBody.tzOffset == 3600 and
+  digestBody.stateVersion == 42 and digestSaved,
+  encode(digestReply))
+package.loaded["tasks.harmonywebservices.core.statedigest"] = digestModule
+blocker, fakeNow = previousBlocker, previousNow
+files["/data/codex/timezone.conf"] = previousConf
 
 -- Device content files (CD_<device>), as the Touch asks for them mid-sync.
 local getResource = handlers["proxy.resource?get"]
