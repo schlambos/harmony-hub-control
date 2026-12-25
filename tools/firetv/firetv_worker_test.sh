@@ -26,8 +26,11 @@ Path(sys.argv[2]).write_text(
     f'#define FIRETV_JAR_SHA256 "{hashlib.sha256(jar).hexdigest()}"\n'
 )
 PY
+sdk="$root/payload/source/plugins/sdk"
 # shellcheck disable=SC2046,SC2086
 ${CC:-cc} -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-format-truncation \
-  -I"$bearssl/inc" -I"$bearssl/src" -I"$out" -o "$out/firetv_worker" "$root/payload/source/firetv_worker.c" \
+  -I"$root/payload/source" -I"$bearssl/inc" -I"$bearssl/src" -I"$out" \
+  -o "$out/firetv_worker" "$root/payload/source/firetv_worker.c" \
+  "$sdk/worker_util.c" "$sdk/worker_json.c" "$sdk/worker_runtime.c" \
   $(find "$bearssl/src" -name '*.c' | LC_ALL=C sort)
 python3 -I "$here/worker_test.py" --worker "$out/firetv_worker"

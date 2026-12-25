@@ -37,14 +37,15 @@ docker run --rm --name "wii-jail-$$" \
     apt-get install -y -qq qemu-user-static build-essential python3 >/dev/null 2>&1
     cd /repo
     cc -std=gnu11 -O1 -static \
-      -DSEMANTIC_JSON_MAX_NODES=2048 -DSEMANTIC_JSON_MAX_DEPTH=16 \
       -DWII_FAKE_JAIL_CHECK=1 -DWII_FAKE_REQUIRE_RO_SDP=1 \
       -ffunction-sections -fdata-sections -Wl,--gc-sections \
-      -I payload/source -I payload/source/plugins -I payload/source/webui \
+      -I payload/source \
       -o /tmp/wii-worker-jail payload/source/wii_worker.c \
       payload/source/wii_radio.c payload/source/wii_tables.c \
       payload/source/wii_store.c tools/wii/fake_linux.c \
-      payload/source/plugins/wire.c payload/source/webui/semjson.c
+      payload/source/plugins/sdk/worker_util.c \
+      payload/source/plugins/sdk/worker_json.c \
+      payload/source/plugins/sdk/worker_runtime.c
     cc -static -Os -o /tmp/compat-worker tools/plugins/compat_worker.c
     cc -static -Os -o /tmp/fixture-worker tools/plugins/fixture_worker.c
     python3 /repo/tools/wii/jail_test.py --worker /tmp/wii-worker-jail \

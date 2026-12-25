@@ -171,7 +171,7 @@ ok &= check("A damaged line was never executed", m.bad_executed == 0 and m.inter
 ok &= check("A loader resent it and booted", p.returncode == 0 and "Starting kernel" in p.stdout and "1 lines resent" in p.stdout, "rc=%d" % p.returncode)
 p, m = scenario("boot", deaf_at=3000, deaf_seconds=4.0)
 ok &= check("D contact lost for 4 s mid-load", m.went_deaf == 1)
-ok &= check("D loader waited, resumed and booted", p.returncode == 0 and "lost contact" in p.stdout and "Starting kernel" in p.stdout, "rc=%d" % p.returncode)
+ok &= check("D loader waited, resumed and booted", p.returncode == 0 and "lost connection" in p.stdout and "Starting kernel" in p.stdout, "rc=%d" % p.returncode)
 p, m = scenario("boot", reboot_at=2500)
 ok &= check("E hub power-cycled mid-load", m.rebooted == 1)
 ok &= check("E loader noticed, started over and booted", p.returncode == 0 and "starting over" in p.stdout and "Starting kernel" in p.stdout, "rc=%d" % p.returncode)

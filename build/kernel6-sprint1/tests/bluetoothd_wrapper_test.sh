@@ -45,11 +45,27 @@ grep -q '^exec /ram/bluetoothd.real -P mgmtops "\$@"$' "$T/bluetoothd"
 check $? 'the wrapper execs /ram/bluetoothd.real -P mgmtops "$@"'
 
 # 3. The real binary is the one bound from the stock squashfs, not a copy: init.c binds
-#    /newroot/usr/sbin/bluetoothd to /ram/bluetoothd.real before shadowing it.
+#    /newroot/usr/sbin/bluetoothd to a second path before shadowing it. /ram is already bound
+#    into the new root by then, and that bind doesn't pick up later mounts on the old /ram: the
+#    running system would see an empty file. So the target is the wrapper's path below /newroot.
 grep -q 'mount(BT_TARGET, BT_REAL, NULL, MS_BIND, NULL)' "$INIT"
 check $? "the real binary is bind-mounted to a second path before it is shadowed"
-grep -q '#define BT_REAL.*"/ram/bluetoothd.real"' "$INIT"
-check $? "the wrapper's target is the /ram tmpfs (never flash)"
+real=$(sed -n 's/^#define BT_REAL[[:space:]]*"\(.*\)"$/\1/p' "$INIT")
+run=$(sed -n 's/^exec \([^ ]*\) .*/\1/p' "$T/bluetoothd")
+[ -n "$run" ] && [ "$real" = "/newroot$run" ]
+check $? "it is mounted on /newroot$run, where the running system looks (got: $real)"
+# Every mount in main() after that bind, and every one in the function main() calls there.
+awk '/^#define BT_/ { path[$2] = $3 }
+     /^static void bind_bluetoothd_mgmtops/ { late = 1 }
+     late && !bound && /^}/ { late = 0 }
+     /mount\("\/ram", "\/newroot\/ram"/ { bound = late = 1; next }
+     late && match($0, /mount(_required)?\([^,]*, [^,]*/) {
+	to = substr($0, RSTART, RLENGTH); sub(/^[^,]*, /, "", to)
+	if (to in path) to = path[to]
+	if (to ~ /^"\/ram["\/]/) bad = 1
+     }
+     END { exit !bound || bad }' "$INIT"
+check $? "nothing is mounted on the old /ram once it is bound into the new root"
 
 # 4. Behaviour: exec the wrapper against a fake bluetoothd and read the argv it got.
 mkdir -p "$T/ram"
@@ -83,23 +99,26 @@ else
 fi
 
 # 6. The stock squashfs is never written: only MS_BIND mounts, no open(O_WRONLY) on the
-#    target, and the whole thing is skipped on malta and when bluetoothd is absent.
+#    target. It is skipped only when bluetoothd is absent: QEMU has to run it too, because
+#    its root is the hub's own, and a skip there hid that bluetoothd never started on a hub.
 if grep -n 'BT_TARGET' "$INIT" | grep -q 'O_WRONLY\|O_RDWR'; then
 	bad "init.c writes to $BT_TARGET"
 else
 	ok "init.c never opens the stock bluetoothd for writing"
 fi
-grep -q 'if (malta)' "$INIT"
-check $? "the wrapper is skipped on malta (QEMU rootfs has no bluetoothd)"
+! sed -n '/^static void bind_bluetoothd_mgmtops/,/^}/p' "$INIT" | grep -q malta
+check $? "the wrapper is not skipped on malta (QEMU)"
 grep -q 'access(BT_TARGET, F_OK)' "$INIT"
 check $? "the wrapper is skipped when the root has no /usr/sbin/bluetoothd"
 
-# 7. It runs before stock init, so bluetoothd never starts in mgmtops mode and never
-#    races hal (rcS starts bluetoothd, sleeps 1 s, then starts hal).
-awk '/bind_bluetoothd_mgmtops\(malta\);/ { found = 1 }
+# 7. It runs after /ram is in the new root (that bind would hide the program's mount) and
+#    before stock init, so bluetoothd never starts in mgmtops mode and never races hal (rcS
+#    starts bluetoothd, sleeps 1 s, then starts hal).
+awk '/mount\("\/ram", "\/newroot\/ram"/ { ram = 1 }
+     /bind_bluetoothd_mgmtops\(\);/ { found = ram }
      /execve\(init_argv\[0\]/ { if (found) exit 0; exit 1 }
      END { if (!found) exit 1 }' "$INIT"
-check $? "the wrapper is bound before execve(/sbin/init)"
+check $? "the wrapper is bound after /ram and before execve(/sbin/init)"
 
 # 8. hal's own start is untouched: rcS still runs the absolute path.
 grep -q '"/usr/sbin/bluetoothd"' "$INIT"

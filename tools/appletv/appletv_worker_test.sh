@@ -18,10 +18,12 @@ if [ ! -f "$bearssl/inc/bearssl.h" ]; then
 fi
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT INT TERM
+sdk="$root/payload/source/plugins/sdk"
 # shellcheck disable=SC2046,SC2086
 ${CC:-cc} -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-format-truncation \
   -I"$bearssl/inc" -I"$bearssl/src" -I"$root/third_party/monocypher" -I"$root/payload/source" \
   -o "$out/appletv_worker" "$root/payload/source/appletv_worker.c" \
+  "$sdk/worker_util.c" "$sdk/worker_json.c" "$sdk/worker_runtime.c" \
   "$root/payload/source/appletv/appletv_proto.c" \
   "$root/payload/source/appletv/appletv_crypto.c" \
   "$root/payload/source/appletv/appletv_srp.c" \
@@ -41,6 +43,7 @@ if [ -n "$zig" ] && [ -n "$qemu" ]; then
     -Wl,--gc-sections -I"$bearssl/inc" -I"$bearssl/src" \
     -I"$root/third_party/monocypher" -I"$root/payload/source" \
     -o "$out/appletv_worker_mips" "$root/payload/source/appletv_worker.c" \
+    "$sdk/worker_util.c" "$sdk/worker_json.c" "$sdk/worker_runtime.c" \
     "$root/payload/source/appletv/appletv_proto.c" \
     "$root/payload/source/appletv/appletv_crypto.c" \
     "$root/payload/source/appletv/appletv_srp.c" \

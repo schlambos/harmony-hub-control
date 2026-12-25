@@ -264,7 +264,8 @@ def main():
         slim_log = open(slim_log_path, errors='replace').read()
         check(5, not re.search(r'Loading module .*?(asf|adf|ath_hal|ath_rate_atheros|ath_dev|umac|athrs_gmac|ath_i2s|cc2544|ath_udc|gadgetfs)\b', slim_log),
               'QEMU: no stock 2.6 module loads on the 6.18 slim root')
-        for result, what in (('lr_system_log', 'the system log takes program and kernel messages'),
+        for result, what in (('lr_bluetoothd_wrapper', 'the bluetoothd wrapper runs the real program'),
+                             ('lr_system_log', 'the system log takes program and kernel messages'),
                              ('lr_engine_survives_a_crash_dump', 'the engine survives its own crash dump')):
             check(5, re.search(rf'^RESULT {result}=OK$', slim_log, re.M), f'QEMU: {what}')
     else:

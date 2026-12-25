@@ -277,6 +277,14 @@ int worker_vault_set_now(struct worker_ctx *ctx, const char *key, const void *da
 	return c ? 0 : -1;
 }
 
+/* One try, like worker_vault_set_now(); worker_vault_delete() queues and retries. */
+int worker_vault_delete_now(struct worker_ctx *ctx, const char *key, worker_broker_cb cb, void *user) {
+	if (!ctx || !key || !key[0] || ctx->minor_ver < 1) return -1;
+	char params[160];
+	snprintf(params, sizeof params, "{\"key\":\"%s\"}", key);
+	return call_start(ctx, finish_simple, "vault.delete", params, key, 0, cb, user) ? 0 : -1;
+}
+
 static void vwrite_finish(struct worker_ctx *ctx, unsigned seq, int ok,
                           const char *key, worker_broker_cb cb, void *user) {
 	for (int i = 0; i < VWRITE_SLOTS; i++) {
@@ -512,6 +520,18 @@ void worker_emit_state_changed_now(struct worker_ctx *ctx, const char *state_jso
 	int n = snprintf(buf, cap, "{\"event\":\"state.changed\",\"params\":%s}", state_json);
 	if (n > 0 && (size_t)n < cap) ipc_queue(ctx, buf, (size_t)n);
 	free(buf);
+}
+
+/* Any event by name, sent as it is: pacing is the caller's. -1 when it was not queued. */
+int worker_emit_event(struct worker_ctx *ctx, const char *event, const char *params_json) {
+	if (!ctx || !event || !params_json) return -1;
+	size_t cap = strlen(event) + strlen(params_json) + 32;
+	char *buf = malloc(cap);
+	if (!buf) return -1;
+	int n = snprintf(buf, cap, "{\"event\":\"%s\",\"params\":%s}", event, params_json);
+	int rc = (n > 0 && (size_t)n < cap) ? ipc_queue(ctx, buf, (size_t)n) : -1;
+	free(buf);
+	return rc;
 }
 
 static void handle_hello(struct worker_ctx *ctx, const char *id_raw, const char *params, const char *pend) {

@@ -12,8 +12,9 @@ cd "$ROOT"
 
 GC=-Wl,--gc-sections
 if [ "$(uname -s)" = Darwin ]; then GC=-Wl,-dead_strip; fi
-CFLAGS="-std=gnu11 -O1 -g -Wall -Wextra -Werror -DSEMANTIC_JSON_MAX_NODES=2048 -DSEMANTIC_JSON_MAX_DEPTH=16 -ffunction-sections -fdata-sections"
-INCLUDES="-I payload/source -I payload/source/plugins -I payload/source/webui"
+CFLAGS="-std=gnu11 -O1 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections"
+INCLUDES="-I payload/source"
+SDK="payload/source/plugins/sdk/worker_util.c payload/source/plugins/sdk/worker_json.c payload/source/plugins/sdk/worker_runtime.c"
 
 # shellcheck disable=SC2086
 ${CC:-cc} $CFLAGS $INCLUDES -o "$OUT/protocol_test" \
@@ -24,8 +25,7 @@ ${CC:-cc} $CFLAGS $INCLUDES -o "$OUT/protocol_test" \
 # shellcheck disable=SC2086
 ${CC:-cc} $CFLAGS $INCLUDES "$GC" -o "$OUT/wii_worker_fake" \
   payload/source/wii_worker.c payload/source/wii_radio.c \
-  payload/source/wii_tables.c payload/source/wii_store.c tools/wii/fake_linux.c \
-  payload/source/plugins/wire.c payload/source/webui/semjson.c
+  payload/source/wii_tables.c payload/source/wii_store.c tools/wii/fake_linux.c $SDK
 python3 -I "$HERE/worker_test.py" --worker "$OUT/wii_worker_fake"
 
 ZIG=${OFFICIAL_ZIG:-$(command -v zig || true)}
@@ -34,13 +34,11 @@ if [ -n "$ZIG" ] && [ -n "$QEMU" ]; then
   echo "wii_worker_test: running IPC/vault suite on MIPS under $QEMU"
   # shellcheck disable=SC2086
   "$ZIG" cc -target mips-linux-musleabi -std=gnu11 -Os -static -s \
-    -DSEMANTIC_JSON_MAX_NODES=2048 -DSEMANTIC_JSON_MAX_DEPTH=16 \
     -ffunction-sections -fdata-sections $INCLUDES \
     -Wl,-T,build/discard-mips-pdr.ld -Wl,--gc-sections \
     -o "$OUT/wii_worker_mips" payload/source/wii_worker.c \
     payload/source/wii_radio.c payload/source/wii_tables.c \
-    payload/source/wii_store.c tools/wii/fake_linux.c \
-    payload/source/plugins/wire.c payload/source/webui/semjson.c
+    payload/source/wii_store.c tools/wii/fake_linux.c $SDK
   cat > "$OUT/wii_worker_qemu" <<EOF
 #!/bin/sh
 exec "$QEMU" "$OUT/wii_worker_mips" "\$@"
