@@ -12,6 +12,10 @@ what only the jail can:
     limits, and still pairs (hello entropy seeds the PRNG: no /dev/urandom)
   * the HAP credentials live in the hub's vault (0600) and in no reply
   * a restart reloads the vault and reconnects with the stored pairing
+  * requests sent while the pairing math runs are answered, and the hub's
+    450 ms health limit never kills the worker. Build the worker with
+    -DATV_TEST_MONTYMUL_US=700 to run that math at hub speed (test builds
+    only; tools/appletv/worker_test.py proves the shipped one lacks it).
 
 Run in Linux as root, for example in the CI container:
 
@@ -125,27 +129,34 @@ def check(args, root, ctl_path, vault):
         assert not os.path.exists("/worker"), "the host root has a /worker: the check above would prove nothing"
         print(f"jail: uid={uid}, chrooted (it execs /worker), NOFILE 24, NPROC 1, FSIZE 0 (AS {as_line.split(None, 3)[3].split()[0]})")
 
-        # Pairing inside the jail: needs PRNG entropy from hello only.
+        # Pairing inside the jail: needs PRNG entropy from hello only. Other
+        # requests keep being answered while it runs.
+        def during(method, busy):
+            seen = 0
+            until = time.monotonic() + 30
+            while time.monotonic() < until:
+                r = rpc(ctl_path, "state.get", {"deviceId": "none"}, timeout_ms=2000)
+                assert "ok" in r and (r["ok"] or r["error"]["code"] != "timeout"), r
+                state = rpc(ctl_path, "pair.status", timeout_ms=2000)["result"]["state"]
+                if state != busy:
+                    return state, seen
+                seen += 1
+            raise AssertionError(f"{method}: still '{busy}' after 30 s")
+
         started = rpc(ctl_path, "pair.start", {"host": "127.0.0.1", "name": "Jail TV"})
         assert started["ok"], started
-
-        def at_code():
-            r = rpc(ctl_path, "pair.status")
-            return r if r["result"]["state"] == "code" else None
-
-        eventually(at_code)
+        state, seen = during("pair.start", "connecting")
+        assert state == "code", state
         assert tv.pin_shown >= 1, "the fake never showed a PIN"
         submitted = rpc(ctl_path, "pair.submit", {"code": "3939"})
         assert submitted["ok"], submitted
-
-        def at_paired():
-            r = rpc(ctl_path, "pair.status")
-            return r if r["result"]["state"] in ("paired", "failed") else None
-
-        done = eventually(at_paired)
+        state, seen2 = during("pair.submit", "checking")
+        done = rpc(ctl_path, "pair.status")
         assert done["result"]["state"] == "paired" and done["result"]["paired"] is True, done
+        assert worker_pid(ctl_path) == pid, "the hub restarted the worker during pairing"
         tv_id = done["result"]["tvId"]
-        print("pairing inside the jail: ok (entropy from hello, no /dev/urandom)")
+        print(f"pairing inside the jail: ok (entropy from hello, no /dev/urandom); "
+              f"answered {seen} + {seen2} request pairs mid-pairing, same worker")
 
         record = vault / "atv.tsv"
         assert record.exists(), "vault record missing after pairing"

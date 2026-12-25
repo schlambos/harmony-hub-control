@@ -19,29 +19,45 @@ struct atv_creds {
 	size_t client_id_len;
 };
 
-/* Persistent HAP AirPlay pairing over one control TCP connection.
- * begin() sends /pair-pin-start (with X-Apple-Client-Name) and M1/M2 and
- * leaves the user-facing PIN on the TV. finish() does M3-M6 and returns
- * the long-term credentials. Both are blocking with bounded timeouts. */
+/* Persistent HAP AirPlay pairing over one control TCP connection, driven
+ * without blocking. begin() connects and queues /pair-pin-start (with
+ * X-Apple-Client-Name); atv_pair_tick() then runs M1/M2 and returns 1 when
+ * the TV shows the PIN. finish() takes the PIN; atv_pair_tick() then does
+ * the SRP math and M3-M6 and returns 1 with the long-term credentials in
+ * creds. Each tick spends at most slice_ms on math and never waits on the
+ * socket. */
 struct atv_pair {
 	int fd;
 	struct atv_buf rx;
+	struct atv_buf tx;
 	struct atv_srp srp;
 	unsigned char a_private[64];
 	unsigned char a_public[ATV_SRP_NBYTES];
 	unsigned char salt[64];
 	size_t salt_len;
+	unsigned char server_B[ATV_SRP_NBYTES];
 	char host[40];
 	int port;
 	int m2_done;
+	int step;
+	int math;
+	long long deadline;
+	char client_name[80];
+	char display_name[80];
+	char pin[16];
+	unsigned char session_key[32];
+	struct atv_creds creds;
 };
 void atv_pair_init(struct atv_pair *p);
 void atv_pair_close(struct atv_pair *p);
 int atv_pair_begin(struct atv_pair *p, const char *host, int port,
     const char *client_name, char *err, size_t err_cap);
 int atv_pair_finish(struct atv_pair *p, const char *pin,
-    const char *display_name, struct atv_creds *out,
-    char *err, size_t err_cap);
+    const char *display_name, char *err, size_t err_cap);
+/* Returns 1 when the current phase is done, 0 in progress, -1 failed. */
+int atv_pair_tick(struct atv_pair *p, int slice_ms, char *err, size_t err_cap);
+/* Poll events that would let the next tick make progress (0: nothing). */
+short atv_pair_events(const struct atv_pair *p);
 
 /* Non-blocking Pair-Verify on an established control connection. The
  * caller feeds encrypted bytes through rx/tx; on success the HAP control

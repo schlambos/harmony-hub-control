@@ -431,6 +431,7 @@ class FakeAppleTV:
         self.pin_shown = 0
         self.pin_start_headers = []
         self.pair_setup_headers = []
+        self.pair_setup_a = []  # the client public value A from each M3, as sent
         self.hid_events = []
         self.mrp_types = []
         self.feedback_count = 0
@@ -578,6 +579,7 @@ class FakeAppleTV:
                     conn.sendall(http_response(470, "Connection Refused"))
                     conn.close()
                     return
+                self.pair_setup_a.append(tlv[3])
                 a_pub = b2i(tlv[3])
                 client_proof = tlv[4]
                 u = b2i(H(pad(a_pub) + pad(b_pub)))

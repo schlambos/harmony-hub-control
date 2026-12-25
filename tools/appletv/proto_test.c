@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "appletv/appletv_proto.h"
+#include "bearssl.h"
+#include "inner.h"
 
 static int fails;
 static void ok(const char *name, int cond) {
@@ -71,6 +73,172 @@ static void test_srp(void) {
 	ok("srp client verifies server proof",
 	    atv_srp_client_verify(&s, A, proof, 64) == 1);
 	(void)sproof;
+
+	/* The resumable client gives the same vectors whatever the slice. */
+	{
+		static const unsigned budgets[] = { 1, 7, 40, 0 };
+		size_t i;
+		for (i = 0; i < sizeof budgets / sizeof budgets[0]; i++) {
+			static struct atv_srp c;
+			unsigned char A2[ATV_SRP_NBYTES];
+			unsigned steps = 0;
+			char name[96];
+			memset(&c, 0, sizeof c);
+			atv_srp_client_start_begin(&c, a);
+			while (!atv_srp_client_start_step(&c, budgets[i], A2)) steps++;
+			atv_srp_client_finish_begin(&c, A2, B, salt, sizeof salt,
+			    "Pair-Setup", "3939", a);
+			while (!atv_srp_client_finish_step(&c, budgets[i])) steps++;
+			snprintf(name, sizeof name, "srp resumable, %u per slice: A, K and M match srptools",
+			    budgets[i]);
+			ok(name, hexeq(A2, sizeof A2, expect_A) &&
+			    hexeq(c.K, sizeof c.K, expect_K) && hexeq(c.M, sizeof c.M, expect_M));
+			if (budgets[i] == 1) {
+				/* 654 multiplications for A and 1,960 for the PIN check
+				 * (g^x plus the trimmed S), 4,510 before the trim */
+				snprintf(name, sizeof name,
+				    "srp resumable, 1 per slice: the work is cut into %u slices", steps);
+				ok(name, steps > 2550 && steps < 2650);
+			}
+			if (!budgets[i]) ok("srp resumable, no limit: one step each", steps == 0);
+		}
+	}
+}
+
+/* a + u*x, the exponent of S, as plain big-endian integers. u*x < 2^1024 < N
+ * and a < 2^512, so this equals the client's (a + u*x mod N) mod N. */
+static void srp_exponent(unsigned char out[ATV_SRP_NBYTES],
+    const unsigned char a[64], const unsigned char u[64], const unsigned char x[64]) {
+	unsigned acc[ATV_SRP_NBYTES];
+	int i, j;
+	memset(acc, 0, sizeof acc);
+	for (i = 0; i < 64; i++)
+		for (j = 0; j < 64; j++)
+			acc[ATV_SRP_NBYTES - 1 - ((63 - i) + (63 - j))] += (unsigned)u[i] * x[j];
+	for (i = 0; i < 64; i++) acc[ATV_SRP_NBYTES - 64 + i] += a[i];
+	for (i = ATV_SRP_NBYTES - 1; i > 0; i--) {
+		acc[i - 1] += acc[i] >> 8;
+		acc[i] &= 0xFF;
+	}
+	for (i = 0; i < ATV_SRP_NBYTES; i++) out[i] = (unsigned char)acc[i];
+}
+
+/* Trimming the exponent to its low ATV_SRP_EXP_BYTES is exact when the high
+ * bytes are zero, whatever a, u and x are. */
+static void test_srp_trim(void) {
+	static const char N_hex[] =
+		"FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74"
+		"020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F143"
+		"74FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED"
+		"EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF05"
+		"98DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB9"
+		"ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3BE3"
+		"9E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF69558171839"
+		"95497CEA956AE515D2261898FA051015728E5A8AAAC42DAD33170D04507A33A8"
+		"5521ABDF1CBA64ECFB850458DBEF0A8AEA71575D060C7DB3970F85A6E1E4C7AB"
+		"F5AE8CDB0933D71E8C94E04A25619DCEE3D2261AD2EE6BF12FFA06D98A0864D8"
+		"7602733EC86A64521F2B18177B200CBBE117577A615D6C770988C0BAD946E208E2"
+		"4FA074E5AB3143DB5BFCE0FD108E4B82D120A93AD2CAFFFFFFFFFFFFFFFF";
+	static uint32_t tmp[(ATV_SRP_I31_WORDS + 4) * 16 + 32];
+	unsigned char nb[ATV_SRP_NBYTES], seed[32], a[64], u[64], x[64];
+	unsigned char e[ATV_SRP_NBYTES], zero[ATV_SRP_NBYTES - ATV_SRP_EXP_BYTES];
+	uint32_t N[ATV_SRP_I31_WORDS], b1[ATV_SRP_I31_WORDS], b2[ATV_SRP_I31_WORDS];
+	int i, fits = 0, same = 0;
+	hex2bin(N_hex, nb, sizeof nb);
+	br_i31_decode(N, nb, sizeof nb);
+	memset(zero, 0, sizeof zero);
+	memset(seed, 0, sizeof seed);
+	for (i = 0; i < 1000; i++) {
+		seed[0] = (unsigned char)i;
+		seed[1] = (unsigned char)(i >> 8);
+		atv_random_seed(seed);
+		atv_random(a, 64);
+		atv_random(u, 64);
+		atv_random(x, 64);
+		if (i == 0) { memset(a, 0xFF, 64); memset(u, 0xFF, 64); memset(x, 0xFF, 64); }
+		srp_exponent(e, a, u, x);
+		if (!memcmp(e, zero, sizeof zero)) fits++;
+		if (i < 16) {
+			unsigned char base[ATV_SRP_NBYTES];
+			atv_random(base, sizeof base);
+			base[0] &= 0x7F;
+			memset(b1, 0, sizeof b1);
+			br_i31_decode(b1, base, sizeof base);
+			b1[0] = N[0];
+			memcpy(b2, b1, sizeof b2);
+			br_i31_modpow_opt(b1, e, ATV_SRP_NBYTES, N, br_i31_ninv31(N[1]),
+			    tmp, sizeof tmp / sizeof tmp[0]);
+			br_i31_modpow_opt(b2, e + sizeof zero, ATV_SRP_EXP_BYTES, N,
+			    br_i31_ninv31(N[1]), tmp, sizeof tmp / sizeof tmp[0]);
+			if (!memcmp(b1, b2, sizeof b1)) same++;
+		}
+	}
+	ok("srp exponent a + u*x fits in 129 bytes for 1,000 seeds (and the largest a, u, x)",
+	    fits == 1000);
+	ok("srp trimmed exponent gives the same S as the 384-byte one (16 seeds)",
+	    same == 16);
+
+	/* The trimmed client agrees with the in-house server across seeds. */
+	{
+		static struct atv_srp c, sv;
+		unsigned char A[ATV_SRP_NBYTES], B[ATV_SRP_NBYTES], bpriv[64], salt[16];
+		int agree = 0;
+		for (i = 0; i < 24; i++) {
+			seed[0] = (unsigned char)i;
+			seed[1] = 0x5A;
+			atv_random_seed(seed);
+			atv_random(a, 64);
+			atv_random(bpriv, 64);
+			atv_random(salt, 16);
+			memset(&c, 0, sizeof c);
+			memset(&sv, 0, sizeof sv);
+			atv_srp_client_start(&c, A, a);
+			atv_srp_server_start(&sv, salt, "Pair-Setup", "3939", B, bpriv);
+			atv_srp_client_finish(&c, A, B, salt, sizeof salt, "Pair-Setup", "3939", a);
+			if (atv_srp_server_finish(&sv, A, c.M, 64) == 1 &&
+			    !memcmp(c.K, sv.K, 64)) agree++;
+		}
+		ok("srp trimmed client and server agree on K and the proof (24 seeds)", agree == 24);
+	}
+}
+
+/* A public value A with a zero first byte (about 1 in 256 pairings). The
+ * TV's proof H(A|M|K) hashes A without leading zeros. */
+static void test_srp_zero_lead(void) {
+	static const char seed_hex[] =
+		"e601000000000000000000000000000000000000000000000000000000000007";
+	static struct atv_srp c, sv;
+	unsigned char seed[32], a[64], bpriv[64], salt[16];
+	unsigned char A[ATV_SRP_NBYTES], B[ATV_SRP_NBYTES], proof[64];
+	struct atv_buf b;
+	hex2bin(seed_hex, seed, sizeof seed);
+	atv_random_seed(seed);
+	atv_random(a, 64);
+	memset(bpriv, 0x42, sizeof bpriv);
+	memset(salt, 0x24, sizeof salt);
+	memset(&c, 0, sizeof c);
+	memset(&sv, 0, sizeof sv);
+	atv_srp_client_start(&c, A, a);
+	ok("srp zero-lead seed gives an A with a zero first byte", A[0] == 0 && A[1] != 0);
+	atv_srp_server_start(&sv, salt, "Pair-Setup", "3939", B, bpriv);
+	atv_srp_client_finish(&c, A, B, salt, sizeof salt, "Pair-Setup", "3939", a);
+	ok("srp zero-lead A: server accepts the client proof", atv_srp_server_finish(&sv, A, c.M, 64) == 1);
+	atv_buf_init(&b);
+	atv_buf_put(&b, A + 1, ATV_SRP_NBYTES - 1);
+	atv_buf_put(&b, c.M, 64);
+	atv_buf_put(&b, c.K, 64);
+	atv_sha512(proof, b.data, b.len);
+	atv_buf_free(&b);
+	ok("srp zero-lead A: client accepts the TV's proof over minimal A",
+	    atv_srp_client_verify(&c, A, proof, 64) == 1);
+	atv_buf_init(&b);
+	atv_buf_put(&b, A, ATV_SRP_NBYTES);
+	atv_buf_put(&b, c.M, 64);
+	atv_buf_put(&b, c.K, 64);
+	atv_sha512(proof, b.data, b.len);
+	atv_buf_free(&b);
+	ok("srp zero-lead A: a proof over the padded A is refused",
+	    atv_srp_client_verify(&c, A, proof, 64) == 0);
 }
 
 /* RFC 8032 section 7.1, TEST 1 and TEST 2. */
@@ -353,6 +521,8 @@ static void test_malformed_frames(void) {
 int main(void) {
 	test_aead();
 	test_srp();
+	test_srp_trim();
+	test_srp_zero_lead();
 	test_ed25519();
 	test_bplist();
 	test_protobuf();
