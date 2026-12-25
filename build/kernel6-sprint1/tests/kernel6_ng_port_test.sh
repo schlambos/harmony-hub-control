@@ -26,6 +26,8 @@ check $? "patch 0010 settles AR9330 radio writes"
 check $? "patch 0011 (keep crystal caps) is present"
 has 'ar9003_hw_write_xtal' "$K6/patches/0011-ath9k-ar9330-keep-crystal-caps.patch"
 check $? "patch 0011 keeps the crystal load capacitors"
+has 'hci_dev_test_flag(hdev, HCI_USER_CHANNEL)' "$K6/patches/0012-bluetooth-raw-socket-respects-user-channel.patch"
+check $? "patch 0012 keeps raw sockets off a user-channel controller (codex_ble's hci1)"
 
 # 2. harmony_cc2544: the four ported fixes, with /dev/rffw kept.
 CC="$K6/drivers/harmony_cc2544.c"
