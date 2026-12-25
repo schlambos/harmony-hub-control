@@ -50,7 +50,6 @@ COPY_PATHS = (
     "tools/ci/install_bun.sh",
     "tools/ci/verify_pins.py",
     "tools/plugins/build_webos_plugin.sh",
-    "tools/plugins/build_firetv_plugin.sh",
     "tools/plugins/build_xbox_plugin.sh",
     "tools/plugins/build_http_plugin.sh",
     "tools/plugins/build_plugin.sh",
