@@ -13,6 +13,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 PROBE_SOURCE = Path(__file__).with_name("probe.c")
+SDK = ROOT / "payload/source/plugins/sdk"
 
 
 def configuration(host="192.168.77.123", port=8101, on="/on", off="/off", commands=None):
@@ -176,7 +177,8 @@ class HttpWorkerTests(unittest.TestCase):
         cls.probe = Path(cls.folder.name) / "probe"
         subprocess.run(
             [os.environ.get("CC", "cc"), "-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror",
-             str(PROBE_SOURCE), "-o", str(cls.probe)],
+             "-DWORKER_PROTOCOL_MINOR=2", str(PROBE_SOURCE), str(SDK / "worker_util.c"),
+             str(SDK / "worker_json.c"), "-o", str(cls.probe)],
             cwd=ROOT,
             check=True,
         )

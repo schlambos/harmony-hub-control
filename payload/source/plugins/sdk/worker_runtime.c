@@ -24,6 +24,9 @@
 #define WORKER_WATCH_SLOTS 24
 #endif
 #define WATCH_SLOTS WORKER_WATCH_SLOTS
+#ifndef WORKER_PROTOCOL_MINOR
+#define WORKER_PROTOCOL_MINOR 1
+#endif
 #define STATE_SLOTS 16
 #define HEALTH_HOLD_MS 300
 #define EVENT_MIN_MS 250
@@ -539,7 +542,18 @@ static void handle_hello(struct worker_ctx *ctx, const char *id_raw, const char 
 		worker_reply_err(ctx, id_raw, "unsupported", "Protocol major 1 only.");
 		return;
 	}
+#if WORKER_PROTOCOL_MINOR > 1
+	/* A manifest that uses a later minor requires it: there is no older one to fall back to. */
+	int min_minor = 0;
+	wjson_int(params, pend, "minMinor", &min_minor);
+	if (min_minor > WORKER_PROTOCOL_MINOR || max_minor < WORKER_PROTOCOL_MINOR) {
+		worker_reply_err(ctx, id_raw, "unsupported", "Protocol minor not supported.");
+		return;
+	}
+	ctx->minor_ver = WORKER_PROTOCOL_MINOR;
+#else
 	ctx->minor_ver = max_minor >= 1 ? 1 : 0;
+#endif
 	if (ctx->minor_ver >= 1) {
 		wjson_str(params, pend, "entropy", ctx->entropy_hex, sizeof ctx->entropy_hex);
 		if (ctx->prng_ready && ctx->entropy_hex[0]) {

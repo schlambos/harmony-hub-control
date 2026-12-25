@@ -76,12 +76,13 @@ static int mock_poll(struct pollfd *fds, nfds_t count, int timeout) {
     return result;
 }
 
+#define poll mock_poll
+#include "../../payload/source/plugins/sdk/worker_runtime.c"
+#undef poll
 #define HTTP_CONNECT mock_connect
-#define HTTP_POLL mock_poll
 #define main http_worker_main
 #include "../../payload/source/http_worker.c"
 #undef main
-#undef HTTP_POLL
 #undef HTTP_CONNECT
 
 static int self_test(void) {
