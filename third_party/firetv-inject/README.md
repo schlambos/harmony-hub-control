@@ -22,6 +22,6 @@ Android key events via `InputManager.injectInputEvent`, which is roughly
 - The worker checks this SHA-256 on the TV after pushing and only re-pushes
   when it differs.
 
-`tools/plugins/build_firetv_plugin.sh` embeds `inject.jar` into the plugin
-worker at build time; nothing here is read from flash at runtime (the plugin
+`tools/plugins/build_plugin.sh … --embed firetv_jar=third_party/firetv-inject/inject.jar`
+embeds `inject.jar` into the plugin worker at build time; nothing here is read from flash at runtime (the plugin
 jail has no files).

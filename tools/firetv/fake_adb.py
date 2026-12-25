@@ -14,7 +14,8 @@ another, recording everything the worker does:
   app_process would on the TV.
 
 Modes for the helper: ``ok`` (normal), ``err`` (answers err), ``garbage``
-(answers banana), ``hang`` (accepts and never answers).
+(answers banana), ``hang`` (accepts and never answers). ``offline = True``
+makes the whole TV unreachable: both ports stay bound and accept nothing.
 """
 from __future__ import annotations
 
@@ -32,7 +33,7 @@ SHA1_DIGESTINFO = bytes.fromhex("3021300906052b0e03021a05000414")
 
 def packet(cmd: bytes, arg0: int, arg1: int, data: bytes = b"") -> bytes:
     wire = sum(c << (i * 8) for i, c in enumerate(cmd))
-    return struct.pack("<6I", wire, arg0, arg1, len(data), wire ^ 0xFFFFFFFF, 0) + data
+    return struct.pack("<6I", wire, arg0, arg1, len(data), sum(data) & 0xFFFFFFFF, wire ^ 0xFFFFFFFF) + data
 
 
 def read_exact(conn: socket.socket, n: int) -> bytes | None:
@@ -51,10 +52,12 @@ def read_packet(conn: socket.socket, timeout: float | None = None) -> tuple[byte
     hdr = read_exact(conn, 24)
     if hdr is None:
         return None
-    wire, arg0, arg1, length, _magic, _zero = struct.unpack("<6I", hdr)
+    wire, arg0, arg1, length, check, magic = struct.unpack("<6I", hdr)
+    if magic != wire ^ 0xFFFFFFFF:
+        return None
     cmd = struct.pack("<I", wire)
     data = read_exact(conn, length) if length else b""
-    if data is None:
+    if data is None or check != sum(data) & 0xFFFFFFFF:
         return None
     return cmd, arg0, arg1, data
 
@@ -89,6 +92,7 @@ class FakeFireTV:
         self.awake = True
         self.helper_mode = "ok"
         self.helper_running = False
+        self.offline = False
         self._prompt_pending: dict[int, socket.socket] = {}  # n -> conn awaiting accept
         self._accept = threading.Event()
         self._stop = threading.Event()
@@ -146,15 +150,26 @@ class FakeFireTV:
     # -- fake helper (:16999-substitute) --------------------------------------------
 
     def _helper_serve(self, srv: socket.socket) -> None:
-        # The listener socket exists from start(); the helper is "running" only
-        # between a launch (or seed_helper) and kill_helper, which is when
-        # connections get accepted and answered. A stopped helper leaves the
-        # connection unanswered, like a process that isn't there (the worker's
-        # short timeouts treat both the same).
+        # The helper is "running" only between a launch (or seed_helper) and
+        # kill_helper, which is when connections get accepted and answered.
         while not self._stop.is_set():
-            if not self.helper_running:
+            if self.offline:
+                if srv is None:
+                    srv = self._helper_listen()
                 time.sleep(0.05)
                 continue
+            if not self.helper_running:
+                # No process on the port: close the listener so a connect is refused (RST),
+                # as the TV's kernel does when the helper is not running.
+                if srv is not None:
+                    with self._lock:
+                        srv.close()
+                        self._helper_listener = None
+                    srv = None
+                time.sleep(0.05)
+                continue
+            if srv is None:
+                srv = self._helper_listener or self._helper_listen()
             try:
                 conn, _ = srv.accept()
             except socket.timeout:
@@ -163,7 +178,22 @@ class FakeFireTV:
                 break
             t = threading.Thread(target=self._helper_conn, args=(conn,), daemon=True)
             t.start()
-        srv.close()
+        if srv is not None:
+            srv.close()
+
+    _helper_listener = None
+
+    def _helper_listen(self) -> socket.socket:
+        # Bind before the launch answers, as app_process would be listening by then.
+        with self._lock:
+            if self._helper_listener is None or self._helper_listener.fileno() < 0:
+                s = socket.socket()
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind(("127.0.0.1", self.helper_port))
+                s.listen(8)
+                s.settimeout(0.2)
+                self._helper_listener = s
+            return self._helper_listener
 
     def _helper_conn(self, conn: socket.socket) -> None:
         f = conn.makefile("rb")
@@ -173,7 +203,7 @@ class FakeFireTV:
                 if not line:
                     conn.sendall(b"ok\n")
                     continue
-                if self.helper_mode == "hang":
+                if self.helper_mode == "hang" or self.offline:
                     continue
                 if line.upper() == "STATE":
                     if self.helper_mode == "garbage":
@@ -223,6 +253,9 @@ class FakeFireTV:
 
     def _adb_serve(self, srv: socket.socket) -> None:
         while not self._stop.is_set():
+            if self.offline:
+                time.sleep(0.05)
+                continue
             try:
                 conn, _ = srv.accept()
             except socket.timeout:
@@ -327,7 +360,8 @@ class FakeFireTV:
                 return
             cmd, arg0, arg1, data = pkt
             if cmd == OPEN:
-                service = data.decode("utf-8", "replace")
+                # adbd before Android 9 (Fire OS 5/6) overwrites the last byte with NUL.
+                service = data[:-1].decode("utf-8", "replace") if data else ""
                 remote = remote_next
                 remote_next += 1
                 conn.sendall(packet(OKAY, remote, arg0))
@@ -362,6 +396,7 @@ class FakeFireTV:
                 out = f"{hashlib.sha256(data).hexdigest()}  {path}\n".encode()
         elif "InjectServer" in command:
             self.event("launch", cmd=command[:120])
+            self._helper_listen()
             self.helper_running = True
         if out:
             conn.sendall(packet(WRTE, remote, local, out))
