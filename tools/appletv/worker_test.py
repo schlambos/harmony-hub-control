@@ -5,7 +5,7 @@ Covers first pairing, reuse of stored credentials across a worker restart,
 revoked credentials giving a plain error, a wrong PIN, the tvOS 27
 client-name PIN rule, event ack, data-channel MRP connect/liveness,
 the playerPath-client app fallback, malformed and oversized frames,
-unknown protobuf fields, and timeouts.
+unknown protobuf fields, saved-TV vault failures and recovery, and timeouts.
 
     python3 tools/appletv/worker_test.py --worker /path/to/appletv_worker
 
@@ -55,10 +55,14 @@ def recv_exact(sock: socket.socket, n: int) -> bytes | None:
 
 class Hub:
     def __init__(self, worker: str, vault_dir: str, log_path: str, control_port: int = 7000,
-                 ping_ms: int = 0, entropy: str | None = None):
+                 ping_ms: int = 0, entropy: str | None = None, vault_get=None):
         self.worker = worker
         self.vault_dir = vault_dir
         self.log_path = log_path
+        self.vault_get = vault_get
+        self.vault_get_count = 0
+        self.vault_set_count = 0
+        self.health_replies = []
         os.makedirs(vault_dir, exist_ok=True)
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         fd = child.fileno()
@@ -91,6 +95,7 @@ class Hub:
         deadline = time.time() + 8
         while time.time() < deadline:
             r = self.request("health", {}, timeout=2)
+            self.health_replies.append(r)
             if r.get("result", {}).get("ready"):
                 break
             time.sleep(0.05)
@@ -130,6 +135,18 @@ class Hub:
     def _broker(self, msg):
         method, params, rid = msg["method"], msg.get("params", {}), msg["id"]
         if method == "vault.get":
+            self.vault_get_count += 1
+            mode = (self.vault_get(self.vault_get_count) if self.vault_get else "read") or "read"
+            if mode == "error":
+                return self._send({"id": rid, "error": {
+                    "code": "storage_error", "message": "injected vault read failure"}})
+            if mode == "timeout":
+                return
+            if mode == "not-found":
+                return self._send({"id": rid, "result": {"found": False}})
+            if mode == "bad-data":
+                return self._send({"id": rid, "result": {
+                    "found": True, "encoding": "base64", "data": "not base64!"}})
             path = os.path.join(self.vault_dir, params["key"])
             if not os.path.exists(path):
                 return self._send({"id": rid, "result": {"found": False}})
@@ -137,6 +154,7 @@ class Hub:
             data = base64.b64encode(open(path, "rb").read()).decode()
             return self._send({"id": rid, "result": {"found": True, "encoding": "base64", "data": data}})
         if method == "vault.set":
+            self.vault_set_count += 1
             import base64
             path = os.path.join(self.vault_dir, params["key"])
             if hasattr(self, "fail_vault_set") and self.fail_vault_set:
@@ -161,7 +179,7 @@ class Hub:
         return slot["reply"]
 
     def call_ok(self, method, params, timeout=8):
-        r = self.request(method, params, timeout)
+        r = request_when_vault_known(self, method, params, timeout)
         return r.get("result", r)
 
     def wait_event(self, pred, timeout=15):
@@ -232,7 +250,7 @@ def build_slow_worker(out_dir: str) -> str | None:
 
 def timed(hub: Hub, method: str, params: dict) -> tuple[float, dict]:
     t = time.monotonic()
-    r = hub.request(method, params, timeout=3)
+    r = request_when_vault_known(hub, method, params, timeout=3)
     return (time.monotonic() - t) * 1000, r
 
 
@@ -294,13 +312,216 @@ def check_zero_lead_pairing(worker: str, tmp: str) -> None:
         tv.close()
 
 
+VAULT_ERROR_TEXT = "Saved Apple TVs could not be read yet"
+
+
+def is_vault_error(reply: dict | None) -> bool:
+    error = (reply or {}).get("error", {})
+    return (error.get("code") == "failed" and
+            VAULT_ERROR_TEXT in error.get("message", ""))
+
+
+def request_when_vault_known(hub: Hub, method: str, params: dict, timeout: float = 8) -> dict:
+    """Older tests treat ready as vault-loaded; retry only the new temporary error."""
+    deadline = time.monotonic() + timeout
+    while True:
+        reply = hub.request(method, params, timeout=timeout)
+        if not is_vault_error(reply) or time.monotonic() >= deadline:
+            return reply
+        time.sleep(0.02)
+
+
+def fnv1a(text: str) -> int:
+    value = 2166136261
+    for byte in text.encode():
+        value = ((value ^ byte) * 16777619) & 0xFFFFFFFF
+    return value
+
+
+def make_saved_vault(vault_dir: str) -> tuple[Path, list[str]]:
+    """Three records accepted by store_parse(), without real credentials."""
+    os.makedirs(vault_dir, exist_ok=True)
+    ids, lines = [], []
+    for i, host in enumerate(("127.0.0.2", "127.0.0.3", "127.0.0.4"), 1):
+        dev_id = f"atv{fnv1a(host):08x}"
+        ids.append(dev_id)
+        lines.append("\t".join((
+            dev_id, host, f"Saved TV {i}",
+            (bytes([i]) * 32).hex(), (bytes([i + 32]) * 32).hex(),
+            f"atv-id-{i}".encode().hex(), f"client-id-{i}".encode().hex())))
+    path = Path(vault_dir) / "atv.tsv"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(path, 0o600)
+    return path, ids
+
+
+def wait_check(name: str, fn, timeout: float = 15):
+    try:
+        value = wait_for(fn, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001
+        check(name, False, str(exc))
+        return None
+    check(name, True)
+    return value
+
+
+def pair_start_when_allowed(hub: Hub) -> dict | None:
+    reply = hub.request("pair.start", {"host": "127.0.0.1", "name": "Vault test"})
+    return reply if "result" in reply else None
+
+
+def health_stayed_ready(hub: Hub) -> bool:
+    return bool(hub.health_replies) and all(
+        reply.get("result", {}).get("ready") is True for reply in hub.health_replies)
+
+
+def check_vault_fast_error(worker: str, tmp: str) -> None:
+    tv = FakeAppleTV()
+    vault_dir = os.path.join(tmp, "vault-fast-error")
+    record, _ = make_saved_vault(vault_dir)
+    before = record.read_bytes()
+    hub = Hub(worker, vault_dir, os.path.join(tmp, "worker-vault-fast-error.log"), tv.port,
+              vault_get=lambda n: "error")
+    try:
+        check("health stays ready during a fast vault read error", health_stayed_ready(hub))
+        pair = hub.request("pair.start", {"host": "127.0.0.1", "name": "Must not save"})
+        check("pair.start returns a plain error while the vault is unread",
+              is_vault_error(pair), json.dumps(pair))
+        tv_id = "atv00000000"
+        if "result" in pair:
+            # Regression control: the base worker accepts this request. Finish
+            # pairing so the test demonstrates the real vault overwrite too.
+            submit = None
+            try:
+                wait_for(lambda: (lambda r: r if r.get("state") == "code" else None)(
+                    hub.call_ok("pair.status", {})), timeout=10)
+                submit = hub.request("pair.submit", {"code": "3939"})
+                st = wait_for(lambda: (lambda r: r if r.get("state") in ("paired", "failed") else None)(
+                    hub.call_ok("pair.status", {})), timeout=15)
+                tv_id = st.get("tvId") or tv_id
+            except Exception as exc:  # noqa: BLE001
+                check("the unguarded pairing path completes for the regression control", False, str(exc))
+        else:
+            submit = hub.request("pair.submit", {"code": "3939"})
+        check("pair.submit returns a plain error while the vault is unread",
+              is_vault_error(submit), json.dumps(submit or {}))
+        settings = hub.request("settings.apply", {"deviceId": tv_id, "name": "Must not persist"})
+        check("settings.apply returns a plain error while the vault is unread",
+              is_vault_error(settings), json.dumps(settings))
+        unpair = hub.request("unpair", {"deviceId": tv_id})
+        check("unpair returns a plain error while the vault is unread",
+              is_vault_error(unpair), json.dumps(unpair))
+        wait_check("fast vault errors are retried",
+                   lambda: hub.vault_get_count >= 2 or None, timeout=5)
+        check("all three saved TVs survive attempted pair/settings/unpair",
+              record.read_bytes() == before)
+        check("an unread vault causes no vault.set attempt", hub.vault_set_count == 0,
+              f"writes={hub.vault_set_count}")
+        health = hub.request("health", {}, timeout=3)
+        check("health remains ready after repeated fast errors",
+              health.get("result", {}).get("ready") is True, json.dumps(health))
+    finally:
+        hub.stop_proc()
+        tv.close()
+
+
+def check_vault_recovery(worker: str, tmp: str) -> None:
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(2)
+    vault_dir = os.path.join(tmp, "vault-recovery")
+    record, ids = make_saved_vault(vault_dir)
+    before = record.read_bytes()
+    hub = Hub(worker, vault_dir, os.path.join(tmp, "worker-vault-recovery.log"),
+              listener.getsockname()[1],
+              vault_get=lambda n: "error" if n == 1 else "bad-data" if n == 2 else "read")
+    try:
+        def loaded():
+            reply = hub.request("state.get", {"deviceId": ids[0]})
+            return reply if reply.get("result", {}).get("paired") else None
+
+        wait_check("a valid read after error and bad data restores the saved TVs", loaded, timeout=10)
+        check("recovery required repeated vault reads", hub.vault_get_count >= 3,
+              f"reads={hub.vault_get_count}")
+        pair = wait_check("pairing works automatically after vault recovery",
+                          lambda: pair_start_when_allowed(hub), timeout=3)
+        if pair:
+            hub.request("pair.cancel", {})
+        check("vault recovery does not rewrite the saved record", record.read_bytes() == before)
+        check("health stays ready throughout vault recovery", health_stayed_ready(hub))
+    finally:
+        hub.stop_proc()
+        listener.close()
+
+
+def check_vault_not_found(worker: str, tmp: str) -> None:
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(2)
+    vault_dir = os.path.join(tmp, "vault-not-found")
+    hub = Hub(worker, vault_dir, os.path.join(tmp, "worker-vault-not-found.log"),
+              listener.getsockname()[1], vault_get=lambda n: "not-found")
+    try:
+        pair = wait_check("genuine not found allows first-time pairing",
+                          lambda: pair_start_when_allowed(hub), timeout=3)
+        if pair:
+            hub.request("pair.cancel", {})
+        check("not found is treated as one successful empty read", hub.vault_get_count == 1,
+              f"reads={hub.vault_get_count}")
+        check("not found does not cause a vault write", hub.vault_set_count == 0,
+              f"writes={hub.vault_set_count}")
+        check("health stays ready for a first-time install", health_stayed_ready(hub))
+    finally:
+        hub.stop_proc()
+        listener.close()
+
+
+def check_vault_timeout(worker: str, tmp: str) -> None:
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(2)
+    vault_dir = os.path.join(tmp, "vault-timeout")
+    hub = Hub(worker, vault_dir, os.path.join(tmp, "worker-vault-timeout.log"),
+              listener.getsockname()[1],
+              vault_get=lambda n: "timeout" if n == 1 else "not-found")
+    try:
+        check("health never reports not-ready while a vault read times out", health_stayed_ready(hub),
+              json.dumps(hub.health_replies))
+        wait_check("a vault read timeout triggers another read",
+                   lambda: hub.vault_get_count >= 2 or None, timeout=8)
+        pair = wait_check("the retry after a timeout can complete first-time setup",
+                          lambda: pair_start_when_allowed(hub), timeout=3)
+        if pair:
+            hub.request("pair.cancel", {})
+        check("a vault timeout does not cause a vault write", hub.vault_set_count == 0,
+              f"writes={hub.vault_set_count}")
+    finally:
+        hub.stop_proc()
+        listener.close()
+
+
+def check_vault_safety(worker: str, tmp: str) -> None:
+    check_vault_fast_error(worker, tmp)
+    check_vault_recovery(worker, tmp)
+    check_vault_not_found(worker, tmp)
+    check_vault_timeout(worker, tmp)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--worker", required=True)
     ap.add_argument("--skip-pair", action="store_true")
+    ap.add_argument("--vault-only", action="store_true")
     args = ap.parse_args()
     worker = os.path.abspath(args.worker)
     tmp = tempfile.mkdtemp(prefix="appletv-worker-")
+    if args.vault_only:
+        check_vault_safety(worker, tmp)
+        print(f"{PASSED} passed, {len(FAILED)} failed")
+        if FAILED:
+            print("failures: " + ", ".join(FAILED))
+        return 1 if FAILED else 0
+    check_vault_safety(worker, tmp)
     vault = os.path.join(tmp, "vault")
     log_path = os.path.join(tmp, "worker.log")
     tv = FakeAppleTV()

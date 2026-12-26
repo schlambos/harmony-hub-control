@@ -81,6 +81,7 @@
 
 #define VAULT_KEY "atv.tsv"
 #define VAULT_TIMEOUT_MS 4000 /* how long the SDK waits for the hub */
+#define VAULT_RETRY_MS 2000 /* backoff after a fast error or bad data */
 
 #define CONTROL_SALT "Control-Salt"
 #define CONTROL_OUT_INFO "Control-Write-Encryption-Key"
@@ -98,6 +99,7 @@ static int opt_verbose;
 static struct worker_ctx *g_ctx;
 static int stopping;
 static int vault_inflight;
+static int store_known;
 static long long vault_asked;
 
 /* async pairing worker state (PIN flow is user-paced) */
@@ -400,48 +402,51 @@ static void store_serialize(struct wbuf *s) {
 		    d->name, ltpk, ltsk, atv, client);
 	}
 }
-static void store_parse(const unsigned char *data, size_t len) {
+static int store_parse(const unsigned char *data, size_t len) {
 	char *copy = (char *)malloc(len + 1);
 	char *line, *save = NULL;
-	if (!copy) return;
+	int valid = 1;
+	if (!copy) return -1;
 	memcpy(copy, data, len); copy[len] = 0;
 	line = strtok_r(copy, "\n", &save);
 	while (line) {
 		char *f[7];
 		int n = 0;
+		int al, cl;
 		char *p, *ls = NULL;
 		struct dev *d;
 		p = strtok_r(line, "\t", &ls);
 		while (p && n < 7) { f[n++] = p; p = strtok_r(NULL, "\t", &ls); }
-		if (n >= 7) {
-			d = dev_by_id(f[0]);
-			if (!d) d = dev_new(f[1], f[2]);
-			if (d && hex_decode(f[3], d->creds.ltpk, 32) == 32 &&
-			    hex_decode(f[4], d->creds.ltsk_seed, 32) == 32) {
-				int al = hex_decode(f[5], d->creds.atv_id, sizeof d->creds.atv_id);
-				int cl = hex_decode(f[6], d->creds.client_id, sizeof d->creds.client_id);
-				if (al > 0 && cl > 0) {
-					d->creds.atv_id_len = (size_t)al;
-					d->creds.client_id_len = (size_t)cl;
-					{
-						unsigned char sk[64], pk[32], seed[32];
-						memcpy(seed, d->creds.ltsk_seed, 32);
-						atv_ed25519_key_pair(sk, pk, seed);
-						atv_ed25519_expand_seed(d->creds.ltsk,
-						    d->creds.ltsk_seed, pk);
-						w_secure_zero(sk, sizeof sk);
-						w_secure_zero(seed, sizeof seed);
-					}
-					d->paired = 1;
-				}
-			}
+		if (n < 7) { valid = 0; break; }
+		d = dev_by_id(f[0]);
+		if (!d) d = dev_new(f[1], f[2]);
+		if (!d || hex_decode(f[3], d->creds.ltpk, 32) != 32 ||
+		    hex_decode(f[4], d->creds.ltsk_seed, 32) != 32) {
+			valid = 0;
+			break;
 		}
+		al = hex_decode(f[5], d->creds.atv_id, sizeof d->creds.atv_id);
+		cl = hex_decode(f[6], d->creds.client_id, sizeof d->creds.client_id);
+		if (al <= 0 || cl <= 0) { valid = 0; break; }
+		d->creds.atv_id_len = (size_t)al;
+		d->creds.client_id_len = (size_t)cl;
+		{
+			unsigned char sk[64], pk[32], seed[32];
+			memcpy(seed, d->creds.ltsk_seed, 32);
+			atv_ed25519_key_pair(sk, pk, seed);
+			atv_ed25519_expand_seed(d->creds.ltsk, d->creds.ltsk_seed, pk);
+			w_secure_zero(sk, sizeof sk);
+			w_secure_zero(seed, sizeof seed);
+		}
+		d->paired = 1;
 		line = strtok_r(NULL, "\n", &save);
 	}
 	free(copy);
+	return valid ? 0 : -1;
 }
 static void vault_save_all(void) {
 	struct wbuf s;
+	if (!store_known) return;
 	store_serialize(&s);
 	if (s.b) worker_vault_set_now(g_ctx, VAULT_KEY, s.b, s.n, NULL, NULL);
 	wbuf_free(&s);
@@ -452,19 +457,25 @@ static void on_vault(struct worker_ctx *ctx, int ok, const char *key,
 	int i;
 	(void)key; (void)user;
 	vault_inflight = 0;
-	/* No answer yet doesn't mean no TVs. Ask again. */
-	if (!ok && now_ms() - vault_asked >= VAULT_TIMEOUT_MS) {
-		vault_load_start();
+	/* Vault trouble must never turn into a health failure and a kill. */
+	worker_set_ready(ctx, 1);
+	/* A timeout retries now; fast errors back off in on_tick(). */
+	if (!ok) {
+		if (now_ms() - vault_asked >= VAULT_TIMEOUT_MS) vault_load_start();
 		return;
 	}
-	if (data) store_parse(data, len);
-	worker_set_ready(ctx, 1);
+	/* Do not leave a partial store behind after a bad record or malloc. */
+	if (data && store_parse(data, len) < 0) {
+		w_secure_zero(devs, sizeof devs);
+		return;
+	}
+	store_known = 1; /* data == NULL is the vault's genuine "not found". */
 	/* reconnect stored devices */
 	for (i = 0; i < MAX_DEVS; i++)
 		if (devs[i].used && devs[i].paired) devs[i].last_connect_try = 0;
 }
 static void vault_load_start(void) {
-	if (worker_is_ready(g_ctx) || vault_inflight) return;
+	if (store_known || vault_inflight) return;
 	vault_asked = now_ms();
 	vault_inflight = worker_vault_get(g_ctx, VAULT_KEY, on_vault, NULL) == 0;
 }
@@ -1309,17 +1320,22 @@ static void reply_pair(const char *id_raw) {
 }
 
 /* ---------------- request handlers ---------------- */
-/* The SDK has answered hello. It answers health once the vault is read. */
+/* Health stays ready while vault reads retry; store_known gates mutations. */
 static int on_hello(struct worker_ctx *ctx, const char *params, size_t len) {
 	char entropy[80] = "";
 	unsigned char seed[32];
 	g_ctx = ctx;
-	if (worker_minor(ctx) < 1) { worker_set_ready(ctx, 1); return 0; }
+	if (worker_minor(ctx) < 1) {
+		store_known = 1; /* minor 0 has no vault and therefore no saved store to wipe. */
+		worker_set_ready(ctx, 1);
+		return 0;
+	}
 	if (wjson_str(params, params + len, "entropy", entropy, sizeof entropy) == 0 &&
 	    w_hex_decode(entropy, seed, sizeof seed) == 0) atv_random_seed(seed);
 	w_secure_zero(seed, sizeof seed);
 	w_secure_zero(entropy, sizeof entropy);
 	worker_prng(ctx); /* not used, but this wipes the SDK's copy of the entropy */
+	worker_set_ready(ctx, 1);
 	vault_load_start();
 	return 0;
 }
@@ -1493,6 +1509,12 @@ static int on_rpc(struct worker_ctx *ctx, const char *id_raw, const char *method
 		handle_discover(id_raw);
 		return 0;
 	}
+	if (!store_known && (!strcmp(method, "pair.start") || !strcmp(method, "pair.submit") ||
+	    !strcmp(method, "unpair") || !strcmp(method, "settings.apply"))) {
+		reply_error(id_raw, "failed",
+		    "Saved Apple TVs could not be read yet. Try again in a moment.");
+		return 0;
+	}
 	if (!strcmp(method, "send")) handle_send(id_raw, params, pend);
 	else if (!strcmp(method, "state.get")) handle_state(id_raw, params, pend);
 	else if (!strcmp(method, "pair.start")) handle_pair_start(id_raw, params, pend);
@@ -1586,6 +1608,8 @@ static void on_tick(struct worker_ctx *ctx, uint64_t tick_ms) {
 	int i;
 	g_ctx = ctx;
 	if (stopping) return;
+	if (worker_minor(ctx) >= 1 && !store_known && !vault_inflight &&
+	    now - vault_asked >= VAULT_RETRY_MS) vault_load_start();
 	for (i = 0; i < MAX_DEVS; i++) {
 		struct dev *d = &devs[i];
 		if (!d->used) continue;
