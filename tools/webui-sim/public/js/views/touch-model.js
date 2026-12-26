@@ -409,6 +409,7 @@ export function holdAfterPressChange({ pressMode, longPress }, pick) {
     if (sameCommandValue(longPress, press)) return { pressMode: "oneShot", longPress: { ...press }, kept: false };
     return { pressMode: "custom", longPress, kept: true };
   }
+  if (pressMode === "custom") return { pressMode: "custom", longPress: null, kept: false };
   if (isOneShotCommand(pick.command)) {
     return {
       pressMode: "oneShot",

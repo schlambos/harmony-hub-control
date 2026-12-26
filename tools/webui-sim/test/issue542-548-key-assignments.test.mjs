@@ -115,6 +115,17 @@ describe("#548: changing the press keeps the hold, and says so", () => {
     assert.equal(next.pressMode, "oneShot");
   });
 
+  it("keeps Custom Hold with no hold picked yet when a press is picked (#828)", () => {
+    assert.deepEqual(
+      holdAfterPressChange({ pressMode: "custom", longPress: null }, { deviceId: DEVICE, command: "F1" }),
+      { pressMode: "custom", longPress: null, kept: false },
+    );
+    assert.deepEqual(
+      holdAfterPressChange({ pressMode: "custom", longPress: null }, { deviceId: DEVICE, command: "PowerToggle", functionId: 5 }),
+      { pressMode: "custom", longPress: null, kept: false },
+    );
+  });
+
   it("gives a key with no separate hold the command's recommended mode, as before", () => {
     assert.deepEqual(
       holdAfterPressChange({ pressMode: "standard", longPress: null }, { deviceId: DEVICE, command: "F1" }),
@@ -178,6 +189,32 @@ describe("#548: what is saved", () => {
     assert.equal(yellow.ButtonLongPressAction.__type, "ButtonSequenceAction");
     assert.equal(String(yellow.ButtonLongPressAction.SequenceId), String(SEQUENCE_ID));
     assert.deepEqual(validateMapList(mapList, config), []);
+  });
+
+  it("a new press keeps a hold the editor can't show, and the key's other fields (#828)", () => {
+    const config = sequenceKeysConfig();
+    const homeHold = { __type: "ButtonHomeControlAction", Order: 0, Id: 0, EventType: 2 };
+    for (const map of config.mapList.ButtonMaps) {
+      for (const b of map.Buttons ?? []) {
+        if (b.ButtonKey === "Blue") Object.assign(b, { ButtonLongPressAction: homeHold, FutureField: "kept" });
+      }
+    }
+    const before = structuredClone(touchOf(config.mapList).Buttons.find((b) => b.ButtonKey === "Blue"));
+    const read = readHardKeys(config, ACTIVITY);
+    const rows = read.rows.map((row) => {
+      if (row.buttonKey !== "Blue") return row;
+      assert.equal(row.holdOther, true);
+      const pick = { deviceId: DEVICE, command: "F1", functionId: 0 };
+      const held = holdAfterPressChange(row, pick);
+      assert.deepEqual(held, { pressMode: "custom", longPress: null, kept: false });
+      return { ...row, action: { kind: "command", ...pick }, pressMode: held.pressMode, longPress: held.longPress };
+    });
+    const mapList = buildTouchControlsMapList(config, { hard: { activityId: ACTIVITY, rows, base: read.base } });
+    const blue = touchOf(mapList).Buttons.find((b) => b.ButtonKey === "Blue");
+    assert.equal(blue.ButtonAction.CommandName, "F1");
+    assert.deepEqual(blue.ButtonLongPressAction, homeHold);
+    assert.deepEqual(blue.ButtonDoublePressAction, before.ButtonDoublePressAction);
+    assert.equal(blue.FutureField, "kept");
   });
 
   it("moving Exit's press to another command keeps its sequence hold", () => {

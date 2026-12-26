@@ -710,6 +710,138 @@ describe("hard-key hold removal", () => {
     assert.equal(saved.ButtonLongPressAction.CommandName, "VolumeUp");
     assert.equal(saved.ButtonLongPressAction.EventType, 2);
   });
+
+  /* #828: Custom Hold chosen before a hold is picked stays Custom Hold. */
+  const pressRow = (sheet, name) => sheet.querySelectorAll("[data-h-cmd]").find((r) => r.getAttribute("data-h-cmd") === name);
+  const holdRow = (sheet, name) => sheet.querySelectorAll("[data-h-long-command]").find((r) => r.getAttribute("data-h-long-command") === name);
+  function assertWaitingForHold(sheet) {
+    assert.equal(sheet.querySelector('[data-h-modebtn="custom"]').getAttribute("aria-pressed"), "true");
+    assert.notEqual(sheet.querySelector("[data-h-long]").style.display, "none");
+    assert.equal(sheet.querySelector('[data-h="done"]').disabled, true);
+  }
+
+  it("Custom Hold, then a press, keeps Custom Hold until a hold is picked, and saves both (#828)", async () => {
+    const config = configWithHardKey();
+    const double = { __type: "ButtonCommandAction", "DeviceId-": 10, CommandName: "Home", "FunctionId-": 0, Order: 0, EventType: 3, Id: 0 };
+    config.mapList.ButtonMaps.find((m) => m.ButtonMapIdentifier === "16417Activity100")
+      .Buttons.find((b) => b.ButtonKey === "VolumeUp").ButtonDoublePressAction = double;
+    const { section, sheet, getServer } = await openHardKey(config);
+    assert.equal(sheet.querySelector('[data-h-modebtn="standard"]').getAttribute("aria-pressed"), "true");
+    sheet.querySelector('[data-h-modebtn="custom"]').click();
+    pressRow(sheet, "1").click();
+    assertWaitingForHold(sheet);
+    holdRow(sheet, "Home").click();
+    assert.equal(sheet.querySelector('[data-h-modebtn="custom"]').getAttribute("aria-pressed"), "true");
+    sheet.querySelector('[data-h="done"]').click();
+    await save(section);
+    const saved = savedHardKey(getServer);
+    assert.equal(saved.ButtonAction.CommandName, "1");
+    assert.equal(saved.ButtonAction.EventType, 1);
+    assert.equal(saved.ButtonLongPressAction.CommandName, "Home");
+    assert.equal(saved.ButtonLongPressAction.EventType, 2);
+    assert.deepEqual(saved.ButtonDoublePressAction, double);
+
+    section.querySelector('[data-hedit="VolumeUp"]').click();
+    const reopened = env.doc.querySelector("dialog.pick-sheet .sheet-content");
+    assert.equal(reopened.querySelector('[data-h-modebtn="custom"]').getAttribute("aria-pressed"), "true");
+    assert.match(reopened.querySelector("[data-h-now]").textContent, /· 1 \+ Hold .*Home/);
+  });
+
+  it("Custom Hold, then a hold, then a press saves both (#828)", async () => {
+    const { section, sheet, getServer } = await openHardKey(configWithHardKey());
+    sheet.querySelector('[data-h-modebtn="custom"]').click();
+    holdRow(sheet, "Home").click();
+    pressRow(sheet, "1").click();
+    assert.equal(sheet.querySelector('[data-h-modebtn="custom"]').getAttribute("aria-pressed"), "true");
+    assert.equal(sheet.querySelector('[data-h="done"]').disabled, false);
+    sheet.querySelector('[data-h="done"]').click();
+    await save(section);
+    const saved = savedHardKey(getServer);
+    assert.equal(saved.ButtonAction.CommandName, "1");
+    assert.equal(saved.ButtonAction.EventType, 1);
+    assert.equal(saved.ButtonLongPressAction.CommandName, "Home");
+    assert.equal(saved.ButtonLongPressAction.EventType, 2);
+
+    section.querySelector('[data-hedit="VolumeUp"]').click();
+    const reopened = env.doc.querySelector("dialog.pick-sheet .sheet-content");
+    assert.equal(reopened.querySelector('[data-h-modebtn="custom"]').getAttribute("aria-pressed"), "true");
+    assert.match(reopened.querySelector("[data-h-now]").textContent, /· 1 \+ Hold .*Home/);
+  });
+
+  it("Custom Hold, then PowerToggle, stays Custom Hold; One-shot chosen after still saves the self-hold (#828)", async () => {
+    const { section, sheet, getServer } = await openHardKey(configWithHardKey());
+    sheet.querySelector('[data-h-modebtn="custom"]').click();
+    pressRow(sheet, "PowerToggle").click();
+    assertWaitingForHold(sheet);
+    sheet.querySelector('[data-h-modebtn="oneShot"]').click();
+    assert.equal(sheet.querySelector('[data-h-modebtn="oneShot"]').getAttribute("aria-pressed"), "true");
+    assert.equal(sheet.querySelector('[data-h="done"]').disabled, false);
+    sheet.querySelector('[data-h="done"]').click();
+    await save(section);
+    const saved = savedHardKey(getServer);
+    assert.equal(saved.ButtonAction.CommandName, "PowerToggle");
+    assert.equal(saved.ButtonAction.EventType, 1);
+    assert.equal(saved.ButtonLongPressAction.CommandName, "PowerToggle");
+    assert.equal(saved.ButtonLongPressAction.EventType, 2);
+  });
+
+  it("Remove hold, then a press, still saves no hold (#828)", async () => {
+    const { section, sheet, getServer } = await openHardKey(configWithHardKey(separateHold));
+    sheet.querySelector("[data-h-clear-hold]").click();
+    pressRow(sheet, "1").click();
+    assert.equal(sheet.querySelector('[data-h-modebtn="standard"]').getAttribute("aria-pressed"), "true");
+    sheet.querySelector('[data-h="done"]').click();
+    await save(section);
+    const saved = savedHardKey(getServer);
+    assert.equal(saved.ButtonAction.CommandName, "1");
+    assert.equal(saved.ButtonLongPressAction, null);
+  });
+
+  it("Custom Hold, then a sequence press, keeps Custom Hold until a hold is picked (#828)", async () => {
+    const config = configWithHardKey();
+    config.mapList.ButtonMaps.find((m) => m.ButtonMapIdentifier === "16417Activity100").Sequences = [{
+      Name: "Up twice", SequenceId: 4001,
+      Actions: [{ __type: "ButtonCommandAction", "DeviceId-": 10, CommandName: "VolumeUp", "FunctionId-": 0, Order: 0, EventType: 0, Id: 0 }],
+    }];
+    const { section, sheet, getServer } = await openHardKey(config);
+    sheet.querySelector('[data-h-modebtn="custom"]').click();
+    sheet.querySelector('[data-h-dev="__sequences__"]').click();
+    sheet.querySelectorAll("[data-h-seq]")[0].click();
+    assertWaitingForHold(sheet);
+    holdRow(sheet, "Home").click();
+    sheet.querySelector('[data-h="done"]').click();
+    await save(section);
+    const saved = savedHardKey(getServer);
+    assert.equal(saved.ButtonAction.__type, "ButtonSequenceAction");
+    assert.equal(saved.ButtonLongPressAction.CommandName, "Home");
+    assert.equal(saved.ButtonLongPressAction.EventType, 2);
+  });
+
+  it("on-screen button: Custom Hold, then another press, keeps Custom Hold until a hold is picked (#828)", async () => {
+    const hub = await import("../public/js/state.js");
+    const { createTouchScreenView } = await import("../public/js/views/touch-screen.js");
+    const { getServer } = wireHubFetch(makeConfig(), hub);
+    const section = env.doc.createElement("section");
+    env.doc.body.querySelector("#main").appendChild(section);
+    await createTouchScreenView(section).onShow({ args: ["100"] });
+    section.querySelector('[data-act="add"]').click();
+    const sheet = env.doc.querySelector("dialog.pick-sheet .sheet-content");
+    sheet.querySelectorAll("[data-pick-command]").find((r) => r.textContent.trim() === "1").click();
+    sheet.querySelector('[data-mode="custom"]').click();
+    sheet.querySelectorAll("[data-pick-command]").find((r) => r.textContent.includes("VolumeUp")).click();
+    assert.equal(sheet.querySelector('[data-mode="custom"]').getAttribute("aria-pressed"), "true");
+    assert.notEqual(sheet.querySelector("[data-pick-long]").style.display, "none");
+    assert.equal(sheet.querySelector('[data-sheet="done"]').disabled, true);
+    sheet.querySelectorAll("[data-long-command]").find((r) => r.getAttribute("data-long-command") === "Home").click();
+    sheet.querySelector('[data-sheet="done"]').click();
+    section.querySelector('[data-act="save"]').click();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const touch = getServer().mapList.ButtonMaps.find((m) => m.ButtonMapIdentifier === "16417Activity100");
+    const added = touch.Buttons.find((b) => b.__type === "SoftRemoteButton" && b.ButtonAction?.CommandName === "VolumeUp");
+    assert.ok(added);
+    assert.equal(added.ButtonLongPressAction.CommandName, "Home");
+    assert.equal(added.ButtonLongPressAction.EventType, 2);
+  });
 });
 
 /* Discussion #584, kept in this file for its DOM harness: a start or end step
