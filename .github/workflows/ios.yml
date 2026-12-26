@@ -1,0 +1,295 @@
+# Melodious for iOS: build the unsigned sideload IPA on a GitHub-hosted Mac
+# runner and run the app's unit tests there, so a release doesn't need Xcode
+# on the owner's Mac. The IPA is kept as a workflow artifact with a SHA-256
+# file beside it. Nothing is signed or published. No hub, no secrets, no
+# Apple account.
+#
+# Toolchain: Xcode 26.6 on `macos-26` (GitHub's arm64 macOS 26 image, newest
+# Xcode 26.6, iOS 26.5 SDK). The `xcode-27` label was never given a runner for
+# this repository, while `macos-26` was. docs/RELEASING.md says which artifact
+# a release takes.
+#
+# GitHub drops a job that waits 15 minutes without a runner and reports it
+# as `abandoned`, not `cancelled`. When the IPA job is dropped that way, the
+# lightweight `retry` job on ubuntu-latest restarts the whole run on the same
+# branch as a workflow_dispatch, carrying the original commit SHA and a
+# retry counter, up to 8 retries (about two hours). A real build failure is
+# not retried.
+name: iOS (IPA)
+
+on:
+  pull_request:
+    paths:
+      - ios/**
+      - .github/workflows/ios.yml
+  workflow_dispatch:
+    inputs:
+      retry:
+        description: Internal retry counter; leave empty
+        required: false
+        default: "0"
+      expected_sha:
+        description: Internal commit SHA to require; leave empty
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ipa:
+    name: Build the unsigned IPA (Xcode 26.6)
+    runs-on: macos-26
+    timeout-minutes: 40
+    env:
+      # Pinned: the job fails if this Xcode is not on the runner image.
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      XCODE_VERSION: "26.6"
+    steps:
+      - name: Check the commit is the one requested
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          if [ -n "$EXPECTED_SHA" ] && [ "$GITHUB_SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::This retry is for commit $GITHUB_SHA, but the original run asked for $EXPECTED_SHA"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Xcode and SDK in use
+        run: |
+          set -euo pipefail
+          sw_vers
+          ls /Applications | grep -i xcode || true
+          xcode_info="$(xcodebuild -version)"
+          printf '%s\n' "$xcode_info"
+          case "$xcode_info" in
+            "Xcode ${XCODE_VERSION}"$'\n'*) ;;
+            *)
+              echo "::error::Expected Xcode ${XCODE_VERSION}, got: ${xcode_info}"
+              exit 1
+              ;;
+          esac
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build the IPA
+        run: |
+          set -euo pipefail
+          version="$(/usr/libexec/PlistBuddy -c 'Print :MelodiousReleaseVersion' ios/Melodious/Melodious/Info.plist)"
+          echo "MELODIOUS_VERSION=${version}" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/ipa"
+          ./ios/build-ipa.sh --output "$RUNNER_TEMP/ipa/melodious-ios-${version}.ipa"
+
+      - name: Check what was built
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ipa"
+          ipa="melodious-ios-${MELODIOUS_VERSION}.ipa"
+          test -f "$ipa"
+
+          check="$(mktemp -d)"
+          unzip -q "$ipa" -d "$check"
+          app="$check/Payload/Melodious.app"
+          test -d "$app"
+          test -x "$app/Melodious"
+
+          # The version inside the app is the version in the file name.
+          inside="$(/usr/libexec/PlistBuddy -c 'Print :MelodiousReleaseVersion' "$app/Info.plist")"
+          echo "Version inside the IPA (MelodiousReleaseVersion): ${inside}"
+          echo "CFBundleShortVersionString: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")"
+          echo "CFBundleIdentifier:         $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")"
+          echo "Built with (DTXcode):       $(/usr/libexec/PlistBuddy -c 'Print :DTXcode' "$app/Info.plist")"
+          echo "SDK (DTSDKName):            $(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$app/Info.plist")"
+          echo "MinimumOSVersion:           $(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$app/Info.plist")"
+          if [ "$inside" != "$MELODIOUS_VERSION" ]; then
+            echo "::error::The IPA says ${inside}; the file name says ${MELODIOUS_VERSION}"
+            exit 1
+          fi
+
+          # Unsigned: no identity signature, no provisioning profile. On
+          # arm64 the linker may stamp an ad-hoc "linker-signed" signature on
+          # the executable; that carries no identity and sideloaders re-sign
+          # the app anyway. A real signing identity (an Authority line) fails.
+          for leftover in _CodeSignature embedded.mobileprovision; do
+            if [ -e "$app/$leftover" ]; then
+              echo "::error::The IPA contains $leftover"
+              exit 1
+            fi
+          done
+          sig="$(codesign -dvv "$app/Melodious" 2>&1 || true)"
+          echo "codesign -dvv Payload/Melodious.app/Melodious:"
+          echo "$sig" | sed 's/^/  /'
+          if echo "$sig" | grep -q '^Authority='; then
+            echo "::error::The executable carries a signing identity"
+            exit 1
+          fi
+          lipo -info "$app/Melodious"
+
+          shasum -a 256 "$ipa" > SHA256SUMS-ios.txt
+          shasum -a 256 -c SHA256SUMS-ios.txt
+          size="$(stat -f %z "$ipa")"
+          sha="$(cut -d' ' -f1 SHA256SUMS-ios.txt)"
+          echo "File:    ${ipa}"
+          echo "Size:    ${size} bytes"
+          echo "SHA-256: ${sha}"
+          {
+            echo "### iOS IPA (Xcode ${XCODE_VERSION})"
+            echo ""
+            echo "| | |"
+            echo "|-|-|"
+            echo "| File | \`${ipa}\` |"
+            echo "| Version inside | \`${inside}\` |"
+            echo "| Size | ${size} bytes |"
+            echo "| SHA-256 | \`${sha}\` |"
+            echo "| Xcode | $(xcodebuild -version | tr '\n' ' ') |"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the IPA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: melodious-ios-xcode26.6
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/ipa/melodious-ios-*.ipa
+            ${{ runner.temp }}/ipa/SHA256SUMS-ios.txt
+          if-no-files-found: error
+
+  tests:
+    name: Unit tests on an iPad simulator (Xcode 26.6)
+    runs-on: macos-26
+    timeout-minutes: 40
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      XCODE_VERSION: "26.6"
+      SIMULATOR_OS: "26.5"
+    steps:
+      - name: Check the commit is the one requested
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          if [ -n "$EXPECTED_SHA" ] && [ "$GITHUB_SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::This retry is for commit $GITHUB_SHA, but the original run asked for $EXPECTED_SHA"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Xcode and simulators in use
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun simctl list devices available | grep -i "ipad pro 11-inch (m5)" || true
+
+      - name: Run the XCTest suite
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -project ios/Melodious/Melodious.xcodeproj \
+            -scheme Melodious \
+            -destination "platform=iOS Simulator,name=iPad Pro 11-inch (M5),OS=${SIMULATOR_OS}" \
+            -resultBundlePath "$RUNNER_TEMP/MelodiousTests.xcresult" \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee "$RUNNER_TEMP/xcodebuild-test.log"
+
+      - name: Test counts
+        if: always()
+        run: |
+          log="$RUNNER_TEMP/xcodebuild-test.log"
+          if [ ! -f "$log" ]; then
+            echo "No test log: the test step did not start."
+            exit 0
+          fi
+          echo "Executed lines:"
+          grep -E "Executed [0-9]+ tests?, with" "$log" || echo "  (none)"
+          echo "Failed test cases:"
+          grep -E "Test case .* failed|error: -\[" "$log" || echo "  (none)"
+          if [ -d "$RUNNER_TEMP/MelodiousTests.xcresult" ]; then
+            xcrun xcresulttool get test-results summary \
+              --path "$RUNNER_TEMP/MelodiousTests.xcresult" --compact || true
+          fi
+
+      - name: Keep the test log and results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: melodious-ios-test-results-xcode26.6
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/xcodebuild-test.log
+            ${{ runner.temp }}/MelodiousTests.xcresult
+          if-no-files-found: ignore
+
+  retry:
+    name: Retry if the Mac runner was not given
+    needs: ipa
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      - name: Start the next attempt on the same commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          IPA_RESULT: ${{ needs.ipa.result }}
+          RETRY_COUNT: ${{ inputs.retry || '0' }}
+          MAX_RETRIES: "8"
+          DISPATCH_REF: ${{ github.head_ref || github.ref_name }}
+          EXPECTED_SHA: ${{ inputs.expected_sha || github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          echo "IPA job result: ${IPA_RESULT}"
+          if [ "$IPA_RESULT" != "cancelled" ] && [ "$IPA_RESULT" != "abandoned" ]; then
+            echo "The IPA job did not end cancelled or abandoned; nothing to retry."
+            exit 0
+          fi
+          if ! [[ "$RETRY_COUNT" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid retry counter: $RETRY_COUNT"
+            exit 1
+          fi
+
+          # Retry only when GitHub cancelled the IPA job for lack of a runner,
+          # not when someone cancelled the run by hand.
+          ipa_id="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs?filter=latest" \
+            --jq '.jobs[] | select(.name == "Build the unsigned IPA (Xcode 26.6)") | .id')"
+          if [ -z "$ipa_id" ]; then
+            echo "::error::Could not find the IPA job in run ${RUN_ID}"
+            exit 1
+          fi
+          dropped="$(gh api "repos/${REPO}/check-runs/${ipa_id}/annotations" \
+            --jq '[.[].message] | join(" ")')"
+          if [[ "$dropped" != *"not acquired by Runner"* ]]; then
+            echo "IPA job was cancelled without the runner-capacity message; not retrying."
+            exit 0
+          fi
+
+          if [ "$RETRY_COUNT" -ge "$MAX_RETRIES" ]; then
+            echo "::error::The IPA job was dropped for lack of a Mac runner $MAX_RETRIES times; giving up."
+            echo "::error::Start the run by hand again on ref $DISPATCH_REF (commit $EXPECTED_SHA)."
+            exit 1
+          fi
+          next=$((RETRY_COUNT + 1))
+          echo "The IPA job was dropped before it got a runner; starting attempt ${next}/${MAX_RETRIES}."
+          payload="$(jq -n \
+            --arg ref "$DISPATCH_REF" \
+            --arg retry "$next" \
+            --arg sha "$EXPECTED_SHA" \
+            '{ref: $ref, inputs: {retry: $retry, expected_sha: $sha}}')"
+          curl --fail-with-body -sS -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${REPO}/actions/workflows/ios.yml/dispatches" \
+            -d "$payload"
+          echo "Started retry ${next}/${MAX_RETRIES} for ${DISPATCH_REF} at commit ${EXPECTED_SHA}."
