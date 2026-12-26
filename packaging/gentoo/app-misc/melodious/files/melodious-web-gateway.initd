@@ -1,0 +1,35 @@
+#!/sbin/openrc-run
+# Copyright 2026 Nick Andrade
+# Distributed under the terms of the GNU General Public License v2
+
+description="Melodious web gateway: a browser remote on one shared connection to a Harmony Hub"
+
+supervisor=supervise-daemon
+command="/usr/bin/melodious-web-gateway"
+command_user="${command_user:-melodious:melodious}"
+respawn_delay="${respawn_delay:-5}"
+respawn_max="${respawn_max:-0}"
+# The gateway logs to stderr.
+error_logger="${error_logger:-logger -t ${RC_SVCNAME} -p daemon.info}"
+
+# The gateway reads its settings from the environment. Variables that are
+# not set in /etc/conf.d/melodious-web-gateway stay out of it.
+export HUB_HOST HUB_HTTP_PORT HUB_HBUS_PORT HUB_ID HUB_HBUS_ORIGIN \
+	HUB_HTTP_USER HUB_HTTP_PASSWORD HUB_HTTP_PASSWORD_FILE \
+	PUBLIC_ORIGIN ALLOWED_HOSTS LISTEN_HOST LISTEN_PORT LOG_LEVEL \
+	REMOTE_FAMILY_ORDER WEB_UI WEB_UI_DIR \
+	CONTROL_RATE_PER_CLIENT CONTROL_BURST_PER_CLIENT \
+	CONTROL_RATE_GLOBAL CONTROL_BURST_GLOBAL \
+	CONTROL_QUEUE_MAX CONTROL_MAX_OPEN CONTROL_MAX_AGE_MS
+
+depend() {
+	need net
+	use dns logger
+}
+
+start_pre() {
+	if [ -z "${HUB_HOST}" ]; then
+		eerror "Set HUB_HOST in /etc/conf.d/${RC_SVCNAME}"
+		return 1
+	fi
+}

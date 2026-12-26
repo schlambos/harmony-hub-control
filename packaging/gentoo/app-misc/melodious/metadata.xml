@@ -8,6 +8,7 @@
 	<use>
 		<flag name="gui">Install the Melodious desktop app and Setup Wizard, on a prebuilt Electron</flag>
 		<flag name="usb">Pull in <pkg>dev-python/hidapi</pkg> to set up a hub over its USB cable</flag>
+		<flag name="web-gateway">Install the optional web gateway, a browser remote that shares one connection to the hub, as an OpenRC service (needs Python 3.15)</flag>
 	</use>
 	<upstream>
 		<remote-id type="github">schlambos/harmony-hub-control</remote-id>
