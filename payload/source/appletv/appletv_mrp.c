@@ -171,6 +171,7 @@ int atv_mrp_parse_state(const unsigned char *data, size_t len,
 	struct atv_pb_scan s;
 	struct atv_pb_field f;
 	int r;
+	int carried_from_client = out->app_from_client;
 	memset(out, 0, sizeof *out);
 	atv_pb_scan_init(&s, data, len);
 	while ((r = atv_pb_next(&s, &f)) > 0) {
@@ -195,7 +196,7 @@ int atv_mrp_parse_state(const unsigned char *data, size_t len,
 			/* SetNowPlayingPlayer { playerPath { client { bundleIdentifier=2,
 			 * displayName=7 } } } — tvOS 27.2 fallback when no client message
 			 * arrived. Never overrides a client-message app. */
-			if (!out->app_from_client) {
+			if (!out->app_from_client && !carried_from_client) {
 				struct atv_pb_field client;
 				static const unsigned path[] = { 1, 2 };
 				if (atv_pb_path(f.p, f.n, path, 2, &client)) {

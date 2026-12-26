@@ -312,6 +312,81 @@ def check_zero_lead_pairing(worker: str, tmp: str) -> None:
         tv.close()
 
 
+def pair_new_tv(hub: Hub, name: str) -> str:
+    hub.call_ok("pair.start", {"host": "127.0.0.1", "name": name})
+    wait_for(lambda: (lambda r: r if r.get("state") == "code" else None)(hub.call_ok("pair.status", {})))
+    hub.call_ok("pair.submit", {"code": "3939"})
+    st = wait_for(lambda: (lambda r: r if r.get("state") in ("paired", "failed") else None)(
+        hub.call_ok("pair.status", {})))
+    return st.get("tvId", "")
+
+
+def check_quiet_tv(worker: str, tmp: str) -> None:
+    """A TV that says nothing for 40 s after connecting stays connected, and
+    the reconnect wait goes back to its start after each good session (bug 3)."""
+    tv = FakeAppleTV()
+    hub = Hub(worker, os.path.join(tmp, "vault-quiet"), os.path.join(tmp, "worker-quiet.log"), tv.port)
+    try:
+        tv_id = pair_new_tv(hub, "Quiet")
+        wait_for(lambda: hub.call_ok("state.get", {"deviceId": tv_id}).get("connected"))
+        sessions = tv.session_count
+        end = time.monotonic() + 40
+        dropped = False
+        while time.monotonic() < end:
+            if not hub.call_ok("state.get", {"deviceId": tv_id}).get("connected"):
+                dropped = True
+            time.sleep(0.2)
+        check("quiet_for_forty_seconds: the quiet TV stays connected",
+              not dropped and tv.session_count == sessions, f"sessions {sessions} -> {tv.session_count}")
+        gaps = []
+        for _ in range(3):
+            wait_for(lambda: hub.call_ok("state.get", {"deviceId": tv_id}).get("connected"))
+            sessions = tv.session_count
+            t = time.monotonic()
+            tv.data_conn.shutdown(socket.SHUT_RDWR)
+            try:
+                wait_for(lambda: tv.session_count > sessions, timeout=40)
+            except AssertionError:
+                gaps.append(float("inf"))
+                break
+            gaps.append(time.monotonic() - t)
+        check("the reconnect wait resets after each good session",
+              max(gaps) < 9, " ".join(f"{g:.1f}s" for g in gaps))
+    finally:
+        hub.stop_proc()
+        tv.close()
+
+
+class ClientThenPlayerTV(FakeAppleTV):
+    """Names the app in SetNowPlayingClient, then sends a playerPath app."""
+
+    def _handle_mrp(self, conn, writer, msg):
+        import fake_appletv as f
+        if f.msg_type(msg) != 16:
+            return super()._handle_mrp(conn, writer, msg)
+        self.mrp_types.append(16)
+        conn.sendall(writer.encrypt(f.df_frame(
+            b"sync" + b"\x00" * 8, b"comm", 1,
+            f.mrp_wrap([f.set_now_playing_client_msg("com.a", "App A"),
+                        f.set_now_playing_player_msg("com.b", "App B"),
+                        f.set_state_msg(2)]))))
+
+
+def check_client_app_kept(worker: str, tmp: str) -> None:
+    """messages_from_the_tv: a client-named app is not replaced by the player path (bug 8)."""
+    tv = ClientThenPlayerTV()
+    hub = Hub(worker, os.path.join(tmp, "vault-app"), os.path.join(tmp, "worker-app.log"), tv.port)
+    try:
+        tv_id = pair_new_tv(hub, "Apps")
+        wait_for(lambda: hub.call_ok("state.get", {"deviceId": tv_id}).get("app"))
+        time.sleep(0.3)
+        app = hub.call_ok("state.get", {"deviceId": tv_id}).get("app")
+        check("messages_from_the_tv: the client-named app is kept", app == "com.a", str(app))
+    finally:
+        hub.stop_proc()
+        tv.close()
+
+
 VAULT_ERROR_TEXT = "Saved Apple TVs could not be read yet"
 
 
@@ -669,6 +744,10 @@ def main() -> int:
             silent.close()
             if silent_hub:
                 silent_hub.stop_proc()
+
+        # ---- a quiet TV and reconnect waits (bug 3), the client-named app (bug 8)
+        check_quiet_tv(worker, tmp)
+        check_client_app_kept(worker, tmp)
 
         # ---- pairing without blocking the worker (bugs 1, 7) and a zero-lead A (bug 4)
         check_zero_lead_pairing(worker, tmp)
