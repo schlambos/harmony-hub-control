@@ -69,6 +69,17 @@ int atv_ed25519_check(const unsigned char signature[64],
  * the bit-length word, and BearSSL rounds temporary areas up to even. */
 #define ATV_SRP_I31_WORDS 110
 #define ATV_SRP_XBYTES 64
+/* a + u*x is below 2^1025 (a, u and x are 512-bit), so its low 129 bytes are
+ * the whole exponent. */
+#define ATV_SRP_EXP_BYTES 129
+
+/* Where a resumable modular exponentiation is (appletv_srp.c). */
+struct atv_srp_mp {
+	size_t epos, elen;
+	uint32_t acc, bits;
+	int acc_len, k, sq, phase;
+	unsigned u;
+};
 
 struct atv_srp {
 	uint32_t N[ATV_SRP_I31_WORDS];
@@ -88,7 +99,29 @@ struct atv_srp {
 	unsigned char M[64];
 	size_t M_len;
 	int is_server;
+	/* client step state */
+	struct atv_srp_mp mp;
+	int stage;
+	unsigned char exp[ATV_SRP_EXP_BYTES];
+	unsigned char xhash[64];
+	unsigned char own_A[ATV_SRP_NBYTES];
+	unsigned char peer_B[ATV_SRP_NBYTES];
 };
+
+/* Resumable client. Each step does at most `budget` 3072-bit Montgomery
+ * multiplications (0 = no limit) and returns 1 once the value is ready. */
+void atv_srp_client_start_begin(struct atv_srp *s,
+    const unsigned char private_value[64]);
+int atv_srp_client_start_step(struct atv_srp *s, unsigned budget,
+    unsigned char a_public[ATV_SRP_NBYTES]);
+void atv_srp_client_finish_begin(struct atv_srp *s,
+    const unsigned char a_public[ATV_SRP_NBYTES],
+    const unsigned char server_B[ATV_SRP_NBYTES],
+    const unsigned char *salt, size_t salt_len,
+    const char *username, const char *password,
+    const unsigned char private_value[64]);
+/* K and M are ready once this returns 1. */
+int atv_srp_client_finish_step(struct atv_srp *s, unsigned budget);
 
 /* Client: generate a, compute A. Returns A in out (384 bytes). */
 int atv_srp_client_start(struct atv_srp *s, unsigned char a_public[ATV_SRP_NBYTES],

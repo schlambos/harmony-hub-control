@@ -55,7 +55,7 @@ def recv_exact(sock: socket.socket, n: int) -> bytes | None:
 
 class Hub:
     def __init__(self, worker: str, vault_dir: str, log_path: str, control_port: int = 7000,
-                 ping_ms: int = 0):
+                 ping_ms: int = 0, entropy: str | None = None):
         self.worker = worker
         self.vault_dir = vault_dir
         self.log_path = log_path
@@ -87,7 +87,7 @@ class Hub:
         self.reader = threading.Thread(target=self._read_loop, daemon=True)
         self.reader.start()
         self.request("hello", {"major": 1, "minMinor": 0, "maxMinor": 1,
-                               "entropy": os.urandom(32).hex()}, timeout=5)
+                               "entropy": entropy or os.urandom(32).hex()}, timeout=5)
         deadline = time.time() + 8
         while time.time() < deadline:
             r = self.request("health", {}, timeout=2)
@@ -203,6 +203,95 @@ def wait_for(fn, timeout=15, step=0.02):
 def tv_events(tv: FakeAppleTV, name: str):
     with tv.lock:
         return [e for e in tv.events if e.get("event") == name]
+
+
+ROOT = HERE.parent.parent
+SLOW_MARKER = b"MELODIOUS_TEST_ONLY=ATV_TEST_MONTYMUL_US"
+SLOW_US = 700  # about one 3072-bit multiplication on the hub's 400 MHz MIPS
+
+
+def build_slow_worker(out_dir: str) -> str | None:
+    """The worker for this host with each pairing multiplication slowed to hub
+    speed. -DATV_TEST_MONTYMUL_US exists only for this test build."""
+    bearssl = Path(os.environ.get("BEARSSL", ROOT / "build/tmp/bearssl-0.6"))
+    if not (bearssl / "inc/bearssl.h").is_file():
+        return None
+    out = os.path.join(out_dir, "appletv_worker_slow")
+    src = ROOT / "payload/source"
+    cmd = [os.environ.get("CC", "cc"), "-std=gnu11", "-O1", "-w", f"-DATV_TEST_MONTYMUL_US={SLOW_US}",
+           f"-I{bearssl}/inc", f"-I{bearssl}/src", f"-I{ROOT}/third_party/monocypher", f"-I{src}",
+           "-o", out, str(src / "appletv_worker.c"),
+           *(str(src / f"plugins/sdk/worker_{m}.c") for m in ("util", "json", "runtime")),
+           *(str(src / f"appletv/appletv_{m}.c") for m in ("proto", "crypto", "srp", "airplay", "mrp")),
+           str(ROOT / "third_party/monocypher/monocypher.c"),
+           str(ROOT / "third_party/monocypher/monocypher-ed25519.c"),
+           *sorted(str(p) for p in (bearssl / "src").rglob("*.c"))]
+    subprocess.run(cmd, check=True)
+    return out
+
+
+def timed(hub: Hub, method: str, params: dict) -> tuple[float, dict]:
+    t = time.monotonic()
+    r = hub.request(method, params, timeout=3)
+    return (time.monotonic() - t) * 1000, r
+
+
+def check_requests_during_pairing(worker: str, slow: str, tmp: str) -> None:
+    """Every request is answered at once while pairing math runs at hub speed
+    (bug 7), and the math never holds the worker past the hub's 450 ms."""
+    shipped = Path(worker).read_bytes()
+    check("the test-only slow-math hook is absent from the worker under test",
+          SLOW_MARKER not in shipped and b"ATV_TEST_MONTYMUL_US" not in shipped)
+    check("the slow-math test build carries its marker (so the check above means something)",
+          SLOW_MARKER in Path(slow).read_bytes())
+    tv = FakeAppleTV()
+    hub = Hub(slow, os.path.join(tmp, "vault-slow"), os.path.join(tmp, "worker-slow.log"), tv.port)
+    try:
+        for phase, start, busy, done in (
+                ("pair.start", ("pair.start", {"host": "127.0.0.1", "name": "Slow"}), "connecting", "code"),
+                ("pair.submit", ("pair.submit", {"code": "3939"}), "checking", "paired")):
+            first, r = timed(hub, *start)
+            worst, busy_seen, states = first, 0, []
+            until = time.monotonic() + 20
+            state = busy
+            while state == busy and time.monotonic() < until:
+                for method, params in (("state.get", {"deviceId": "x"}), ("health", {}), ("pair.status", {})):
+                    ms, r = timed(hub, method, params)
+                    worst = max(worst, ms)
+                    if "result" not in r and "error" not in r:
+                        worst = float("inf")
+                    if method == "pair.status":
+                        state = r.get("result", {}).get("state")
+                        states.append(state)
+                        busy_seen += state == busy
+            check(f"{phase} with hub-speed math: requests sent mid-pairing were answered "
+                  f"(worst {worst:.0f} ms, {busy_seen} rounds while '{busy}')",
+                  busy_seen >= 3 and worst < 200 and state == done,
+                  f"states={states[-5:]}")
+        check("the slow worker is still the same process", hub.proc.poll() is None)
+    finally:
+        hub.stop_proc()
+        tv.close()
+
+
+def check_zero_lead_pairing(worker: str, tmp: str) -> None:
+    """About 1 in 256 public values A start with a zero byte; the TV's proof
+    hashes A without it (bug 4). This hello entropy makes the first one so."""
+    tv = FakeAppleTV()
+    hub = Hub(worker, os.path.join(tmp, "vault-lead"), os.path.join(tmp, "worker-lead.log"), tv.port,
+              entropy="e601000000000000000000000000000000000000000000000000000000000007")
+    try:
+        hub.call_ok("pair.start", {"host": "127.0.0.1", "name": "Lead"})
+        wait_for(lambda: (lambda r: r if r.get("state") == "code" else None)(hub.call_ok("pair.status", {})))
+        hub.call_ok("pair.submit", {"code": "3939"})
+        st = wait_for(lambda: (lambda r: r if r.get("state") in ("paired", "failed") else None)(
+            hub.call_ok("pair.status", {})))
+        a = next((h for h in tv.pair_setup_a), b"")
+        check("an A with a zero first byte reached the TV", len(a) == 384 and a[0] == 0, a[:2].hex())
+        check("pairing with a zero-lead A succeeds", st.get("state") == "paired", json.dumps(st))
+    finally:
+        hub.stop_proc()
+        tv.close()
 
 
 def main() -> int:
@@ -359,6 +448,14 @@ def main() -> int:
             silent.close()
             if silent_hub:
                 silent_hub.stop_proc()
+
+        # ---- pairing without blocking the worker (bugs 1, 7) and a zero-lead A (bug 4)
+        check_zero_lead_pairing(worker, tmp)
+        slow = build_slow_worker(tmp)
+        if slow:
+            check_requests_during_pairing(worker, slow, tmp)
+        else:
+            print("skip requests during pairing: BearSSL 0.6 not found (set BEARSSL)")
 
         # ---- malformed / oversized frames (unit-level coverage)
         out = subprocess.run([sys.executable, str(HERE / "proto_test_runner.py")],

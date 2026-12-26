@@ -59,7 +59,6 @@
 #include "plugins/sdk/worker_util.h"
 
 #define VERSION "1.0.0"
-#define IPC_FD 3
 #define MAX_DEVS 8
 #define DEV_ID_MAX 24
 #define HOST_MAX 40
@@ -68,6 +67,7 @@
 
 #define CONTROL_PORT 7000
 #define PAIR_TIMEOUT_MS 15000
+#define PAIR_SLICE_MS 25 /* math per tick, so health replies keep flowing */
 #define PIN_WAIT_MS 300000
 #define CONNECT_TIMEOUT_MS 4000
 #define RTSP_TIMEOUT_MS 5000
@@ -1217,39 +1217,56 @@ static int send_command(struct dev *d, const char *cmd, const char *phase) {
 }
 
 /* ---------------- pairing flow (worker calls) ---------------- */
+static int pair_fd = -1; /* the pairing socket the SDK's poll watches */
+static void pair_drop(void) {
+	if (pair_fd >= 0) { worker_unwatch_fd(g_ctx, pair_fd); pair_fd = -1; }
+	if (pair.has_pair) { atv_pair_close(&pair.pair); pair.has_pair = 0; }
+}
 static void pair_set_failed(const char *why) {
 	pair.state = PAIR_FAILED;
 	snprintf(pair.error, sizeof pair.error, "%s",
 	    why && *why ? why : "Pairing failed.");
-	if (pair.has_pair) { atv_pair_close(&pair.pair); pair.has_pair = 0; }
+	pair_drop();
 }
+/* One non-blocking step of the pairing: at most PAIR_SLICE_MS of math, and
+ * no waiting on the TV. The SDK answers the hub between ticks. */
 static void pair_tick(void) {
 	long long now = now_ms();
-	if (pair.state == PAIR_STARTING) {
-		char err[MSG_MAX] = "";
+	char err[MSG_MAX] = "";
+	int r;
+	if (pair.state == PAIR_STARTING && !pair.has_pair) {
+		atv_pair_init(&pair.pair);
+		pair.has_pair = 1;
 		if (atv_pair_begin(&pair.pair, pair.host, opt_control_port,
 		    pair.name[0] ? pair.name : "Melodious", err, sizeof err) < 0) {
 			pair_set_failed(err);
 			return;
 		}
-		pair.has_pair = 1;
+	}
+	if (pair.state == PAIR_STARTING) {
+		r = atv_pair_tick(&pair.pair, PAIR_SLICE_MS, err, sizeof err);
+		if (r < 0) { pair_set_failed(err); return; }
+		if (!r) return;
 		pair.state = PAIR_PIN;
 		pair.deadline = now + PIN_WAIT_MS;
 		pair.error[0] = 0;
 	} else if (pair.state == PAIR_FINISHING) {
-		struct atv_creds creds;
-		char err[MSG_MAX] = "";
 		struct dev *d;
-		memset(&creds, 0, sizeof creds);
-		if (atv_pair_finish(&pair.pair, pair.pin, pair.name, &creds,
-		    err, sizeof err) < 0) {
-			pair_set_failed(err);
-			return;
+		if (pair.pin[0]) {
+			if (atv_pair_finish(&pair.pair, pair.pin, pair.name, err, sizeof err) < 0) {
+				w_secure_zero(pair.pin, sizeof pair.pin);
+				pair_set_failed(err);
+				return;
+			}
+			w_secure_zero(pair.pin, sizeof pair.pin);
 		}
+		r = atv_pair_tick(&pair.pair, PAIR_SLICE_MS, err, sizeof err);
+		if (r < 0) { pair_set_failed(err); return; }
+		if (!r) return;
 		d = dev_by_host(pair.host);
 		if (!d) d = dev_new(pair.host, pair.name);
 		if (!d) { pair_set_failed("This hub already has 8 Apple TVs."); return; }
-		d->creds = creds;
+		d->creds = pair.pair.creds;
 		d->paired = 1;
 		snprintf(d->name, sizeof d->name, "%s",
 		    pair.name[0] ? pair.name : "Apple TV");
@@ -1257,7 +1274,7 @@ static void pair_tick(void) {
 		snprintf(pair.dev_id, sizeof pair.dev_id, "%s", d->id);
 		pair.state = PAIR_PAIRED;
 		pair.error[0] = 0;
-		if (pair.has_pair) { atv_pair_close(&pair.pair); pair.has_pair = 0; }
+		pair_drop();
 		vault_save_all();
 		cfg_revision++;
 		d->last_connect_try = 0;
@@ -1270,9 +1287,6 @@ static void pair_tick(void) {
 		/* M2 is already in hand; the user can take their time, but the
 		 * underlying TCP connection must stay alive. */
 	}
-}
-static int pair_blocks(void) {
-	return pair.state == PAIR_STARTING || pair.state == PAIR_FINISHING;
 }
 static void pair_json(struct wbuf *s) {
 	static const char *states[] = {
@@ -1363,7 +1377,7 @@ static void handle_pair_start(const char *id_raw, const char *params,
 		reply_error(id_raw, "conflict", "This hub already has 8 Apple TVs.");
 		return;
 	}
-	if (pair.has_pair) { atv_pair_close(&pair.pair); pair.has_pair = 0; }
+	pair_drop();
 	memset(&pair, 0, sizeof pair);
 	pair.state = PAIR_STARTING;
 	snprintf(pair.host, sizeof pair.host, "%s", host);
@@ -1392,7 +1406,7 @@ static void handle_pair_submit(const char *id_raw, const char *params,
 	reply_pair(id_raw);
 }
 static void handle_pair_cancel(const char *id_raw) {
-	if (pair.has_pair) { atv_pair_close(&pair.pair); pair.has_pair = 0; }
+	pair_drop();
 	pair.state = PAIR_IDLE;
 	pair.error[0] = 0;
 	reply_pair(id_raw);
@@ -1479,15 +1493,6 @@ static int on_rpc(struct worker_ctx *ctx, const char *id_raw, const char *method
 		handle_discover(id_raw);
 		return 0;
 	}
-	if (pair_blocks()) {
-		/* Kept as it was: the first 16 requests that land here are never
-		 * answered. */
-		static int unanswered;
-		if (!strcmp(method, "pair.cancel")) handle_pair_cancel(id_raw);
-		else if (unanswered < 16) unanswered++;
-		else reply_error(id_raw, "busy", "The worker is still pairing.");
-		return 0;
-	}
 	if (!strcmp(method, "send")) handle_send(id_raw, params, pend);
 	else if (!strcmp(method, "state.get")) handle_state(id_raw, params, pend);
 	else if (!strcmp(method, "pair.start")) handle_pair_start(id_raw, params, pend);
@@ -1557,20 +1562,24 @@ static void watch_sockets(struct worker_ctx *ctx) {
 		worker_watch_fd(ctx, d->fd_data, POLLIN | (d->dtx.len ? POLLOUT : 0), on_data, d);
 	}
 }
-/* Starting and finishing a pairing both block until the TV answers, and the SDK
- * only sends replies after on_tick(). The hub kills a worker that leaves a
- * request open for too long, so those two steps wait for a pass that read
- * nothing from the hub: every reply is out by then. */
-static int hub_quiet;
-static void on_hub(struct worker_ctx *ctx, int fd, short revents, void *user) {
-	(void)ctx; (void)fd; (void)user;
-	hub_quiet = !(revents & POLLIN);
+/* Pairing runs in short ticks (pair_tick), so the hub's requests are
+ * answered while it is in progress. The pairing socket is watched only to
+ * wake the poll loop; the tick does the work. */
+static void on_pair(struct worker_ctx *ctx, int fd, short revents, void *user) {
+	(void)ctx; (void)fd; (void)revents; (void)user;
 }
 static void pair_run(struct worker_ctx *ctx) {
-	if (pair.state == PAIR_PIN || (pair_blocks() && hub_quiet)) pair_tick();
-	hub_quiet = 0;
-	if (!pair_blocks()) worker_unwatch_fd(ctx, IPC_FD);
-	else if (worker_watch_fd(ctx, IPC_FD, POLLIN | POLLOUT, on_hub, NULL) < 0) hub_quiet = 1;
+	short ev = 0;
+	if (pair.state == PAIR_STARTING || pair.state == PAIR_FINISHING ||
+	    pair.state == PAIR_PIN) pair_tick();
+	if (pair.has_pair && (pair.state == PAIR_STARTING || pair.state == PAIR_FINISHING))
+		ev = atv_pair_events(&pair.pair);
+	if (!ev && pair_fd >= 0) {
+		worker_unwatch_fd(ctx, pair_fd);
+		pair_fd = -1;
+	}
+	if (ev && worker_watch_fd(ctx, pair.pair.fd, ev, on_pair, NULL) == 0)
+		pair_fd = pair.pair.fd;
 }
 static void on_tick(struct worker_ctx *ctx, uint64_t tick_ms) {
 	long long now = (long long)tick_ms;

@@ -11,15 +11,27 @@
 #define _GNU_SOURCE
 #include "appletv_proto.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef ATV_TEST_MONTYMUL_US
+#include <time.h>
+#endif
 
 #include "bearssl.h"
 #include "inner.h"
 
 #define NW ATV_SRP_I31_WORDS
 #define TMP_WORDS (ATV_SRP_I31_WORDS * 16 + 32)
+/* The window br_i31_modpow_opt picks for a 3072-bit modulus and TMP_WORDS. */
+#define WIN 4
+
+#ifdef ATV_TEST_MONTYMUL_US
+/* Test builds only: slow each client multiplication to hub speed. */
+__attribute__((used)) static const char test_marker[] =
+	"MELODIOUS_TEST_ONLY=ATV_TEST_MONTYMUL_US";
+#endif
 
 static const char N_hex[] =
 	"FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74"
@@ -185,18 +197,218 @@ static void proof(struct atv_srp *s, const char *username,
 	memset(bbuf, 0, sizeof bbuf);
 }
 
+/* H(A|M|K) hashes the minimal encoding of A, as the proof does. */
+static void put_min(struct atv_buf *b, const unsigned char x[ATV_SRP_NBYTES]) {
+	size_t i = 0;
+	while (i < ATV_SRP_NBYTES - 1 && !x[i]) i++;
+	atv_buf_put(b, x + i, ATV_SRP_NBYTES - i);
+}
+
+/* ======================================================= resumable modpow
+ * The same fixed-window, constant-time sequence as br_i31_modpow_opt (window
+ * 4 for this modulus and table), cut into single Montgomery multiplications
+ * so the worker can answer the hub between slices. The accumulator is s->S
+ * and the window table lives in s->tmp. */
+static void mp_mul(struct atv_srp *s, uint32_t *d, const uint32_t *a,
+    const uint32_t *b) {
+	br_i31_montymul(d, a, b, s->N, n0i(s));
+#ifdef ATV_TEST_MONTYMUL_US
+	{
+		struct timespec t0, t;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		do clock_gettime(CLOCK_MONOTONIC, &t);
+		while ((t.tv_sec - t0.tv_sec) * 1000000L +
+		    (t.tv_nsec - t0.tv_nsec) / 1000 < ATV_TEST_MONTYMUL_US);
+	}
+#endif
+}
+static void mp_begin(struct atv_srp *s, const uint32_t *base,
+    const unsigned char *e, size_t elen) {
+	memset(&s->mp, 0, sizeof s->mp);
+	if (base != s->S) memcpy(s->S, base, nwords(s) * sizeof(uint32_t));
+	memcpy(s->exp, e, elen);
+	s->mp.elen = elen;
+}
+/* Returns 1 when s->S holds the result; spends *budget multiplications. */
+static int mp_step(struct atv_srp *s, unsigned *budget) {
+	struct atv_srp_mp *m = &s->mp;
+	size_t mw = (s->N[0] + 63) >> 5, mlen = mw * sizeof(uint32_t);
+	size_t mwlen = mw + (mw & 1), v;
+	uint32_t *x = s->S, *t1 = s->tmp, *t2 = s->tmp + mwlen, *base;
+	uint32_t u;
+	for (;;) {
+		switch (m->phase) {
+		case 0:
+			br_i31_to_monty(x, s->N);
+			memcpy(t2 + mwlen, x, mlen);
+			m->u = 2;
+			m->phase = 1;
+			break;
+		case 1:
+			if (m->u < (1u << WIN)) {
+				if (!*budget) return 0;
+				base = t2 + (m->u - 1) * mwlen;
+				mp_mul(s, base + mwlen, base, x);
+				m->u++;
+				(*budget)--;
+				break;
+			}
+			br_i31_zero(x, s->N[0]);
+			x[(s->N[0] + 31) >> 5] = 1;
+			br_i31_muladd_small(x, 0, s->N);
+			m->phase = 2;
+			break;
+		case 2:
+			if (m->acc_len <= 0 && m->epos >= m->elen) { m->phase = 5; break; }
+			m->k = WIN;
+			if (m->acc_len < WIN) {
+				if (m->epos < m->elen) {
+					m->acc = (m->acc << 8) | s->exp[m->epos++];
+					m->acc_len += 8;
+				} else {
+					m->k = m->acc_len;
+				}
+			}
+			m->bits = (m->acc >> (m->acc_len - m->k)) & ((1u << m->k) - 1);
+			m->acc_len -= m->k;
+			m->sq = 0;
+			m->phase = 3;
+			break;
+		case 3:
+			if (m->sq < m->k) {
+				if (!*budget) return 0;
+				mp_mul(s, t1, x, x);
+				memcpy(x, t1, mlen);
+				m->sq++;
+				(*budget)--;
+				break;
+			}
+			m->phase = 4;
+			break;
+		case 4:
+			if (!*budget) return 0;
+			br_i31_zero(t2, s->N[0]);
+			base = t2 + mwlen;
+			for (u = 1; u < (1u << m->k); u++) {
+				uint32_t mask = -EQ(u, m->bits);
+				for (v = 1; v < mwlen; v++) t2[v] |= mask & base[v];
+				base += mwlen;
+			}
+			mp_mul(s, t1, x, t2);
+			CCOPY(NEQ(m->bits, 0), x, t1, mlen);
+			(*budget)--;
+			m->phase = 2;
+			break;
+		case 5:
+			br_i31_from_monty(x, s->N, n0i(s));
+			m->phase = 6;
+			return 1;
+		default:
+			return 1;
+		}
+	}
+}
+
 /* ================================================================== client */
+void atv_srp_client_start_begin(struct atv_srp *s,
+    const unsigned char private_value[64]) {
+	load_N(s);
+	s->is_server = 0;
+	s->M_len = 0;
+	mp_begin(s, s->g, private_value, 64);
+}
+
+int atv_srp_client_start_step(struct atv_srp *s, unsigned budget,
+    unsigned char a_public[ATV_SRP_NBYTES]) {
+	if (!budget) budget = UINT_MAX;
+	if (!mp_step(s, &budget)) return 0;
+	encode(s, a_public, s->S);
+	memset(s->exp, 0, sizeof s->exp);
+	return 1;
+}
+
 int atv_srp_client_start(struct atv_srp *s,
     unsigned char a_public[ATV_SRP_NBYTES],
     const unsigned char private_value[64]) {
-	uint32_t A[NW];
+	atv_srp_client_start_begin(s, private_value);
+	atv_srp_client_start_step(s, 0, a_public);
+	return 0;
+}
+
+void atv_srp_client_finish_begin(struct atv_srp *s,
+    const unsigned char a_public[ATV_SRP_NBYTES],
+    const unsigned char server_B[ATV_SRP_NBYTES],
+    const unsigned char *salt, size_t salt_len,
+    const char *username, const char *password,
+    const unsigned char private_value[64]) {
 	load_N(s);
 	s->is_server = 0;
-	memcpy(A, s->g, nwords(s) * sizeof(uint32_t));
-	br_i31_modpow_opt(A, private_value, 64, s->N, n0i(s),
-	    s->tmp, TMP_WORDS);
-	encode(s, a_public, A);
-	return 0;
+	s->M_len = 0;
+	s->salt_len = salt_len <= sizeof s->salt ? salt_len : sizeof s->salt;
+	memcpy(s->salt, salt, s->salt_len);
+	snprintf(s->username, sizeof s->username, "%s", username);
+	memcpy(s->own_A, a_public, ATV_SRP_NBYTES);
+	memcpy(s->peer_B, server_B, ATV_SRP_NBYTES);
+	memcpy(s->private_bytes, private_value, 64);
+	password_hash(s->xhash, salt, salt_len, username, password);
+	/* g^x first, then S */
+	mp_begin(s, s->g, s->xhash, 64);
+	s->stage = 1;
+}
+
+int atv_srp_client_finish_step(struct atv_srp *s, unsigned budget) {
+	if (!budget) budget = UINT_MAX;
+	if (s->stage == 1) {
+		uint32_t k[NW], gx[NW], bval[NW], base[NW], u[NW], x[NW];
+		uint32_t aexp[NW], ux[NW], aval[NW];
+		unsigned char ebytes[ATV_SRP_NBYTES];
+		if (!mp_step(s, &budget)) return 0;
+
+		/* k*g^x mod N */
+		memcpy(gx, s->S, nwords(s) * sizeof(uint32_t));
+		multiplier(s, k);
+		to_mont(s, gx);
+		to_mont(s, k);
+		mont_mul(s, gx, gx, k);
+		from_mont(s, gx);
+
+		/* base = B - k*g^x mod N */
+		dec(s, bval, s->peer_B, ATV_SRP_NBYTES);
+		sub_mod(s, base, bval, gx);
+
+		/* exponent = a + u*x, below 2^1025, so the low bytes are all of it */
+		scrambling(s, u, s->own_A, s->peer_B);
+		dec(s, x, s->xhash, 64);
+		memcpy(ux, x, nwords(s) * sizeof(uint32_t));
+		to_mont(s, ux);
+		to_mont(s, u);
+		mont_mul(s, ux, ux, u);
+		from_mont(s, ux);
+		dec(s, aval, s->private_bytes, 64);
+		add_mod(s, aexp, ux, aval);
+		br_i31_encode(ebytes, ATV_SRP_NBYTES, aexp);
+
+		/* S = base^exp mod N */
+		mp_begin(s, base, ebytes + ATV_SRP_NBYTES - ATV_SRP_EXP_BYTES,
+		    ATV_SRP_EXP_BYTES);
+		memset(ebytes, 0, sizeof ebytes);
+		memset(aexp, 0, sizeof aexp);
+		memset(aval, 0, sizeof aval);
+		memset(x, 0, sizeof x);
+		memset(ux, 0, sizeof ux);
+		s->stage = 2;
+	}
+	if (s->stage == 2) {
+		if (!mp_step(s, &budget)) return 0;
+		session_key(s, s->S);
+		proof(s, s->username, s->own_A, s->peer_B, s->M);
+		s->M_len = 64;
+		memset(s->xhash, 0, sizeof s->xhash);
+		memset(s->exp, 0, sizeof s->exp);
+		memset(s->private_bytes, 0, sizeof s->private_bytes);
+		s->stage = 3;
+	}
+	return s->stage == 3;
 }
 
 int atv_srp_client_finish(struct atv_srp *s,
@@ -205,50 +417,9 @@ int atv_srp_client_finish(struct atv_srp *s,
     const unsigned char *salt, size_t salt_len,
     const char *username, const char *password,
     const unsigned char private_value[64]) {
-	uint32_t k[NW], gx[NW], bval[NW], base[NW], u[NW], x[NW];
-	uint32_t aexp[NW], ux[NW], aval[NW];
-	unsigned char xhash[64], ebytes[ATV_SRP_NBYTES + 1];
-
-	load_N(s);
-	s->salt_len = salt_len <= sizeof s->salt ? salt_len : sizeof s->salt;
-	memcpy(s->salt, salt, s->salt_len);
-	snprintf(s->username, sizeof s->username, "%s", username);
-
-	/* k*g^x mod N */
-	multiplier(s, k);
-	password_hash(xhash, salt, salt_len, username, password);
-	memcpy(gx, s->g, nwords(s) * sizeof(uint32_t));
-	br_i31_modpow_opt(gx, xhash, 64, s->N, n0i(s),
-	    s->tmp, TMP_WORDS);
-	to_mont(s, gx);
-	to_mont(s, k);
-	mont_mul(s, gx, gx, k);
-	from_mont(s, gx);
-
-	/* base = B - k*g^x mod N */
-	dec(s, bval, server_B, ATV_SRP_NBYTES);
-	sub_mod(s, base, bval, gx);
-
-	/* exponent = a + u*x mod N */
-	scrambling(s, u, a_public, server_B);
-	dec(s, x, xhash, 64);
-	memcpy(ux, x, nwords(s) * sizeof(uint32_t));
-	to_mont(s, ux);
-	to_mont(s, u);
-	mont_mul(s, ux, ux, u);
-	from_mont(s, ux);
-	dec(s, aval, private_value, 64);
-	add_mod(s, aexp, ux, aval);
-	br_i31_encode(ebytes, ATV_SRP_NBYTES, aexp);
-
-	/* S = base^exp mod N */
-	br_i31_modpow_opt(base, ebytes, ATV_SRP_NBYTES, s->N, n0i(s),
-	    s->tmp, TMP_WORDS);
-	memcpy(s->S, base, nwords(s) * sizeof(uint32_t));
-	session_key(s, base);
-	proof(s, username, a_public, server_B, s->M);
-	s->M_len = 64;
-	memset(xhash, 0, sizeof xhash);
+	atv_srp_client_finish_begin(s, a_public, server_B, salt, salt_len,
+	    username, password, private_value);
+	atv_srp_client_finish_step(s, 0);
 	return 0;
 }
 
@@ -261,7 +432,7 @@ int atv_srp_client_verify(struct atv_srp *s,
 	size_t i;
 	if (proof_len != 64 || !s->M_len) return 0;
 	atv_buf_init(&b);
-	atv_buf_put(&b, a_public, ATV_SRP_NBYTES);
+	put_min(&b, a_public);
 	atv_buf_put(&b, s->M, 64);
 	atv_buf_put(&b, s->K, 64);
 	atv_sha512(expect, b.data, b.len);
@@ -353,7 +524,7 @@ int atv_srp_server_proof(struct atv_srp *s,
     unsigned char out[64]) {
 	struct atv_buf b;
 	atv_buf_init(&b);
-	atv_buf_put(&b, client_A, ATV_SRP_NBYTES);
+	put_min(&b, client_A);
 	atv_buf_put(&b, s->M, 64);
 	atv_buf_put(&b, s->K, 64);
 	atv_sha512(out, b.data, b.len);
