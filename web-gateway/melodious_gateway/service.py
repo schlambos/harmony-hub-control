@@ -3,7 +3,9 @@
 Browsers never cause hub traffic of their own beyond the commands they
 send: state reaches them as pushed events from the single HBus connection,
 and the configuration is fetched once (on start, on a configVersion change,
-or on an explicit reload) and shared.
+or on an explicit reload) and shared. Home Assistant device state, which
+the hub only offers over HTTP, is read by the gateway for all browsers
+together (ha_state.py).
 """
 
 import asyncio
@@ -20,6 +22,7 @@ from . import __version__
 from .admission import Admission, AdmissionError, Ticket, TokenBucket
 from .catalog import Catalog, CatalogError, build_catalog
 from .config import Settings
+from .ha_state import HaStateRelay
 from .hbus import HubBus, HubError, HubReply, HubTimeout, parse_code
 from .holds import HOLD_CMD, Hold, HoldError, HoldManager, ir_action
 from .problems import engine_problem
@@ -134,6 +137,8 @@ class Gateway:
         self._started_at = _now_ms()
         self.images = ActivityImages(settings, self._hub_http, started_at_ms=self._started_at,
                                      on_change=self._broadcast_state)
+        self.ha_state = HaStateRelay(settings, self._hub_http, on_change=self._ha_state_changed)
+        self._last_ha_state: dict | None = None
 
         self.metrics = Metrics()
         bus_kwargs = {"connect": connect} if connect is not None else {}
@@ -188,6 +193,7 @@ class Gateway:
         self.bus.start()
         self._spawn(self._initial_config(), "config-initial")
         self._spawn(self._resync_loop(), "state-resync")
+        self._spawn(self.ha_state.run(), "ha-state")
 
     async def close(self) -> None:
         if self._closing:
@@ -248,6 +254,7 @@ class Gateway:
         # Whatever was known is from before: not fresh until this connection says so.
         self._broadcast_state()
         self._request_digest()
+        self.ha_state.hub_connected()
 
     def _on_bus_disconnected(self, epoch: int, reason: str) -> None:
         if self._stale_since is None:
@@ -397,6 +404,7 @@ class Gateway:
             log.info("configuration loaded (%s): %d activities, %d devices", reason,
                      len(catalog.activity_ids), len(catalog.devices))
             self._broadcast({"type": "catalog", "catalog": catalog.public})
+            self.ha_state.set_catalog(catalog.ha_devices, raw.get("haState"))
             self._broadcast_state()
             moved = self._config_version_seen is not None and self._config_version_seen != version_at_start
             if not moved or self._closing:
@@ -455,7 +463,8 @@ class Gateway:
         }
         ready, reasons = self.readiness()
         return {"hub": hub, "activity": activity, "transition": switching, "config": config,
-                "images": self.images.public(), "ready": ready, "notReady": reasons}
+                "images": self.images.public(), "haState": self.ha_state.status(), "ready": ready,
+                "notReady": reasons}
 
     def readiness(self) -> tuple[bool, list[str]]:
         reasons = []
@@ -487,6 +496,22 @@ class Gateway:
         self._last_state = snapshot
         self._broadcast({"type": "state", "state": snapshot})
 
+    def _ha_state_changed(self) -> None:
+        self._broadcast_state()
+        self._sync_ha_state()
+
+    def _sync_ha_state(self) -> dict | None:
+        """Send the browsers the relay's envelope if it differs from what they were sent last.
+
+        Every browser holds the same envelope: the hellos carry it too, so a
+        new browser first brings the others up to date (see open_session).
+        """
+        snapshot = self.ha_state.public()
+        if snapshot != self._last_ha_state and self._sessions:
+            self._broadcast({"type": "haState", "haState": snapshot})
+        self._last_ha_state = snapshot
+        return snapshot
+
     def _broadcast(self, event: dict) -> None:
         for session in list(self._sessions.values()):
             session.push(event)
@@ -499,6 +524,10 @@ class Gateway:
         if len(self._sessions) >= self.limits.max_clients:
             raise OpError("too_many_clients", "too many browser connections")
         session = ClientSession(self, f"c{next(self._session_ids)}-{secrets.token_hex(4)}")
+        # Home Assistant state is the one exception: it can go stale with time
+        # alone, so the others are sent the current envelope first, and every
+        # browser then shares the baseline the next change is compared with.
+        ha_state = self._sync_ha_state()
         self._sessions[session.id] = session
         # The hello carries this snapshot to the new browser only. It must not
         # become the broadcast baseline: a change the other browsers haven't
@@ -511,8 +540,10 @@ class Gateway:
             "gateway": self.gateway_info(),
             "state": snapshot,
             "catalog": self.catalog.public if self.catalog else None,
+            "haState": ha_state,
             "limits": self.client_limits(),
         })
+        self.ha_state.listen(+1)
         return session
 
     def client_limits(self) -> dict:
@@ -530,7 +561,8 @@ class Gateway:
 
     async def close_session(self, session: ClientSession, reason: str) -> None:
         session.closed = True
-        self._sessions.pop(session.id, None)
+        if self._sessions.pop(session.id, None) is not None:
+            self.ha_state.listen(-1)
         for hold_id in list(session.pending_hold_starts):
             session.pending_hold_starts[hold_id] = True
         self.admission.forget_owner(session)

@@ -13,7 +13,9 @@ Input shapes are the hub's own resources (docs/API.md "Activities",
 
 What reaches browsers: activities, devices, their command names, and per
 activity the key maps of each remote family that has one. Nothing else (no
-accounts, tokens, IR codes, raw maps or diagnostics).
+accounts, tokens, IR codes, raw maps or diagnostics). A Home Assistant
+device's ``{d}`` token, the key its live state is pushed under, stays in
+``Catalog.ha_devices`` for ha_state.py and never reaches a browser.
 
 Remote families are never merged: the engine answers a remote's press from
 that remote's own ``<family>Activity<id>`` map (docs/API.md, RF remotes), so
@@ -259,6 +261,7 @@ class DeviceInfo:
     supported: bool
     reason: str | None
     commands: dict[str, CommandInfo] = field(default_factory=dict)
+    ha_key: str | None = None  # a Home Assistant device's {d} token; internal only
 
 
 @dataclass(slots=True)
@@ -270,6 +273,8 @@ class Catalog:
     public: dict[str, Any]
     warnings: list[str]
     image_names: frozenset[str] = frozenset()
+    # Home Assistant key ({d} token) -> the hub devices it belongs to (ha_state.py).
+    ha_devices: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     def has_activity(self, activity_id: str) -> bool:
         return activity_id in self.activity_ids
@@ -334,6 +339,7 @@ def _device_model(entry: dict) -> tuple[DeviceInfo, dict] | None:
         supported=supported,
         reason=reason,
         commands=commands,
+        ha_key=_ha_key(device, auto),
     )
     public = {
         "id": device_id,
@@ -428,6 +434,29 @@ def _input_feature(entry: dict, commands: dict[str, CommandInfo]) -> list[dict]:
         if len(out) >= _MAX_INPUTS:
             break
     return out
+
+
+def _ha_key(device: dict, auto_id: Any) -> str | None:
+    """The key a Home Assistant device's live state is pushed under: its {d} token.
+
+    A Home Assistant device as the web app finds one (remote-model.js
+    isHaDevice, haDeviceKey): the hub's ``melodious-ha-`` tag, or a Home
+    Assistant manufacturer on a device that is none of the hub's own network
+    kinds. Any other device's tokens are never read.
+    """
+    kind = _network_kind(auto_id)
+    manufacturer = device.get("Manufacturer")
+    if kind != "home_assistant" and (
+        kind is not None or not isinstance(manufacturer, str) or "home assistant" not in manufacturer.lower()
+    ):
+        return None
+    for param in _list(_dict(device.get("Tokens")).get("Parameters")):
+        param = _dict(param)
+        if param.get("Key") == "{d}":
+            value = param.get("Value")
+            key = value.strip() if isinstance(value, str) else ""
+            return key if 0 < len(key) <= 256 and key.isprintable() else None
+    return None
 
 
 def _network_kind(auto_id: Any) -> str | None:
@@ -693,4 +722,13 @@ def build_catalog(raw: dict[str, Any], version: int, family_order: tuple[str, ..
         public=public,
         warnings=warnings,
         image_names=frozenset(a["image"] for a in public_activities if a["image"]),
+        ha_devices=_ha_devices(devices),
     )
+
+
+def _ha_devices(devices: dict[str, DeviceInfo]) -> dict[str, tuple[str, ...]]:
+    out: dict[str, list[str]] = {}
+    for device in devices.values():
+        if device.ha_key:
+            out.setdefault(device.ha_key, []).append(device.id)
+    return {key: tuple(sorted(ids, key=int)) for key, ids in out.items()}

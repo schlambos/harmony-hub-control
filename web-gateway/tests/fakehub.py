@@ -4,7 +4,10 @@ The web API part also implements the remote-images contract of upstream
 PR #237 (docs/API.md "Remote images" at 1960b2b): ``GET /api/version``
 lists ``remote-images``, ``GET /api/remote-images/image?name=`` serves a
 stored PNG (400 for a bad name, 404 when not stored) and storing images
-moves the state digest's ``contentVersion``.
+moves the state digest's ``contentVersion``. ``GET /api/ha-state?since=``
+answers as codex_webui's render_ha_state_get_json does: always HTTP 200,
+``code`` 304 and ``changed: false`` when ``since`` is the current version
+and the snapshot isn't stale, and the states either way.
 
 Only what the gateway touches is emulated. Replies use the engine envelope
 ``{"cmd", "id", "code", "msg", "data"}``; notifications use
@@ -108,6 +111,13 @@ class FakeHub:
         self.image_gate: asyncio.Event | None = None
         # name -> (status, content type, body): a broken answer for that name.
         self.image_answers: dict[str, tuple[int, str, bytes]] = {}
+        # Home Assistant live state (docs/API.md "ha-state").
+        self.ha_api = True  # False: an older hub without /api/ha-state (404)
+        self.ha_states: list = []
+        self.ha_version = 0
+        self.ha_stale = False
+        self.ha_requests: list[str | None] = []  # the since= of each read
+        self.ha_answer: tuple[int, str, bytes] | None = None  # a broken answer instead
         self.handlers: dict[str, Handler] = {}
         self.switch_delay = 0.02  # seconds between "starting" and "on" in the default engine
         self._tasks: set[asyncio.Task] = set()
@@ -161,6 +171,12 @@ class FakeHub:
                 else:
                     activity["ImageKey"] = f"Activity/{name}.png"
         await self.store_images({name: image} if name and image is not None else {}, config=True)
+
+    def push_ha_state(self, states: list, *, stale: bool = False) -> None:
+        """What a Home Assistant push to POST /api/ha-state leaves on the hub."""
+        self.ha_states = copy.deepcopy(states)
+        self.ha_version += 1
+        self.ha_stale = stale
 
     async def drop_connections(self) -> None:
         for conn in self.live:
@@ -296,5 +312,20 @@ class FakeHub:
                 return Response("That picture isn't saved on this hub.\n", status_code=404, media_type="text/plain")
             return Response(data, media_type="image/png", headers={"Cache-Control": "private, max-age=86400"})
 
+        async def ha_state(request: Request) -> Response:
+            since = request.query_params.get("since")
+            self.ha_requests.append(since)
+            if not self.ha_api:
+                return Response("Not found\n", status_code=404, media_type="text/plain")
+            if (answer := refused(request)) is not None:
+                return answer
+            if self.ha_answer is not None:
+                status, content_type, body = self.ha_answer
+                return Response(body, status_code=status, headers={"Content-Type": content_type})
+            unchanged = since is not None and since.isdigit() and int(since) == self.ha_version and not self.ha_stale
+            return JSONResponse({"ok": True, "code": 304 if unchanged else 200, "version": self.ha_version,
+                                 "changed": not unchanged, "stale": self.ha_stale,
+                                 "states": copy.deepcopy(self.ha_states)})
+
         return Starlette(routes=[Route("/api/activity-config", activity_config), Route("/api/version", version),
-                                 Route("/api/remote-images/image", remote_image)])
+                                 Route("/api/remote-images/image", remote_image), Route("/api/ha-state", ha_state)])
