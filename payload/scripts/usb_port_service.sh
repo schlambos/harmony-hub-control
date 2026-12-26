@@ -33,6 +33,7 @@ WATCH_POLL=${USBPORT_WATCH_POLL:-2}
 FALLBACK_DEBOUNCE=${USBPORT_FALLBACK_DEBOUNCE:-5}
 PROMOTING=${USBPORT_PROMOTING:-/var/run/codex-usb-wifi-promoting}
 WATCH_PID=${USBPORT_WATCH_PID:-/var/run/codex-usb-wifi-watch.pid}
+RUN_DIR=${USBPORT_RUN_DIR:-/var/run}
 ROLE_FILE=${USBPORT_ROLE_FILE:-/sys/bus/platform/devices/1b000000.usb/ci_hdrc.0/role}
 STORE=${USBPORT_STORE:-/mnt/k6-dongle}
 STATE=${USBPORT_STATE:-/var/run/codex-usb-port.state}
@@ -558,6 +559,27 @@ assoc_ok() { # bounded wait for wpa_state=COMPLETED when wpa_cli exists
   return 1
 }
 
+# Stops the DHCP client on $1 only (boot's ifup and dhcp_client both use
+# /var/run/udhcpc.<if>.pid), so a Wi-Fi switch leaves the wired client alone.
+stop_dhcp_client() {
+  _pid=$(cat "$RUN_DIR/udhcpc.$1.pid" 2>/dev/null)
+  case "$_pid" in *[!0-9]*|"") return 0 ;; esac
+  kill "$_pid" 2>/dev/null
+  _t=0
+  while kill -0 "$_pid" 2>/dev/null && [ "$_t" -lt 5 ]; do sleep 1; _t=$((_t + 1)); done
+  kill -9 "$_pid" 2>/dev/null
+  return 0
+}
+
+# DHCP on $1 the way boot runs it, minus -b: -n fails if no first lease comes;
+# after one, udhcpc forks to the background and keeps renewing it (-q would
+# quit and let the lease lapse). The pid file is the one the egress guard's
+# network_supervision checks, so it sees this client and does not start another.
+dhcp_client() {
+  stop_dhcp_client "$1"
+  udhcpc -R -p "$RUN_DIR/udhcpc.$1.pid" -i "$1" -H HarmonyHub -nS
+}
+
 # Client on ath0 after a rename: supplicant, association, DHCP. $1 = gate:
 # when 1, association/DHCP failure is an error (promotion); when 0 it is
 # only logged (fallback is the last resort and stays up regardless).
@@ -566,9 +588,9 @@ start_client() {
   sleep 1
   if [ "$1" = 1 ]; then
     assoc_ok || { log "wifi: ath0 did not associate within ${ASSOC_WAIT}s"; return 1; }
-    udhcpc -i ath0 -n -q >> "$LOG" 2>&1 || { log "wifi: DHCP on ath0 failed"; return 1; }
+    dhcp_client ath0 >> "$LOG" 2>&1 || { log "wifi: DHCP on ath0 failed"; return 1; }
   else
-    udhcpc -i ath0 -n -q >> "$LOG" 2>&1 || log "wifi: DHCP on ath0 failed (supplicant keeps retrying)"
+    dhcp_client ath0 >> "$LOG" 2>&1 || log "wifi: DHCP on ath0 failed (supplicant keeps retrying)"
   fi
   ensure_netmonitor
 }
@@ -582,7 +604,7 @@ wifi_write_state() { # RAM only: what the overview/API reports
 wifi_rollback() {
   log "wifi: falling back to the built-in radio as ath0"
   rm -f "$PROMOTING" 2>/dev/null
-  killall wpa_supplicant 2>/dev/null; killall udhcpc 2>/dev/null; sleep 1
+  killall wpa_supplicant 2>/dev/null; stop_dhcp_client ath0; sleep 1
   ifconfig ath0 down 2>/dev/null
   [ -n "$1" ] && ip link set ath0 name "$1" 2>>"$LOG"
   if [ -e "$NETSYS/ath9" ]; then
@@ -610,7 +632,7 @@ wifi_promote() { # promotion only (no module loading): QEMU + tests drive this
   echo $$ > "$PROMOTING" 2>/dev/null
   save_builtin_mac "$(cat "$NETSYS/ath0/address" 2>/dev/null)"
   log "wifi: promoting dongle $_dongle to ath0; built-in becomes ath9"
-  killall wpa_supplicant 2>/dev/null; killall udhcpc 2>/dev/null; sleep 1
+  killall wpa_supplicant 2>/dev/null; stop_dhcp_client ath0; sleep 1
   ifconfig ath0 down 2>/dev/null; ifconfig "$_dongle" down 2>/dev/null; sleep 1
   if ! ip link set ath0 name ath9 2>>"$LOG"; then
     log "wifi: rename ath0->ath9 failed; restoring client on built-in"
@@ -647,7 +669,7 @@ wifi_fallback_once() {
   [ "$FALLBACK_DEBOUNCE" -gt 0 ] && sleep "$FALLBACK_DEBOUNCE"
   { [ -e "$NETSYS/ath9" ] && [ ! -e "$NETSYS/ath0" ] && [ ! -e "$PROMOTING" ]; } || return 0
   log "wifi: ath0 disappeared with ath9 present; dongle unplugged or USB error"
-  killall wpa_supplicant 2>/dev/null; killall udhcpc 2>/dev/null; sleep 1
+  killall wpa_supplicant 2>/dev/null; stop_dhcp_client ath0; sleep 1
   ifconfig ath9 down 2>/dev/null
   ip link set ath9 name ath0 2>>"$LOG" || { log "wifi: fallback rename ath9->ath0 failed"; return 1; }
   ifconfig ath0 up 2>/dev/null
@@ -687,7 +709,7 @@ eth_start() { # 6.18 bring-up: host role + drivers + DHCP. Wi-Fi is never switch
   done
   [ -n "$_if" ] || { log "eth: no wired interface appeared"; return 1; }
   ifconfig "$_if" up 2>>"$LOG"
-  udhcpc -i "$_if" -n -q 2>>"$LOG" && log "eth: $_if has DHCP lease; wired preferred, Wi-Fi kept as safety net"     || { log "eth: DHCP on $_if failed; Wi-Fi remains primary"; return 1; }
+  dhcp_client "$_if" 2>>"$LOG" && log "eth: $_if has DHCP lease; wired preferred, Wi-Fi kept as safety net"     || { log "eth: DHCP on $_if failed; Wi-Fi remains primary"; return 1; }
   echo "eth $_if" > "$STATE.eth" 2>/dev/null || true
 }
 

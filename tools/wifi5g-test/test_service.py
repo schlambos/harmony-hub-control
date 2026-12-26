@@ -50,9 +50,21 @@ touch "$FAKE_DIR/wpa_supplicant.running"
 echo "wpa_state=${FAKE_WPA_STATE:-COMPLETED}"
 echo "ssid=Home"
 ''',
+    # Like BusyBox udhcpc: without -q, a lease leaves a client in the
+    # background (here a sleeper) that writes its pid to -p's file and
+    # keeps renewing; with -q it quits once the lease is taken.
     "udhcpc": r'''#!/bin/sh
 echo "udhcpc $*" >> "$FAKE_DIR/calls.log"
 [ "$FAKE_DHCP_FAIL" = "1" ] && exit 1
+pidf=""; quit=0
+while [ $# -gt 0 ]; do
+  case "$1" in -p) pidf=$2; shift ;; -q|-[!-]*q*) quit=1 ;; esac
+  shift
+done
+[ "$quit" = 1 ] && exit 0
+/bin/sleep 300 </dev/null >/dev/null 2>&1 &
+echo $! >> "$FAKE_DIR/udhcpc.pids"
+[ -n "$pidf" ] && echo $! > "$pidf"
 exit 0
 ''',
     "killall": r'''#!/bin/sh
@@ -126,6 +138,7 @@ class Sandbox:
             "USBPORT_ASSOC_WAIT": "2",
             "USBPORT_FALLBACK_DEBOUNCE": "0",
             "USBPORT_WATCH_POLL": "1",
+            "USBPORT_RUN_DIR": str(self.tmp),
         })
         env.update({k: str(v) for k, v in over.items()})
         return env
@@ -141,10 +154,31 @@ class Sandbox:
         p = self.tmp / "calls.log"
         return p.read_text() if p.exists() else ""
 
+    def dhcp_pid(self, iface="ath0"):
+        p = self.tmp / f"udhcpc.{iface}.pid"
+        return int(p.read_text().strip()) if p.exists() else None
+
+    @staticmethod
+    def alive(pid):
+        try:
+            os.kill(pid, 0)
+            return True
+        except (ProcessLookupError, PermissionError):
+            return False
+
+    def kill_clients(self):
+        p = self.tmp / "udhcpc.pids"
+        for line in (p.read_text().split() if p.exists() else []):
+            try:
+                os.kill(int(line), 9)
+            except ProcessLookupError:
+                pass
+
 
 class PromotionTests(unittest.TestCase):
     def setUp(self):
         self.sb = Sandbox()
+        self.addCleanup(self.sb.kill_clients)
         self.sb.iface("ath0", BUILTIN, "ath9k")
         self.sb.iface("wlan1", DONGLE, "mt76x0u")
 
@@ -156,7 +190,7 @@ class PromotionTests(unittest.TestCase):
         saved = (self.sb.tmp / "builtin_wifi_mac").read_text().strip()
         self.assertEqual(saved, BUILTIN)
         self.assertIn("wpa_supplicant -s -iath0", self.sb.calls())
-        self.assertIn("udhcpc -i ath0", self.sb.calls())
+        self.assertIn("-i ath0", self.sb.calls())
         st = self.sb.port("wifi-status").stdout
         self.assertIn("wifi_radio=usb", st)
         self.assertIn("wifi_driver=mt76x0u", st)
@@ -190,6 +224,27 @@ class PromotionTests(unittest.TestCase):
         self.assertEqual(self.sb.mac("ath0"), BUILTIN)
         self.assertEqual(self.sb.mac("wlan1"), DONGLE)
         self.assertFalse((self.sb.net / "ath9").exists())
+        self.assertIn("wifi: DHCP on ath0 failed", (self.sb.tmp / "log").read_text())
+        self.assertIsNone(self.sb.dhcp_pid())
+
+    def test_promotion_leaves_a_renewing_dhcp_client(self):
+        # The built-in's boot client (ifup's pid file) is replaced, not
+        # joined, and the dongle's lease is kept by a client that stays up.
+        boot = subprocess.Popen(["sleep", "300"])
+        self.addCleanup(boot.wait)
+        self.addCleanup(boot.kill)
+        (self.sb.tmp / "udhcpc.ath0.pid").write_text(f"{boot.pid}\n")
+        r = self.sb.port("wifi-promote")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        boot.wait(timeout=5)
+        dhcp = [l for l in self.sb.calls().splitlines() if l.startswith("udhcpc ")]
+        self.assertEqual(len(dhcp), 1, dhcp)
+        self.assertNotIn(" -q", dhcp[0])
+        self.assertIn("-n", dhcp[0])
+        self.assertIn(f"-p {self.sb.tmp}/udhcpc.ath0.pid", dhcp[0])
+        pid = self.sb.dhcp_pid()
+        self.assertIsNotNone(pid)
+        self.assertTrue(self.sb.alive(pid), "no DHCP client left to renew the lease")
 
     def test_rename_failure_restores_client(self):
         r = self.sb.port("wifi-promote", FAKE_IP_FAIL="ath9")
@@ -209,6 +264,7 @@ class PromotionTests(unittest.TestCase):
 class FallbackTests(unittest.TestCase):
     def setUp(self):
         self.sb = Sandbox()
+        self.addCleanup(self.sb.kill_clients)
         self.sb.iface("ath9", BUILTIN, "ath9k")
         self.sb.iface("ath0", DONGLE, "mt76x0u")
 
@@ -221,6 +277,29 @@ class FallbackTests(unittest.TestCase):
         self.assertIn("wpa_supplicant -s -iath0", self.sb.calls())
         time.sleep(0.3)  # netmonitor is restarted in the background
         self.assertIn("netmonitor started", self.sb.calls())
+
+    def test_unplug_fallback_replaces_the_dongle_client(self):
+        import shutil
+        old = subprocess.Popen(["sleep", "300"])
+        self.addCleanup(old.wait)
+        self.addCleanup(old.kill)
+        (self.sb.tmp / "udhcpc.ath0.pid").write_text(f"{old.pid}\n")
+        shutil.rmtree(self.sb.net / "ath0")
+        r = self.sb.port("wifi-fallback")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        old.wait(timeout=5)
+        pid = self.sb.dhcp_pid()
+        self.assertNotEqual(pid, old.pid)
+        self.assertTrue(self.sb.alive(pid), "no DHCP client left to renew the lease")
+
+    def test_fallback_dhcp_failure_is_logged_and_kept_up(self):
+        import shutil
+        shutil.rmtree(self.sb.net / "ath0")
+        r = self.sb.port("wifi-fallback", FAKE_DHCP_FAIL="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.sb.mac("ath0"), BUILTIN)
+        self.assertIn("DHCP on ath0 failed (supplicant keeps retrying)",
+                      (self.sb.tmp / "log").read_text())
 
     def test_fallback_noop_while_ath0_present(self):
         r = self.sb.port("wifi-fallback")
