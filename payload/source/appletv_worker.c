@@ -535,7 +535,6 @@ static int mrp_send(struct dev *d, struct atv_buf *framed_messages) {
 		atv_buf_free(&enc);
 	}
 	atv_buf_free(&frame);
-	d->last_cmd = now_ms();
 	return 0;
 }
 static int mrp_send_one(struct dev *d, void (*builder)(struct atv_buf *)) {
@@ -1148,6 +1147,7 @@ static void session_tick(struct dev *d, long long now) {
 			d->last_inbound = now;
 			d->last_feedback = now;
 			d->last_ping = now;
+			d->backoff = RECONNECT_MS;
 			set_error(d, NULL);
 			DBG("%s: MRP tunnel ready", d->id);
 			emit_state(d, 1);
@@ -1186,7 +1186,7 @@ static void session_tick(struct dev *d, long long now) {
 			}
 			d->last_ping = 0;
 		}
-		if (d->last_cmd && now - d->last_cmd > MRP_STEP_TIMEOUT_MS &&
+		if (d->last_cmd > d->last_inbound && now - d->last_cmd > MRP_STEP_TIMEOUT_MS &&
 		    now - d->last_inbound > MRP_SILENT_MS) {
 			session_teardown(d, "The Apple TV stopped answering. Reconnecting.", 1);
 			return;

@@ -518,6 +518,31 @@ static void test_malformed_frames(void) {
 	atv_buf_free(&b);
 }
 
+/* The request head carries each header on its own line, with no stray bytes
+ * before DACP-ID (bug 5), and a response header line without a colon is
+ * skipped without reading past the received bytes (bug 6). */
+static void test_http_heads(void) {
+	static const char colonless[] = "RTSP/1.0 200 OK\r\nServer\r\n\r\n";
+	struct atv_buf b;
+	struct atv_http_head h;
+	unsigned char *exact;
+	const char *ua, *dacp;
+	atv_buf_init(&b);
+	atv_http_request(&b, "POST", "/feedback", 3, "ABCDEF0123456789", 1, NULL, NULL, NULL, 0);
+	atv_buf_u8(&b, 0);
+	ua = strstr((const char *)b.data, "User-Agent: AirPlay/550.10\r\n");
+	dacp = strstr((const char *)b.data, "\r\nDACP-ID: ABCDEF0123456789\r\n");
+	ok("request: DACP-ID follows User-Agent with no stray bytes", ua && dacp &&
+	    dacp == ua + strlen("User-Agent: AirPlay/550.10"));
+	atv_buf_free(&b);
+	exact = malloc(sizeof colonless - 1);
+	memcpy(exact, colonless, sizeof colonless - 1);
+	ok("response: colon-less header line parses",
+	    atv_http_parse_response(&h, exact, sizeof colonless - 1) == 1 && h.status == 200);
+	ok("response: colon-less Server line copies nothing", h.server[0] == 0);
+	free(exact);
+}
+
 int main(void) {
 	test_aead();
 	test_srp();
@@ -530,6 +555,7 @@ int main(void) {
 	test_malformed_frames();
 	test_hap_framing();
 	test_hkdf();
+	test_http_heads();
 	printf("%s (%d failures)\n", fails ? "FAIL" : "ALL PASS", fails);
 	return fails ? 1 : 0;
 }

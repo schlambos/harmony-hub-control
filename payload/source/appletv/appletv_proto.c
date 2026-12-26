@@ -494,6 +494,7 @@ int atv_http_parse_response(struct atv_http_head *h,
 			char name[40];
 			size_t nl2;
 			while (colon < nl && *colon != ':') colon++;
+			if (colon == nl) { line++; p = nl + 2; continue; }
 			nl2 = (size_t)(colon - p);
 			if (nl2 >= sizeof name) nl2 = sizeof name - 1;
 			memcpy(name, p, nl2);
@@ -531,7 +532,7 @@ void atv_http_request(struct atv_buf *b, const char *method, const char *uri,
 	atv_buf_put(b, line, (size_t)n);
 	n = snprintf(line, sizeof line, "CSeq: %d\r\n", cseq);
 	atv_buf_put(b, line, (size_t)n);
-	atv_buf_put(b, "User-Agent: AirPlay/550.10\r\n", 30);
+	atv_buf_put(b, "User-Agent: AirPlay/550.10\r\n", 28);
 	n = snprintf(line, sizeof line, "DACP-ID: %s\r\n", dacp_id);
 	atv_buf_put(b, line, (size_t)n);
 	n = snprintf(line, sizeof line, "Active-Remote: %lu\r\n", active_remote);
