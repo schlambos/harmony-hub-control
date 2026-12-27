@@ -71,6 +71,12 @@ class Timing:
     image_unsupported_retry: float = 600.0  # a hub without the image API is checked again after this
     image_error_retry_min: float = 5.0  # an unreachable hub or refused sign-in: first wait,
     image_error_retry_max: float = 120.0  # doubling up to this
+    # Home Assistant live state (ha_state.py), read only while a browser is connected:
+    ha_state_interval: float = 3.0  # one read of the hub's /api/ha-state; the hub web app's own pace
+    ha_state_timeout: float = 5.0  # one read, whole response
+    ha_state_unsupported_retry: float = 600.0  # a hub without /api/ha-state is asked again after this
+    ha_state_error_retry_min: float = 5.0  # an unreachable hub or refused sign-in: first wait,
+    ha_state_error_retry_max: float = 120.0  # doubling up to this
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +110,9 @@ class Limits:
     image_cache_bytes: int = 4 * 1024 * 1024
     image_downloads: int = 1  # images fetched from the hub at the same time
     image_missing_entries: int = 256  # remembered missing images
+    # Home Assistant live state: the hub keeps at most 64 states and a 64 KiB push (docs/API.md).
+    ha_state_max_bytes: int = 96 * 1024
+    ha_state_max_states: int = 64
 
 
 @dataclass(frozen=True, slots=True, repr=False)

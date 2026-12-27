@@ -234,7 +234,9 @@ export function createGatewayClient({
       setStatus({ connection: "open", live: true, clientId: frame.clientId ?? null, gateway: frame.gateway ?? null });
       return;
     }
-    if (frame.type === "state" || frame.type === "catalog" || frame.type === "hold.ended") notify({ type: frame.type, frame });
+    if (frame.type === "state" || frame.type === "catalog" || frame.type === "haState" || frame.type === "hold.ended") {
+      notify({ type: frame.type, frame });
+    }
   }
 
   function waitingIn(...classes) {

@@ -30,9 +30,10 @@ uvicorn). Python 3.15.x only (see "Python version" below).
 | `config.py` | Settings from the environment, `Timing` (all deadlines) and `Limits` (all caps). No built-in hub: `HUB_HOST` is required. `repr()` never shows a password. |
 | `security.py` | Host and Origin policy (DNS-rebinding guard, WebSocket Origin check). |
 | `hbus.py` | `HubBus`: the persistent HBus WebSocket. Request IDs, reply matching, notifications, timeouts, ping, bounded reconnect backoff, the pending-request cap. |
-| `hubhttp.py` | `HubHttp`: the HTTP calls the gateway makes: `GET /api/activity-config`, `GET /api/version` and `GET /api/remote-images/image?name=` (8080, optional Basic auth, size-capped, no redirects) and hub-ID discovery (`POST /` on 8088, `setup.account?getProvisionInfo`). |
+| `hubhttp.py` | `HubHttp`: the HTTP calls the gateway makes: `GET /api/activity-config`, `GET /api/version`, `GET /api/remote-images/image?name=` and `GET /api/ha-state?since=` (8080, optional Basic auth, size-capped, no redirects) and hub-ID discovery (`POST /` on 8088, `setup.account?getProvisionInfo`). |
 | `catalog.py` | Turns the hub configuration into the minimal browser model (activities, devices, commands, key maps). Strips everything else. |
 | `images.py` | `ActivityImages`: activity icons from the hub, checked, cached and shared ("Activity icons"). |
+| `ha_state.py` | `HaStateRelay`: the hub's Home Assistant state, read once for every browser and cut down to what the web app shows ("Home Assistant state"). |
 | `problems.py` | What an engine refusal says about the device (pairing hints, "Engine refusals"). |
 | `webui.py` | The browser UI's files: canonical web app files, the gateway's overlays, the derived `index.html` ("Browser UI"). |
 | `admission.py` | `Admission`: the one ordered, bounded, rate-limited queue every control command passes (taps, hold starts, activity starts). |
@@ -151,9 +152,11 @@ Targets:
 | `unsupported` | `actionType`, `supported: false`, `reason` | — |
 
 **Left out on purpose:** IR codes (`KeyCode`), device tokens and
-parameters, Bluetooth addresses, account IDs, Home Assistant state,
-diagnostics, function maps. Nothing of the raw configuration is passed
-through; the model is built field by field.
+parameters, Bluetooth addresses, account IDs, Home Assistant entity
+names, diagnostics, function maps. Nothing of the raw configuration is
+passed through; the model is built field by field. A Home Assistant
+device's `{d}` token (its entity) stays in the gateway, which relays the
+device's state on its own ("Home Assistant state").
 
 **Remote families.** Button maps are named `<family>Activity<id>`:
 `16417` (screen remotes: Touch, Ultimate, Elite, 950), `16414` (Smart
@@ -249,6 +252,7 @@ isn't ready.
   "config": {"status": "loading"|"ready"|"stale"|"error", "catalogVersion": 3, "revision": "…",
              "configVersion": 7, "loadedAt": 1764892800000, "error": {"code", "message"}|null},
   "images": {"version": "mxa7339e-3", "status": "unknown"|"supported"|"unsupported"|"auth_failed"|"unreachable"},
+  "haState": {"status": "unknown"|"supported"|"unsupported"|"auth_failed"|"unreachable"|"invalid"},
   "ready": true, "notReady": []
 }
 ```
@@ -260,7 +264,8 @@ sent through the gateway: `{"active": {"targetId", "phase":
 
 `GET /api/state` also carries `gateway.images` (the icon counters: requests,
 served, cache hits, joined requests, hub fetches, feature checks, missing,
-invalid, refused, generations, cache size) and `gateway.metrics` (HTTP only, never pushed to
+invalid, refused, generations, cache size), `gateway.haState` (Home
+Assistant state reads and failures) and `gateway.metrics` (HTTP only, never pushed to
 browsers): counters (`admission.accepted`, `admission.rejected.<code>`,
 `admission.expired`, `admission.cancelled`, `admission.cancelledByPowerOff`,
 `admission.failedHubDisconnected`, `admission.droppedClientGone`,
@@ -286,9 +291,10 @@ Server → browser:
 
 | `type` | When | Body |
 | --- | --- | --- |
-| `hello` | first frame | `protocol`, `clientId`, `gateway`, `state`, `catalog` (or `null`), `limits` (`maxMessageBytes`, `maxInflight`, `commandRatePerSecond`, `commandBurst`, `commandMaxAgeMs`, `holdRenewEveryMs`, `holdLeaseMs`, `holdMaxMs`) |
+| `hello` | first frame | `protocol`, `clientId`, `gateway`, `state`, `catalog` (or `null`), `haState` (or `null`), `limits` (`maxMessageBytes`, `maxInflight`, `commandRatePerSecond`, `commandBurst`, `commandMaxAgeMs`, `holdRenewEveryMs`, `holdLeaseMs`, `holdMaxMs`) |
 | `state` | the state changed | `state` |
 | `catalog` | a new catalog loaded | `catalog` |
+| `haState` | the Home Assistant state changed ("Home Assistant state") | `haState`: `{"version", "stale", "states"}` or `null` |
 | `hold.ended` | this browser's hold ended (`released`, `client_gone`, `lease_expired`, `max_duration`, `superseded`, `engine_error`, `hub_disconnected`, `slow_client`, `shutdown`) | `holdId`, `reason`, `error?` |
 | `ack` | answer to a request | `id`, `ok`, `result` or `error` |
 
@@ -621,6 +627,49 @@ keeps no icon registry and edits nothing.
   app and the desktop app. Favorite channel logos (PR #240) aren't shown;
   the cache takes names only from the catalog's activities, so no other
   resource name can be asked for.
+
+## Home Assistant state
+
+A Home Assistant device's live state (power, source, volume, the theater
+ports) is pushed to the hub by the Melodious integration and kept there
+in memory (`docs/API.md`, "Home Assistant device state";
+`render_ha_state_get_json()`).
+The hub's web app polls it every 3 s; the gateway reads it for its
+browsers, so the device page shows the same state instead of "State
+unknown". Nothing is written: the gateway never pushes state or talks to
+Home Assistant.
+
+- **Reading.** `GET /api/ha-state?since=<version>` on the configured
+  host and port, with the configured credentials, every 3 s with a 5 s
+  deadline and a 96 KiB cap. One read serves every browser, and nothing is
+  read while no browser is connected or the catalog has no Home Assistant
+  device with a `{d}` token. The state in `activity-config`'s `haState`
+  is shown at once when a catalog loads.
+- **What passes.** Only the fields the web app shows: `available`,
+  `power`, `source`, `volume`, `muted`, `playing`, `activity`, `theater`
+  (`ports`, `active_input`, `sound`, each field checked and bounded) and
+  `theater_links`, at most 64 states. The key becomes `device:<hub device
+  ID>` (one state per hub device using the entity), so no entity name
+  reaches a browser; a state for no hub device is dropped unless it links
+  hub devices (`key: null`). Anything else the hub stores is left out.
+- **Staleness.** A state is `stale` when the hub says so (no push from
+  Home Assistant for 90 s), when the last read failed, or when the last
+  good read is older than three intervals. While the gateway connection
+  isn't live the browser shows every state as stale. A stale state shows
+  as "State unknown", as in the hub's web app; it is never shown as current.
+- **Support.** `404` (older hub software) is `unsupported`, asked again
+  after 10 min; a refused sign-in is `auth_failed`, a missing hub
+  `unreachable`, an answer that isn't the hub's JSON `invalid`, each asked
+  again after 5 s doubling to 2 min. A new hub connection asks again at
+  once (the hub may have been updated). The status is
+  `state.haState.status`; none of this touches the control path or
+  readiness.
+- **Browser.** `js/state.js` keeps the envelope from the hello and the
+  `haState` events, and gives each Home Assistant device `haKey:
+  "device:<id>"`, so the web app's own `describeHaDeviceState` and theater
+  views show it unchanged. Every browser is sent the same envelope; a new
+  browser first brings the others up to date, so a change is never
+  compared with a baseline only one of them has.
 
 ## Browser UI
 

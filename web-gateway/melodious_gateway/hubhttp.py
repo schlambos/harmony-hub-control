@@ -7,6 +7,9 @@
 - ``GET /api/remote-images/image?name=<name>`` on codex_webui: one stored
   activity icon (upstream PR #237, docs/REMOTE_IMAGES.md), for a name
   images.py has already checked against the catalog.
+- ``GET /api/ha-state?since=<version>`` on codex_webui: the live Home
+  Assistant device state the Melodious integration pushes to the hub
+  (docs/API.md, docs/HOME_ASSISTANT.md), read-only, for ha_state.py.
 
 The optional HTTP Basic credentials go only to these codex_webui calls on
 the configured hub.
@@ -76,6 +79,20 @@ class HubHttp:
         url = f"{self._settings.hub_http_base}/api/remote-images/image?name={name}"
         return await self._get_limited(url, auth=self._auth(), limit=self._settings.limits.image_max_bytes,
                                        timeout=self._settings.timing.image_timeout, too_large="image_too_large")
+
+    async def fetch_ha_state(self, since: int | None) -> dict[str, Any]:
+        """The hub's Home Assistant state envelope. A hub without that route answers 404."""
+        query = f"?since={since}" if since is not None and since > 0 else ""
+        url = f"{self._settings.hub_http_base}/api/ha-state{query}"
+        body, _ = await self._get_limited(url, auth=self._auth(), limit=self._settings.limits.ha_state_max_bytes,
+                                          timeout=self._settings.timing.ha_state_timeout, too_large="invalid_ha_state")
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            raise HubHttpError("invalid_ha_state", "the hub's Home Assistant state is not JSON") from None
+        if not isinstance(payload, dict) or not isinstance(payload.get("states"), list):
+            raise HubHttpError("invalid_ha_state", "the hub's Home Assistant state has no states list")
+        return payload
 
     def _auth(self) -> httpx.Auth | None:
         auth = self._settings.basic_auth

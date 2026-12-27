@@ -99,7 +99,8 @@ def create_app(settings: Settings, gateway_factory: Callable[[Settings], Gateway
     @app.get("/api/state")
     async def api_state() -> JSONResponse:
         gateway: Gateway = app.state.gateway
-        info = {**gateway.gateway_info(), "metrics": gateway.metrics_snapshot(), "images": gateway.images.snapshot()}
+        info = {**gateway.gateway_info(), "metrics": gateway.metrics_snapshot(), "images": gateway.images.snapshot(),
+                "haState": gateway.ha_state.stats}
         return JSONResponse({"gateway": info, "state": gateway.state()}, headers=headers)
 
     @app.get("/api/catalog")

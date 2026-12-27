@@ -3,11 +3,11 @@
    `hub` and read the same fields and helpers.
 
    One model per page, fed by the page's one gateway socket whatever view
-   is on screen: the hello snapshot (state and catalog), then state and
-   catalog events in the order the gateway sent them. Hidden views stay
-   current because they read this model when they are shown; nothing here
-   asks the hub for anything when a view opens. There is no polling: the
-   gateway pushes every change it sees.
+   is on screen: the hello snapshot (state, catalog and Home Assistant
+   state), then state, catalog and haState events in the order the gateway
+   sent them. Hidden views stay current because they read this model when
+   they are shown; nothing here asks the hub for anything when a view
+   opens. There is no polling: the gateway pushes every change it sees.
 
    Fields, as the views know them:
    - config: the catalog in the shape of the hub's configuration
@@ -36,14 +36,18 @@
      connection (the gateway's activity.fresh), over a live socket;
    - confirmedId: currentId while stateFresh, else "" (nothing confirmed).
 
-   - haState: always null: the gateway doesn't carry Home Assistant
-     state, so the views show "State unknown" rather than a guess. */
+   - haState: the hub's Home Assistant device state as the gateway passes
+     it on ({version, stale, states}, each state keyed "device:<id>", the
+     haKey this model gives that device), or null when there is none (no
+     Home Assistant device, a hub without live state, an older gateway).
+     While the socket isn't live it is kept but marked stale, so the views
+     show "State unknown" rather than an old state as current. */
 
 import { ApiError, describeGatewayError, getState, reloadCatalog, runActivity, useCatalog } from "./api.js";
 import { gateway } from "./gateway/runtime.js";
 import { configFromCatalog } from "./gateway/config-shape.js";
 import { inputNames } from "./views/device-settings-model.js";
-import { describeHaDeviceState, haDeviceKey } from "./views/remote-model.js";
+import { describeHaDeviceState } from "./views/remote-model.js";
 
 export const state = {
   config: null,
@@ -80,6 +84,7 @@ let catalog = null;
 let catalogOwner = null; // the gateway instance (startedAt) that issued it
 let gatewayState = null;
 let intent = ""; // this page's start, until the gateway answers it
+let gatewayHaState = null; // the gateway's last haState envelope
 let reloading = null;
 
 export function subscribe(fn) {
@@ -191,7 +196,9 @@ function viewDevice(entry) {
     isHa,
     // Any other IP device: stock network control (a Sony TV, a Roku …).
     isNetwork: !isHa && !hubIp && (bits & TRANSPORT_IP) !== 0,
-    haKey: haDeviceKey(entry),
+    // The gateway keys a Home Assistant device's live state by the hub
+    // device ("device:<id>"); its Home Assistant key never reaches the page.
+    haKey: isHa ? `device:${String(device["Id-"])}` : null,
     entry,
     inputs: inputNames(entry),
     commands: (entry.Commands ?? []).map((c) => ({
@@ -221,6 +228,11 @@ function derive() {
   gatewayInfo.catalogVersion = catalog?.catalogVersion ?? null;
   gatewayInfo.revision = catalog?.revision ?? null;
   gatewayInfo.images = s?.images ?? null;
+
+  // Home Assistant state: as current as the socket that carried it.
+  if (!gatewayHaState) state.haState = null;
+  else state.haState = status.live || gatewayHaState.stale ? gatewayHaState : { ...gatewayHaState, stale: true };
+  state.haStateVersion = state.haState?.version ?? 0;
 
   if (!state.config) {
     // Nothing to show yet: a load error is an error page, anything else loads.
@@ -276,6 +288,7 @@ gateway.subscribe((event) => {
       retireCatalog();
     }
     gatewayState = frame.state ?? null;
+    gatewayHaState = haEnvelope(frame.haState);
     // Every request of the previous socket has already been answered or
     // failed (as not sent or unknown); none is carried over or replayed.
     intent = "";
@@ -284,12 +297,21 @@ gateway.subscribe((event) => {
     gatewayState = event.frame.state ?? gatewayState;
   } else if (event.type === "catalog") {
     applyCatalog(event.frame.catalog);
+  } else if (event.type === "haState") {
+    gatewayHaState = haEnvelope(event.frame.haState);
   } else if (event.type !== "status" && event.type !== "disconnected") {
     return;
   }
   derive();
   emit();
 });
+
+/* The envelope as remote-model.js reads it (the hub version's
+   pollHaState shape), or null. */
+function haEnvelope(raw) {
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.states)) return null;
+  return { version: Number(raw.version ?? 0), stale: Boolean(raw.stale), states: raw.states };
+}
 
 /** The stored name of an activity's own icon on the hub, or "" (it shows its symbol). */
 export function activityImageName(id) {
@@ -371,14 +393,15 @@ export function pollStateDigest() {
   return refreshState().then(() => true);
 }
 
+/* The gateway pushes Home Assistant state as it changes: nothing to ask for. */
 export function pollHaState() {
   return Promise.resolve(false);
 }
 
 export function haDeviceState(deviceOrId) {
   const device = typeof deviceOrId === "object" && deviceOrId ? deviceOrId : deviceById(deviceOrId);
-  // No Home Assistant state through the gateway: "State unknown", never a guess.
-  return device ? describeHaDeviceState(device, null) : null;
+  // Missing or stale state shows as "State unknown", never as a guess.
+  return device ? describeHaDeviceState(device, state.haState) : null;
 }
 
 export function startStatePolling() {}

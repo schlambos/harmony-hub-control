@@ -111,6 +111,12 @@ activity icons from the hub (#237), the `Device.Transport` bitmask (#286)
 and pairing hints in engine refusals (#290). See ARCHITECTURE.md, "Activity
 icons", "Transports", "Engine refusals" and "Open upstream PRs".
 
+A Home Assistant device's page shows the live state the hub keeps for it
+(power, source, volume, theater ports), as the hub's own web app does,
+without passing entity names to the browser. Older hub software without
+`/api/ha-state` keeps showing "State unknown". See ARCHITECTURE.md, "Home
+Assistant state".
+
 ## Requirements
 
 - Python **3.15.x** (`>=3.15,<3.16`); other versions are refused at start.
@@ -215,7 +221,8 @@ views, reconnects, holds, refusals),
 `resync.test.mjs` (the same three cases in a browser: PowerOff while
 commands wait, a reconnected hub without a fresh report, a restarted
 gateway still loading or failing to load its catalog), `images.test.mjs`
-(activity icons), `compat.test.mjs` (transports and engine refusals) and
+(activity icons), `compat.test.mjs` (transports and engine refusals),
+`ha-state.test.mjs` (Home Assistant state) and
 `screenshots.mjs`
 (pixel comparison with the original web app) and `coldnav.mjs` (cold and
 warm view changes of the original web app and the gateway UI under the
