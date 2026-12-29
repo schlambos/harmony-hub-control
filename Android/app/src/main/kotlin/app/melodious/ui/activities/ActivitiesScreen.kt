@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -201,15 +202,17 @@ private fun RunningCard(
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Button(onClick = onOpenRemote, modifier = Modifier.weight(1f).height(48.dp)) {
+            val actionButtonPadding = PaddingValues(horizontal = 14.dp)
+            Button(onClick = onOpenRemote, modifier = Modifier.weight(1f).height(48.dp), contentPadding = actionButtonPadding) {
                 Icon(Icons.Filled.SettingsRemote, contentDescription = null, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.size(8.dp))
-                Text("Open remote", fontSize = 15.sp)
+                Text("Open remote", fontSize = 15.sp, maxLines = 1)
             }
             Button(
                 onClick = onTurnOff,
                 enabled = !turningOff,
                 modifier = Modifier.height(48.dp),
+                contentPadding = actionButtonPadding,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MelodiousColors.PowerContainer,
                     contentColor = MelodiousColors.OnPowerContainer,
@@ -221,7 +224,7 @@ private fun RunningCard(
                     Icon(Icons.Filled.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(20.dp))
                 }
                 Spacer(Modifier.size(8.dp))
-                Text("Turn off", fontSize = 15.sp)
+                Text("Turn off", fontSize = 15.sp, maxLines = 1)
             }
         }
     }
