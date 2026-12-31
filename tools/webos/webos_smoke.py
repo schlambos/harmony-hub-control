@@ -237,6 +237,25 @@ def main() -> int:
         fake.wait_for("mute", since=m, muted=True)
         assert call(daemon_port, "/cmd", {"device": tv_id, "command": "Mute"})["ok"]
         fake.wait_for("mute", since=m, muted=False)
+        # The engine writes headers and body separately and can be busy in
+        # between: a body 600 ms late still acts (it used to get a 200
+        # "arrived incomplete" and nothing happened).
+        m = fake.mark()
+        body = json.dumps({"device": tv_id, "command": "VolumeUp"}).encode()
+        slow = socket.create_connection(("127.0.0.1", daemon_port), timeout=5)
+        slow.sendall(b"POST /cmd HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                     b"Content-Length: %d\r\n\r\n" % len(body))
+        time.sleep(0.6)
+        slow.sendall(body)
+        reply = b""
+        while True:
+            chunk = slow.recv(4096)
+            if not chunk:
+                break
+            reply += chunk
+        slow.close()
+        assert b"incomplete" not in reply and b'"ok":true' in reply, reply
+        fake.wait_for("volume", since=m, action="up")
 
         for n in (1, 2, 3, 4):
             m = fake.mark()
