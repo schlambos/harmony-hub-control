@@ -37,6 +37,13 @@ Verified on hardware: a Chromecast with Google TV (Bluetooth HID, including the 
 Home/Back and TV keys) and a SEI Robotics Google TV box as a Bluetooth HID keyboard/remote target
 ([COMPATIBILITY.md](COMPATIBILITY.md#hardware-tested-with-melodious)).
 
+## Per-command press duration
+
+A saved command can set **Press (ms)** (5-1500) to hold its key longer than the
+device's duration, for example to send a long press from a remote button's Hold
+action. Leave it empty to use the device's value. A value above 500 needs a
+script with a single key. The target may auto-repeat a key held this long.
+
 ## For scripts
 
 The HTTP routes (`/api/bt-text`, `/api/bt-call`, `/api/bt-saved-command`, `/api/bt-text-status`)

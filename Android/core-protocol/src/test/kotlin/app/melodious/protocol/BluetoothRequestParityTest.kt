@@ -16,7 +16,7 @@ import org.junit.Test
  * the pure request-body builders.
  */
 class BluetoothRequestParityTest {
-    private class Stub {
+    private class Stub(private val inventory: String = """{"version":1,"devices":[]}""") {
         val requests: MutableList<Pair<String, Map<String, String>>> = mutableListOf()
         private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
 
@@ -31,7 +31,7 @@ class BluetoothRequestParityTest {
                     }
                 requests += exchange.requestURI.path to fields
                 val response = when (exchange.requestURI.path) {
-                    "/export/bluetooth" -> """{"version":1,"devices":[]}"""
+                    "/export/bluetooth" -> inventory
                     "/bt/device", "/bt/delete-device", "/bt/command", "/bt/delete-command" ->
                         "<html><div class='msg'>Saved.</div></html>"
                     else -> """{"ok":true,"action":"${fields["action"]}","responseRaw":"raw"}"""
@@ -134,6 +134,12 @@ class BluetoothRequestParityTest {
                 fields(stub, "/bt/command"),
             )
 
+            client.saveBtCommand(stub.endpoint, "bt_1", "Hold OK", "select", 35, pressMs = 600)
+            assertEquals(
+                mapOf("deviceId" to "bt_1", "name" to "Hold OK", "script" to "select", "delayMs" to "35", "pressMs" to "600"),
+                stub.requests.last().second,
+            )
+
             client.sendSavedBtCommand(stub.endpoint, "bt_1", "Open YouTube")
             assertEquals(
                 mapOf("deviceId" to "bt_1", "command" to "Open YouTube"),
@@ -169,6 +175,21 @@ class BluetoothRequestParityTest {
             assertEquals("btkeyboard", fields["type"])
             assertFalse(fields["name"] == "Melodious Keyboard")
             assertTrue(fields["name"] == "Harmony Keyboard" || fields["name"] == null)
+        } finally {
+            stub.stop()
+        }
+    }
+
+    @Test
+    fun `a command's press duration is read, and older commands load without one`() = runBlocking {
+        val stub = Stub(
+            """{"version":1,"devices":[{"id":"bt_1","name":"TV","type":"btkeyboard","commands":[""" +
+                """{"name":"Hold OK","delayMs":35,"pressMs":600,"script":"select"},""" +
+                """{"name":"Old","delayMs":35,"script":"KEY enter"}]}]}""",
+        ).start()
+        try {
+            val scripts = CodexHubRestClient().getSavedBtDevices(stub.endpoint).single().scripts
+            assertEquals(listOf(600, 0), scripts.map { it.pressMs })
         } finally {
             stub.stop()
         }

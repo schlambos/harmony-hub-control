@@ -461,7 +461,7 @@ int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, 
     if (gap_ms < 15) gap_ms = 15;
     if (gap_ms > 5000) gap_ms = 5000;
     if (press_ms < 5) press_ms = 5;
-    if (press_ms > 500) press_ms = 500;
+    if (press_ms > HUB_LTCP_PRESS_MS_MAX) press_ms = HUB_LTCP_PRESS_MS_MAX;
     if (outlen) out[0] = 0;
     /* The deadline scales with the press time each key is held down, so a
        long sequence at a long press duration still fits its chunk. */

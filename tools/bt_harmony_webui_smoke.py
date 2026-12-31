@@ -1073,6 +1073,39 @@ print('{"id":1,"code":200}')
             check(len(run_events) == 1 and run_events[0].endswith("press=120"),
                   "the device's pressMs must reach the hal helper: %r" % run_events)
 
+            # A command's own pressMs wins over the device's, may exceed the
+            # device cap of 500, and is clamped to 1500.
+            for own, sent in ((600, 600), (9999, 1500), (0, 120)):
+                with open(bt_store) as f:
+                    stored = json.load(f)
+                stored["devices"][0]["commands"][0]["pressMs"] = own
+                with open(bt_store, "w") as f:
+                    json.dump(stored, f)
+                if os.path.exists(event_log):
+                    os.unlink(event_log)
+                subprocess.run([exe, "run-saved", "bt_1730000000_42", "Enter"],
+                               capture_output=True, text=True, check=True, env=env)
+                run_events = read_events(event_log)
+                check(len(run_events) == 1 and run_events[0].endswith("press=%d" % sent),
+                      "command pressMs %d must send at %d: %r" % (own, sent, run_events))
+
+            # A long press is refused for a script with more than one key, and
+            # an empty field keeps the saved duration.
+            for script, press, kept in (("KEY enter", "600", 600),
+                                        ("KEY enter", "", 600),
+                                        ("KEY enter\nKEY f5", "", 0),
+                                        ("KEY enter", "0", 0)):
+                subprocess.run([exe, "save-press", "bt_1730000000_42", "Enter", script, press],
+                               capture_output=True, text=True, check=True, env=env)
+                with open(bt_store) as f:
+                    saved = json.load(f)["devices"][0]["commands"][0]
+                if "\n" in script:
+                    check(saved["script"] == "KEY enter" and saved.get("pressMs") == 600,
+                          "a long press with two keys must be refused: %r" % saved)
+                else:
+                    check(saved.get("pressMs", 0) == kept,
+                          "saving pressMs %r must leave %d: %r" % (press, kept, saved))
+
             # The Bluetooth-page report resolves the saved device by address.
             stub = hal.FaithfulHalServer(status_connected=True)
             stub.start()

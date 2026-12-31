@@ -618,11 +618,12 @@ class CodexHubRestClient(
         script: String,
         delayMs: Int,
         oldName: String = "",
+        pressMs: Int? = null,
     ): String = withContext(Dispatchers.IO) {
         val raw = postFormRaw(
             endpoint,
             "/bt/command",
-            BluetoothSetup.saveCommandFields(deviceId, name, script, delayMs, oldName),
+            BluetoothSetup.saveCommandFields(deviceId, name, script, delayMs, oldName, pressMs),
         )
         extractMsgDiv(raw).ifBlank { "Saved Bluetooth command." }
     }
@@ -710,6 +711,7 @@ class CodexHubRestClient(
                         name = cName,
                         delayMs = (c["delayMs"]?.jsonPrimitive?.intOrNull ?: 35).coerceIn(15, 5000),
                         script = cScript,
+                        pressMs = BluetoothSetup.clampCommandPressMs(c["pressMs"]?.jsonPrimitive?.intOrNull ?: 0),
                     )
                 }
                 SavedBtDevice(

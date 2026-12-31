@@ -14,6 +14,7 @@
      timeout clamp 1..20 (default 2)  -> clampScanTimeout
      gapMs clamp 15..5000 (default 35) -> clampGapMs
      pressMs clamp 5..500 (default 5) -> clampPressMs
+     command pressMs 5..1500 (0 = device's) -> clampCommandPressMs
 
    Response shaping is honest about the two backends this shell runs against:
    the real hub (codex_webui) answers /api/bt-call with `responseRaw`, while
@@ -132,6 +133,16 @@ export function clampPressMs(value) {
   return n;
 }
 
+/** One command's own press duration: 0 (or blank) means the device's value,
+    otherwise the hub clamps to 5..1500. */
+export function clampCommandPressMs(value) {
+  const n = parseInt(value, 10);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  if (n < 5) return 5;
+  if (n > 1500) return 1500;
+  return n;
+}
+
 /* -- Response parsing ---------------------------------------------------- */
 
 /** GET /export/bluetooth -> normalized saved device inventory.
@@ -159,6 +170,7 @@ export function parseBtInventory(jsonText) {
         .map((c) => ({
           name: String(c?.name ?? ""),
           delayMs: clampGapMs(c?.delayMs),
+          pressMs: clampCommandPressMs(c?.pressMs),
           script: String(c?.script ?? ""),
         }))
         .filter((c) => c.name && c.script),

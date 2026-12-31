@@ -371,4 +371,6 @@ data class SavedBtScript(
     val name: String,
     val delayMs: Int = 35,
     val script: String,
+    /** This command's own key press duration, ms; 0 = the device's. */
+    val pressMs: Int = 0,
 )

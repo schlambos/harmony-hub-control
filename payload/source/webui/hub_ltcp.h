@@ -24,6 +24,7 @@
 #define HUB_LTCP_MAX_RESPONSE_SIZE 32768
 /* One request: the JSON head plus an optional binary tail. */
 #define HUB_LTCP_MAX_REQUEST_SIZE 32768
+#define HUB_LTCP_PRESS_MS_MAX 1500 /* a single command's limit; device-wide stays at 500 */
 
 /* Result codes.  codex_hal_ltcp maps them back to its own exit codes. */
 #define HUB_LTCP_OK 0
