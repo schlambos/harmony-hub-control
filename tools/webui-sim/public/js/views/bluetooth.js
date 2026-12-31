@@ -33,6 +33,7 @@ import {
   clampScanTimeout,
   clampGapMs,
   clampPressMs,
+  clampCommandPressMs,
   parseBtInventory,
   normalizeBtCall,
   parseTextStatus,
@@ -777,7 +778,9 @@ export function createBluetoothView(section) {
 
     const meta = [
       el("div", { children: titleBits }),
-      el("div", { className: "mini muted", text: `${cmd.delayMs} ms between keys` }),
+      el("div", { className: "mini muted", text: cmd.pressMs
+        ? `${cmd.delayMs} ms between keys, each key held ${cmd.pressMs} ms`
+        : `${cmd.delayMs} ms between keys` }),
     ];
     if (planItem && (planItem.status !== "published" || planItem.renamed)) {
       meta.push(el("div", { className: "mini muted", text: planItem.reason }));
@@ -802,16 +805,17 @@ export function createBluetoothView(section) {
   function commandEditor(dev) {
     const name = textInput(`cmd-name-${dev.id}`, { type: "text", placeholder: "Command name" });
     const delay = textInput(`cmd-delay-${dev.id}`, { type: "text", inputmode: "numeric", value: "35" });
+    const press = textInput(`cmd-press-${dev.id}`, { type: "text", inputmode: "numeric", placeholder: "Device value" });
     const script = textArea(`cmd-script-${dev.id}`, { placeholder: "TEXT hello\nWAIT 300\nKEY enter\nCOMBO ctrl+l" });
     const saveBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm", text: "Save command" });
 
-    saveBtn.addEventListener("click", () => saveCommand(dev.id, name.input.value, delay.input.value, script.area.value, saveBtn));
+    saveBtn.addEventListener("click", () => saveCommand(dev.id, name.input.value, delay.input.value, press.input.value, script.area.value, saveBtn));
 
     return el("div", {
       className: "setup-fields",
       attrs: { style: "margin-top:var(--space-4)" },
       children: [
-        el("div", { className: "row", children: [labeled(name.id, "New command name", name.input), labeled(delay.id, "Gap (ms)", delay.input)] }),
+        el("div", { className: "row", children: [labeled(name.id, "New command name", name.input), labeled(delay.id, "Gap (ms)", delay.input), labeled(press.id, "Press (ms)", press.input, "Optional, 5–1500; above 500 needs a single-key script. How long this command holds each key.")] }),
         labeled(script.id, "Keyboard script", script.area),
         el("div", { className: "setup-actions", children: [saveBtn] }),
       ],
@@ -848,7 +852,7 @@ export function createBluetoothView(section) {
     });
   }
 
-  async function saveCommand(deviceId, name, delay, script, btn) {
+  async function saveCommand(deviceId, name, delay, press, script, btn) {
     const cmdName = String(name ?? "").trim();
     if (!isValidLabel(cmdName)) {
       savedOut.show({ kind: "error", message: "Command name is required (no control characters, quotes, or backslashes)." });
@@ -860,7 +864,7 @@ export function createBluetoothView(section) {
     }
     await withButton(btn, async () => {
       try {
-        const res = await postHubForm("/bt/command", { deviceId, name: cmdName, delayMs: String(clampGapMs(delay)), script });
+        const res = await postHubForm("/bt/command", { deviceId, name: cmdName, delayMs: String(clampGapMs(delay)), pressMs: String(clampCommandPressMs(press)), script });
         savedOut.show({ kind: "ok", message: res.msg || `Saved command ${cmdName}.` });
         await hub.refreshConfig().catch(() => {});
         await loadInventory();

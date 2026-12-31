@@ -3,6 +3,7 @@
 #include "engine.h"
 #include "html_legacy.h"
 #include "http.h"
+#include "hub_ltcp.h"
 #include "io.h"
 #include "json.h"
 #include "proc.h"
@@ -99,6 +100,10 @@ int load_bt_inventory(struct bt_inventory *inv) {
                 cmd->delay_ms = (int)json_long_range(cpos, obj_end, "delayMs", 35);
                 if (cmd->delay_ms < 15) cmd->delay_ms = 35;
                 if (cmd->delay_ms > 5000) cmd->delay_ms = 5000;
+                cmd->press_ms = (int)json_long_range(cpos, obj_end, "pressMs", 0);
+                if (cmd->press_ms <= 0) cmd->press_ms = 0;
+                else if (cmd->press_ms < 5) cmd->press_ms = 5;
+                else if (cmd->press_ms > HUB_LTCP_PRESS_MS_MAX) cmd->press_ms = HUB_LTCP_PRESS_MS_MAX;
                 if (cmd->name[0] && cmd->script[0]) dev->command_count++;
                 cpos = obj_end + 1;
             }
@@ -141,6 +146,7 @@ static int save_bt_inventory(const struct bt_inventory *inv) {
                 fputs(",\"legacyName\":", f); json_write_string(f, cmd->legacy_name);
             }
             fputs(",\"delayMs\":", f); fprintf(f, "%d", cmd->delay_ms);
+            if (cmd->press_ms) { fputs(",\"pressMs\":", f); fprintf(f, "%d", cmd->press_ms); }
             fputs(",\"script\":", f); json_write_string(f, cmd->script);
             if (cmd->retained) fputs(",\"retained\":true", f);
             fputc('}', f);
@@ -733,7 +739,16 @@ static int delete_bt_device(const char *device_id, char *msg, size_t msglen) {
     return 0;
 }
 
-static int upsert_bt_command(const char *device_id, const char *old_name, const char *name, const char *script, int delay_ms, char *msg, size_t msglen) {
+/* Above the device cap only a one-line script is allowed: a longer one would
+   hold every key that long and can outlive the request. */
+static int bt_script_is_one_key(const char *script) {
+    const char *nl;
+    script += strspn(script, " \t\r\n");
+    nl = strchr(script, '\n');
+    return !nl || !nl[strspn(nl, " \t\r\n")];
+}
+
+static int upsert_bt_command(const char *device_id, const char *old_name, const char *name, const char *script, int delay_ms, int press_ms, char *msg, size_t msglen) {
     struct bt_inventory inv;
     struct bt_saved_device *dev;
     int didx, cidx;
@@ -790,6 +805,18 @@ static int upsert_bt_command(const char *device_id, const char *old_name, const 
     copy_text(dev->commands[cidx].name, sizeof(dev->commands[cidx].name), name);
     copy_text(dev->commands[cidx].script, sizeof(dev->commands[cidx].script), script);
     dev->commands[cidx].delay_ms = delay_ms;
+    /* -1 keeps the saved value, 0 returns to the device's duration. */
+    if (press_ms == 0) {
+        dev->commands[cidx].press_ms = 0;
+    } else if (press_ms > 0) {
+        if (press_ms < 5) press_ms = 5;
+        if (press_ms > HUB_LTCP_PRESS_MS_MAX) press_ms = HUB_LTCP_PRESS_MS_MAX;
+        dev->commands[cidx].press_ms = press_ms;
+    }
+    if (dev->commands[cidx].press_ms > 500 && !bt_script_is_one_key(script)) {
+        snprintf(msg, msglen, "A press longer than 500 ms needs a script with a single key.");
+        return -1;
+    }
     backup_settings();
     if (save_bt_inventory(&inv) != 0) {
         snprintf(msg, msglen, "Failed to save Bluetooth command.");
@@ -877,7 +904,8 @@ static int send_bt_saved_command(const char *device_id, const char *name, char *
             name, dev->name, reply);
         return -1;
     }
-    rc = run_bt_saved_script(dev->type, dev->bdaddr, cmd->script, cmd->delay_ms, dev->press_ms, reply, sizeof(reply));
+    rc = run_bt_saved_script(dev->type, dev->bdaddr, cmd->script, cmd->delay_ms,
+        cmd->press_ms ? cmd->press_ms : dev->press_ms, reply, sizeof(reply));
     bt_script_lock_release(&script_lock);
     snprintf(msg, msglen, "%s Bluetooth command %s on %s. %s",
         rc == 0 ? "Sent" : "Failed to send", name, dev->name, reply[0] ? reply : "");
@@ -2125,7 +2153,7 @@ static int run_bt_saved_script(const char *type, const char *bdaddr, const char 
     if (gap_ms < 15) gap_ms = 35;
     if (gap_ms > 5000) gap_ms = 5000;
     if (press_ms < 5) press_ms = 5;
-    if (press_ms > 500) press_ms = 500;
+    if (press_ms > HUB_LTCP_PRESS_MS_MAX) press_ms = HUB_LTCP_PRESS_MS_MAX;
     if (!bt_connection_authenticated(bdaddr, NULL, 0)) {
         snprintf(out, outlen, "saved Bluetooth target has no authenticated encrypted connection");
         return -1;
@@ -2734,9 +2762,9 @@ void handle_bt_delete_device(int fd, const struct request *req) {
 }
 
 void handle_bt_command(int fd, const struct request *req) {
-    char device_id[64], old_name[128], name[128], delay_text[24], msg[512];
+    char device_id[64], old_name[128], name[128], delay_text[24], press_text[24], msg[512];
     char *script;
-    int delay_ms;
+    int delay_ms, press_ms;
     if (req->body_truncated) {
         render_page(fd, "Bluetooth script was too large.");
         return;
@@ -2745,6 +2773,7 @@ void handle_bt_command(int fd, const struct request *req) {
     form_value(req->body, "oldName", old_name, sizeof(old_name));
     form_value(req->body, "name", name, sizeof(name));
     form_value(req->body, "delayMs", delay_text, sizeof(delay_text));
+    form_value(req->body, "pressMs", press_text, sizeof(press_text));
     script = (char *)malloc(MAX_BT_SCRIPT_LEN);
     if (!script) {
         render_page(fd, "Not enough memory to save Bluetooth command.");
@@ -2752,7 +2781,9 @@ void handle_bt_command(int fd, const struct request *req) {
     }
     form_value(req->body, "script", script, MAX_BT_SCRIPT_LEN);
     delay_ms = atoi(delay_text);
-    upsert_bt_command(device_id, old_name, name, script, delay_ms, msg, sizeof(msg));
+    /* Absent, empty or not a number keeps the saved value. */
+    press_ms = (press_text[0] >= '0' && press_text[0] <= '9') ? atoi(press_text) : -1;
+    upsert_bt_command(device_id, old_name, name, script, delay_ms, press_ms, msg, sizeof(msg));
     render_page(fd, msg);
     free(script);
 }
@@ -3453,7 +3484,8 @@ static void bt_webhook_execute(const struct bt_saved_device *dev, const struct b
         script_lock->exec_fd = -1;
     }
     if (saved_cmd) {
-        rc = run_bt_saved_script(dev->type, dev->bdaddr, saved_cmd->script, saved_cmd->delay_ms, dev->press_ms, reply, sizeof(reply));
+        rc = run_bt_saved_script(dev->type, dev->bdaddr, saved_cmd->script, saved_cmd->delay_ms,
+            saved_cmd->press_ms ? saved_cmd->press_ms : dev->press_ms, reply, sizeof(reply));
     } else {
         rc = run_bt_saved_script(dev->type, dev->bdaddr, key, 35, dev->press_ms, reply, sizeof(reply));
     }

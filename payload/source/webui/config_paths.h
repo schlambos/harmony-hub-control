@@ -454,6 +454,8 @@ struct bt_saved_command {
     char legacy_name[128];
     char script[MAX_BT_SCRIPT_LEN];
     int delay_ms;
+    /* This command's key press duration; 0 = use the device's press_ms. */
+    int press_ms;
     /* Deleted locally but still executable while Harmony retains a reference. */
     int retained;
 };

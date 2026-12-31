@@ -293,7 +293,7 @@ fun BluetoothScreen(state: MelodiousUiState, viewModel: MelodiousViewModel, onBa
                             busy = state.btBusy,
                             onSendCommand = { command -> viewModel.sendSavedBtCommand(dev.id, command) },
                             onDeleteCommand = { command -> viewModel.deleteBtCommand(dev.id, command) },
-                            onSaveCommand = { name, script, delay -> viewModel.saveBtCommand(dev.id, name, script, delay) },
+                            onSaveCommand = { name, script, delay, press -> viewModel.saveBtCommand(dev.id, name, script, delay, pressMs = press) },
                             onSavePress = { press -> viewModel.saveBtDevicePress(dev, press) },
                             onToggleHarmony = { viewModel.setBtHarmonyDevice(dev.id, !dev.harmony) },
                             onDelete = { deleteDeviceId = dev.id },
@@ -375,7 +375,7 @@ private fun SavedBtDeviceCard(
     busy: Boolean,
     onSendCommand: (String) -> Unit,
     onDeleteCommand: (String) -> Unit,
-    onSaveCommand: (name: String, script: String, delayMs: Int) -> Unit,
+    onSaveCommand: (name: String, script: String, delayMs: Int, pressMs: Int) -> Unit,
     onSavePress: (pressMs: Int) -> Unit,
     onToggleHarmony: () -> Unit,
     onDelete: () -> Unit,
@@ -384,6 +384,7 @@ private fun SavedBtDeviceCard(
     var commandName by rememberSaveable(device.id) { mutableStateOf("") }
     var commandScript by rememberSaveable(device.id) { mutableStateOf("") }
     var commandDelay by rememberSaveable(device.id) { mutableStateOf("35") }
+    var commandPress by rememberSaveable(device.id) { mutableStateOf("") }
     var pressMs by rememberSaveable(device.id) { mutableStateOf(device.pressMs.toString()) }
     var deleteCommand by rememberSaveable(device.id) { mutableStateOf<String?>(null) }
 
@@ -412,7 +413,10 @@ private fun SavedBtDeviceCard(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text(script.name, fontWeight = FontWeight.Medium)
-                                Text("${script.delayMs} ms between keys", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(
+                                    "${script.delayMs} ms between keys" +
+                                        if (script.pressMs > 0) ", each key held ${script.pressMs} ms" else "",
+                                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             OutlinedButton(onClick = { onSendCommand(script.name) }, enabled = !busy) { Text("Send") }
                             Spacer(Modifier.size(8.dp))
@@ -460,6 +464,15 @@ private fun SavedBtDeviceCard(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
+                    value = commandPress,
+                    onValueChange = { commandPress = it },
+                    label = { Text("Press duration for this command (ms)") },
+                    supportingText = { Text("Optional, 5–1500; above 500 needs a single-key script. Empty uses the device's value.") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
                     value = commandScript,
                     onValueChange = { commandScript = it },
                     label = { Text("Keyboard script") },
@@ -469,9 +482,10 @@ private fun SavedBtDeviceCard(
                 )
                 Button(
                     onClick = {
-                        onSaveCommand(commandName, commandScript, commandDelay.toIntOrNull() ?: 35)
+                        onSaveCommand(commandName, commandScript, commandDelay.toIntOrNull() ?: 35, commandPress.trim().toIntOrNull() ?: 0)
                         commandName = ""
                         commandScript = ""
+                        commandPress = ""
                     },
                     enabled = !busy && commandName.isNotBlank() && commandScript.isNotBlank(),
                     modifier = Modifier.fillMaxWidth().height(52.dp),

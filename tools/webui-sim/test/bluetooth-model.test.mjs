@@ -21,6 +21,7 @@ import {
   clampScanTimeout,
   clampGapMs,
   clampPressMs,
+  clampCommandPressMs,
   parseBtInventory,
   normalizeBtCall,
   parseTextStatus,
@@ -429,5 +430,16 @@ describe("BT_HARMONY_FIXED_NAMES & planBtHarmonyCommands (#114)", () => {
     assert.equal(byName.get("Wake and Sign In").status, "published");
     assert.equal(byName.get("New Script").status, "pending");
     assert.deepEqual(plan.retainedCommands, ["Old Deleted Script"]);
+  });
+});
+
+describe("clampCommandPressMs", () => {
+  it("is 0 when unset and otherwise clamps to 5..1500", () => {
+    assert.equal(clampCommandPressMs(""), 0);
+    assert.equal(clampCommandPressMs(undefined), 0);
+    assert.equal(clampCommandPressMs("0"), 0);
+    assert.equal(clampCommandPressMs(3), 5);
+    assert.equal(clampCommandPressMs("600"), 600);
+    assert.equal(clampCommandPressMs(9999), 1500);
   });
 });

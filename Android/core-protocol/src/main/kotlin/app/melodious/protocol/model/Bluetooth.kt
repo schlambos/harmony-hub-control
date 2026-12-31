@@ -139,6 +139,10 @@ object BluetoothSetup {
         absent value to 5 ms and clamps to 5..500 at load and at save. */
     fun clampPressMs(value: Int): Int = value.coerceIn(5, 500)
 
+    /** One command's own press duration: 0 means the device's value,
+        otherwise the hub clamps to 5..1500. */
+    fun clampCommandPressMs(value: Int): Int = if (value <= 0) 0 else value.coerceIn(5, 1500)
+
     /* -- Request bodies, exactly as the web sends them -------------------- */
 
     fun pairingOnFields(name: String, type: String): Map<String, String> = linkedMapOf(
@@ -215,6 +219,7 @@ object BluetoothSetup {
         script: String,
         delayMs: Int,
         oldName: String = "",
+        pressMs: Int? = null,
     ): Map<String, String> = linkedMapOf(
         "deviceId" to deviceId,
         "name" to name.trim(),
@@ -222,6 +227,7 @@ object BluetoothSetup {
         "script" to script,
     ).apply {
         if (oldName.isNotBlank()) put("oldName", oldName)
+        if (pressMs != null) put("pressMs", clampCommandPressMs(pressMs).toString())
     }
 
     fun deleteCommandFields(deviceId: String, command: String): Map<String, String> =

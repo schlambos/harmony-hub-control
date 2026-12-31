@@ -157,4 +157,15 @@ class BluetoothSetupModelTest {
         assertFalse(BluetoothSetup.isValidScript("bad\u0000script"))
         assertFalse(BluetoothSetup.isValidScript("a".repeat(2048)))
     }
+
+    @Test
+    fun `a command's own press duration is optional and capped at 1500`() {
+        assertEquals(0, BluetoothSetup.clampCommandPressMs(0))
+        assertEquals(0, BluetoothSetup.clampCommandPressMs(-1))
+        assertEquals(5, BluetoothSetup.clampCommandPressMs(1))
+        assertEquals(600, BluetoothSetup.clampCommandPressMs(600))
+        assertEquals(1500, BluetoothSetup.clampCommandPressMs(9999))
+        assertEquals(null, BluetoothSetup.saveCommandFields("bt_1", "A", "select", 35)["pressMs"])
+        assertEquals("0", BluetoothSetup.saveCommandFields("bt_1", "A", "select", 35, pressMs = 0)["pressMs"])
+    }
 }

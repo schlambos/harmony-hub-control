@@ -190,14 +190,21 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
+    if (argc > 5 && strcmp(argv[1], "save-press") == 0) {
+        char msg[512];
+        int press = argv[5][0] ? atoi(argv[5]) : -1;
+        int rc = upsert_bt_command(argv[2], argv[3], argv[3], argv[4], 20, press, msg, sizeof(msg));
+        printf("rc %d %s\n", rc, msg);
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "save-rename-check") == 0) {
         char msg[512];
         int rc1, rc2;
-        rc1 = upsert_bt_command("bt_1730000000_42", "", "Cafe", "KEY f5", 20, msg, sizeof(msg));
+        rc1 = upsert_bt_command("bt_1730000000_42", "", "Cafe", "KEY f5", 20, -1, msg, sizeof(msg));
         load_bt_inventory(&inv);
         printf("add rc=%d id=%s\n", rc1,
             (inv.device_count > 0 && inv.devices[0].command_count > 0) ? inv.devices[0].commands[inv.devices[0].command_count - 1].id : "");
-        rc2 = upsert_bt_command("bt_1730000000_42", "Cafe", "Espresso", "KEY f5", 20, msg, sizeof(msg));
+        rc2 = upsert_bt_command("bt_1730000000_42", "Cafe", "Espresso", "KEY f5", 20, -1, msg, sizeof(msg));
         load_bt_inventory(&inv);
         printf("rename rc=%d id=%s name=%s\n", rc2,
             (inv.device_count > 0 && inv.devices[0].command_count > 0) ? inv.devices[0].commands[inv.devices[0].command_count - 1].id : "",
@@ -206,7 +213,7 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && strcmp(argv[1], "legacy-rename-check") == 0) {
         char msg[512];
-        int rc = upsert_bt_command("bt_1730000000_42", "Cafe", "Espresso", "KEY f6", 20, msg, sizeof(msg));
+        int rc = upsert_bt_command("bt_1730000000_42", "Cafe", "Espresso", "KEY f6", 20, -1, msg, sizeof(msg));
         load_bt_inventory(&inv);
         printf("legacy-rename rc=%d id=%s name=%s count=%d\n", rc,
             (inv.device_count > 0 && inv.devices[0].command_count > 0) ? inv.devices[0].commands[0].id : "",

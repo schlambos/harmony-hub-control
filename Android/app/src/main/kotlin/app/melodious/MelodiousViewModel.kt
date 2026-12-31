@@ -2694,7 +2694,7 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun saveBtCommand(deviceId: String, name: String, script: String, delayMs: Int, oldName: String = "") {
+    fun saveBtCommand(deviceId: String, name: String, script: String, delayMs: Int, oldName: String = "", pressMs: Int? = null) {
         val endpoint = _uiState.value.activeEndpoint ?: return
         if (!BluetoothSetup.isValidLabel(name)) {
             showMessage("Command name is required (no quotes, backslashes or control characters)", isError = true)
@@ -2705,7 +2705,7 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
         launchBt("Couldn't save the command") {
-            val msg = restClient.saveBtCommand(endpoint, deviceId, name.trim(), script, delayMs, oldName)
+            val msg = restClient.saveBtCommand(endpoint, deviceId, name.trim(), script, delayMs, oldName, pressMs)
             _uiState.update { it.copy(btStatusMessage = msg) }
             refreshHubDetails()
         }

@@ -868,7 +868,7 @@ int hub_ltcp_sequence(const char *cmd, const char *data, int timeout,
     if (gap_ms < 5) gap_ms = 5;
     if (gap_ms > 5000) gap_ms = 5000;
     if (press_ms < 5) press_ms = 5;
-    if (press_ms > 500) press_ms = 500;
+    if (press_ms > HUB_LTCP_PRESS_MS_MAX) press_ms = HUB_LTCP_PRESS_MS_MAX;
     if (!text) return HUB_LTCP_OK;
 
     if (one_connection) {

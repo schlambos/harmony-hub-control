@@ -944,8 +944,8 @@ class HubClientTests(unittest.TestCase):
         self.assertEqual(int(got["rc"]), HUB_LTCP_OK, got["raw"])
         self.assertEqual(len(times), 2)
         hold = times[1] - times[0]
-        self.assertGreaterEqual(hold, 0.4, "pressMs 9999 must clamp to 500: %.3fs" % hold)
-        self.assertLess(hold, 2.0, "pressMs 9999 was not clamped: %.3fs" % hold)
+        self.assertGreaterEqual(hold, 1.4, "pressMs 9999 must clamp to 1500: %.3fs" % hold)
+        self.assertLess(hold, 3.0, "pressMs 9999 was not clamped: %.3fs" % hold)
         got, times = self._report_times(
             "ltcp-seq", "bthid.report", self.PRESS_DATA,
             "8", "15", "1", self.PRESS_TEXT, "13000", "1")

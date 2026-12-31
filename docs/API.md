@@ -2583,7 +2583,7 @@ carries.
 | POST | `/ir/delete-command` | `handle_ir_delete_command()` | `deviceId`, `command` | Deletes a command from a device. |
 | POST | `/bt/device` | `handle_bt_device()` | `deviceId`, `name`, `type`, `bdaddr` | Creates or updates a saved Bluetooth device; `type` defaults to `btkeyboard`. |
 | POST | `/bt/delete-device` | `handle_bt_delete_device()` | `deviceId` | Deletes a saved Bluetooth device. |
-| POST | `/bt/command` | `handle_bt_command()` | `deviceId`, `oldName`, `name`, `script`, `delayMs` | Creates or replaces a Bluetooth keyboard-script command. |
+| POST | `/bt/command` | `handle_bt_command()` | `deviceId`, `oldName`, `name`, `script`, `delayMs`, `pressMs` | Creates or replaces a Bluetooth keyboard-script command. `pressMs` (5–1500) is how long this command holds each key; `0` uses the device's value; absent or empty keeps the saved one. Above 500 the script must be a single key. |
 | POST | `/bt/delete-command` | `handle_bt_delete_command()` | `deviceId`, `command` | Deletes a Bluetooth command. |
 | POST | `/bt/send-command` | `handle_bt_send_command()` | `deviceId`, `command` | Sends a saved Bluetooth command. |
 
