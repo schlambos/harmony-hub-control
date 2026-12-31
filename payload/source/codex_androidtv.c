@@ -2034,27 +2034,11 @@ static int valid_ipv4(const char *s) {
 	return inet_pton(AF_INET, s, &a) == 1;
 }
 
-static void http_handle(int fd) {
-	static char req[PROFILE_MAX + 1024];
-	size_t n = 0;
-	long long deadline = now_ms() + 300;
-	for (;;) {
-		struct pollfd p = { .fd = fd, .events = POLLIN };
-		long long left = deadline - now_ms();
-		if (left <= 0 || poll(&p, 1, (int)left) != 1) break;
-		ssize_t r = read(fd, req + n, sizeof req - 1 - n);
-		if (r <= 0) break;
-		n += (size_t)r;
-		req[n] = 0;
-		char *he = strstr(req, "\r\n\r\n");
-		if (he) {
-			char *cl = strcasestr(req, "\r\nContent-Length:");
-			size_t want = cl ? (size_t)strtoul(cl + 17, NULL, 10) : 0;
-			if ((size_t)(req + n - (he + 4)) >= want) break;
-		}
-		if (n >= sizeof req - 1) break;
-	}
-	req[n] = 0;
+#define REQ_MAX (PROFILE_MAX + 1024)
+#include "engine_req.h"
+
+static void http_handle(int fd, char *req, size_t n) {
+	/* req: the whole request as engine_req.h collected it, NUL-terminated. */
 	char method[8] = "", path[512] = "";
 	sscanf(req, "%7s %511s", method, path);
 	char *body = strstr(req, "\r\n\r\n");
@@ -2372,6 +2356,7 @@ int main(int argc, char **argv) {
 	signal(SIGPIPE, SIG_IGN);
 	int lfd = http_listen();
 	if (lfd < 0) return 1;
+	req_listen_setup(lfd);
 	mkdir(opt_dir, 0700);
 	identity_load();
 	/* Make the identity now, in the background (about 25 s on a hub), so it is ready
@@ -2421,8 +2406,8 @@ int main(int argc, char **argv) {
 			else if (t->qcount) tv_flush(t); /* expire stale */
 		}
 
-		struct pollfd p[2 + MAX_TVS + 1];
-		struct tv *owner[2 + MAX_TVS + 1];
+		struct pollfd p[2 + MAX_TVS + 1 + REQ_SLOTS];
+		struct tv *owner[2 + MAX_TVS + 1 + REQ_SLOTS];
 		int np = 0;
 		p[np].fd = lfd; p[np].events = POLLIN; owner[np++] = NULL;
 		int mi = -1, pi = -1;
@@ -2433,11 +2418,14 @@ int main(int argc, char **argv) {
 			if (t->used && t->c && t->c->fd >= 0) { p[np].fd = t->c->fd; p[np].events = conn_events(t->c); owner[np++] = t; }
 		}
 		int timeout = 250;
+		/* Requests still arriving (engine_req.h): polled last, no owner. */
+		int rfirst = np;
+		np = req_poll_fds(p, np);
+		for (int k = rfirst; k < np; k++) owner[k] = NULL;
+		timeout = req_timeout_ms(timeout);
 		if (poll(p, (nfds_t)np, timeout) < 0 && errno != EINTR) { logmsg("poll: %s", strerror(errno)); sleep(1); continue; }
-		if (p[0].revents & POLLIN) {
-			int cfd = accept(lfd, NULL, NULL);
-			if (cfd >= 0) { http_handle(cfd); close(cfd); }
-		}
+		req_service(http_handle);
+		if (p[0].revents & POLLIN) req_accept(lfd, http_handle);
 		if (mi >= 0 && (p[mi].revents & POLLIN)) mdns_read();
 		/* The HTTP request above may have closed or replaced connections (pairing
 		 * restarted, TV forgotten or re-paired): only pump what is still the

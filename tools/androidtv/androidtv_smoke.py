@@ -199,6 +199,38 @@ def main() -> int:
             fake.wait_for("key", since=mark, code=4, direction=2)
             sent = [(e["code"], e["direction"]) for e in fake.events[mark:] if e.get("event") == "key"]
             assert sent == [(4, 1), (4, 2)], (name, sent)
+        # The engine writes a request's headers and body separately and can be
+        # busy in between (a burst of remote presses). A body 600 ms late still
+        # sends its key (it used to get a 200 "arrived incomplete" and no key),
+        # and a request meanwhile is answered at once (cmd checks < 300 ms).
+        mark = len(fake.events)
+        body = json.dumps({"device": tv, "command": "DirectionRight"}).encode()
+        slow = socket.create_connection(("127.0.0.1", args.port), timeout=5)
+        slow.sendall(b"POST /cmd HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                     b"Content-Length: %d\r\n\r\n" % len(body))
+        time.sleep(0.1)
+        assert cmd("DirectionLeft")["ok"]
+        time.sleep(0.5)
+        slow.sendall(body)
+        reply = b""
+        while True:
+            chunk = slow.recv(4096)
+            if not chunk:
+                break
+            reply += chunk
+        slow.close()
+        assert reply.startswith(b"HTTP/1.0 200") and reply.endswith(b'{"ok":true}'), reply
+        fake.wait_for("key", since=mark, code=22)
+        keys = [(e["code"], e["direction"]) for e in fake.events[mark:] if e.get("event") == "key"]
+        assert keys == [(21, 3), (22, 3)], keys
+        # A request that never finishes is answered after 2.5 s, not left open.
+        stuck = socket.create_connection(("127.0.0.1", args.port), timeout=5)
+        stuck.sendall(b"POST /cmd HTTP/1.1\r\nContent-Length: 40\r\n\r\n{")
+        t0 = time.time()
+        reply = stuck.recv(4096)
+        stuck.close()
+        assert b"arrived incomplete" in reply, reply
+        assert 2.3 <= time.time() - t0 <= 3.5, f"incomplete request answered after {time.time() - t0:.2f} s"
         # A TV without an input URI (this one says it is a FakeCo) gets the HDMI
         # keys, KEYCODE_TV_INPUT_HDMI_1..4, for all four inputs, never an app link.
         assert call(args.port, "/status")["tvs"][0]["vendor"] == "FakeCo"

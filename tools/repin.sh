@@ -531,6 +531,10 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
       payload/source/codex_flash_free.c) add_build codex_flash_free ;;
       payload/source/codex_androidtv.c) add_build codex_androidtv ;;
       payload/source/codex_webos.c) add_build codex_webos ;;
+      payload/source/engine_req.h)
+        add_build codex_androidtv
+        add_build codex_webos
+        ;;
       build/discard-mips-pdr.ld)
         for _zb in $ZIG_BINS; do add_build "$_zb"; done
         ;;

@@ -2127,27 +2127,11 @@ static void pair_json(struct sbuf *s) {
 	sb(s, "}");
 }
 
-static void http_handle(int fd) {
-	char req[16384];
-	size_t n = 0;
-	long long deadline = now_ms() + 300;
-	for (;;) {
-		struct pollfd p = { .fd = fd, .events = POLLIN };
-		long long left = deadline - now_ms();
-		if (left <= 0 || poll(&p, 1, (int)left) != 1) break;
-		ssize_t r = read(fd, req + n, sizeof req - 1 - n);
-		if (r <= 0) break;
-		n += (size_t)r;
-		req[n] = 0;
-		char *he = strstr(req, "\r\n\r\n");
-		if (he) {
-			char *cl = strcasestr(req, "\r\nContent-Length:");
-			size_t want = cl ? (size_t)strtoul(cl + 17, NULL, 10) : 0;
-			if ((size_t)(req + n - (he + 4)) >= want) break;
-		}
-		if (n >= sizeof req - 1) break;
-	}
-	req[n] = 0;
+#define REQ_MAX 16383
+#include "engine_req.h"
+
+static void http_handle(int fd, char *req, size_t n) {
+	/* req: the whole request as engine_req.h collected it, NUL-terminated. */
 	char method[8] = "", path[256] = "";
 	sscanf(req, "%7s %255s", method, path);
 	char *body = strstr(req, "\r\n\r\n");
@@ -2437,6 +2421,7 @@ int main(int argc, char **argv) {
 	rng_init();
 	int lfd = http_listen();
 	if (lfd < 0) return 1;
+	req_listen_setup(lfd);
 	tvs_load();
 	logmsg("listening on %s:%d (ws=%d, wss=%d, %d TV(s))",
 	       opt_listen, opt_port, opt_ws_port, opt_wss_port, tv_count());
@@ -2528,20 +2513,16 @@ int main(int argc, char **argv) {
 			}
 		}
 
-		int pr = poll(pfds, (nfds_t)nfds, 200);
+		/* Requests still arriving (engine_req.h), polled last. */
+		nfds = req_poll_fds(pfds, nfds);
+		int pr = poll(pfds, (nfds_t)nfds, req_timeout_ms(200));
 		if (pr < 0) {
 			if (errno == EINTR) continue;
 			break;
 		}
 
-		if (pfds[0].revents & POLLIN) {
-			int cfd = accept(lfd, NULL, NULL);
-			if (cfd >= 0) {
-				fcntl(cfd, F_SETFD, FD_CLOEXEC);
-				http_handle(cfd);
-				close(cfd);
-			}
-		}
+		req_service(http_handle);
+		if (pfds[0].revents & POLLIN) req_accept(lfd, http_handle);
 
 		if (idx_pair >= 0 && pfds[idx_pair].revents) {
 			if (ws_pump(pair.c, pair_ws_up, pair_ws_text, NULL) < 0 &&
