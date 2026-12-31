@@ -42,6 +42,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/resource.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -543,8 +544,8 @@ static const br_x509_class capture_vtable = {
 struct conn {
 	int fd;
 	int connecting;           /* TCP connect in progress */
-	int tls_up, probe_sent;
-	long long started, last_rx;
+	int tls_up;
+	long long started, last_rx, last_tx;  /* last_tx: bytes last went to the socket */
 	br_ssl_client_context cc;
 	br_x509_knownkey_context known;
 	struct capture_x509 cap;
@@ -610,9 +611,10 @@ static int conn_open(struct conn *c, const char *host, int port, const br_rsa_pu
 	}
 	c->fd = fd;
 	c->connecting = 1;
-	c->tls_up = c->probe_sent = 0;
+	c->tls_up = 0;
 	c->outn = c->rxn = 0;
 	c->started = c->last_rx = now_ms();
+	c->last_tx = 0;
 	c->error[0] = 0;
 	ssl_profile(&c->cc);
 	if (pinned) {
@@ -640,6 +642,21 @@ static int conn_queue(struct conn *c, const struct pbuf *msg) {
 	memcpy(c->out + c->outn + hn, msg->b, msg->n);
 	c->outn += hn + msg->n;
 	return 0;
+}
+
+/* Everything we sent has reached the TV: nothing queued here or in BearSSL,
+ * and the kernel holds no unacknowledged bytes (TIOCOUTQ is the unacked
+ * count for TCP on Linux). 0 when unknown. */
+static int conn_all_acked(const struct conn *c) {
+	if (c->fd < 0 || !c->tls_up || c->outn) return 0;
+	if (br_ssl_engine_current_state(&c->cc.eng) & BR_SSL_SENDREC) return 0;
+#ifdef TIOCOUTQ
+	int unacked = -1;
+	if (ioctl(c->fd, TIOCOUTQ, &unacked) != 0) return 0;
+	return unacked == 0;
+#else
+	return 0;
+#endif
 }
 
 /* Move bytes between the socket and BearSSL until neither can progress. Calls
@@ -677,7 +694,7 @@ static int conn_pump(struct conn *c, msg_handler on_message, void *owner) {
 			size_t len;
 			unsigned char *buf = br_ssl_engine_sendrec_buf(eng, &len);
 			ssize_t w = send(c->fd, buf, len, MSG_NOSIGNAL);
-			if (w > 0) { br_ssl_engine_sendrec_ack(eng, (size_t)w); continue; }
+			if (w > 0) { br_ssl_engine_sendrec_ack(eng, (size_t)w); c->last_tx = now_ms(); continue; }
 			if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
 			conn_close(c, "send failed");
 			return -1;
@@ -691,7 +708,6 @@ static int conn_pump(struct conn *c, msg_handler on_message, void *owner) {
 			c->rxn += len;
 			br_ssl_engine_recvapp_ack(eng, len);
 			c->last_rx = now_ms();
-			c->probe_sent = 0;
 			for (;;) {
 				const unsigned char *p = c->rx, *end = c->rx + c->rxn;
 				uint64_t mlen;
@@ -723,7 +739,7 @@ static int conn_pump(struct conn *c, msg_handler on_message, void *owner) {
 			size_t len;
 			unsigned char *buf = br_ssl_engine_recvrec_buf(eng, &len);
 			ssize_t r = recv(c->fd, buf, len, 0);
-			if (r > 0) { br_ssl_engine_recvrec_ack(eng, (size_t)r); c->last_rx = now_ms(); c->probe_sent = 0; continue; }
+			if (r > 0) { br_ssl_engine_recvrec_ack(eng, (size_t)r); c->last_rx = now_ms(); continue; }
 			if (r == 0) { conn_close(c, "closed by the TV"); return -1; }
 			if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
 			conn_close(c, "receive failed");
@@ -2399,12 +2415,17 @@ int main(int argc, char **argv) {
 			if (!open && now >= t->next_attempt) tv_connect(t);
 			open = t->c && t->c->fd >= 0;
 			if (open && t->c->connecting && now - t->c->started > 3000) tv_lost(t, "the TV didn't answer");
-			else if (open && !t->c->connecting && now - t->c->last_rx > 20000) tv_lost(t, "no traffic from the TV for 20 s");
-			else if (open && t->ready && t->c->tls_up && (t->features & F_PING) && !t->c->probe_sent && now - t->c->last_rx > 15000) {
-				struct pbuf out = { .n = 0 }, sub = { .n = 0 };
-				pb_uint(&sub, 1, (uint64_t)(now & 0xFFFF));
-				pb_sub(&out, 8, &sub);
-				if (conn_queue(t->c, &out) == 0) t->c->probe_sent = 1;
+			else if (open && !t->c->connecting && now - t->c->last_rx > 20000) {
+				/* A SHIELD stops pinging while keys arrive, and answers a
+				 * ping request from us with an error and a close, so silence
+				 * alone can't tell a busy TV from a dead one. TCP can: a TV
+				 * that acknowledged everything we sent lately is there. */
+				if (now - t->c->last_tx < 20000 && conn_all_acked(t->c)) {
+					DBG("TV %s: quiet for %lld ms but acknowledging keys", t->id, now - t->c->last_rx);
+					t->c->last_rx = now;
+				} else {
+					tv_lost(t, "no traffic from the TV for 20 s");
+				}
 			}
 			/* unreachable for a while: look for it on the network, it may have a new address */
 			if (!t->ready && t->bt[0] && t->unreachable_since && now - t->unreachable_since > 60000 &&
