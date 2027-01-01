@@ -131,8 +131,10 @@
   transition: background-color var(--dur-short) var(--ease-standard);
 }
 
-.wiz-choice:hover {
-  box-shadow: inset 0 0 0 100px var(--state-hover);
+@media (hover: hover) {
+  .wiz-choice:hover {
+    box-shadow: inset 0 0 0 100px var(--state-hover);
+  }
 }
 
 .wiz-choice.is-selected {
@@ -180,9 +182,11 @@
   background: var(--card);
 }
 
-.wiz-job:hover,
-.wiz-add:hover {
-  box-shadow: inset 0 0 0 100px var(--state-hover);
+@media (hover: hover) {
+  .wiz-job:hover,
+  .wiz-add:hover {
+    box-shadow: inset 0 0 0 100px var(--state-hover);
+  }
 }
 
 .wiz-job-text {
@@ -249,8 +253,10 @@
   color: var(--on-surface);
 }
 
-.wiz-stepper .icon-btn:hover:not(:disabled) {
-  background: var(--key-raised);
+@media (hover: hover) {
+  .wiz-stepper .icon-btn:hover:not(:disabled) {
+    background: var(--key-raised);
+  }
 }
 
 /* -- Inputs ------------------------------------------------------------------ */
@@ -490,9 +496,11 @@
 }
 
 /* Stays opaque over the chips (.icon-btn:hover is see-through). */
-.pick-chip-step:hover {
-  background: var(--surface-highest);
-  box-shadow: inset 0 0 0 100px var(--state-hover);
+@media (hover: hover) {
+  .pick-chip-step:hover {
+    background: var(--surface-highest);
+    box-shadow: inset 0 0 0 100px var(--state-hover);
+  }
 }
 
 .pick-chip-step[data-pick-scroll="-1"] {
@@ -538,8 +546,10 @@
   overflow-wrap: anywhere;
 }
 
-.pick-row:hover {
-  background: var(--state-hover);
+@media (hover: hover) {
+  .pick-row:hover {
+    background: var(--state-hover);
+  }
 }
 
 .pick-check {
@@ -623,8 +633,10 @@
   text-align: left;
 }
 
-.touch-main:hover {
-  background: var(--state-hover);
+@media (hover: hover) {
+  .touch-main:hover {
+    background: var(--state-hover);
+  }
 }
 
 .touch-main:focus-visible {

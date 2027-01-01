@@ -15,8 +15,10 @@ label.m-row {
   cursor: pointer;
 }
 
-label.m-row:hover {
-  background: var(--state-hover);
+@media (hover: hover) {
+  label.m-row:hover {
+    background: var(--state-hover);
+  }
 }
 
 .m-form {
@@ -514,8 +516,10 @@ input.m-switch {
   text-align: center;
 }
 
-.ds-stepper-value:hover {
-  border-color: var(--outline-variant);
+@media (hover: hover) {
+  .ds-stepper-value:hover {
+    border-color: var(--outline-variant);
+  }
 }
 
 .ds-unit {
@@ -567,8 +571,10 @@ input.m-switch {
   overflow-wrap: anywhere;
 }
 
-.ds-input-cmd:hover {
-  background: var(--key-raised);
+@media (hover: hover) {
+  .ds-input-cmd:hover {
+    background: var(--key-raised);
+  }
 }
 
 .ds-row-actions {

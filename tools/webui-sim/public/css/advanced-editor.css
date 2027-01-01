@@ -321,8 +321,10 @@
   text-align: left;
 }
 
-.ae-press:hover {
-  background: var(--state-hover);
+@media (hover: hover) {
+  .ae-press:hover {
+    background: var(--state-hover);
+  }
 }
 
 .ae-press-value {
