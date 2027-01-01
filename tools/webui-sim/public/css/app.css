@@ -198,8 +198,10 @@ ol {
   transition: background-color var(--dur-medium) var(--ease-standard);
 }
 
-.nav-item:hover .nav-pill {
-  background: var(--state-hover);
+@media (hover: hover) {
+  .nav-item:hover .nav-pill {
+    background: var(--state-hover);
+  }
 }
 
 .nav-icon-on,
@@ -471,9 +473,11 @@ body[data-route="wizard"] .app.is-subpage ~ .snackbar-host {
   border-top: 1px solid var(--divider);
 }
 
-a.m-row:hover,
-button.m-row:hover {
-  background: var(--state-hover);
+@media (hover: hover) {
+  a.m-row:hover,
+  button.m-row:hover {
+    background: var(--state-hover);
+  }
 }
 
 a.m-row:active,
@@ -667,8 +671,10 @@ button.m-row:focus-visible {
   text-decoration: none;
 }
 
-.eth-row-link:hover {
-  background: var(--state-hover);
+@media (hover: hover) {
+  .eth-row-link:hover {
+    background: var(--state-hover);
+  }
 }
 
 .eth-row-link:focus-visible {
@@ -778,8 +784,10 @@ button.m-row:focus-visible {
   transition: background-color var(--dur-short) var(--ease-standard);
 }
 
-.seg-tab:hover {
-  color: var(--on-surface);
+@media (hover: hover) {
+  .seg-tab:hover {
+    color: var(--on-surface);
+  }
 }
 
 .seg-tab[aria-selected="true"] {
@@ -792,8 +800,10 @@ button.m-row:focus-visible {
   cursor: default;
 }
 
-.seg-tab:disabled:hover {
-  color: var(--on-surface-variant);
+@media (hover: hover) {
+  .seg-tab:disabled:hover {
+    color: var(--on-surface-variant);
+  }
 }
 
 /* Chips (AssistChip / FilterChip) */
@@ -810,8 +820,10 @@ button.m-row:focus-visible {
   font-weight: 500;
 }
 
-.chip:hover {
-  background: var(--state-hover);
+@media (hover: hover) {
+  .chip:hover {
+    background: var(--state-hover);
+  }
 }
 
 .chip[aria-pressed="true"] {
@@ -853,9 +865,11 @@ button.m-row:focus-visible {
   color: var(--on-primary);
 }
 
-.btn-filled:hover:not(:disabled),
-.btn-primary:hover:not(:disabled) {
-  box-shadow: inset 0 0 0 100px rgba(11, 26, 58, 0.08);
+@media (hover: hover) {
+  .btn-filled:hover:not(:disabled),
+  .btn-primary:hover:not(:disabled) {
+    box-shadow: inset 0 0 0 100px rgba(11, 26, 58, 0.08);
+  }
 }
 
 /* Tonal (FilledTonalButton) */
@@ -865,9 +879,11 @@ button.m-row:focus-visible {
   color: var(--on-secondary-container);
 }
 
-.btn-tonal:hover:not(:disabled),
-.btn-secondary:hover:not(:disabled) {
-  box-shadow: inset 0 0 0 100px var(--state-hover);
+@media (hover: hover) {
+  .btn-tonal:hover:not(:disabled),
+  .btn-secondary:hover:not(:disabled) {
+    box-shadow: inset 0 0 0 100px var(--state-hover);
+  }
 }
 
 /* Outlined (OutlinedButton) */
@@ -883,10 +899,12 @@ button.m-row:focus-visible {
   color: var(--primary);
 }
 
-.btn-outlined:hover:not(:disabled),
-.btn-quiet:hover:not(:disabled),
-.btn-text:hover:not(:disabled) {
-  background: rgba(157, 184, 255, 0.08);
+@media (hover: hover) {
+  .btn-outlined:hover:not(:disabled),
+  .btn-quiet:hover:not(:disabled),
+  .btn-text:hover:not(:disabled) {
+    background: rgba(157, 184, 255, 0.08);
+  }
 }
 
 .btn-text.is-destructive {
@@ -899,8 +917,10 @@ button.m-row:focus-visible {
   color: var(--on-power-container);
 }
 
-.btn-danger:hover:not(:disabled) {
-  box-shadow: inset 0 0 0 100px var(--state-hover);
+@media (hover: hover) {
+  .btn-danger:hover:not(:disabled) {
+    box-shadow: inset 0 0 0 100px var(--state-hover);
+  }
 }
 
 .btn-sm {
@@ -931,8 +951,10 @@ button.m-row:focus-visible {
   transition: background-color var(--dur-short) var(--ease-standard);
 }
 
-.icon-btn:hover {
-  background: var(--state-hover);
+@media (hover: hover) {
+  .icon-btn:hover {
+    background: var(--state-hover);
+  }
 }
 
 .icon-btn:active {
@@ -950,8 +972,10 @@ button.m-row:focus-visible {
   color: var(--on-surface);
 }
 
-.icon-btn-tonal:hover {
-  background: var(--key-raised);
+@media (hover: hover) {
+  .icon-btn-tonal:hover {
+    background: var(--key-raised);
+  }
 }
 
 /* FilledTonalIconButton (New activity) and the raised Start button */
@@ -965,9 +989,11 @@ button.m-row:focus-visible {
   color: var(--on-surface);
 }
 
-.icon-btn-secondary:hover,
-.icon-btn-raised:hover {
-  box-shadow: inset 0 0 0 100px var(--state-hover);
+@media (hover: hover) {
+  .icon-btn-secondary:hover,
+  .icon-btn-raised:hover {
+    box-shadow: inset 0 0 0 100px var(--state-hover);
+  }
 }
 
 .icon-btn:disabled {
@@ -975,9 +1001,11 @@ button.m-row:focus-visible {
   cursor: default;
 }
 
-.icon-btn:disabled:hover {
-  background: transparent;
-  box-shadow: none;
+@media (hover: hover) {
+  .icon-btn:disabled:hover {
+    background: transparent;
+    box-shadow: none;
+  }
 }
 
 /* PowerButton */
@@ -993,8 +1021,10 @@ button.m-row:focus-visible {
   transition: box-shadow var(--dur-short) var(--ease-standard);
 }
 
-.power-btn:hover {
-  box-shadow: inset 0 0 0 100px var(--state-hover);
+@media (hover: hover) {
+  .power-btn:hover {
+    box-shadow: inset 0 0 0 100px var(--state-hover);
+  }
 }
 
 /* -- Sheets, dialogs, snackbar ---------------------------------------- */
@@ -1087,8 +1117,10 @@ dialog::backdrop {
   text-align: left;
 }
 
-.sheet-row:hover {
-  background: var(--state-hover);
+@media (hover: hover) {
+  .sheet-row:hover {
+    background: var(--state-hover);
+  }
 }
 
 .sheet-row.is-selected {
@@ -1246,12 +1278,14 @@ dialog::backdrop {
   color: var(--on-surface-variant);
 }
 
-.m-menu-item:hover:not(:disabled),
-.m-menu-item:focus-visible {
-  background: var(--state-hover);
+@media (hover: hover) {
+  .m-menu-item:hover:not(:disabled) {
+    background: var(--state-hover);
+  }
 }
 
 .m-menu-item:focus-visible {
+  background: var(--state-hover);
   box-shadow: inset 0 0 0 2px var(--primary);
 }
 
@@ -2245,8 +2279,10 @@ canvas.remotes-bg-screen {
   cursor: pointer;
 }
 
-.button:hover {
-  background: rgba(157, 184, 255, 0.08);
+@media (hover: hover) {
+  .button:hover {
+    background: rgba(157, 184, 255, 0.08);
+  }
 }
 
 .button.secondary {

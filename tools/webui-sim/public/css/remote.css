@@ -55,8 +55,10 @@
   transition: box-shadow var(--dur-short) var(--ease-standard);
 }
 
-.off-card:hover {
-  box-shadow: inset 0 0 0 100px var(--state-hover);
+@media (hover: hover) {
+  .off-card:hover {
+    box-shadow: inset 0 0 0 100px var(--state-hover);
+  }
 }
 
 .off-card:active {
@@ -183,8 +185,10 @@
   text-align: left;
 }
 
-.remote-title:hover {
-  background: var(--state-hover);
+@media (hover: hover) {
+  .remote-title:hover {
+    background: var(--state-hover);
+  }
 }
 
 .remote-name {
@@ -380,8 +384,10 @@
   transition: background-color 90ms linear;
 }
 
-.rk:hover:not(:disabled) {
-  box-shadow: inset 0 0 0 100px var(--state-hover);
+@media (hover: hover) {
+  .rk:hover:not(:disabled) {
+    box-shadow: inset 0 0 0 100px var(--state-hover);
+  }
 }
 
 .rk.is-pressed,
@@ -545,8 +551,10 @@
   font-weight: 500;
 }
 
-.mk-soft-key:hover {
-  box-shadow: inset 0 0 0 100px var(--state-hover);
+@media (hover: hover) {
+  .mk-soft-key:hover {
+    box-shadow: inset 0 0 0 100px var(--state-hover);
+  }
 }
 
 .mk-soft-key.is-sent {
@@ -656,8 +664,10 @@
   text-align: left;
 }
 
-.cmd-row:hover {
-  background: var(--state-hover);
+@media (hover: hover) {
+  .cmd-row:hover {
+    background: var(--state-hover);
+  }
 }
 
 .cmd-row:active,
