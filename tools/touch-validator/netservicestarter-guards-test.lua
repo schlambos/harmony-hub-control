@@ -82,6 +82,7 @@ local fakeIo = {
 local realOs = os
 package.loaded["os"] = setmetatable({
   time = function(...) if fakeNow and select("#", ...) == 0 then return fakeNow end return realOs.time(...) end,
+  date = function(format, when) return realOs.date(format, when or fakeNow or realOs.time()) end,
 }, { __index = realOs })
 
 -- Watchdog/yield counters: serving a remote image must tickle the watchdog
